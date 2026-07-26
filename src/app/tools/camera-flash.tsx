@@ -1,6 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { Stack, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
@@ -19,12 +18,9 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { BrightnessSlider } from '@/components/BrightnessSlider';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme } from '@/constants/theme';
 
-const DEFAULT_BRIGHTNESS = 0.75;
-const MIN_TORCH_BRIGHTNESS = 0.05;
 const PINCH_ZOOM_SENSITIVITY = 0.28;
 const AnimatedCameraView = Animated.createAnimatedComponent(CameraView);
 
@@ -32,15 +28,14 @@ export default function CameraFlashToolScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const [permission, requestPermission] = useCameraPermissions();
-  const [brightness, setBrightness] = useState(DEFAULT_BRIGHTNESS);
   const [zoom, setZoom] = useState(0);
   const [cameraReady, setCameraReady] = useState(false);
+  const [torchEnabled, setTorchEnabled] = useState(true);
   const [torchActive, setTorchActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const cameraZoom = useSharedValue(0);
   const gestureStartZoom = useSharedValue(0);
   const lastReportedZoom = useSharedValue(0);
-  const isExpoGo = Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
 
   useEffect(() => {
     if (!permission?.granted) {
@@ -75,8 +70,6 @@ export default function CameraFlashToolScreen() {
         }),
     [cameraZoom, gestureStartZoom, lastReportedZoom],
   );
-
-  const torchEnabled = brightness >= MIN_TORCH_BRIGHTNESS;
 
   const handleCameraReady = useCallback(() => {
     setCameraError(null);
@@ -144,7 +137,6 @@ export default function CameraFlashToolScreen() {
               facing="back"
               autofocus="off"
               enableTorch={torchActive}
-              {...(isExpoGo ? {} : { torchLevel: brightness })}
               animatedProps={animatedCameraProps}
               onCameraReady={handleCameraReady}
               onMountError={handleCameraError}
@@ -178,17 +170,19 @@ export default function CameraFlashToolScreen() {
               {cameraError
                 ? '相机启动失败'
                 : torchEnabled
-                  ? '正在使用闪光灯'
+                  ? '手电筒已开启'
                   : '闪光灯已关闭'}
             </Text>
             <Text style={styles.hintText}>双指捏合缩放 · 系统自动对焦</Text>
           </View>
-          <BrightnessSlider value={brightness} onValueChange={setBrightness} />
+          <PrimaryButton
+            label={torchEnabled ? '关闭手电筒' : '开启手电筒'}
+            onPress={() => setTorchEnabled((enabled) => !enabled)}
+            variant={torchEnabled ? 'stop' : 'primary'}
+          />
           {cameraError ? <Text style={styles.errorText}>{cameraError}</Text> : null}
           <Text style={styles.platformNote}>
-            {isExpoGo
-              ? 'Expo Go 仅支持闪光灯开关；请安装 Dev Build 后验证亮度档位。'
-              : 'iOS 使用原生亮度级别；Android 按设备支持的硬件档位调节。低于 5% 关闭。'}
+            闪光灯采用稳定的开关控制；部分设备不支持可靠的亮度档位。
           </Text>
         </View>
       </View>

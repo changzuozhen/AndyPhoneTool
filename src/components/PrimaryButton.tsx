@@ -17,6 +17,8 @@ export function PrimaryButton({
 }: PrimaryButtonProps) {
   return (
     <Pressable
+      accessibilityLabel={label}
+      accessibilityRole="button"
       style={[
         styles.button,
         variant === 'stop' && styles.stop,

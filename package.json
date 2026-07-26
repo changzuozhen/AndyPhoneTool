@@ -33,11 +33,9 @@
   },
   "devDependencies": {
     "@types/react": "~19.2.2",
-    "patch-package": "^8.0.1",
     "typescript": "~6.0.3"
   },
   "scripts": {
-    "postinstall": "patch-package",
     "setup": "bash scripts/setup.sh",
     "setup:cn": "bash scripts/setup-china-env.sh",
     "tool": "node packages/aptool/dist/index.js",
@@ -46,7 +44,7 @@
     "package:local": "npm run tool -- package",
     "typecheck": "tsc --noEmit && npm run typecheck -w @andyphonetool/aptool",
     "doctor": "npx expo-doctor",
-    "verify": "npm run typecheck && npx patch-package --error-on-fail",
+    "verify": "npm run typecheck",
     "start": "EXPO_NO_TELEMETRY=1 expo start",
     "start:cn": "EXPO_NO_TELEMETRY=1 EXPO_USE_METRO_WORKSPACE_ROOT=1 expo start",
     "android": "EXPO_NO_TELEMETRY=1 expo start --android",
@@ -56,13 +54,6 @@
   },
   "engines": {
     "node": ">=20"
-  },
-  "expo": {
-    "install": {
-      "exclude": [
-        "expo-camera"
-      ]
-    }
   },
   "private": true
 }

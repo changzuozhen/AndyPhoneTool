@@ -11,7 +11,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     id: 'camera-flash',
     title: '手电筒相机',
-    description: '进入即开闪光灯，支持亮度调节、自动对焦与双指缩放',
+    description: '进入即开闪光灯，支持开关控制、自动对焦与双指缩放',
     icon: 'flashlight',
     route: '/tools/camera-flash',
     available: true,

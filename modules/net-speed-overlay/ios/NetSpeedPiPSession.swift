@@ -115,7 +115,7 @@ final class NetSpeedPiPSession: NSObject {
       throw NetSpeedPiPError.noWindow
     }
 
-    let view = SpeedPiPView(frame: CGRect(x: 0, y: 0, width: 360, height: 56))
+    let view = SpeedPiPView(frame: CGRect(origin: .zero, size: SpeedFrameRenderer.frameSize))
     view.isUserInteractionEnabled = false
     window.insertSubview(view, at: 0)
     view.layoutIfNeeded()
@@ -135,6 +135,7 @@ final class NetSpeedPiPSession: NSObject {
     let controller = AVPictureInPictureController(contentSource: contentSource)
     controller.delegate = self
     controller.canStartPictureInPictureAutomaticallyFromInline = true
+    controller.requiresLinearPlayback = true
     pipController = controller
   }
 
@@ -248,8 +249,21 @@ final class NetSpeedPiPSession: NSObject {
     }
 
     if #available(iOS 17.0, *) {
-      displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+      let videoRenderer = displayLayer.sampleBufferRenderer
+      if videoRenderer.requiresFlushToResumeDecoding {
+        videoRenderer.flush()
+      }
+      guard videoRenderer.isReadyForMoreMediaData else {
+        return
+      }
+      videoRenderer.enqueue(sampleBuffer)
     } else {
+      if displayLayer.requiresFlushToResumeDecoding {
+        displayLayer.flush()
+      }
+      guard displayLayer.isReadyForMoreMediaData else {
+        return
+      }
       displayLayer.enqueue(sampleBuffer)
     }
 

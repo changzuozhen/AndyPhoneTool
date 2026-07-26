@@ -3,8 +3,10 @@ import CoreVideo
 import UIKit
 
 final class SpeedFrameRenderer {
-  private let width = 360
-  private let height = 56
+  static let frameSize = CGSize(width: 320, height: 180)
+
+  private let width = 320
+  private let height = 180
 
   func makeSampleBuffer(downloadBps: Int64, uploadBps: Int64, frameIndex: Int64) -> CMSampleBuffer? {
     guard let pixelBuffer = makePixelBuffer(
@@ -47,8 +49,16 @@ final class SpeedFrameRenderer {
     if let attachments = CMSampleBufferGetSampleAttachmentsArray(
       sampleBuffer,
       createIfNecessary: true
-    ) as? [NSMutableDictionary] {
-      attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+    ), CFArrayGetCount(attachments) > 0 {
+      let attachment = unsafeBitCast(
+        CFArrayGetValueAtIndex(attachments, 0),
+        to: CFMutableDictionary.self
+      )
+      CFDictionarySetValue(
+        attachment,
+        Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+        Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+      )
     }
 
     return sampleBuffer
@@ -56,7 +66,10 @@ final class SpeedFrameRenderer {
 
   private func makePixelBuffer(downloadText: String, uploadText: String) -> CVPixelBuffer? {
     let size = CGSize(width: width, height: height)
-    let renderer = UIGraphicsImageRenderer(size: size)
+    let format = UIGraphicsImageRendererFormat()
+    format.opaque = true
+    format.scale = 1
+    let renderer = UIGraphicsImageRenderer(size: size, format: format)
 
     let image = renderer.image { context in
       let rect = CGRect(origin: .zero, size: size)
@@ -64,29 +77,37 @@ final class SpeedFrameRenderer {
       context.fill(rect)
 
       let downloadAttributes: [NSAttributedString.Key: Any] = [
-        .font: UIFont.monospacedSystemFont(ofSize: 12, weight: .bold),
+        .font: UIFont.monospacedSystemFont(ofSize: 26, weight: .bold),
         .foregroundColor: UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1.0),
       ]
       let uploadAttributes: [NSAttributedString.Key: Any] = [
-        .font: UIFont.monospacedSystemFont(ofSize: 12, weight: .bold),
+        .font: UIFont.monospacedSystemFont(ofSize: 26, weight: .bold),
         .foregroundColor: UIColor(red: 0.30, green: 0.64, blue: 1.0, alpha: 1.0),
       ]
 
       let download = NSAttributedString(string: downloadText, attributes: downloadAttributes)
       let upload = NSAttributedString(string: uploadText, attributes: uploadAttributes)
       let downloadSize = download.size()
+      let uploadSize = upload.size()
 
-      let padding: CGFloat = 12
-      let gap: CGFloat = 8
-      let baselineY = (CGFloat(height) - downloadSize.height) / 2
+      let gap: CGFloat = 18
+      let contentHeight = downloadSize.height + gap + uploadSize.height
+      let startY = (CGFloat(height) - contentHeight) / 2
 
-      download.draw(in: CGRect(x: padding, y: baselineY, width: downloadSize.width, height: downloadSize.height))
+      download.draw(
+        in: CGRect(
+          x: (size.width - downloadSize.width) / 2,
+          y: startY,
+          width: downloadSize.width,
+          height: downloadSize.height
+        )
+      )
       upload.draw(
         in: CGRect(
-          x: padding + downloadSize.width + gap,
-          y: baselineY,
-          width: size.width - padding * 2,
-          height: downloadSize.height
+          x: (size.width - uploadSize.width) / 2,
+          y: startY + downloadSize.height + gap,
+          width: uploadSize.width,
+          height: uploadSize.height
         )
       )
     }
@@ -103,6 +124,7 @@ final class SpeedFrameRenderer {
     let attrs = [
       kCVPixelBufferCGImageCompatibilityKey: true,
       kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
     ] as CFDictionary
 
     let status = CVPixelBufferCreate(
