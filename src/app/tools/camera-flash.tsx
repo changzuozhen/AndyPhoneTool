@@ -223,6 +223,7 @@ export default function CameraFlashToolScreen() {
               },
             ]}>
             <AnimatedCameraView
+              key={cameraMode}
               style={StyleSheet.absoluteFill}
               facing={isMirrorMode ? 'front' : 'back'}
               autofocus="off"
