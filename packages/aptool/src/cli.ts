@@ -9,6 +9,7 @@ import {
   devRunIos,
   devStart,
   envSetupCn,
+  promptBuildMenu,
 } from './commands/dev.js';
 import { shellInstall, shellStatus, shellUninstall } from './commands/shell.js';
 import { printHelp, printList } from './interactive/app.js';
@@ -77,6 +78,11 @@ export function createCli(): Command {
       }
       await buildIos(variant, { simulator: opts.simulator, device: opts.device });
     });
+
+  program
+    .command('package')
+    .description('交互选择平台和 debug/release，一键本地构建')
+    .action(async () => promptBuildMenu());
 
   const env = program.command('env').description('环境配置');
 

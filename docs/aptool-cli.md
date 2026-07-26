@@ -19,14 +19,15 @@ source ~/.zshrc
 npm run aptool:build
 
 # 交互模式（无参数）
-npm run aptool
+npm run tool
 
 # 直接执行
-npm run aptool -- dev run-android
-npm run aptool -- adr          # 快捷码
+npm run tool -- dev run-android
+npm run tool -- adr            # 快捷码
+npm run package:local          # 交互选择平台及 debug/release
 
 # 全局使用（可选）
-npm run aptool -- shell install
+npm run tool -- shell install
 source ~/.zshrc
 aptool adr
 ```
@@ -42,6 +43,7 @@ aptool adr
 | `dev run-android` / `dev run-ios` | Dev Build 真机调试 |
 | `build android debug\|release` | 本地 APK 构建 |
 | `build ios debug\|release` | iOS 构建（需 Xcode） |
+| `package` | 交互选择平台及 debug/release 后构建 |
 | `env setup-cn` | 国内镜像配置 |
 | `shell install\|uninstall\|status` | zsh 集成 |
 | `help` / `list` | 帮助 |
@@ -56,6 +58,7 @@ aptool adr
 | `ai` | `dev run-ios` |
 | `bbd` | `build android debug` |
 | `bar` | `build android release` |
+| `pkg` | `package` |
 | `rr` | `repeat` |
 
 快捷码由 CLI 内部展开，**不写入 zshrc**。
@@ -75,7 +78,7 @@ aptool adr
 ```bash
 aptool
 # 或
-npm run aptool
+npm run tool
 ```
 
 每步展示全局配置（项目路径、Node、native 目录、镜像源），菜单项附带等价完整命令。

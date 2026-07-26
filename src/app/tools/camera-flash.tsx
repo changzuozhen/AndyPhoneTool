@@ -1,16 +1,22 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { Stack, useRouter } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Linking,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import { runOnJS } from 'react-native-reanimated';
+import Animated, {
+  runOnJS,
+  useAnimatedProps,
+  useSharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BrightnessSlider } from '@/components/BrightnessSlider';
@@ -19,6 +25,8 @@ import { AppTheme } from '@/constants/theme';
 
 const DEFAULT_BRIGHTNESS = 0.75;
 const MIN_TORCH_BRIGHTNESS = 0.05;
+const PINCH_ZOOM_SENSITIVITY = 0.28;
+const AnimatedCameraView = Animated.createAnimatedComponent(CameraView);
 
 export default function CameraFlashToolScreen() {
   const router = useRouter();
@@ -28,7 +36,11 @@ export default function CameraFlashToolScreen() {
   const [zoom, setZoom] = useState(0);
   const [cameraReady, setCameraReady] = useState(false);
   const [torchActive, setTorchActive] = useState(false);
-  const baseZoom = useRef(0);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const cameraZoom = useSharedValue(0);
+  const gestureStartZoom = useSharedValue(0);
+  const lastReportedZoom = useSharedValue(0);
+  const isExpoGo = Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
 
   useEffect(() => {
     if (!permission?.granted) {
@@ -36,22 +48,45 @@ export default function CameraFlashToolScreen() {
     }
   }, [permission, requestPermission]);
 
-  const updateZoom = (nextZoom: number) => {
-    const clamped = Math.min(1, Math.max(0, nextZoom));
-    setZoom(clamped);
-    baseZoom.current = clamped;
-  };
+  const animatedCameraProps = useAnimatedProps(() => ({
+    zoom: cameraZoom.value,
+  }));
 
-  const pinchGesture = Gesture.Pinch()
-    .onUpdate((event) => {
-      const next = baseZoom.current + (event.scale - 1) * 0.35;
-      runOnJS(updateZoom)(next);
-    });
+  const pinchGesture = useMemo(
+    () =>
+      Gesture.Pinch()
+        .onBegin(() => {
+          gestureStartZoom.value = cameraZoom.value;
+          lastReportedZoom.value = cameraZoom.value;
+        })
+        .onUpdate((event) => {
+          const delta = Math.log(Math.max(event.scale, 0.01)) * PINCH_ZOOM_SENSITIVITY;
+          const next = Math.min(1, Math.max(0, gestureStartZoom.value + delta));
+          cameraZoom.value = next;
+
+          if (Math.abs(next - lastReportedZoom.value) >= 0.01) {
+            lastReportedZoom.value = next;
+            runOnJS(setZoom)(next);
+          }
+        })
+        .onFinalize(() => {
+          lastReportedZoom.value = cameraZoom.value;
+          runOnJS(setZoom)(cameraZoom.value);
+        }),
+    [cameraZoom, gestureStartZoom, lastReportedZoom],
+  );
 
   const torchEnabled = brightness >= MIN_TORCH_BRIGHTNESS;
 
   const handleCameraReady = useCallback(() => {
+    setCameraError(null);
     setCameraReady(true);
+  }, []);
+
+  const handleCameraError = useCallback((event: { message: string }) => {
+    setCameraReady(false);
+    setTorchActive(false);
+    setCameraError(event.message || '相机启动失败');
   }, []);
 
   // 相机就绪后延迟开启 torch（解决 expo-camera 首次 enableTorch 不生效）
@@ -86,7 +121,10 @@ export default function CameraFlashToolScreen() {
           手电筒相机需要访问后置摄像头与闪光灯，用于照明与预览。
         </Text>
         <View style={styles.permissionButton}>
-          <PrimaryButton label="授权相机" onPress={requestPermission} />
+          <PrimaryButton
+            label={permission.canAskAgain ? '授权相机' : '打开系统设置'}
+            onPress={permission.canAskAgain ? requestPermission : () => Linking.openSettings()}
+          />
         </View>
         <Pressable style={styles.secondaryButton} onPress={() => router.back()}>
           <Text style={styles.secondaryButtonText}>返回</Text>
@@ -101,14 +139,15 @@ export default function CameraFlashToolScreen() {
       <View style={styles.cameraContainer}>
         <GestureDetector gesture={pinchGesture}>
           <View style={StyleSheet.absoluteFill}>
-            <CameraView
+            <AnimatedCameraView
               style={StyleSheet.absoluteFill}
               facing="back"
               autofocus="off"
               enableTorch={torchActive}
-              torchLevel={brightness}
-              zoom={zoom}
+              {...(isExpoGo ? {} : { torchLevel: brightness })}
+              animatedProps={animatedCameraProps}
               onCameraReady={handleCameraReady}
+              onMountError={handleCameraError}
             />
           </View>
         </GestureDetector>
@@ -136,13 +175,20 @@ export default function CameraFlashToolScreen() {
           <View style={styles.statusRow}>
             <View style={[styles.statusDot, torchEnabled && styles.statusDotOn]} />
             <Text style={styles.statusText}>
-              {torchEnabled ? '闪光灯已开启' : '闪光灯已关闭'}
+              {cameraError
+                ? '相机启动失败'
+                : torchEnabled
+                  ? '正在使用闪光灯'
+                  : '闪光灯已关闭'}
             </Text>
             <Text style={styles.hintText}>双指捏合缩放 · 系统自动对焦</Text>
           </View>
           <BrightnessSlider value={brightness} onValueChange={setBrightness} />
+          {cameraError ? <Text style={styles.errorText}>{cameraError}</Text> : null}
           <Text style={styles.platformNote}>
-            亮度通过原生 torch 级别调节；低于 5% 关闭闪光灯。
+            {isExpoGo
+              ? 'Expo Go 仅支持闪光灯开关；请安装 Dev Build 后验证亮度档位。'
+              : 'iOS 使用原生亮度级别；Android 按设备支持的硬件档位调节。低于 5% 关闭。'}
           </Text>
         </View>
       </View>
@@ -318,5 +364,10 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     lineHeight: 16,
+  },
+  errorText: {
+    color: AppTheme.danger,
+    fontSize: 12,
+    lineHeight: 18,
   },
 });

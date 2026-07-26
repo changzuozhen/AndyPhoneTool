@@ -19,11 +19,13 @@ public class NetSpeedOverlayModule: Module {
 
     AsyncFunction("start") { (promise: Promise) in
       DispatchQueue.main.async {
-        do {
-          try NetSpeedPiPSession.shared.start()
-          promise.resolve()
-        } catch {
-          promise.reject(error)
+        NetSpeedPiPSession.shared.start { result in
+          switch result {
+          case .success:
+            promise.resolve()
+          case .failure(let error):
+            promise.reject(error)
+          }
         }
       }
     }

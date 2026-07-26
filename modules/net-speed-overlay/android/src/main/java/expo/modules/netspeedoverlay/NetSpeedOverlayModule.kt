@@ -41,30 +41,32 @@ class NetSpeedOverlayModule : Module() {
 
     AsyncFunction("start") {
       val context = appContext.reactContext
-        ?: throw CodedException("E_NO_CONTEXT", "应用尚未就绪，请返回后重新进入")
+        ?: throw CodedException("E_NO_CONTEXT", "应用尚未就绪，请返回后重新进入", null)
 
       if (!canDrawOverlays()) {
         throw CodedException(
           "E_NO_PERMISSION",
           "未获得悬浮窗权限，请在系统设置中开启「显示在其他应用上层」",
+          null,
         )
       }
 
-      if (NetSpeedService.isActive) {
-        return@AsyncFunction
+      if (!NetSpeedService.isActive) {
+        val intent = Intent(context, NetSpeedService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          context.startForegroundService(intent)
+        } else {
+          context.startService(intent)
+        }
       }
-
-      val intent = Intent(context, NetSpeedService::class.java)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        context.startForegroundService(intent)
-      } else {
-        context.startService(intent)
-      }
+      Unit
     }
 
     AsyncFunction("stop") {
-      val context = appContext.reactContext ?: return@AsyncFunction
-      context.stopService(Intent(context, NetSpeedService::class.java))
+      appContext.reactContext?.let { context ->
+        context.stopService(Intent(context, NetSpeedService::class.java))
+      }
+      Unit
     }
 
     AsyncFunction("isRunning") {

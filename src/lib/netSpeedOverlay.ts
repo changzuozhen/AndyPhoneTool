@@ -21,6 +21,14 @@ const ERROR_PATTERNS: Array<{ match: RegExp; message: string }> = [
     match: /无法获取应用窗口|noWindow/i,
     message: '无法初始化悬浮窗，请完全关闭 App 后重新打开。',
   },
+  {
+    match: /E_START_TIMEOUT|启动超时/i,
+    message: '悬浮窗启动超时。请确认权限仍然开启，然后重试。',
+  },
+  {
+    match: /启动画中画失败|startFailed|failed to start/i,
+    message: '画中画启动失败，请确认没有其他画中画正在运行后重试。',
+  },
 ];
 
 export function mapOverlayError(error: unknown): string {

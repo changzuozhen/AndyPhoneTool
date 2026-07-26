@@ -40,8 +40,15 @@ final class SpeedFrameRenderer {
       sampleBufferOut: &sampleBuffer
     )
 
-    guard sampleStatus == noErr else {
+    guard sampleStatus == noErr, let sampleBuffer else {
       return nil
+    }
+
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+      sampleBuffer,
+      createIfNecessary: true
+    ) as? [NSMutableDictionary] {
+      attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
     }
 
     return sampleBuffer

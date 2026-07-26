@@ -39,6 +39,23 @@ type SpeedPreview = {
 };
 
 const RUNNING_REFRESH_MS = 1000;
+const START_POLL_MS = 150;
+const START_TIMEOUT_MS = 3000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForOverlayStart(): Promise<void> {
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (await NetSpeedOverlay.isRunning()) {
+      return;
+    }
+    await delay(START_POLL_MS);
+  }
+  throw new Error('E_START_TIMEOUT: 悬浮窗启动超时');
+}
 
 export default function NetSpeedToolScreen() {
   const router = useRouter();
@@ -76,16 +93,17 @@ export default function NetSpeedToolScreen() {
       setSpeedPreview(null);
     }
 
-    if (hasPermission) {
-      setError(null);
-    }
   }, []);
 
   useEffect(() => {
     let mounted = true;
 
     refreshState()
-      .catch(() => {})
+      .catch((e) => {
+        if (mounted) {
+          setError(mapOverlayError(e));
+        }
+      })
       .finally(() => {
         if (mounted) {
           setLoading(false);
@@ -100,7 +118,7 @@ export default function NetSpeedToolScreen() {
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
-        refreshState().catch(() => {});
+        refreshState().catch((e) => setError(mapOverlayError(e)));
       }
     });
 
@@ -134,6 +152,8 @@ export default function NetSpeedToolScreen() {
       } else {
         await refreshState();
       }
+    } catch (e) {
+      setError(mapOverlayError(e));
     } finally {
       setBusy(false);
     }
@@ -150,6 +170,9 @@ export default function NetSpeedToolScreen() {
           await ensureAndroidNotificationPermission();
         }
         await NetSpeedOverlay.start();
+        if (Platform.OS === 'android') {
+          await waitForOverlayStart();
+        }
       }
       await refreshState();
     } catch (e) {

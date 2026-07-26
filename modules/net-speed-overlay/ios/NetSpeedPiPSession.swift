@@ -30,45 +30,61 @@ final class NetSpeedPiPSession: NSObject {
 
   private var displayView: SpeedPiPView?
   private var pipController: AVPictureInPictureController?
+  private var pipPossibleObservation: NSKeyValueObservation?
+  private var startTimeoutWorkItem: DispatchWorkItem?
+  private var startCompletion: ((Result<Void, Error>) -> Void)?
   private var pollTimer: Timer?
   private var heartbeatTimer: Timer?
 
   private var lastSampleBuffer: CMSampleBuffer?
   private var frameIndex: Int64 = 0
   private var lastFrameAt = Date.distantPast
+  private var lastDownloadBps: Int64 = 0
+  private var lastUploadBps: Int64 = 0
 
   private(set) var isActive = false
+  private var isStarting = false
 
   private override init() {
     super.init()
   }
 
-  func start() throws {
+  func start(completion: @escaping (Result<Void, Error>) -> Void) {
     guard AVPictureInPictureController.isPictureInPictureSupported() else {
-      throw NetSpeedPiPError.unsupported
-    }
-
-    if isActive {
+      completion(.failure(NetSpeedPiPError.unsupported))
       return
     }
 
-    try configureAudioSession()
-    try setupDisplayView()
-    try setupPiPController()
-
-    enqueueFrame(downloadBps: 0, uploadBps: 0)
-
-    guard pipController?.isPictureInPicturePossible == true else {
-      cleanupSession(resetActive: false)
-      throw NetSpeedPiPError.notPossible
+    if isActive {
+      completion(.success(()))
+      return
     }
 
-    pipController?.startPictureInPicture()
-    isActive = true
-    startTimers()
+    guard !isStarting else {
+      completion(.failure(NetSpeedPiPError.startFailed))
+      return
+    }
+
+    isStarting = true
+    startCompletion = completion
+
+    do {
+      try configureAudioSession()
+      try setupDisplayView()
+      try setupPiPController()
+      enqueueFrame(downloadBps: 0, uploadBps: 0)
+      observePiPAvailability()
+      scheduleStartTimeout()
+    } catch {
+      finishStart(.failure(error), cleanupOnFailure: true)
+    }
   }
 
   func stop() {
+    if isStarting {
+      finishStart(.failure(NetSpeedPiPError.startFailed), cleanupOnFailure: true)
+    }
+
     pollTimer?.invalidate()
     heartbeatTimer?.invalidate()
     pollTimer = nil
@@ -99,9 +115,10 @@ final class NetSpeedPiPSession: NSObject {
       throw NetSpeedPiPError.noWindow
     }
 
-    let view = SpeedPiPView(frame: CGRect(x: -1000, y: -1000, width: 360, height: 56))
+    let view = SpeedPiPView(frame: CGRect(x: 0, y: 0, width: 360, height: 56))
     view.isUserInteractionEnabled = false
-    window.addSubview(view)
+    window.insertSubview(view, at: 0)
+    view.layoutIfNeeded()
     displayView = view
   }
 
@@ -119,6 +136,63 @@ final class NetSpeedPiPSession: NSObject {
     controller.delegate = self
     controller.canStartPictureInPictureAutomaticallyFromInline = true
     pipController = controller
+  }
+
+  private func observePiPAvailability() {
+    guard let controller = pipController else {
+      finishStart(.failure(NetSpeedPiPError.startFailed), cleanupOnFailure: true)
+      return
+    }
+
+    pipPossibleObservation = controller.observe(
+      \.isPictureInPicturePossible,
+      options: [.initial, .new]
+    ) { [weak self] controller, change in
+      guard change.newValue == true else {
+        return
+      }
+
+      DispatchQueue.main.async {
+        guard let self, self.isStarting else {
+          return
+        }
+        self.pipPossibleObservation = nil
+        controller.startPictureInPicture()
+      }
+    }
+  }
+
+  private func scheduleStartTimeout() {
+    startTimeoutWorkItem?.cancel()
+    let workItem = DispatchWorkItem { [weak self] in
+      guard let self, self.isStarting else {
+        return
+      }
+      self.finishStart(.failure(NetSpeedPiPError.notPossible), cleanupOnFailure: true)
+    }
+    startTimeoutWorkItem = workItem
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: workItem)
+  }
+
+  private func finishStart(_ result: Result<Void, Error>, cleanupOnFailure: Bool) {
+    guard isStarting else {
+      return
+    }
+
+    isStarting = false
+    pipPossibleObservation = nil
+    startTimeoutWorkItem?.cancel()
+    startTimeoutWorkItem = nil
+
+    let completion = startCompletion
+    startCompletion = nil
+
+    if cleanupOnFailure {
+      cleanupSession(resetActive: true)
+      try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    completion?(result)
   }
 
   private func startTimers() {
@@ -145,11 +219,11 @@ final class NetSpeedPiPSession: NSObject {
   }
 
   private func heartbeat() {
-    guard Date().timeIntervalSince(lastFrameAt) >= 0.45, let lastSampleBuffer else {
+    guard Date().timeIntervalSince(lastFrameAt) >= 0.45, lastSampleBuffer != nil else {
       return
     }
 
-    enqueue(sampleBuffer: lastSampleBuffer)
+    enqueueFrame(downloadBps: lastDownloadBps, uploadBps: lastUploadBps)
   }
 
   private func enqueueFrame(downloadBps: Int64, uploadBps: Int64) {
@@ -162,6 +236,8 @@ final class NetSpeedPiPSession: NSObject {
     }
 
     frameIndex += 1
+    lastDownloadBps = downloadBps
+    lastUploadBps = uploadBps
     lastSampleBuffer = sampleBuffer
     enqueue(sampleBuffer: sampleBuffer)
   }
@@ -181,12 +257,18 @@ final class NetSpeedPiPSession: NSObject {
   }
 
   private func cleanupSession(resetActive: Bool) {
+    pipPossibleObservation = nil
+    startTimeoutWorkItem?.cancel()
+    startTimeoutWorkItem = nil
+    displayView?.sampleBufferDisplayLayer.flushAndRemoveImage()
     displayView?.removeFromSuperview()
     displayView = nil
     pipController = nil
     lastSampleBuffer = nil
     frameIndex = 0
     lastFrameAt = .distantPast
+    lastDownloadBps = 0
+    lastUploadBps = 0
 
     if resetActive {
       isActive = false
@@ -234,7 +316,21 @@ extension NetSpeedPiPSession: AVPictureInPictureControllerDelegate {
   func pictureInPictureControllerDidStartPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
+    isActive = true
+    startTimers()
     pollSpeed()
+    finishStart(.success(()), cleanupOnFailure: false)
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    failedToStartPictureInPictureWithError error: Error
+  ) {
+    pollTimer?.invalidate()
+    heartbeatTimer?.invalidate()
+    pollTimer = nil
+    heartbeatTimer = nil
+    finishStart(.failure(error), cleanupOnFailure: true)
   }
 
   func pictureInPictureControllerDidStopPictureInPicture(

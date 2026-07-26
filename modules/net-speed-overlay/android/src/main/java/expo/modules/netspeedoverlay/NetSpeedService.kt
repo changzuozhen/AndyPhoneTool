@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 class NetSpeedService : Service() {
@@ -30,14 +31,15 @@ class NetSpeedService : Service() {
 
   override fun onCreate() {
     super.onCreate()
-    isActive = true
-    createNotificationChannel()
-    startAsForeground()
-
     try {
+      createNotificationChannel()
+      startAsForeground()
       overlayManager = NetSpeedOverlayManager(this).also { it.show() }
+      isActive = true
       handler.post(pollRunnable)
-    } catch (_: SecurityException) {
+    } catch (error: RuntimeException) {
+      isActive = false
+      Log.e(TAG, "Unable to start network speed overlay", error)
       stopSelf()
     }
   }
@@ -130,6 +132,7 @@ class NetSpeedService : Service() {
   }
 
   companion object {
+    private const val TAG = "NetSpeedOverlay"
     private const val CHANNEL_ID = "net_speed_overlay"
     private const val NOTIFICATION_ID = 0x4E53
     private const val ACTION_STOP = "expo.modules.netspeedoverlay.action.STOP"

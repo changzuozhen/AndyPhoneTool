@@ -52,11 +52,11 @@ npm run setup -- --help        # 查看帮助
 ### 方式 A：项目内（无需 zshrc）
 
 ```bash
-npm run aptool                 # 交互菜单（推荐新手）
-npm run aptool -- help         # 命令列表
-npm run aptool -- dev start    # 启动 Metro
-npm run aptool -- dev ios      # iOS Expo Go
-npm run aptool -- adr          # Android Dev Build（相机/闪光灯完整）
+npm run tool                   # 交互菜单（推荐新手）
+npm run tool -- help           # 命令列表
+npm run tool -- dev start      # 启动 Metro
+npm run tool -- dev ios        # iOS Expo Go
+npm run tool -- adr            # Android Dev Build（相机/闪光灯完整）
 npm run ios                    # 等同 expo start --ios
 ```
 
@@ -84,8 +84,8 @@ aptool() { node "/path/to/AndyPhoneTool/packages/aptool/dist/index.js" "$@"; }
 | `npm run setup` | **新机器完整配置** | 首次克隆、换电脑 |
 | `npm run setup:cn` | 仅镜像 / `.env.local` | 快速修复网络配置 |
 | `npm run aptool:build` | 仅重建 CLI | 改了 aptool 源码后 |
-| `npm run aptool -- shell install` | 仅注入 zsh（交互确认） | 单独配置全局命令 |
-| `npm run aptool -- shell uninstall` | 移除 zsh 标记块 | 回滚 |
+| `npm run tool -- shell install` | 仅注入 zsh（交互确认） | 单独配置全局命令 |
+| `npm run tool -- shell uninstall` | 移除 zsh 标记块 | 回滚 |
 
 ## 常见问题
 
@@ -112,13 +112,13 @@ npm run setup
 ```bash
 npm run setup -- --zsh && source ~/.zshrc
 # 或
-npm run aptool -- dev start   # 项目内使用
+npm run tool -- dev start     # 项目内使用
 ```
 
 ### 换了项目路径后 aptool 失效？
 
 ```bash
-npm run aptool -- shell uninstall
+npm run tool -- shell uninstall
 npm run setup -- --zsh
 source ~/.zshrc
 ```

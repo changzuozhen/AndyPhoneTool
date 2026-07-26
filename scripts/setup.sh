@@ -113,7 +113,7 @@ echo "[ok] aptool CLI 已构建"
 # ── 6. 可选: 注入 zsh ───────────────────────────────────────
 if [[ "$INSTALL_ZSH" == "true" ]]; then
   step "注入 zsh 全局命令"
-  npm run aptool -- shell install --yes
+  npm run tool -- shell install --yes
 else
   echo ""
   echo "[--] 未注入 zsh（可加 --zsh 参数全局启用 aptool）"
@@ -122,13 +122,10 @@ fi
 # ── 7. 验证 ─────────────────────────────────────────────────
 step "验证环境"
 
-npm run aptool -- shell status
+npm run tool -- shell status
 
-if npx tsc --noEmit >/dev/null 2>&1; then
-  echo "[ok] TypeScript 类型检查通过"
-else
-  echo "[!!] TypeScript 类型检查失败，请检查源码"
-fi
+npm run typecheck
+echo "[ok] TypeScript 类型检查通过"
 
 # ── 完成 ────────────────────────────────────────────────────
 echo ""
@@ -137,10 +134,10 @@ echo "║   ✓ 配置完成                             ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 echo "常用命令:"
-echo "  npm run aptool              # 交互式开发菜单"
-echo "  npm run aptool -- dev start # 启动 Metro"
-echo "  npm run aptool -- dev ios   # iOS Expo Go"
-echo "  npm run aptool -- adr       # Android Dev Build（相机完整）"
+echo "  npm run tool                # 交互式开发菜单"
+echo "  npm run tool -- dev start   # 启动 Metro"
+echo "  npm run tool -- dev ios     # iOS Expo Go"
+echo "  npm run tool -- adr         # Android Dev Build（相机完整）"
 echo "  npm run ios                 # 快捷启动 iOS"
 echo ""
 if [[ "$INSTALL_ZSH" == "true" ]]; then

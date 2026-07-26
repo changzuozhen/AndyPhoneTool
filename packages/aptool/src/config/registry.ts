@@ -80,6 +80,13 @@ export const commandRegistry: CommandMeta[] = [
     longTask: true,
   },
   {
+    id: 'package',
+    group: 'package',
+    action: '',
+    description: '交互选择平台和 debug/release，一键本地构建',
+    examples: ['aptool package', 'aptool pkg', 'npm run package:local'],
+  },
+  {
     id: 'meta:repeat',
     group: 'repeat',
     action: '',

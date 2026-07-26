@@ -25,6 +25,13 @@ final class NetSpeedMonitor {
     }
 
     let elapsed = max(now - lastSampleAt, 0.001)
+    guard rxBytes >= lastRxBytes, txBytes >= lastTxBytes else {
+      self.lastRxBytes = rxBytes
+      self.lastTxBytes = txBytes
+      self.lastSampleAt = now
+      lastSample = SpeedSample(downloadBps: 0, uploadBps: 0)
+      return lastSample
+    }
     let downloadBps = Int64(Double(rxBytes - lastRxBytes) / elapsed)
     let uploadBps = Int64(Double(txBytes - lastTxBytes) / elapsed)
 

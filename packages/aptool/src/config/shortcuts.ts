@@ -4,6 +4,7 @@ export const shortcuts = {
   ai: 'dev run-ios',
   bbd: 'build android debug',
   bar: 'build android release',
+  pkg: 'package',
   rr: 'repeat',
 } as const;
 

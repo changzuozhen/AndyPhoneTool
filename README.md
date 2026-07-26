@@ -12,7 +12,7 @@ npm run setup                   # 一键配置：镜像 + 依赖 + aptool
 npm run setup -- --zsh          # 可选：全局 aptool 命令
 source ~/.zshrc                 # 注入 zsh 后执行
 
-npm run aptool                  # 交互式开发菜单
+npm run tool                    # 交互式开发菜单
 npm run ios                     # 启动 iOS 调试
 ```
 
@@ -23,7 +23,7 @@ npm run ios                     # 启动 iOS 调试
 - **工具导航首页**：卡片式入口，便于扩展更多工具
 - **手电筒相机**：
   - 进入即开启后置摄像头与闪光灯（默认 75% 亮度）
-  - 亮度滑杆调节闪光灯开关阈值
+  - Dev Build 支持原生亮度调节；Android 按设备硬件档位工作
   - 系统连续自动对焦 + 中心对焦框指示
   - 双指捏合缩放，实时显示缩放比例
 
@@ -46,18 +46,20 @@ npm run ios                     # 启动 iOS 调试
 
 | 调用方式 | 示例 |
 |----------|------|
-| 交互菜单 | `npm run aptool` |
-| 项目内直调 | `npm run aptool -- dev ios` |
+| 交互菜单 | `npm run tool` |
+| 项目内直调 | `npm run tool -- dev ios` |
 | 全局（需 setup --zsh） | `aptool` / `aptool adr` |
 
 常用命令：
 
 ```bash
-npm run aptool -- dev start     # Metro 开发服务
-npm run aptool -- dev ios        # iOS Expo Go
-npm run aptool -- adr            # Android Dev Build（相机完整）
-npm run aptool -- env setup-cn   # 修复国内镜像配置
-npm run aptool -- shell status   # 检查 zsh 注入状态
+npm run tool -- dev start        # Metro 开发服务
+npm run tool -- dev ios          # iOS Expo Go
+npm run tool -- adr              # Android Dev Build（相机完整）
+npm run tool -- ai               # iOS Dev Build 真机调试
+npm run package:local            # 选择平台及 debug/release 后构建
+npm run tool -- env setup-cn     # 修复国内镜像配置
+npm run tool -- shell status     # 检查 zsh 注入状态
 ```
 
 详见 [`docs/aptool-cli.md`](docs/aptool-cli.md)。
@@ -78,7 +80,7 @@ npm run ios         # iOS 调试
 npm run android     # Android 调试
 ```
 
-> 相机与闪光灯功能需在真机上测试；完整能力请用 `npm run aptool -- adr`（Dev Build）。
+> 相机与闪光灯亮度需在真机 Dev Build 测试；Expo Go 仅支持官方的闪光灯开关。
 
 ## 项目结构
 
