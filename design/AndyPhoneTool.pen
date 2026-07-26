@@ -1,47 +1,5 @@
 {
   "version": "2.14",
-  "variables": {
-    "surface": {
-      "type": "color",
-      "value": "#1A1D26"
-    },
-    "border": {
-      "type": "color",
-      "value": "#2E3340"
-    },
-    "accent": {
-      "type": "color",
-      "value": "#4DA3FF"
-    },
-    "background": {
-      "type": "color",
-      "value": "#0F1117"
-    },
-    "surfaceElevated": {
-      "type": "color",
-      "value": "#242833"
-    },
-    "textPrimary": {
-      "type": "color",
-      "value": "#F5F5F7"
-    },
-    "textSecondary": {
-      "type": "color",
-      "value": "#9CA3AF"
-    },
-    "accentWarm": {
-      "type": "color",
-      "value": "#FFB347"
-    },
-    "danger": {
-      "type": "color",
-      "value": "#8B3A3A"
-    },
-    "success": {
-      "type": "color",
-      "value": "#4ADE80"
-    }
-  },
   "children": [
     {
       "type": "frame",
@@ -427,7 +385,7 @@
                   "fill": "$textSecondary",
                   "textGrowth": "fixed-width",
                   "width": "fill_container",
-                  "content": "全屏相机 + 亮度滑杆",
+                  "content": "后置照明 + 前置化妆镜",
                   "lineHeight": 1.4,
                   "fontFamily": "Inter",
                   "fontSize": 12,
@@ -905,7 +863,7 @@
                           "content": "手电筒相机"
                         },
                         "ixyMo": {
-                          "content": "进入即开闪光灯，支持亮度调节、自动对焦与双指缩放"
+                          "content": "后置手电筒与前置化妆镜，支持补光、对焦和双指缩放"
                         }
                       }
                     },
@@ -1218,10 +1176,10 @@
           "type": "frame",
           "id": "x8QBuH",
           "x": 0,
-          "y": 660,
+          "y": 600,
           "name": "BottomPanel",
           "width": 390,
-          "height": 184,
+          "height": 244,
           "fill": "#0F1117E0",
           "cornerRadius": [
             20,
@@ -1238,6 +1196,64 @@
             20
           ],
           "children": [
+            {
+              "type": "frame",
+              "id": "eWLIJ",
+              "name": "ModeSwitcher",
+              "width": "fill_container",
+              "height": 46,
+              "fill": "#242833EB",
+              "cornerRadius": 14,
+              "gap": 6,
+              "padding": 4,
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "rMXf4",
+                  "name": "RearMode",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "fill": "#4DA3FF",
+                  "cornerRadius": 10,
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "Jvtax",
+                      "name": "RearModeLabel",
+                      "fill": "#FFFFFF",
+                      "content": "后置照明",
+                      "fontFamily": "Inter",
+                      "fontSize": 13,
+                      "fontWeight": "700"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "NTdQP",
+                  "name": "MirrorMode",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "cornerRadius": 10,
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "U36SOM",
+                      "name": "MirrorModeLabel",
+                      "fill": "#9CA3AF",
+                      "content": "前置化妆镜",
+                      "fontFamily": "Inter",
+                      "fontSize": 13,
+                      "fontWeight": "700"
+                    }
+                  ]
+                }
+              ]
+            },
             {
               "type": "frame",
               "id": "H0pTU",
@@ -1259,7 +1275,7 @@
                   "id": "aNAYc",
                   "name": "StatusText",
                   "fill": "$textPrimary",
-                  "content": "闪光灯已开启",
+                  "content": "手电筒已开启",
                   "fontFamily": "Inter",
                   "fontSize": 13,
                   "fontWeight": "600"
@@ -1277,47 +1293,16 @@
               ]
             },
             {
-              "type": "frame",
-              "id": "FyS4U",
-              "name": "BrightnessSlider",
+              "id": "c9Sl1",
+              "type": "ref",
+              "ref": "t5fP6",
+              "name": "TorchToggle",
               "width": "fill_container",
-              "layout": "vertical",
-              "gap": 8,
-              "children": [
-                {
-                  "type": "frame",
-                  "id": "RcB12",
-                  "name": "Track",
-                  "width": "fill_container",
-                  "height": 6,
-                  "fill": "$border",
-                  "cornerRadius": 3,
-                  "layout": "none",
-                  "children": [
-                    {
-                      "type": "rectangle",
-                      "cornerRadius": 3,
-                      "id": "l8zy5K",
-                      "x": 0,
-                      "y": 0,
-                      "name": "Fill",
-                      "fill": "$accentWarm",
-                      "width": 262,
-                      "height": 6
-                    }
-                  ]
-                },
-                {
-                  "type": "text",
-                  "id": "iLQ0a",
-                  "name": "Value",
-                  "fill": "$textSecondary",
-                  "content": "亮度 75%",
-                  "fontFamily": "Inter",
-                  "fontSize": 12,
-                  "fontWeight": "normal"
+              "descendants": {
+                "l11Yg3": {
+                  "content": "关闭手电筒"
                 }
-              ]
+              }
             },
             {
               "type": "text",
@@ -1326,7 +1311,7 @@
               "fill": "$textSecondary",
               "textGrowth": "fixed-width",
               "width": "fill_container",
-              "content": "亮度通过原生 torch 级别调节；低于 5% 关闭闪光灯。",
+              "content": "闪光灯采用稳定的开关控制；部分设备不支持可靠的亮度档位。",
               "lineHeight": 1.4,
               "fontFamily": "Inter",
               "fontSize": 11,
@@ -2856,6 +2841,580 @@
           "fontWeight": "normal"
         }
       ]
+    },
+    {
+      "type": "frame",
+      "id": "WUMs4",
+      "x": 940,
+      "y": 924,
+      "name": "02b 化妆镜·补光开启",
+      "clip": true,
+      "width": 390,
+      "height": 844,
+      "fill": "#FFFFFF",
+      "layout": "none",
+      "children": [
+        {
+          "type": "rectangle",
+          "cornerRadius": 28,
+          "id": "E9f6l",
+          "x": 22,
+          "y": 122,
+          "name": "CameraPreview",
+          "fill": {
+            "type": "gradient",
+            "gradientType": "linear",
+            "enabled": true,
+            "rotation": 180,
+            "size": {
+              "height": 1
+            },
+            "colors": [
+              {
+                "color": "#2A3040",
+                "position": 0
+              },
+              {
+                "color": "#0A0C10",
+                "position": 1
+              }
+            ]
+          },
+          "width": 346,
+          "height": 500
+        },
+        {
+          "type": "frame",
+          "id": "jqaqc",
+          "x": 0,
+          "y": 54,
+          "name": "TopBar",
+          "width": 390,
+          "height": 48,
+          "gap": 8,
+          "padding": [
+            0,
+            12
+          ],
+          "alignItems": "center",
+          "children": [
+            {
+              "type": "frame",
+              "id": "Wlk3Z",
+              "name": "BackButton",
+              "width": 40,
+              "height": 40,
+              "fill": "#00000073",
+              "cornerRadius": 20,
+              "justifyContent": "center",
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "text",
+                  "id": "zp4gE",
+                  "name": "BackIcon",
+                  "fill": "#FFFFFF",
+                  "content": "‹",
+                  "fontFamily": "Inter",
+                  "fontSize": 18,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "id": "ezstf",
+              "name": "Title",
+              "fill": "#111318",
+              "content": "化妆镜",
+              "fontFamily": "Inter",
+              "fontSize": 17,
+              "fontWeight": "600"
+            },
+            {
+              "type": "frame",
+              "id": "zdn6z",
+              "name": "ZoomBadge",
+              "fill": "#00000073",
+              "cornerRadius": 12,
+              "padding": [
+                10,
+                6
+              ],
+              "justifyContent": "center",
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "text",
+                  "id": "RYUbA",
+                  "name": "ZoomText",
+                  "fill": "#FFFFFF",
+                  "content": "0%",
+                  "fontFamily": "Inter",
+                  "fontSize": 12,
+                  "fontWeight": "600"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "TQ1gp",
+          "x": 0,
+          "y": 600,
+          "name": "BottomPanel",
+          "width": 390,
+          "height": 244,
+          "fill": "#FFFFFF",
+          "cornerRadius": [
+            20,
+            20,
+            0,
+            0
+          ],
+          "layout": "vertical",
+          "gap": 12,
+          "padding": [
+            16,
+            20,
+            32,
+            20
+          ],
+          "children": [
+            {
+              "type": "frame",
+              "id": "qY447",
+              "name": "ModeSwitcher",
+              "width": "fill_container",
+              "height": 46,
+              "fill": "#242833EB",
+              "cornerRadius": 14,
+              "gap": 6,
+              "padding": 4,
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "Hw68t",
+                  "name": "RearMode",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "fill": "#24283300",
+                  "cornerRadius": 10,
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "FkojA",
+                      "name": "RearModeLabel",
+                      "fill": "#9CA3AF",
+                      "content": "后置照明",
+                      "fontFamily": "Inter",
+                      "fontSize": 13,
+                      "fontWeight": "700"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "n6bBo",
+                  "name": "MirrorMode",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "fill": "#4DA3FF",
+                  "cornerRadius": 10,
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "MAsMk",
+                      "name": "MirrorModeLabel",
+                      "fill": "#FFFFFF",
+                      "content": "前置化妆镜",
+                      "fontFamily": "Inter",
+                      "fontSize": 13,
+                      "fontWeight": "700"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "zxtkU",
+              "name": "StatusRow",
+              "width": "fill_container",
+              "gap": 8,
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "ellipse",
+                  "id": "lYnkx",
+                  "name": "Dot",
+                  "fill": "$accentWarm",
+                  "width": 8,
+                  "height": 8
+                },
+                {
+                  "type": "text",
+                  "id": "eKox8",
+                  "name": "StatusText",
+                  "fill": "#111318",
+                  "content": "屏幕补光已开启",
+                  "fontFamily": "Inter",
+                  "fontSize": 13,
+                  "fontWeight": "600"
+                },
+                {
+                  "type": "text",
+                  "id": "HZrpJ",
+                  "name": "Hint",
+                  "fill": "#5F6570",
+                  "content": "双指捏合缩放 · 前置镜像预览",
+                  "fontFamily": "Inter",
+                  "fontSize": 12,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "id": "EyO5f",
+              "type": "ref",
+              "ref": "t5fP6",
+              "name": "TorchToggle",
+              "width": "fill_container",
+              "descendants": {
+                "l11Yg3": {
+                  "content": "关闭屏幕补光"
+                }
+              }
+            },
+            {
+              "type": "text",
+              "id": "n6lSi",
+              "name": "Note",
+              "fill": "#5F6570",
+              "textGrowth": "fixed-width",
+              "width": "fill_container",
+              "content": "白色边框与最高屏幕亮度用于面部补光；关闭后自动恢复全屏预览。",
+              "lineHeight": 1.4,
+              "fontFamily": "Inter",
+              "fontSize": 11,
+              "fontWeight": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "frame",
+      "id": "LOLqG",
+      "x": 1410,
+      "y": 924,
+      "name": "02c 化妆镜·全屏",
+      "clip": true,
+      "width": 390,
+      "height": 844,
+      "fill": "#000000",
+      "layout": "none",
+      "children": [
+        {
+          "type": "rectangle",
+          "id": "LheGf",
+          "x": 0,
+          "y": 0,
+          "name": "CameraPreview",
+          "fill": {
+            "type": "gradient",
+            "gradientType": "linear",
+            "enabled": true,
+            "rotation": 180,
+            "size": {
+              "height": 1
+            },
+            "colors": [
+              {
+                "color": "#2A3040",
+                "position": 0
+              },
+              {
+                "color": "#0A0C10",
+                "position": 1
+              }
+            ]
+          },
+          "width": 390,
+          "height": 844
+        },
+        {
+          "type": "frame",
+          "id": "a7K1PO",
+          "x": 0,
+          "y": 54,
+          "name": "TopBar",
+          "width": 390,
+          "height": 48,
+          "gap": 8,
+          "padding": [
+            0,
+            12
+          ],
+          "alignItems": "center",
+          "children": [
+            {
+              "type": "frame",
+              "id": "AIvF7",
+              "name": "BackButton",
+              "width": 40,
+              "height": 40,
+              "fill": "#00000073",
+              "cornerRadius": 20,
+              "justifyContent": "center",
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "text",
+                  "id": "Kiai2",
+                  "name": "BackIcon",
+                  "fill": "#FFFFFF",
+                  "content": "‹",
+                  "fontFamily": "Inter",
+                  "fontSize": 18,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "id": "UchpP",
+              "name": "Title",
+              "fill": "#FFFFFF",
+              "content": "化妆镜",
+              "fontFamily": "Inter",
+              "fontSize": 17,
+              "fontWeight": "600"
+            },
+            {
+              "type": "frame",
+              "id": "Xrgdh",
+              "name": "ZoomBadge",
+              "fill": "#00000073",
+              "cornerRadius": 12,
+              "padding": [
+                10,
+                6
+              ],
+              "justifyContent": "center",
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "text",
+                  "id": "di78S",
+                  "name": "ZoomText",
+                  "fill": "#FFFFFF",
+                  "content": "0%",
+                  "fontFamily": "Inter",
+                  "fontSize": 12,
+                  "fontWeight": "600"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "B9Py3",
+          "x": 0,
+          "y": 600,
+          "name": "BottomPanel",
+          "width": 390,
+          "height": 244,
+          "fill": "#0F1117E0",
+          "cornerRadius": [
+            20,
+            20,
+            0,
+            0
+          ],
+          "layout": "vertical",
+          "gap": 12,
+          "padding": [
+            16,
+            20,
+            32,
+            20
+          ],
+          "children": [
+            {
+              "type": "frame",
+              "id": "FMRl5",
+              "name": "ModeSwitcher",
+              "width": "fill_container",
+              "height": 46,
+              "fill": "#242833EB",
+              "cornerRadius": 14,
+              "gap": 6,
+              "padding": 4,
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "F8xx2",
+                  "name": "RearMode",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "fill": "#24283300",
+                  "cornerRadius": 10,
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "D61oA",
+                      "name": "RearModeLabel",
+                      "fill": "#9CA3AF",
+                      "content": "后置照明",
+                      "fontFamily": "Inter",
+                      "fontSize": 13,
+                      "fontWeight": "700"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "Twv28",
+                  "name": "MirrorMode",
+                  "width": "fill_container",
+                  "height": "fill_container",
+                  "fill": "#4DA3FF",
+                  "cornerRadius": 10,
+                  "justifyContent": "center",
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "d1ku0",
+                      "name": "MirrorModeLabel",
+                      "fill": "#FFFFFF",
+                      "content": "前置化妆镜",
+                      "fontFamily": "Inter",
+                      "fontSize": 13,
+                      "fontWeight": "700"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "qQUQh",
+              "name": "StatusRow",
+              "width": "fill_container",
+              "gap": 8,
+              "alignItems": "center",
+              "children": [
+                {
+                  "type": "ellipse",
+                  "id": "U1VZNF",
+                  "name": "Dot",
+                  "fill": "$accentWarm",
+                  "width": 8,
+                  "height": 8
+                },
+                {
+                  "type": "text",
+                  "id": "Tsw1B",
+                  "name": "StatusText",
+                  "fill": "$textPrimary",
+                  "content": "屏幕补光已关闭",
+                  "fontFamily": "Inter",
+                  "fontSize": 13,
+                  "fontWeight": "600"
+                },
+                {
+                  "type": "text",
+                  "id": "V01qt4",
+                  "name": "Hint",
+                  "fill": "$textSecondary",
+                  "content": "双指捏合缩放 · 前置镜像预览",
+                  "fontFamily": "Inter",
+                  "fontSize": 12,
+                  "fontWeight": "normal"
+                }
+              ]
+            },
+            {
+              "id": "pRkMj",
+              "type": "ref",
+              "ref": "t5fP6",
+              "name": "TorchToggle",
+              "width": "fill_container",
+              "descendants": {
+                "l11Yg3": {
+                  "content": "开启屏幕补光"
+                }
+              }
+            },
+            {
+              "type": "text",
+              "id": "DXZWh",
+              "name": "Note",
+              "fill": "$textSecondary",
+              "textGrowth": "fixed-width",
+              "width": "fill_container",
+              "content": "当前为全屏前置预览；开启补光后会恢复白色照明边框。",
+              "lineHeight": 1.4,
+              "fontFamily": "Inter",
+              "fontSize": 11,
+              "fontWeight": "normal"
+            }
+          ]
+        }
+      ]
     }
-  ]
+  ],
+  "variables": {
+    "surface": {
+      "type": "color",
+      "value": "#1A1D26"
+    },
+    "border": {
+      "type": "color",
+      "value": "#2E3340"
+    },
+    "accent": {
+      "type": "color",
+      "value": "#4DA3FF"
+    },
+    "background": {
+      "type": "color",
+      "value": "#0F1117"
+    },
+    "surfaceElevated": {
+      "type": "color",
+      "value": "#242833"
+    },
+    "textPrimary": {
+      "type": "color",
+      "value": "#F5F5F7"
+    },
+    "textSecondary": {
+      "type": "color",
+      "value": "#9CA3AF"
+    },
+    "accentWarm": {
+      "type": "color",
+      "value": "#FFB347"
+    },
+    "danger": {
+      "type": "color",
+      "value": "#8B3A3A"
+    },
+    "success": {
+      "type": "color",
+      "value": "#4ADE80"
+    }
+  },
+  "fileToken": "82f6b126-0984-40c6-814f-a8a70addb200"
 }
