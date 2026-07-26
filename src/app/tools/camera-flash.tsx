@@ -1,9 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Brightness from 'expo-brightness';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Stack, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Linking,
   Pressable,
   StyleSheet,
@@ -23,25 +25,98 @@ import { AppTheme } from '@/constants/theme';
 
 const PINCH_ZOOM_SENSITIVITY = 0.28;
 const AnimatedCameraView = Animated.createAnimatedComponent(CameraView);
+type CameraMode = 'rear' | 'mirror';
 
 export default function CameraFlashToolScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const [permission, requestPermission] = useCameraPermissions();
+  const [cameraMode, setCameraMode] = useState<CameraMode>('rear');
   const [zoom, setZoom] = useState(0);
   const [cameraReady, setCameraReady] = useState(false);
-  const [torchEnabled, setTorchEnabled] = useState(true);
+  const [rearTorchEnabled, setRearTorchEnabled] = useState(true);
+  const [mirrorLightEnabled, setMirrorLightEnabled] = useState(true);
   const [torchActive, setTorchActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [screenLightError, setScreenLightError] = useState<string | null>(null);
+  const originalBrightness = useRef<number | null>(null);
+  const brightnessOperation = useRef(0);
   const cameraZoom = useSharedValue(0);
   const gestureStartZoom = useSharedValue(0);
   const lastReportedZoom = useSharedValue(0);
+  const isMirrorMode = cameraMode === 'mirror';
 
   useEffect(() => {
     if (!permission?.granted) {
       requestPermission();
     }
   }, [permission, requestPermission]);
+
+  const syncScreenBrightness = useCallback(async (illuminate: boolean) => {
+    const operation = brightnessOperation.current + 1;
+    brightnessOperation.current = operation;
+
+    try {
+      if (originalBrightness.current === null) {
+        originalBrightness.current = await Brightness.getBrightnessAsync();
+      }
+      if (operation !== brightnessOperation.current) {
+        return;
+      }
+
+      await Brightness.setBrightnessAsync(
+        illuminate ? 1 : originalBrightness.current,
+      );
+      if (operation === brightnessOperation.current) {
+        setScreenLightError(null);
+      }
+    } catch {
+      if (operation === brightnessOperation.current) {
+        setScreenLightError('无法调整屏幕亮度，请使用系统亮度控制。');
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncScreenBrightness(isMirrorMode && mirrorLightEnabled);
+  }, [isMirrorMode, mirrorLightEnabled, syncScreenBrightness]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      void syncScreenBrightness(
+        state === 'active' && isMirrorMode && mirrorLightEnabled,
+      );
+    });
+    return () => subscription.remove();
+  }, [isMirrorMode, mirrorLightEnabled, syncScreenBrightness]);
+
+  useEffect(
+    () => () => {
+      brightnessOperation.current += 1;
+      if (originalBrightness.current !== null) {
+        void Brightness.setBrightnessAsync(originalBrightness.current);
+      }
+    },
+    [],
+  );
+
+  const handleModeChange = useCallback(
+    (mode: CameraMode) => {
+      if (mode === cameraMode) {
+        return;
+      }
+
+      setTorchActive(false);
+      setCameraReady(false);
+      setCameraError(null);
+      setCameraMode(mode);
+      cameraZoom.value = 0;
+      gestureStartZoom.value = 0;
+      lastReportedZoom.value = 0;
+      setZoom(0);
+    },
+    [cameraMode, cameraZoom, gestureStartZoom, lastReportedZoom],
+  );
 
   const animatedCameraProps = useAnimatedProps(() => ({
     zoom: cameraZoom.value,
@@ -84,7 +159,7 @@ export default function CameraFlashToolScreen() {
 
   // 相机就绪后延迟开启 torch（解决 expo-camera 首次 enableTorch 不生效）
   useEffect(() => {
-    if (!cameraReady || !torchEnabled) {
+    if (isMirrorMode || !cameraReady || !rearTorchEnabled) {
       if (cameraReady) {
         setTorchActive(false);
       }
@@ -94,7 +169,9 @@ export default function CameraFlashToolScreen() {
     setTorchActive(false);
     const timer = setTimeout(() => setTorchActive(true), 80);
     return () => clearTimeout(timer);
-  }, [cameraReady, torchEnabled]);
+  }, [cameraReady, isMirrorMode, rearTorchEnabled]);
+
+  const mirrorIlluminated = isMirrorMode && mirrorLightEnabled;
 
   if (!permission) {
     return (
@@ -111,7 +188,7 @@ export default function CameraFlashToolScreen() {
         <Ionicons name="camera-outline" size={48} color={AppTheme.textSecondary} />
         <Text style={styles.permissionTitle}>需要相机权限</Text>
         <Text style={styles.permissionText}>
-          手电筒相机需要访问后置摄像头与闪光灯，用于照明与预览。
+          手电筒与化妆镜模式需要访问摄像头，用于照明和实时预览。
         </Text>
         <View style={styles.permissionButton}>
           <PrimaryButton
@@ -127,16 +204,29 @@ export default function CameraFlashToolScreen() {
   }
 
   return (
-    <View style={styles.root}>
-      <Stack.Screen options={{ title: '手电筒相机', headerShown: false }} />
-      <View style={styles.cameraContainer}>
+    <View style={[styles.root, mirrorIlluminated && styles.mirrorLightRoot]}>
+      <Stack.Screen
+        options={{ title: isMirrorMode ? '化妆镜' : '手电筒相机', headerShown: false }}
+      />
+      <View style={[styles.cameraContainer, mirrorIlluminated && styles.mirrorLightRoot]}>
         <GestureDetector gesture={pinchGesture}>
-          <View style={StyleSheet.absoluteFill}>
+          <View
+            style={[
+              StyleSheet.absoluteFill,
+              mirrorIlluminated && {
+                top: insets.top + 68,
+                right: 22,
+                bottom: insets.bottom + 222,
+                left: 22,
+                borderRadius: 28,
+                overflow: 'hidden',
+              },
+            ]}>
             <AnimatedCameraView
               style={StyleSheet.absoluteFill}
-              facing="back"
+              facing={isMirrorMode ? 'front' : 'back'}
               autofocus="off"
-              enableTorch={torchActive}
+              enableTorch={!isMirrorMode && torchActive}
               animatedProps={animatedCameraProps}
               onCameraReady={handleCameraReady}
               onMountError={handleCameraError}
@@ -144,45 +234,125 @@ export default function CameraFlashToolScreen() {
           </View>
         </GestureDetector>
 
-        <View style={[styles.focusRing, styles.focusRingCenter]} pointerEvents="none">
-          <View style={styles.focusCornerTL} />
-          <View style={styles.focusCornerTR} />
-          <View style={styles.focusCornerBL} />
-          <View style={styles.focusCornerBR} />
-        </View>
+        {!isMirrorMode ? (
+          <View style={[styles.focusRing, styles.focusRingCenter]} pointerEvents="none">
+            <View style={styles.focusCornerTL} />
+            <View style={styles.focusCornerTR} />
+            <View style={styles.focusCornerBL} />
+            <View style={styles.focusCornerBR} />
+          </View>
+        ) : null}
 
         <View style={[styles.topBar, { paddingTop: insets.top }]} pointerEvents="box-none">
           <Pressable style={styles.backButton} onPress={() => router.back()} hitSlop={8}>
             <Ionicons name="chevron-back" size={24} color="#fff" />
           </Pressable>
-          <Text style={styles.topTitle} numberOfLines={1}>
-            手电筒相机
+          <Text
+            style={[styles.topTitle, mirrorIlluminated && styles.mirrorLightText]}
+            numberOfLines={1}>
+            {isMirrorMode ? '化妆镜' : '手电筒相机'}
           </Text>
           <View style={styles.zoomBadge}>
             <Text style={styles.zoomText}>{Math.round(zoom * 100)}%</Text>
           </View>
         </View>
 
-        <View style={[styles.bottomPanel, { paddingBottom: insets.bottom + 32 }]}>
+        <View
+          style={[
+            styles.bottomPanel,
+            mirrorIlluminated && styles.mirrorLightPanel,
+            { paddingBottom: insets.bottom + 24 },
+          ]}>
+          <View style={styles.modeSwitcher}>
+            <Pressable
+              accessibilityLabel="后置照明"
+              accessibilityRole="button"
+              accessibilityState={{ selected: !isMirrorMode }}
+              onPress={() => handleModeChange('rear')}
+              style={[styles.modeOption, !isMirrorMode && styles.modeOptionActive]}>
+              <Ionicons
+                name="flashlight-outline"
+                size={16}
+                color={!isMirrorMode ? '#fff' : AppTheme.textSecondary}
+              />
+              <Text style={[styles.modeText, !isMirrorMode && styles.modeTextActive]}>
+                后置照明
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityLabel="前置化妆镜"
+              accessibilityRole="button"
+              accessibilityState={{ selected: isMirrorMode }}
+              onPress={() => handleModeChange('mirror')}
+              style={[styles.modeOption, isMirrorMode && styles.modeOptionActive]}>
+              <Ionicons
+                name="person-outline"
+                size={16}
+                color={isMirrorMode ? '#fff' : AppTheme.textSecondary}
+              />
+              <Text style={[styles.modeText, isMirrorMode && styles.modeTextActive]}>
+                前置化妆镜
+              </Text>
+            </Pressable>
+          </View>
+
           <View style={styles.statusRow}>
-            <View style={[styles.statusDot, torchEnabled && styles.statusDotOn]} />
-            <Text style={styles.statusText}>
+            <View
+              style={[
+                styles.statusDot,
+                (isMirrorMode ? mirrorLightEnabled : rearTorchEnabled) &&
+                  styles.statusDotOn,
+              ]}
+            />
+            <Text
+              style={[styles.statusText, mirrorIlluminated && styles.mirrorLightText]}>
               {cameraError
                 ? '相机启动失败'
-                : torchEnabled
-                  ? '手电筒已开启'
-                  : '闪光灯已关闭'}
+                : isMirrorMode
+                  ? mirrorLightEnabled
+                    ? '屏幕补光已开启'
+                    : '屏幕补光已关闭'
+                  : rearTorchEnabled
+                    ? '手电筒已开启'
+                    : '闪光灯已关闭'}
             </Text>
-            <Text style={styles.hintText}>双指捏合缩放 · 系统自动对焦</Text>
+            <Text
+              style={[styles.hintText, mirrorIlluminated && styles.mirrorLightHint]}>
+              {isMirrorMode ? '双指捏合缩放 · 前置镜像预览' : '双指捏合缩放 · 系统自动对焦'}
+            </Text>
           </View>
           <PrimaryButton
-            label={torchEnabled ? '关闭手电筒' : '开启手电筒'}
-            onPress={() => setTorchEnabled((enabled) => !enabled)}
-            variant={torchEnabled ? 'stop' : 'primary'}
+            label={
+              isMirrorMode
+                ? mirrorLightEnabled
+                  ? '关闭屏幕补光'
+                  : '开启屏幕补光'
+                : rearTorchEnabled
+                  ? '关闭手电筒'
+                  : '开启手电筒'
+            }
+            onPress={() => {
+              if (isMirrorMode) {
+                setMirrorLightEnabled((enabled) => !enabled);
+              } else {
+                setRearTorchEnabled((enabled) => !enabled);
+              }
+            }}
+            variant={
+              (isMirrorMode ? mirrorLightEnabled : rearTorchEnabled) ? 'stop' : 'primary'
+            }
           />
           {cameraError ? <Text style={styles.errorText}>{cameraError}</Text> : null}
-          <Text style={styles.platformNote}>
-            闪光灯采用稳定的开关控制；部分设备不支持可靠的亮度档位。
+          {screenLightError && isMirrorMode ? (
+            <Text style={styles.errorText}>{screenLightError}</Text>
+          ) : null}
+          <Text
+            style={[styles.platformNote, mirrorIlluminated && styles.mirrorLightHint]}>
+            {isMirrorMode
+              ? mirrorLightEnabled
+                ? '白色边框与最高屏幕亮度用于面部补光；关闭后自动恢复全屏预览。'
+                : '当前为全屏前置预览；开启补光后会恢复白色照明边框。'
+              : '闪光灯采用稳定的开关控制；部分设备不支持可靠的亮度档位。'}
           </Text>
         </View>
       </View>
@@ -201,6 +371,9 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#000',
+  },
+  mirrorLightRoot: {
+    backgroundColor: '#fff',
   },
   cameraContainer: {
     flex: 1,
@@ -329,6 +502,42 @@ const styles = StyleSheet.create({
     backgroundColor: AppTheme.overlayScrim,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
+  },
+  mirrorLightPanel: {
+    backgroundColor: '#fff',
+  },
+  mirrorLightText: {
+    color: '#111318',
+  },
+  mirrorLightHint: {
+    color: '#5F6570',
+  },
+  modeSwitcher: {
+    flexDirection: 'row',
+    gap: 6,
+    padding: 4,
+    borderRadius: 14,
+    backgroundColor: 'rgba(36,40,51,0.92)',
+  },
+  modeOption: {
+    flex: 1,
+    minHeight: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderRadius: 10,
+  },
+  modeOptionActive: {
+    backgroundColor: AppTheme.accent,
+  },
+  modeText: {
+    color: AppTheme.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  modeTextActive: {
+    color: '#fff',
   },
   statusRow: {
     flexDirection: 'row',

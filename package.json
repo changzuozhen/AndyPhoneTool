@@ -9,6 +9,7 @@
     "@expo/vector-icons": "^15.1.1",
     "expo": "~57.0.4",
     "expo-battery": "~57.0.0",
+    "expo-brightness": "~57.0.1",
     "expo-camera": "57.0.1",
     "expo-constants": "~57.0.3",
     "expo-device": "~57.0.0",
