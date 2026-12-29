@@ -44,6 +44,7 @@
     "typescript": "~6.0.3"
   },
   "scripts": {
+    "postinstall": "node scripts/patch-expo-ios-scheduler.mjs",
     "setup": "bash scripts/setup.sh",
     "setup:cn": "bash scripts/setup-china-env.sh",
     "tool": "node packages/aptool/dist/index.js",
