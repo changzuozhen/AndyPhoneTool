@@ -22,7 +22,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     id: 'camera-flash',
     title: '手电筒相机',
-    description: '后置手电筒与前置化妆镜，支持补光、对焦和双指缩放',
+    description: '后置照明与前置化妆镜，支持拍照录像、点按对焦与双指缩放',
     icon: 'flashlight',
     route: '/tools/camera-flash',
     available: true,

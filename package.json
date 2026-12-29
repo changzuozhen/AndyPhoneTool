@@ -52,7 +52,7 @@
     "aptool:build": "npm run build -w @andyphonetool/aptool",
     "package:local": "npm run tool -- package",
     "typecheck": "tsc --noEmit && npm run typecheck -w @andyphonetool/aptool",
-    "test": "node --test tests/toolkit-logic.test.mts",
+    "test": "node --test tests/*.test.mts",
     "doctor": "npx expo-doctor",
     "verify": "npm run typecheck && npm test",
     "start": "EXPO_NO_TELEMETRY=1 expo start",

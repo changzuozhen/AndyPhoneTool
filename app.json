@@ -16,6 +16,7 @@
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "AndyPhoneTool 需要读取您的系统相册，以便通过手势快速筛选、查重与归类照片。",
         "NSPhotoLibraryAddUsageDescription": "AndyPhoneTool 需要相册写入权限，以便将选中的照片加入您指定的相册。",
+        "NSMicrophoneUsageDescription": "AndyPhoneTool 需要访问麦克风以在手电筒相机录像时录制声音。",
         "NSLocalNetworkUsageDescription": "AndyPhoneTool 需要访问局域网内的 Synology NAS，以管理下载任务与审阅相册。",
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
@@ -58,9 +59,9 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "AndyPhoneTool 需要访问相机以提供手电筒相机功能",
-          "microphonePermission": false,
-          "recordAudioAndroid": false
+          "cameraPermission": "AndyPhoneTool 需要访问相机以提供手电筒照明、拍照与录像功能。",
+          "microphonePermission": "AndyPhoneTool 需要访问麦克风以在手电筒相机录像时录制声音。",
+          "recordAudioAndroid": true
         }
       ],
       [
