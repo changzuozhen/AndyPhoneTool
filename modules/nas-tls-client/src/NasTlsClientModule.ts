@@ -4,6 +4,7 @@ import type {
   NasTlsClientModuleEvents,
   NativeTlsDownloadOptions,
   NativeTlsDownloadResponse,
+  NativeTlsGetOptions,
   NativeTlsHttpResponse,
   NativeTlsMultipartOptions,
   NativeTlsPostFormOptions,
@@ -11,6 +12,7 @@ import type {
 
 declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
   isSupported(): boolean;
+  getTextAsync(options: NativeTlsGetOptions): Promise<NativeTlsHttpResponse>;
   postFormAsync(options: NativeTlsPostFormOptions): Promise<NativeTlsHttpResponse>;
   uploadMultipartAsync(options: NativeTlsMultipartOptions): Promise<NativeTlsHttpResponse>;
   downloadToCacheAsync(options: NativeTlsDownloadOptions): Promise<NativeTlsDownloadResponse>;
@@ -27,6 +29,23 @@ const safeNasTlsClient = {
       return nativeModule.isSupported();
     } catch {
       return false;
+    }
+  },
+
+  async getTextAsync(options: NativeTlsGetOptions): Promise<NativeTlsHttpResponse | null> {
+    if (!nativeModule || typeof nativeModule.getTextAsync !== 'function') {
+      return null;
+    }
+    try {
+      return await nativeModule.getTextAsync(options);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText: '',
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
     }
   },
 

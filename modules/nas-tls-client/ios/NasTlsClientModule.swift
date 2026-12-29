@@ -210,6 +210,52 @@ public final class NasTlsClientModule: Module {
       true
     }
 
+    AsyncFunction("getTextAsync") { (options: [String: Any], promise: Promise) in
+      guard let urlString = options["url"] as? String,
+        let url = URL(string: urlString),
+        let scheme = url.scheme?.lowercased(),
+        scheme == "http" || scheme == "https"
+      else {
+        promise.resolve([
+          "ok": false,
+          "status": 0,
+          "bodyText": "",
+          "errorCode": "INVALID_URL",
+          "errorMessage": "Invalid URL",
+        ])
+        return
+      }
+
+      let pinnedSha256 = options["pinnedSha256"] as? String
+      let timeoutMs = (options["timeoutMs"] as? NSNumber)?.intValue ?? 5_000
+      let headers = options["headers"] as? [String: String] ?? [:]
+
+      var request = URLRequest(url: url)
+      request.httpMethod = "GET"
+      for (key, value) in headers {
+        request.setValue(value, forHTTPHeaderField: key)
+      }
+
+      let delegate = NasServerTrustDelegate(pinnedSha256: pinnedSha256)
+      let session = makeEphemeralSession(timeoutMs: timeoutMs, delegate: delegate)
+
+      let task = session.dataTask(with: request) { data, response, error in
+        defer { session.finishTasksAndInvalidate() }
+        if let error {
+          promise.resolve(buildErrorDict(error: error, delegate: delegate, includeBodyText: true))
+          return
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let bodyText = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        promise.resolve([
+          "ok": (200...299).contains(status),
+          "status": status,
+          "bodyText": bodyText,
+        ])
+      }
+      task.resume()
+    }
+
     AsyncFunction("postFormAsync") { (options: [String: Any], promise: Promise) in
       guard let urlString = options["url"] as? String,
         let url = URL(string: urlString),

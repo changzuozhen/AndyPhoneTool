@@ -19,6 +19,8 @@ import {
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
 } from './formEncoding';
+import { resolveQuickConnectEndpoint } from './quickConnect';
+import type { QuickConnectRouteKind } from './quickConnectLogic';
 
 export type SynologySessionName = 'DownloadStation' | 'Foto';
 
@@ -31,6 +33,9 @@ export interface NasServerConfig {
   account: string;
   photosSpace: 'shared' | 'personal';
   photosFolder: string;
+  connectionMode: 'direct' | 'quickconnect';
+  quickConnectId: string;
+  resolvedRoute?: QuickConnectRouteKind;
 }
 
 export class SynologyApiError extends Error {
@@ -140,6 +145,8 @@ export const DEFAULT_NAS_CONFIG: NasServerConfig = {
   account: '',
   photosSpace: 'shared',
   photosFolder: '/camera',
+  connectionMode: 'direct',
+  quickConnectId: '',
 };
 
 const CONFIG_STORAGE_KEY = 'andy_nas_server_config_v1';
@@ -269,6 +276,71 @@ export async function clearStoredDeviceId(
   if (!(key in map)) return;
   delete map[key];
   await setSecret(DEVICE_TOKENS_KEY, JSON.stringify(map));
+}
+
+function resolveDeviceTrustTarget(cfg: NasServerConfig): {
+  host: string;
+  port: number;
+  account: string;
+} {
+  const cleanAccount = cfg.account.trim();
+  if (cfg.connectionMode === 'quickconnect' && cfg.quickConnectId.trim()) {
+    return {
+      host: `qc:${cfg.quickConnectId.trim().toLowerCase()}`,
+      port: 0,
+      account: cleanAccount,
+    };
+  }
+  const normalized = normalizeNasServerEndpoint(cfg.host, cfg.scheme, cfg.port);
+  return {
+    host: normalized.host,
+    port: normalized.port,
+    account: cleanAccount,
+  };
+}
+
+export async function getStoredDeviceIdForConfig(cfg: NasServerConfig): Promise<string | null> {
+  const target = resolveDeviceTrustTarget(cfg);
+  return getStoredDeviceId(target.host, target.port, target.account);
+}
+
+export async function clearStoredDeviceIdForConfig(cfg: NasServerConfig): Promise<void> {
+  const target = resolveDeviceTrustTarget(cfg);
+  return clearStoredDeviceId(target.host, target.port, target.account);
+}
+
+export async function resolveQuickConnectConfig(
+  cfg: NasServerConfig,
+  onProgress?: (stage: string) => void,
+): Promise<NasServerConfig> {
+  const resolved = await resolveQuickConnectEndpoint(cfg.quickConnectId, {
+    onProgress,
+    getPinnedCert: getPinnedCertFingerprint,
+  });
+  return {
+    ...cfg,
+    connectionMode: 'quickconnect',
+    quickConnectId: resolved.quickConnectId,
+    scheme: resolved.scheme,
+    host: resolved.host,
+    port: resolved.port,
+    resolvedRoute: resolved.routeKind,
+  };
+}
+
+export async function tryReconnectQuickConnect(
+  cfg: NasServerConfig,
+): Promise<NasServerConfig | null> {
+  if (cfg.connectionMode !== 'quickconnect' || !cfg.quickConnectId.trim()) {
+    return null;
+  }
+  try {
+    const nextCfg = await resolveQuickConnectConfig(cfg);
+    await saveNasConfig(nextCfg);
+    return nextCfg;
+  } catch {
+    return null;
+  }
 }
 
 function parseEndpointFromUrl(urlString: string): { scheme: 'https' | 'http'; host: string; port: number } {
@@ -582,6 +654,13 @@ export async function loginSynologySession(
   const cleanOtp = sanitizeOtpCode(options?.otpCode ?? '');
   const rememberPassword = options?.rememberPassword ?? true;
   const rememberDevice = options?.rememberDevice ?? true;
+  const trustTarget = resolveDeviceTrustTarget({
+    ...cfg,
+    scheme: normalized.scheme,
+    host: normalized.host,
+    port: normalized.port,
+    account: cleanAccount,
+  });
 
   const params: Record<string, string> = {
     api: 'SYNO.API.Auth',
@@ -601,7 +680,11 @@ export async function loginSynologySession(
       params.device_name = DEFAULT_NAS_DEVICE_NAME;
     }
   } else {
-    usedDeviceId = await getStoredDeviceId(normalized.host, normalized.port, cleanAccount);
+    usedDeviceId = await getStoredDeviceId(
+      trustTarget.host,
+      trustTarget.port,
+      trustTarget.account,
+    );
     if (usedDeviceId) {
       params.device_id = usedDeviceId;
       params.device_name = DEFAULT_NAS_DEVICE_NAME;
@@ -617,7 +700,7 @@ export async function loginSynologySession(
     const code = resp.error?.code ?? -1;
     if (code === 403) {
       if (usedDeviceId) {
-        await clearStoredDeviceId(normalized.host, normalized.port, cleanAccount);
+        await clearStoredDeviceId(trustTarget.host, trustTarget.port, trustTarget.account);
       }
       throw new SynologyTwoFactorRequiredError(Boolean(usedDeviceId));
     }
@@ -630,9 +713,9 @@ export async function loginSynologySession(
   const returnedDeviceId = resp.data.did || resp.data.device_id;
   if (returnedDeviceId && returnedDeviceId.trim()) {
     await saveStoredDeviceId(
-      normalized.host,
-      normalized.port,
-      cleanAccount,
+      trustTarget.host,
+      trustTarget.port,
+      trustTarget.account,
       returnedDeviceId.trim(),
     );
   }

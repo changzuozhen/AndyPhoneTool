@@ -4,6 +4,7 @@ import type {
   NasTlsClientModuleEvents,
   NativeTlsDownloadOptions,
   NativeTlsDownloadResponse,
+  NativeTlsGetOptions,
   NativeTlsHttpResponse,
   NativeTlsMultipartOptions,
   NativeTlsPostFormOptions,
@@ -12,6 +13,10 @@ import type {
 class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
   isSupported(): boolean {
     return false;
+  }
+
+  async getTextAsync(_options: NativeTlsGetOptions): Promise<NativeTlsHttpResponse | null> {
+    return null;
   }
 
   async postFormAsync(_options: NativeTlsPostFormOptions): Promise<NativeTlsHttpResponse | null> {

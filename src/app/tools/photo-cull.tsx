@@ -103,29 +103,37 @@ import {
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
-  clearStoredDeviceId,
+  clearStoredDeviceIdForConfig,
   clearStoredSid,
   DEFAULT_NAS_CONFIG,
   getPinnedCertFingerprint,
-  getStoredDeviceId,
+  getStoredDeviceIdForConfig,
   getStoredPassword,
   getStoredSid,
   loadNasConfig,
   loginSynologySession,
   pinCertFingerprint,
+  resolveQuickConnectConfig,
   saveNasConfig,
   SynologyApiError,
   SynologyNetworkError,
   SynologyOtpInvalidError,
   SynologyTlsUntrustedError,
   SynologyTwoFactorRequiredError,
+  tryReconnectQuickConnect,
   trySilentRelogin,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
+import {
+  formatQuickConnectRouteLabel,
+  looksLikeQuickConnectInput,
+  normalizeQuickConnectId,
+} from '@/lib/synology/quickConnectLogic';
 
 const REVIEWED_KEY = 'andy_tool_photo_cull_reviewed_v1';
 const CAPSULES_KEY = 'andy_tool_photo_cull_capsules_v1';
 const PHOTO_CULL_NAS_ACCESSORY_IDS = {
+  qcId: 'photo-cull-nas-qcid-kb',
   host: 'photo-cull-nas-host-kb',
   port: 'photo-cull-nas-port-kb',
   folder: 'photo-cull-nas-folder-kb',
@@ -255,11 +263,14 @@ export default function PhotoCullScreen() {
     asset: CullAsset;
   } | null>(null);
 
-  // 群晖 NAS 相册会话（两段式 OTP + 可信设备 device_id）
+  // 群晖 NAS 相册会话（QuickConnect / 直连 + 两段式 OTP + 可信设备 device_id）
   const [nasCfg, setNasCfg] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
   const [fotoSid, setFotoSid] = useState<string | null>(null);
   const [nasModalOpen, setNasModalOpen] = useState(false);
   const [nasLoginStep, setNasLoginStep] = useState<'credentials' | 'otp'>('credentials');
+  const [connectionMode, setConnectionMode] = useState<'direct' | 'quickconnect'>('direct');
+  const [qcIdInput, setQcIdInput] = useState('');
+  const [resolvingStage, setResolvingStage] = useState<string | null>(null);
   const [hostInput, setHostInput] = useState('');
   const [portInput, setPortInput] = useState('5001');
   const [schemeInput, setSchemeInput] = useState<'https' | 'http'>('https');
@@ -282,8 +293,11 @@ export default function PhotoCullScreen() {
   const [pinnedFingerprint, setPinnedFingerprint] = useState<string | null>(null);
   const [resolvedNasUris, setResolvedNasUris] = useState<Record<string, string>>({});
   const silentReloginInFlightRef = useRef(false);
+  const qcReresolveInFlightRef = useRef(false);
+  const resolvedQcCfgRef = useRef<NasServerConfig | null>(null);
 
   const nasScrollRef = useRef<ScrollView>(null);
+  const qcIdInputRef = useRef<TextInput>(null);
   const hostInputRef = useRef<TextInput>(null);
   const portInputRef = useRef<TextInput>(null);
   const folderInputRef = useRef<TextInput>(null);
@@ -331,6 +345,7 @@ export default function PhotoCullScreen() {
     setPendingCertTrust(null);
     setShowPassword(false);
     setNasLoginStep('credentials');
+    setResolvingStage(null);
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
@@ -342,6 +357,7 @@ export default function PhotoCullScreen() {
     setShowPassword(false);
     setPendingCertTrust(null);
     setNasLoginStep('credentials');
+    setResolvingStage(null);
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
@@ -436,6 +452,8 @@ export default function PhotoCullScreen() {
           }
         }
         setNasCfg(cfg);
+        setConnectionMode(cfg.connectionMode ?? 'direct');
+        setQcIdInput(cfg.quickConnectId ?? '');
         setHostInput(cfg.host);
         setPortInput(String(cfg.port));
         setSchemeInput(cfg.scheme);
@@ -520,6 +538,23 @@ export default function PhotoCullScreen() {
             loaded = await fetchNasPhotoAssets(nasCfg, fotoSid, 160);
           } catch (nasErr) {
             if (
+              nasErr instanceof SynologyNetworkError &&
+              nasCfg.connectionMode === 'quickconnect' &&
+              !qcReresolveInFlightRef.current
+            ) {
+              qcReresolveInFlightRef.current = true;
+              try {
+                const reconnected = await tryReconnectQuickConnect(nasCfg);
+                if (reconnected) {
+                  setNasCfg(reconnected);
+                  loaded = await fetchNasPhotoAssets(reconnected, fotoSid, 160);
+                } else {
+                  throw nasErr;
+                }
+              } finally {
+                qcReresolveInFlightRef.current = false;
+              }
+            } else if (
               nasErr instanceof SynologyApiError &&
               nasErr.isSessionExpired &&
               !silentReloginInFlightRef.current
@@ -622,7 +657,30 @@ export default function PhotoCullScreen() {
   );
 
   const refreshTrustStatus = useCallback(
-    async (rawHost: string, rawPort: string, rawScheme: 'https' | 'http', rawAccount: string) => {
+    async (
+      rawMode: 'direct' | 'quickconnect',
+      rawQcId: string,
+      rawHost: string,
+      rawPort: string,
+      rawScheme: 'https' | 'http',
+      rawAccount: string,
+    ) => {
+      const cleanAcc = rawAccount.trim();
+      if (rawMode === 'quickconnect') {
+        const qcId = normalizeQuickConnectId(rawQcId);
+        const did =
+          qcId && cleanAcc
+            ? await getStoredDeviceIdForConfig({
+                ...DEFAULT_NAS_CONFIG,
+                connectionMode: 'quickconnect',
+                quickConnectId: qcId,
+                account: cleanAcc,
+              })
+            : null;
+        setHasTrustedDevice(Boolean(did));
+        setPinnedFingerprint(null);
+        return;
+      }
       const fallbackPort = Number(rawPort) || (rawScheme === 'https' ? 5001 : 5000);
       const normalized = normalizeNasServerEndpoint(rawHost, rawScheme, fallbackPort);
       if (!normalized.host) {
@@ -634,8 +692,15 @@ export default function PhotoCullScreen() {
         normalized.scheme === 'https'
           ? getPinnedCertFingerprint(normalized.host, normalized.port)
           : Promise.resolve(null),
-        rawAccount.trim()
-          ? getStoredDeviceId(normalized.host, normalized.port, rawAccount.trim())
+        cleanAcc
+          ? getStoredDeviceIdForConfig({
+              ...DEFAULT_NAS_CONFIG,
+              connectionMode: 'direct',
+              scheme: normalized.scheme,
+              host: normalized.host,
+              port: normalized.port,
+              account: cleanAcc,
+            })
           : Promise.resolve(null),
       ]);
       setPinnedFingerprint(fp);
@@ -646,19 +711,35 @@ export default function PhotoCullScreen() {
 
   useEffect(() => {
     if (!nasModalOpen) return;
-    void refreshTrustStatus(hostInput, portInput, schemeInput, accountInput);
-  }, [accountInput, hostInput, nasModalOpen, portInput, refreshTrustStatus, schemeInput]);
+    void refreshTrustStatus(
+      connectionMode,
+      qcIdInput,
+      hostInput,
+      portInput,
+      schemeInput,
+      accountInput,
+    );
+  }, [accountInput, connectionMode, hostInput, nasModalOpen, portInput, qcIdInput, refreshTrustStatus, schemeInput]);
 
   const suspiciousHostHint = useMemo(
     () => detectSuspiciousNasHost(hostInput, accountInput),
     [accountInput, hostInput],
   );
 
+  const canOfferQuickConnectSwitch = useMemo(
+    () => connectionMode === 'direct' && looksLikeQuickConnectInput(hostInput),
+    [connectionMode, hostInput],
+  );
+
   const nasEndpointSummary = useMemo(() => {
+    if (connectionMode === 'quickconnect' && resolvedQcCfgRef.current) {
+      const r = resolvedQcCfgRef.current;
+      return `QC: ${r.quickConnectId}（${formatQuickConnectRouteLabel(r.resolvedRoute)}） · ${accountInput.trim()}`;
+    }
     const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
     const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
     return `${normalized.scheme}://${normalized.host}:${normalized.port} · ${accountInput.trim()}`;
-  }, [accountInput, hostInput, portInput, schemeInput]);
+  }, [accountInput, connectionMode, hostInput, portInput, schemeInput]);
 
   const handlePasteOtpFromClipboard = async () => {
     try {
@@ -731,23 +812,10 @@ export default function PhotoCullScreen() {
     scheme?: 'https' | 'http';
     port?: number;
     otpCode?: string;
+    skipResolve?: boolean;
   }) => {
     Keyboard.dismiss();
-    const targetScheme = override?.scheme ?? schemeInput;
-    const fallbackPort =
-      override?.port ?? (Number(portInput) || (targetScheme === 'https' ? 5001 : 5000));
-    const normalized = normalizeNasServerEndpoint(hostInput, targetScheme, fallbackPort);
-    const effectiveScheme = override?.scheme ?? normalized.scheme;
-    const effectivePort = override?.port ?? normalized.port;
     const cleanAcc = accountInput.trim();
-    if (!normalized.host || !cleanAcc || !passwordInput) {
-      const msg = '请填写 NAS 地址、账号与密码';
-      setPendingCertTrust(null);
-      clearNasModalErrors();
-      setNasModalError(msg);
-      setErrorMsg(msg);
-      return;
-    }
     const effectiveOtp =
       override?.otpCode !== undefined
         ? sanitizeOtpCode(override.otpCode)
@@ -759,15 +827,88 @@ export default function PhotoCullScreen() {
       return;
     }
 
-    setSchemeInput(effectiveScheme);
-    setHostInput(normalized.host);
-    setPortInput(String(effectivePort));
-    setAuthBusy(true);
-    clearNasModalErrors();
-    setPendingCertTrust(null);
-    setErrorMsg(null);
-    try {
-      const nextCfg: NasServerConfig = {
+    let nextCfg: NasServerConfig;
+    if (connectionMode === 'quickconnect') {
+      const qcId = normalizeQuickConnectId(qcIdInput);
+      if (!qcId || !cleanAcc || !passwordInput) {
+        const msg = '请填写 QuickConnect ID、账号与密码';
+        setPendingCertTrust(null);
+        clearNasModalErrors();
+        setNasModalError(msg);
+        setErrorMsg(msg);
+        return;
+      }
+      setQcIdInput(qcId);
+      setAuthBusy(true);
+      clearNasModalErrors();
+      setPendingCertTrust(null);
+      setErrorMsg(null);
+      try {
+        if (
+          (override?.skipResolve || nasLoginStep === 'otp') &&
+          resolvedQcCfgRef.current &&
+          resolvedQcCfgRef.current.quickConnectId === qcId
+        ) {
+          nextCfg = {
+            ...resolvedQcCfgRef.current,
+            account: cleanAcc,
+            photosSpace: spaceInput,
+            photosFolder: folderInput.trim() || '/camera',
+          };
+        } else {
+          setResolvingStage('正在查询 QuickConnect 目录服务器...');
+          nextCfg = await resolveQuickConnectConfig(
+            {
+              ...nasCfg,
+              connectionMode: 'quickconnect',
+              quickConnectId: qcId,
+              account: cleanAcc,
+              photosSpace: spaceInput,
+              photosFolder: folderInput.trim() || '/camera',
+            },
+            (stage) => setResolvingStage(stage),
+          );
+          resolvedQcCfgRef.current = nextCfg;
+          setSchemeInput(nextCfg.scheme);
+          setHostInput(nextCfg.host);
+          setPortInput(String(nextCfg.port));
+        }
+        setResolvingStage('正在验证账号...');
+      } catch (resolveErr) {
+        const msg = resolveErr instanceof Error ? resolveErr.message : String(resolveErr);
+        setResolvingStage(null);
+        setAuthBusy(false);
+        setNasModalError(msg);
+        setErrorMsg(msg);
+        return;
+      }
+    } else {
+      const targetScheme = override?.scheme ?? schemeInput;
+      const fallbackPort =
+        override?.port ?? (Number(portInput) || (targetScheme === 'https' ? 5001 : 5000));
+      const normalized = normalizeNasServerEndpoint(hostInput, targetScheme, fallbackPort);
+      const effectiveScheme = override?.scheme ?? normalized.scheme;
+      const effectivePort = override?.port ?? normalized.port;
+      if (!normalized.host || !cleanAcc || !passwordInput) {
+        const msg = '请填写 NAS 地址、账号与密码';
+        setPendingCertTrust(null);
+        clearNasModalErrors();
+        setNasModalError(msg);
+        setErrorMsg(msg);
+        return;
+      }
+      setSchemeInput(effectiveScheme);
+      setHostInput(normalized.host);
+      setPortInput(String(effectivePort));
+      setAuthBusy(true);
+      clearNasModalErrors();
+      setPendingCertTrust(null);
+      setErrorMsg(null);
+      nextCfg = {
+        ...nasCfg,
+        connectionMode: 'direct',
+        quickConnectId: '',
+        resolvedRoute: undefined,
         scheme: effectiveScheme,
         host: normalized.host,
         port: effectivePort,
@@ -775,6 +916,9 @@ export default function PhotoCullScreen() {
         photosSpace: spaceInput,
         photosFolder: folderInput.trim() || '/camera',
       };
+    }
+
+    try {
       const res = await loginSynologySession(nextCfg, passwordInput, 'Foto', {
         otpCode: effectiveOtp || undefined,
         rememberDevice,
@@ -785,6 +929,7 @@ export default function PhotoCullScreen() {
       setHasTrustedDevice(res.deviceTrusted);
       setOtpInput('');
       setNasLoginStep('credentials');
+      setResolvingStage(null);
       setOtpRequiredNotice(null);
       setClipboardNotice(null);
       setShowPassword(false);
@@ -817,24 +962,27 @@ export default function PhotoCullScreen() {
         setNasModalError(err.message);
         setErrorMsg(err.message);
       } else if (err instanceof SynologyNetworkError) {
-        const hostPrefix = detectSuspiciousNasHost(normalized.host, cleanAcc);
+        const hostPrefix =
+          connectionMode === 'direct' ? detectSuspiciousNasHost(nextCfg.host, cleanAcc) : null;
         const msg = hostPrefix ? `${hostPrefix}\n\n${err.message}` : err.message;
         setPendingCertTrust(null);
         setNasModalError(msg);
         setNasErrorDetail(err.diagnosticDetail);
-        setNasCanSwitchHttp(err.canSwitchToHttp);
+        setNasCanSwitchHttp(connectionMode === 'direct' && err.canSwitchToHttp);
         setErrorMsg(err.message);
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         setPendingCertTrust(null);
         setNasModalError(msg);
         setNasCanSwitchHttp(
-          effectiveScheme === 'https' &&
-            classifyNasNetworkError({ errorMessage: msg, scheme: effectiveScheme }).canSwitchToHttp,
+          connectionMode === 'direct' &&
+            nextCfg.scheme === 'https' &&
+            classifyNasNetworkError({ errorMessage: msg, scheme: nextCfg.scheme }).canSwitchToHttp,
         );
         setErrorMsg(msg);
       }
     } finally {
+      setResolvingStage(null);
       setAuthBusy(false);
       setLoading(false);
     }
@@ -849,11 +997,12 @@ export default function PhotoCullScreen() {
     );
     setPinnedFingerprint(pendingCertTrust.fingerprint);
     setPendingCertTrust(null);
-    await handleNasLogin({ otpCode: '' });
+    await handleNasLogin({ otpCode: '', skipResolve: true });
   };
 
   const handleSwitchHttpAndLogin = async () => {
     const nextPort = portInput === '5001' || !portInput.trim() ? 5000 : Number(portInput) || 5000;
+    setConnectionMode('direct');
     setSchemeInput('http');
     setPortInput(String(nextPort));
     setPendingCertTrust(null);
@@ -870,10 +1019,30 @@ export default function PhotoCullScreen() {
   };
 
   const handleClearTrustedDevice = async () => {
-    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
-    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
-    if (!normalized.host || !accountInput.trim()) return;
-    await clearStoredDeviceId(normalized.host, normalized.port, accountInput.trim());
+    const cleanAcc = accountInput.trim();
+    if (!cleanAcc) return;
+    if (connectionMode === 'quickconnect') {
+      const qcId = normalizeQuickConnectId(qcIdInput);
+      if (!qcId) return;
+      await clearStoredDeviceIdForConfig({
+        ...DEFAULT_NAS_CONFIG,
+        connectionMode: 'quickconnect',
+        quickConnectId: qcId,
+        account: cleanAcc,
+      });
+    } else {
+      const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
+      const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
+      if (!normalized.host) return;
+      await clearStoredDeviceIdForConfig({
+        ...DEFAULT_NAS_CONFIG,
+        connectionMode: 'direct',
+        scheme: normalized.scheme,
+        host: normalized.host,
+        port: normalized.port,
+        account: cleanAcc,
+      });
+    }
     setHasTrustedDevice(false);
   };
 
@@ -1889,6 +2058,15 @@ export default function PhotoCullScreen() {
           ))}
         </View>
 
+        {source === 'synology' && nasCfg.connectionMode === 'quickconnect' && nasCfg.quickConnectId && (
+          <View style={styles.qcRouteBanner}>
+            <Ionicons name="globe-outline" size={14} color={AppTheme.accentWarm} />
+            <Text style={styles.qcRouteText} numberOfLines={1}>
+              {nasCfg.quickConnectId} · {formatQuickConnectRouteLabel(nasCfg.resolvedRoute)}
+            </Text>
+          </View>
+        )}
+
         {source === 'local' && localPerm === 'limited' && (
           <Pressable
             onPress={() => {
@@ -2178,105 +2356,198 @@ export default function PhotoCullScreen() {
                   ) : (
                     <>
                       <View style={styles.segRow}>
-                        {(['https', 'http'] as const).map((s) => (
+                        {[
+                          { id: 'quickconnect' as const, label: 'QuickConnect' },
+                          { id: 'direct' as const, label: '直连 IP / 域名' },
+                        ].map((m) => (
                           <Pressable
-                            key={s}
+                            key={m.id}
                             onPress={() => {
-                              setSchemeInput(s);
+                              setConnectionMode(m.id);
                               clearNasModalErrors();
                               setPendingCertTrust(null);
-                              if (portInput === '5001' || portInput === '5000') {
-                                setPortInput(s === 'https' ? '5001' : '5000');
-                              }
                             }}
-                            style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                            style={[styles.segBtn, connectionMode === m.id && styles.segActive]}
                           >
-                            <Text style={[styles.segText, schemeInput === s && { color: '#090D14' }]}>
-                              {s.toUpperCase()}
+                            <Text style={[styles.segText, connectionMode === m.id && { color: '#090D14' }]}>
+                              {m.label}
                             </Text>
                           </Pressable>
                         ))}
                       </View>
 
-                      <View style={styles.fieldGroup}>
-                        <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
-                        <TextInput
-                          ref={hostInputRef}
-                          value={hostInput}
-                          onChangeText={(text) => {
-                            setHostInput(text);
-                            clearNasModalErrors();
-                            setPendingCertTrust(null);
-                          }}
-                          placeholder="如 192.168.1.10 或 nas.local（勿填账号）"
-                          placeholderTextColor={AppTheme.textSecondary}
-                          autoCapitalize="none"
-                          autoCorrect={false}
-                          spellCheck={false}
-                          keyboardType="url"
-                          textContentType="none"
-                          autoComplete="off"
-                          importantForAutofill="no"
-                          returnKeyType="next"
-                          submitBehavior="submit"
-                          inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.host)}
-                          onSubmitEditing={() => portInputRef.current?.focus()}
-                          style={styles.input}
-                        />
-                        {suspiciousHostHint && (
-                          <View style={styles.hostWarnBox}>
-                            <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
-                            <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
+                      {connectionMode === 'quickconnect' ? (
+                        <>
+                          <View style={styles.fieldGroup}>
+                            <Text style={styles.fieldLabel}>QuickConnect ID</Text>
+                            <TextInput
+                              ref={qcIdInputRef}
+                              value={qcIdInput}
+                              onChangeText={(text) => {
+                                setQcIdInput(text);
+                                clearNasModalErrors();
+                                setPendingCertTrust(null);
+                              }}
+                              placeholder="如 my-nas 或 https://quickconnect.to/my-nas"
+                              placeholderTextColor={AppTheme.textSecondary}
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              spellCheck={false}
+                              textContentType="none"
+                              autoComplete="off"
+                              importantForAutofill="no"
+                              returnKeyType="next"
+                              submitBehavior="submit"
+                              inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.qcId)}
+                              onSubmitEditing={() => folderInputRef.current?.focus()}
+                              style={styles.input}
+                            />
+                            <Text style={styles.qcHintText}>
+                              在家自动优先局域网高速直连，外出自动切换群晖中继。
+                            </Text>
                           </View>
-                        )}
-                      </View>
+                          <View style={styles.fieldGroup}>
+                            <Text style={styles.fieldLabel}>相册目录</Text>
+                            <TextInput
+                              ref={folderInputRef}
+                              value={folderInput}
+                              onChangeText={(text) => {
+                                setFolderInput(text);
+                                clearNasModalErrors();
+                              }}
+                              placeholder="如 /camera"
+                              placeholderTextColor={AppTheme.textSecondary}
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              spellCheck={false}
+                              returnKeyType="next"
+                              submitBehavior="submit"
+                              inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.folder)}
+                              onSubmitEditing={() => accountInputRef.current?.focus()}
+                              style={styles.input}
+                            />
+                          </View>
+                        </>
+                      ) : (
+                        <>
+                          <View style={styles.segRow}>
+                            {(['https', 'http'] as const).map((s) => (
+                              <Pressable
+                                key={s}
+                                onPress={() => {
+                                  setSchemeInput(s);
+                                  clearNasModalErrors();
+                                  setPendingCertTrust(null);
+                                  if (portInput === '5001' || portInput === '5000') {
+                                    setPortInput(s === 'https' ? '5001' : '5000');
+                                  }
+                                }}
+                                style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                              >
+                                <Text style={[styles.segText, schemeInput === s && { color: '#090D14' }]}>
+                                  {s.toUpperCase()}
+                                </Text>
+                              </Pressable>
+                            ))}
+                          </View>
 
-                      <View style={{ flexDirection: 'row', gap: 8 }}>
-                        <View style={[styles.fieldGroup, { flex: 1 }]}>
-                          <Text style={styles.fieldLabel}>端口</Text>
-                          <TextInput
-                            ref={portInputRef}
-                            value={portInput}
-                            onChangeText={(text) => {
-                              setPortInput(text);
-                              clearNasModalErrors();
-                              setPendingCertTrust(null);
-                            }}
-                            placeholder={schemeInput === 'https' ? '5001' : '5000'}
-                            placeholderTextColor={AppTheme.textSecondary}
-                            keyboardType="number-pad"
-                            textContentType="none"
-                            autoComplete="off"
-                            importantForAutofill="no"
-                            returnKeyType="next"
-                            submitBehavior="submit"
-                            inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.port)}
-                            onSubmitEditing={() => folderInputRef.current?.focus()}
-                            style={styles.input}
-                          />
-                        </View>
-                        <View style={[styles.fieldGroup, { flex: 2 }]}>
-                          <Text style={styles.fieldLabel}>相册目录</Text>
-                          <TextInput
-                            ref={folderInputRef}
-                            value={folderInput}
-                            onChangeText={(text) => {
-                              setFolderInput(text);
-                              clearNasModalErrors();
-                            }}
-                            placeholder="如 /camera"
-                            placeholderTextColor={AppTheme.textSecondary}
-                            autoCapitalize="none"
-                            autoCorrect={false}
-                            spellCheck={false}
-                            returnKeyType="next"
-                            submitBehavior="submit"
-                            inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.folder)}
-                            onSubmitEditing={() => accountInputRef.current?.focus()}
-                            style={styles.input}
-                          />
-                        </View>
-                      </View>
+                          <View style={styles.fieldGroup}>
+                            <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
+                            <TextInput
+                              ref={hostInputRef}
+                              value={hostInput}
+                              onChangeText={(text) => {
+                                setHostInput(text);
+                                clearNasModalErrors();
+                                setPendingCertTrust(null);
+                              }}
+                              placeholder="如 192.168.1.10 或 nas.local（勿填账号）"
+                              placeholderTextColor={AppTheme.textSecondary}
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              spellCheck={false}
+                              keyboardType="url"
+                              textContentType="none"
+                              autoComplete="off"
+                              importantForAutofill="no"
+                              returnKeyType="next"
+                              submitBehavior="submit"
+                              inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.host)}
+                              onSubmitEditing={() => portInputRef.current?.focus()}
+                              style={styles.input}
+                            />
+                            {suspiciousHostHint && (
+                              <View style={styles.hostWarnBoxCol}>
+                                <View style={styles.hostWarnRow}>
+                                  <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
+                                  <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
+                                </View>
+                                {canOfferQuickConnectSwitch && (
+                                  <Pressable
+                                    onPress={() => {
+                                      const parsedId = normalizeQuickConnectId(hostInput);
+                                      if (parsedId) setQcIdInput(parsedId);
+                                      setConnectionMode('quickconnect');
+                                      clearNasModalErrors();
+                                      setPendingCertTrust(null);
+                                    }}
+                                    style={styles.inlineActionBtn}
+                                  >
+                                    <Text style={styles.inlineActionBtnText}>改用 QuickConnect 模式登录</Text>
+                                  </Pressable>
+                                )}
+                              </View>
+                            )}
+                          </View>
+
+                          <View style={{ flexDirection: 'row', gap: 8 }}>
+                            <View style={[styles.fieldGroup, { flex: 1 }]}>
+                              <Text style={styles.fieldLabel}>端口</Text>
+                              <TextInput
+                                ref={portInputRef}
+                                value={portInput}
+                                onChangeText={(text) => {
+                                  setPortInput(text);
+                                  clearNasModalErrors();
+                                  setPendingCertTrust(null);
+                                }}
+                                placeholder={schemeInput === 'https' ? '5001' : '5000'}
+                                placeholderTextColor={AppTheme.textSecondary}
+                                keyboardType="number-pad"
+                                textContentType="none"
+                                autoComplete="off"
+                                importantForAutofill="no"
+                                returnKeyType="next"
+                                submitBehavior="submit"
+                                inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.port)}
+                                onSubmitEditing={() => folderInputRef.current?.focus()}
+                                style={styles.input}
+                              />
+                            </View>
+                            <View style={[styles.fieldGroup, { flex: 2 }]}>
+                              <Text style={styles.fieldLabel}>相册目录</Text>
+                              <TextInput
+                                ref={folderInputRef}
+                                value={folderInput}
+                                onChangeText={(text) => {
+                                  setFolderInput(text);
+                                  clearNasModalErrors();
+                                }}
+                                placeholder="如 /camera"
+                                placeholderTextColor={AppTheme.textSecondary}
+                                autoCapitalize="none"
+                                autoCorrect={false}
+                                spellCheck={false}
+                                returnKeyType="next"
+                                submitBehavior="submit"
+                                inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.folder)}
+                                onSubmitEditing={() => accountInputRef.current?.focus()}
+                                style={styles.input}
+                              />
+                            </View>
+                          </View>
+                        </>
+                      )}
 
                       <View style={styles.segRow}>
                         {[
@@ -2364,7 +2635,7 @@ export default function PhotoCullScreen() {
                         />
                       )}
                       <PrimaryButton
-                        label={authBusy ? '正在拉取相册...' : '登录并加载目录'}
+                        label={authBusy ? resolvingStage || '正在拉取相册...' : '登录并加载目录'}
                         onPress={() => void handleNasLogin({ otpCode: '' })}
                         disabled={authBusy}
                       />
@@ -2377,7 +2648,7 @@ export default function PhotoCullScreen() {
                           </Pressable>
                         </View>
                       )}
-                      {pinnedFingerprint && schemeInput === 'https' && (
+                      {pinnedFingerprint && schemeInput === 'https' && connectionMode === 'direct' && (
                         <View style={styles.trustedCertRow}>
                           <Ionicons name="shield-checkmark-outline" size={13} color={AppTheme.success} />
                           <Text style={styles.trustedCertText}>已信任当前 NAS 自签名证书</Text>
@@ -2413,6 +2684,13 @@ export default function PhotoCullScreen() {
         </View>
         {nasLoginStep === 'otp' ? (
           <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.otp} />
+        ) : connectionMode === 'quickconnect' ? (
+          <>
+            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.qcId} />
+            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.folder} />
+            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.account} />
+            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.password} />
+          </>
         ) : (
           <>
             <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.host} />
@@ -3094,6 +3372,38 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(255,179,71,0.45)',
     backgroundColor: 'rgba(255,179,71,0.08)',
   },
+  qcRouteBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255,179,71,0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.35)',
+  },
+  qcRouteText: {
+    flex: 1,
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  qcHintText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    paddingLeft: 2,
+  },
+  hostWarnBoxCol: {
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.45)',
+    backgroundColor: 'rgba(255,179,71,0.08)',
+  },
+  hostWarnRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
   hostWarnText: { flex: 1, color: AppTheme.accentWarm, fontSize: 11, lineHeight: 16 },
   certCard: {
     gap: 8,

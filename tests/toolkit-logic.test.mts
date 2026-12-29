@@ -60,6 +60,14 @@ import {
   sanitizeOtpCode,
   sanitizeTorrentFilename,
 } from '../src/lib/synology/formEncoding.ts';
+import {
+  buildQuickConnectCandidates,
+  extractQuickConnectTld,
+  formatQuickConnectRouteLabel,
+  looksLikeQuickConnectInput,
+  normalizeQuickConnectId,
+  parsePingpongResponse,
+} from '../src/lib/synology/quickConnectLogic.ts';
 
 test('PhotoCull: 同词干合并 ARW+JPG 与 MP4+M01.XML 正确成组', () => {
   assert.equal(normalizePhotoStem('C0012M01.XML').stem, 'c0012');
@@ -505,6 +513,84 @@ test('Synology: 两段式 OTP 清洗、剪贴板提取、可信设备键、会�
     }),
     '目标：http://nas.local:5000/webapi/entry.cgi · 诊断：TIMEOUT · 通道：fetch',
   );
+});
+
+test('Synology QuickConnect: ID 清洗、候选地址优先级排序、pingpong 解析与线路标签', () => {
+  assert.equal(normalizeQuickConnectId('my-nas'), 'my-nas');
+  assert.equal(normalizeQuickConnectId('https://quickconnect.to/my-nas/'), 'my-nas');
+  assert.equal(normalizeQuickConnectId('https://quickconnect.cn/my-nas'), 'my-nas');
+  assert.equal(normalizeQuickConnectId('my-nas.quickconnect.cn'), 'my-nas');
+  assert.equal(normalizeQuickConnectId('https://my-nas.cn4.quickconnect.cn:443'), 'my-nas');
+  assert.equal(
+    normalizeQuickConnectId('https://192-168-1-10.my-nas.direct.quickconnect.cn:5001'),
+    'my-nas',
+  );
+  assert.equal(normalizeQuickConnectId('global.quickconnect.to'), '');
+  assert.equal(normalizeQuickConnectId('bad id!'), '');
+
+  assert.equal(looksLikeQuickConnectInput('my-nas'), true);
+  assert.equal(looksLikeQuickConnectInput('https://quickconnect.cn/my-nas'), true);
+  assert.equal(looksLikeQuickConnectInput('192.168.1.10'), false);
+  assert.equal(looksLikeQuickConnectInput('nas.local'), false);
+  assert.equal(looksLikeQuickConnectInput('localhost'), false);
+
+  assert.equal(extractQuickConnectTld('cnc.quickconnect.cn'), 'quickconnect.cn');
+  assert.equal(extractQuickConnectTld('global.quickconnect.to'), 'quickconnect.to');
+
+  const candidates = buildQuickConnectCandidates(
+    'my-nas',
+    {
+      errno: 0,
+      env: { control_host: 'cnc.quickconnect.cn', relay_region: 'cn4' },
+      server: {
+        ddns: 'NULL',
+        fqdn: 'NULL',
+        external: { ip: '198.51.100.10' },
+        interface: [
+          { ip: '127.0.0.1' },
+          { ip: '169.254.1.2' },
+          { ip: '192.168.1.10' },
+        ],
+        pingpong_path: '/webman/pingpong.cgi?action=cors&quickconnect=true',
+      },
+      service: {
+        port: 5001,
+        ext_port: 0,
+        relay_ip: '203.0.113.20',
+        relay_dn: 'synr-cn4.MY-NAS.direct.quickconnect.cn',
+        relay_port: 36844,
+        tunnel_exists: true,
+      },
+      smartdns: {
+        host: '',
+        lan: ['192-168-1-10.MY-NAS.direct.quickconnect.cn'],
+      },
+    },
+    null,
+  );
+
+  // 验证顺序：lan_smartdns -> lan_ip -> relay(region:443) -> relay(relay_dn:relay_port)，且排除 NULL/127/169.254/ext_port=0
+  assert.deepEqual(
+    candidates.map((c) => `${c.routeKind}:${c.scheme}://${c.host}:${c.port}`),
+    [
+      'lan_smartdns:https://192-168-1-10.MY-NAS.direct.quickconnect.cn:5001',
+      'lan_ip:https://192.168.1.10:5001',
+      'relay:https://my-nas.cn4.quickconnect.cn:443',
+      'relay:https://synr-cn4.MY-NAS.direct.quickconnect.cn:36844',
+    ],
+  );
+
+  assert.deepEqual(parsePingpongResponse('{"success":true,"ezid":"abc123"}'), {
+    ok: true,
+    ezid: 'abc123',
+  });
+  assert.equal(parsePingpongResponse('{"success":false}').ok, false);
+  assert.equal(parsePingpongResponse('not-json').ok, false);
+
+  assert.equal(formatQuickConnectRouteLabel('lan_smartdns'), '局域网直连 (HTTPS)');
+  assert.equal(formatQuickConnectRouteLabel('lan_ip'), '局域网直连');
+  assert.equal(formatQuickConnectRouteLabel('wan_direct'), '公网直连');
+  assert.equal(formatQuickConnectRouteLabel('relay'), 'QuickConnect 中继');
 });
 
 test('NetSpeed: byte/bit 单位换算、60 点波形归一化与延迟抖动评级', () => {

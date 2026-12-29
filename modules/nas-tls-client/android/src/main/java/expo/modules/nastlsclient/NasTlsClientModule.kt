@@ -126,6 +126,10 @@ class NasTlsClientModule : Module() {
       true
     }
 
+    AsyncFunction("getTextAsync") { options: Map<String, Any?> ->
+      handleGetText(options)
+    }
+
     AsyncFunction("postFormAsync") { options: Map<String, Any?> ->
       handlePostForm(options)
     }
@@ -177,6 +181,48 @@ class NasTlsClientModule : Module() {
   private fun readResponseBody(conn: HttpURLConnection): String {
     val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
     return stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+  }
+
+  private fun handleGetText(options: Map<String, Any?>): Map<String, Any?> {
+    val urlStr = options["url"] as? String
+    if (urlStr.isNullOrBlank()) {
+      return mapOf(
+        "ok" to false,
+        "status" to 0,
+        "bodyText" to "",
+        "errorCode" to "INVALID_URL",
+        "errorMessage" to "Invalid URL",
+      )
+    }
+    val timeoutMs = ((options["timeoutMs"] as? Number)?.toInt() ?: 5_000).coerceIn(1_500, 120_000)
+    val pinning = TrustPinningContext(options["pinnedSha256"] as? String)
+    var conn: HttpURLConnection? = null
+    return try {
+      conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = timeoutMs
+        readTimeout = timeoutMs
+        useCaches = false
+        val headers = options["headers"] as? Map<*, *>
+        headers?.forEach { (k, v) ->
+          if (k is String && v is String) {
+            setRequestProperty(k, v)
+          }
+        }
+      }
+      pinning.configure(conn)
+      val status = conn.responseCode
+      val text = readResponseBody(conn)
+      mapOf(
+        "ok" to (status in 200..299),
+        "status" to status,
+        "bodyText" to text,
+      )
+    } catch (e: Throwable) {
+      buildErrorResult(e, pinning, includeBodyText = true)
+    } finally {
+      conn?.disconnect()
+    }
   }
 
   private fun handlePostForm(options: Map<String, Any?>): Map<String, Any?> {

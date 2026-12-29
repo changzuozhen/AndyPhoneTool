@@ -1,5 +1,12 @@
 export type NasTlsClientModuleEvents = Record<string, never>;
 
+export type NativeTlsGetOptions = {
+  url: string;
+  headers?: Record<string, string>;
+  pinnedSha256?: string;
+  timeoutMs?: number;
+};
+
 export type NativeTlsPostFormOptions = {
   url: string;
   body: string;

@@ -64,26 +64,34 @@ import {
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
-  clearStoredDeviceId,
+  clearStoredDeviceIdForConfig,
   clearStoredSid,
   DEFAULT_NAS_CONFIG,
   getPinnedCertFingerprint,
-  getStoredDeviceId,
+  getStoredDeviceIdForConfig,
   getStoredPassword,
   getStoredSid,
   loadNasConfig,
   loginSynologySession,
   pinCertFingerprint,
+  resolveQuickConnectConfig,
   SynologyApiError,
   SynologyNetworkError,
   SynologyOtpInvalidError,
   SynologyTlsUntrustedError,
   SynologyTwoFactorRequiredError,
+  tryReconnectQuickConnect,
   trySilentRelogin,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
+import {
+  formatQuickConnectRouteLabel,
+  looksLikeQuickConnectInput,
+  normalizeQuickConnectId,
+} from '@/lib/synology/quickConnectLogic';
 
 const NAS_LOGIN_ACCESSORY_IDS = {
+  qcId: 'nas-download-login-qcid-kb',
   host: 'nas-download-login-host-kb',
   port: 'nas-download-login-port-kb',
   account: 'nas-download-login-account-kb',
@@ -128,9 +136,12 @@ export default function NasDownloadScreen() {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 登录抽屉状态（两段式 OTP + 可信设备 device_id）
+  // 登录抽屉状态（QuickConnect / 直连 + 两段式 OTP + 可信设备 device_id）
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginStep, setLoginStep] = useState<'credentials' | 'otp'>('credentials');
+  const [connectionMode, setConnectionMode] = useState<'direct' | 'quickconnect'>('direct');
+  const [qcIdInput, setQcIdInput] = useState('');
+  const [resolvingStage, setResolvingStage] = useState<string | null>(null);
   const [hostInput, setHostInput] = useState('');
   const [portInput, setPortInput] = useState('5001');
   const [schemeInput, setSchemeInput] = useState<'https' | 'http'>('https');
@@ -150,6 +161,8 @@ export default function NasDownloadScreen() {
   const [pendingCertTrust, setPendingCertTrust] = useState<SynologyTlsUntrustedError | null>(null);
   const [pinnedFingerprint, setPinnedFingerprint] = useState<string | null>(null);
   const silentReloginInFlightRef = useRef(false);
+  const qcReresolveInFlightRef = useRef(false);
+  const resolvedQcCfgRef = useRef<NasServerConfig | null>(null);
 
   // 新建下载弹窗状态
   const [addOpen, setAddOpen] = useState(false);
@@ -160,6 +173,7 @@ export default function NasDownloadScreen() {
   const [addError, setAddError] = useState<string | null>(null);
 
   const loginScrollRef = useRef<ScrollView>(null);
+  const qcIdInputRef = useRef<TextInput>(null);
   const hostInputRef = useRef<TextInput>(null);
   const portInputRef = useRef<TextInput>(null);
   const accountInputRef = useRef<TextInput>(null);
@@ -207,6 +221,7 @@ export default function NasDownloadScreen() {
     setPendingCertTrust(null);
     setShowPassword(false);
     setLoginStep('credentials');
+    setResolvingStage(null);
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
@@ -218,6 +233,7 @@ export default function NasDownloadScreen() {
     setShowPassword(false);
     setPendingCertTrust(null);
     setLoginStep('credentials');
+    setResolvingStage(null);
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
@@ -260,6 +276,8 @@ export default function NasDownloadScreen() {
         getStoredPassword(),
       ]);
       setConfig(cfg);
+      setConnectionMode(cfg.connectionMode ?? 'direct');
+      setQcIdInput(cfg.quickConnectId ?? '');
       setHostInput(cfg.host);
       setPortInput(String(cfg.port));
       setSchemeInput(cfg.scheme);
@@ -298,6 +316,25 @@ export default function NasDownloadScreen() {
         setTasks(list);
         setErrorMsg(null);
       } catch (err) {
+        if (
+          err instanceof SynologyNetworkError &&
+          config.connectionMode === 'quickconnect' &&
+          !qcReresolveInFlightRef.current
+        ) {
+          qcReresolveInFlightRef.current = true;
+          try {
+            const reconnected = await tryReconnectQuickConnect(config);
+            if (reconnected) {
+              setConfig(reconnected);
+              const list = await listDownloadTasks(reconnected, sid);
+              setTasks(list);
+              setErrorMsg(null);
+              return;
+            }
+          } finally {
+            qcReresolveInFlightRef.current = false;
+          }
+        }
         if (err instanceof SynologyApiError && err.isSessionExpired && !silentReloginInFlightRef.current) {
           silentReloginInFlightRef.current = true;
           try {
@@ -362,7 +399,30 @@ export default function NasDownloadScreen() {
   }, [filter, tasks]);
 
   const refreshTrustStatus = useCallback(
-    async (rawHost: string, rawPort: string, rawScheme: 'https' | 'http', rawAccount: string) => {
+    async (
+      rawMode: 'direct' | 'quickconnect',
+      rawQcId: string,
+      rawHost: string,
+      rawPort: string,
+      rawScheme: 'https' | 'http',
+      rawAccount: string,
+    ) => {
+      const cleanAcc = rawAccount.trim();
+      if (rawMode === 'quickconnect') {
+        const qcId = normalizeQuickConnectId(rawQcId);
+        const did =
+          qcId && cleanAcc
+            ? await getStoredDeviceIdForConfig({
+                ...DEFAULT_NAS_CONFIG,
+                connectionMode: 'quickconnect',
+                quickConnectId: qcId,
+                account: cleanAcc,
+              })
+            : null;
+        setHasTrustedDevice(Boolean(did));
+        setPinnedFingerprint(null);
+        return;
+      }
       const fallbackPort = Number(rawPort) || (rawScheme === 'https' ? 5001 : 5000);
       const normalized = normalizeNasServerEndpoint(rawHost, rawScheme, fallbackPort);
       if (!normalized.host) {
@@ -374,8 +434,15 @@ export default function NasDownloadScreen() {
         normalized.scheme === 'https'
           ? getPinnedCertFingerprint(normalized.host, normalized.port)
           : Promise.resolve(null),
-        rawAccount.trim()
-          ? getStoredDeviceId(normalized.host, normalized.port, rawAccount.trim())
+        cleanAcc
+          ? getStoredDeviceIdForConfig({
+              ...DEFAULT_NAS_CONFIG,
+              connectionMode: 'direct',
+              host: normalized.host,
+              port: normalized.port,
+              scheme: normalized.scheme,
+              account: cleanAcc,
+            })
           : Promise.resolve(null),
       ]);
       setPinnedFingerprint(fp);
@@ -386,19 +453,35 @@ export default function NasDownloadScreen() {
 
   useEffect(() => {
     if (!loginOpen) return;
-    void refreshTrustStatus(hostInput, portInput, schemeInput, accountInput);
-  }, [accountInput, hostInput, loginOpen, portInput, refreshTrustStatus, schemeInput]);
+    void refreshTrustStatus(
+      connectionMode,
+      qcIdInput,
+      hostInput,
+      portInput,
+      schemeInput,
+      accountInput,
+    );
+  }, [accountInput, connectionMode, hostInput, loginOpen, portInput, qcIdInput, refreshTrustStatus, schemeInput]);
 
   const suspiciousHostHint = useMemo(
     () => detectSuspiciousNasHost(hostInput, accountInput),
     [accountInput, hostInput],
   );
 
+  const canOfferQuickConnectSwitch = useMemo(
+    () => connectionMode === 'direct' && looksLikeQuickConnectInput(hostInput),
+    [connectionMode, hostInput],
+  );
+
   const loginEndpointSummary = useMemo(() => {
+    if (connectionMode === 'quickconnect' && resolvedQcCfgRef.current) {
+      const r = resolvedQcCfgRef.current;
+      return `QC: ${r.quickConnectId}（${formatQuickConnectRouteLabel(r.resolvedRoute)}） · ${accountInput.trim()}`;
+    }
     const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
     const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
     return `${normalized.scheme}://${normalized.host}:${normalized.port} · ${accountInput.trim()}`;
-  }, [accountInput, hostInput, portInput, schemeInput]);
+  }, [accountInput, connectionMode, hostInput, portInput, schemeInput]);
 
   const handlePasteOtpFromClipboard = async () => {
     try {
@@ -420,23 +503,10 @@ export default function NasDownloadScreen() {
     scheme?: 'https' | 'http';
     port?: number;
     otpCode?: string;
+    skipResolve?: boolean;
   }) => {
     Keyboard.dismiss();
-    const targetScheme = override?.scheme ?? schemeInput;
-    const fallbackPort =
-      override?.port ?? (Number(portInput) || (targetScheme === 'https' ? 5001 : 5000));
-    const normalized = normalizeNasServerEndpoint(hostInput, targetScheme, fallbackPort);
-    const effectiveScheme = override?.scheme ?? normalized.scheme;
-    const effectivePort = override?.port ?? normalized.port;
     const cleanAcc = accountInput.trim();
-    if (!normalized.host || !cleanAcc || !passwordInput) {
-      const msg = '请填写 NAS 地址、账号和密码';
-      setPendingCertTrust(null);
-      clearLoginErrors();
-      setLoginError(msg);
-      setErrorMsg(msg);
-      return;
-    }
     const effectiveOtp =
       override?.otpCode !== undefined
         ? sanitizeOtpCode(override.otpCode)
@@ -448,21 +518,95 @@ export default function NasDownloadScreen() {
       return;
     }
 
-    setSchemeInput(effectiveScheme);
-    setHostInput(normalized.host);
-    setPortInput(String(effectivePort));
-    setAuthBusy(true);
-    clearLoginErrors();
-    setPendingCertTrust(null);
-    setErrorMsg(null);
-    try {
-      const nextCfg: NasServerConfig = {
+    let nextCfg: NasServerConfig;
+    if (connectionMode === 'quickconnect') {
+      const qcId = normalizeQuickConnectId(qcIdInput);
+      if (!qcId || !cleanAcc || !passwordInput) {
+        const msg = '请填写 QuickConnect ID、账号和密码';
+        setPendingCertTrust(null);
+        clearLoginErrors();
+        setLoginError(msg);
+        setErrorMsg(msg);
+        return;
+      }
+      setQcIdInput(qcId);
+      setAuthBusy(true);
+      clearLoginErrors();
+      setPendingCertTrust(null);
+      setErrorMsg(null);
+      try {
+        if (
+          override?.skipResolve &&
+          resolvedQcCfgRef.current &&
+          resolvedQcCfgRef.current.quickConnectId === qcId
+        ) {
+          nextCfg = { ...resolvedQcCfgRef.current, account: cleanAcc };
+        } else if (
+          loginStep === 'otp' &&
+          resolvedQcCfgRef.current &&
+          resolvedQcCfgRef.current.quickConnectId === qcId
+        ) {
+          nextCfg = { ...resolvedQcCfgRef.current, account: cleanAcc };
+        } else {
+          setResolvingStage('正在查询 QuickConnect 目录服务器...');
+          nextCfg = await resolveQuickConnectConfig(
+            {
+              ...config,
+              connectionMode: 'quickconnect',
+              quickConnectId: qcId,
+              account: cleanAcc,
+            },
+            (stage) => setResolvingStage(stage),
+          );
+          resolvedQcCfgRef.current = nextCfg;
+          setSchemeInput(nextCfg.scheme);
+          setHostInput(nextCfg.host);
+          setPortInput(String(nextCfg.port));
+        }
+        setResolvingStage('正在验证账号...');
+      } catch (resolveErr) {
+        const msg = resolveErr instanceof Error ? resolveErr.message : String(resolveErr);
+        setResolvingStage(null);
+        setAuthBusy(false);
+        setLoginError(msg);
+        setErrorMsg(msg);
+        return;
+      }
+    } else {
+      const targetScheme = override?.scheme ?? schemeInput;
+      const fallbackPort =
+        override?.port ?? (Number(portInput) || (targetScheme === 'https' ? 5001 : 5000));
+      const normalized = normalizeNasServerEndpoint(hostInput, targetScheme, fallbackPort);
+      const effectiveScheme = override?.scheme ?? normalized.scheme;
+      const effectivePort = override?.port ?? normalized.port;
+      if (!normalized.host || !cleanAcc || !passwordInput) {
+        const msg = '请填写 NAS 地址、账号和密码';
+        setPendingCertTrust(null);
+        clearLoginErrors();
+        setLoginError(msg);
+        setErrorMsg(msg);
+        return;
+      }
+      setSchemeInput(effectiveScheme);
+      setHostInput(normalized.host);
+      setPortInput(String(effectivePort));
+      setAuthBusy(true);
+      clearLoginErrors();
+      setPendingCertTrust(null);
+      setErrorMsg(null);
+      nextCfg = {
         ...config,
+        connectionMode: 'direct',
+        quickConnectId: '',
+        resolvedRoute: undefined,
         scheme: effectiveScheme,
         host: normalized.host,
         port: effectivePort,
         account: cleanAcc,
       };
+    }
+
+    try {
       const res = await loginSynologySession(nextCfg, passwordInput, 'DownloadStation', {
         otpCode: effectiveOtp || undefined,
         rememberDevice,
@@ -473,6 +617,7 @@ export default function NasDownloadScreen() {
       setMode('nas');
       setOtpInput('');
       setLoginStep('credentials');
+      setResolvingStage(null);
       setOtpRequiredNotice(null);
       setClipboardNotice(null);
       setShowPassword(false);
@@ -497,24 +642,27 @@ export default function NasDownloadScreen() {
         setLoginError(err.message);
         setErrorMsg(err.message);
       } else if (err instanceof SynologyNetworkError) {
-        const hostPrefix = detectSuspiciousNasHost(normalized.host, cleanAcc);
+        const hostPrefix =
+          connectionMode === 'direct' ? detectSuspiciousNasHost(nextCfg.host, cleanAcc) : null;
         const msg = hostPrefix ? `${hostPrefix}\n\n${err.message}` : err.message;
         setPendingCertTrust(null);
         setLoginError(msg);
         setLoginErrorDetail(err.diagnosticDetail);
-        setLoginCanSwitchHttp(err.canSwitchToHttp);
+        setLoginCanSwitchHttp(connectionMode === 'direct' && err.canSwitchToHttp);
         setErrorMsg(err.message);
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         setPendingCertTrust(null);
         setLoginError(msg);
         setLoginCanSwitchHttp(
-          effectiveScheme === 'https' &&
-            classifyNasNetworkError({ errorMessage: msg, scheme: effectiveScheme }).canSwitchToHttp,
+          connectionMode === 'direct' &&
+            nextCfg.scheme === 'https' &&
+            classifyNasNetworkError({ errorMessage: msg, scheme: nextCfg.scheme }).canSwitchToHttp,
         );
         setErrorMsg(msg);
       }
     } finally {
+      setResolvingStage(null);
       setAuthBusy(false);
     }
   };
@@ -528,11 +676,12 @@ export default function NasDownloadScreen() {
     );
     setPinnedFingerprint(pendingCertTrust.fingerprint);
     setPendingCertTrust(null);
-    await handleLoginSubmit({ otpCode: '' });
+    await handleLoginSubmit({ otpCode: '', skipResolve: true });
   };
 
   const handleSwitchHttpAndLogin = async () => {
     const nextPort = portInput === '5001' || !portInput.trim() ? 5000 : Number(portInput) || 5000;
+    setConnectionMode('direct');
     setSchemeInput('http');
     setPortInput(String(nextPort));
     setPendingCertTrust(null);
@@ -548,10 +697,30 @@ export default function NasDownloadScreen() {
   };
 
   const handleClearTrustedDevice = async () => {
-    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
-    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
-    if (!normalized.host || !accountInput.trim()) return;
-    await clearStoredDeviceId(normalized.host, normalized.port, accountInput.trim());
+    const cleanAcc = accountInput.trim();
+    if (!cleanAcc) return;
+    if (connectionMode === 'quickconnect') {
+      const qcId = normalizeQuickConnectId(qcIdInput);
+      if (!qcId) return;
+      await clearStoredDeviceIdForConfig({
+        ...DEFAULT_NAS_CONFIG,
+        connectionMode: 'quickconnect',
+        quickConnectId: qcId,
+        account: cleanAcc,
+      });
+    } else {
+      const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
+      const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
+      if (!normalized.host) return;
+      await clearStoredDeviceIdForConfig({
+        ...DEFAULT_NAS_CONFIG,
+        connectionMode: 'direct',
+        scheme: normalized.scheme,
+        host: normalized.host,
+        port: normalized.port,
+        account: cleanAcc,
+      });
+    }
     setHasTrustedDevice(false);
   };
 
@@ -793,7 +962,11 @@ export default function NasDownloadScreen() {
         <View style={styles.heroCard}>
           <View style={styles.heroTop}>
             <Text style={styles.heroLabel}>
-              {mode === 'demo' ? '演示队列' : config.host || '未连接 NAS'}
+              {mode === 'demo'
+                ? '演示队列'
+                : config.connectionMode === 'quickconnect' && config.quickConnectId
+                  ? `${config.quickConnectId} · ${formatQuickConnectRouteLabel(config.resolvedRoute)}`
+                  : config.host || '未连接 NAS'}
             </Text>
             <Pressable onPress={() => void refreshTasks(false)}>
               {loading ? (
@@ -1002,82 +1175,152 @@ export default function NasDownloadScreen() {
                   ) : (
                     <>
                       <View style={styles.segRow}>
-                        {(['https', 'http'] as const).map((s) => (
+                        {[
+                          { id: 'quickconnect' as const, label: 'QuickConnect' },
+                          { id: 'direct' as const, label: '直连 IP / 域名' },
+                        ].map((m) => (
                           <Pressable
-                            key={s}
+                            key={m.id}
                             onPress={() => {
-                              setSchemeInput(s);
+                              setConnectionMode(m.id);
                               clearLoginErrors();
                               setPendingCertTrust(null);
-                              if (portInput === '5001' || portInput === '5000') {
-                                setPortInput(s === 'https' ? '5001' : '5000');
-                              }
                             }}
-                            style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                            style={[styles.segBtn, connectionMode === m.id && styles.segActive]}
                           >
-                            <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
-                              {s.toUpperCase()}
+                            <Text style={[styles.segText, connectionMode === m.id && styles.segTextActive]}>
+                              {m.label}
                             </Text>
                           </Pressable>
                         ))}
                       </View>
 
-                      <View style={styles.fieldGroup}>
-                        <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
-                        <TextInput
-                          ref={hostInputRef}
-                          value={hostInput}
-                          onChangeText={(text) => {
-                            setHostInput(text);
-                            clearLoginErrors();
-                            setPendingCertTrust(null);
-                          }}
-                          placeholder="如 192.168.1.10 或 nas.local（勿填账号）"
-                          placeholderTextColor={AppTheme.textSecondary}
-                          autoCapitalize="none"
-                          autoCorrect={false}
-                          spellCheck={false}
-                          keyboardType="url"
-                          textContentType="none"
-                          autoComplete="off"
-                          importantForAutofill="no"
-                          returnKeyType="next"
-                          submitBehavior="submit"
-                          inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.host)}
-                          onSubmitEditing={() => portInputRef.current?.focus()}
-                          style={styles.input}
-                        />
-                        {suspiciousHostHint && (
-                          <View style={styles.hostWarnBox}>
-                            <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
-                            <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
+                      {connectionMode === 'quickconnect' ? (
+                        <View style={styles.fieldGroup}>
+                          <Text style={styles.fieldLabel}>QuickConnect ID</Text>
+                          <TextInput
+                            ref={qcIdInputRef}
+                            value={qcIdInput}
+                            onChangeText={(text) => {
+                              setQcIdInput(text);
+                              clearLoginErrors();
+                              setPendingCertTrust(null);
+                            }}
+                            placeholder="如 my-nas 或 https://quickconnect.to/my-nas"
+                            placeholderTextColor={AppTheme.textSecondary}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            spellCheck={false}
+                            textContentType="none"
+                            autoComplete="off"
+                            importantForAutofill="no"
+                            returnKeyType="next"
+                            submitBehavior="submit"
+                            inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.qcId)}
+                            onSubmitEditing={() => accountInputRef.current?.focus()}
+                            style={styles.input}
+                          />
+                          <Text style={styles.modalHint}>
+                            在家自动优先局域网高速直连，外出自动切换群晖中继。
+                          </Text>
+                        </View>
+                      ) : (
+                        <>
+                          <View style={styles.segRow}>
+                            {(['https', 'http'] as const).map((s) => (
+                              <Pressable
+                                key={s}
+                                onPress={() => {
+                                  setSchemeInput(s);
+                                  clearLoginErrors();
+                                  setPendingCertTrust(null);
+                                  if (portInput === '5001' || portInput === '5000') {
+                                    setPortInput(s === 'https' ? '5001' : '5000');
+                                  }
+                                }}
+                                style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                              >
+                                <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
+                                  {s.toUpperCase()}
+                                </Text>
+                              </Pressable>
+                            ))}
                           </View>
-                        )}
-                      </View>
 
-                      <View style={styles.fieldGroup}>
-                        <Text style={styles.fieldLabel}>端口</Text>
-                        <TextInput
-                          ref={portInputRef}
-                          value={portInput}
-                          onChangeText={(text) => {
-                            setPortInput(text);
-                            clearLoginErrors();
-                            setPendingCertTrust(null);
-                          }}
-                          placeholder={schemeInput === 'https' ? '5001' : '5000'}
-                          placeholderTextColor={AppTheme.textSecondary}
-                          keyboardType="number-pad"
-                          textContentType="none"
-                          autoComplete="off"
-                          importantForAutofill="no"
-                          returnKeyType="next"
-                          submitBehavior="submit"
-                          inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.port)}
-                          onSubmitEditing={() => accountInputRef.current?.focus()}
-                          style={styles.input}
-                        />
-                      </View>
+                          <View style={styles.fieldGroup}>
+                            <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
+                            <TextInput
+                              ref={hostInputRef}
+                              value={hostInput}
+                              onChangeText={(text) => {
+                                setHostInput(text);
+                                clearLoginErrors();
+                                setPendingCertTrust(null);
+                              }}
+                              placeholder="如 192.168.1.10 或 nas.local（勿填账号）"
+                              placeholderTextColor={AppTheme.textSecondary}
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              spellCheck={false}
+                              keyboardType="url"
+                              textContentType="none"
+                              autoComplete="off"
+                              importantForAutofill="no"
+                              returnKeyType="next"
+                              submitBehavior="submit"
+                              inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.host)}
+                              onSubmitEditing={() => portInputRef.current?.focus()}
+                              style={styles.input}
+                            />
+                            {suspiciousHostHint && (
+                              <View style={styles.hostWarnBoxCol}>
+                                <View style={styles.hostWarnRow}>
+                                  <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
+                                  <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
+                                </View>
+                                {canOfferQuickConnectSwitch && (
+                                  <Pressable
+                                    onPress={() => {
+                                      const parsedId = normalizeQuickConnectId(hostInput);
+                                      if (parsedId) setQcIdInput(parsedId);
+                                      setConnectionMode('quickconnect');
+                                      clearLoginErrors();
+                                      setPendingCertTrust(null);
+                                    }}
+                                    style={styles.inlineActionBtn}
+                                  >
+                                    <Text style={styles.inlineActionBtnText}>改用 QuickConnect 模式登录</Text>
+                                  </Pressable>
+                                )}
+                              </View>
+                            )}
+                          </View>
+
+                          <View style={styles.fieldGroup}>
+                            <Text style={styles.fieldLabel}>端口</Text>
+                            <TextInput
+                              ref={portInputRef}
+                              value={portInput}
+                              onChangeText={(text) => {
+                                setPortInput(text);
+                                clearLoginErrors();
+                                setPendingCertTrust(null);
+                              }}
+                              placeholder={schemeInput === 'https' ? '5001' : '5000'}
+                              placeholderTextColor={AppTheme.textSecondary}
+                              keyboardType="number-pad"
+                              textContentType="none"
+                              autoComplete="off"
+                              importantForAutofill="no"
+                              returnKeyType="next"
+                              submitBehavior="submit"
+                              inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.port)}
+                              onSubmitEditing={() => accountInputRef.current?.focus()}
+                              style={styles.input}
+                            />
+                          </View>
+                        </>
+                      )}
 
                       <View style={styles.fieldGroup}>
                         <Text style={styles.fieldLabel}>DSM 账号</Text>
@@ -1144,7 +1387,7 @@ export default function NasDownloadScreen() {
                         />
                       )}
                       <PrimaryButton
-                        label={authBusy ? '正在验证...' : '登录并同步'}
+                        label={authBusy ? resolvingStage || '正在验证...' : '登录并同步'}
                         onPress={() => void handleLoginSubmit({ otpCode: '' })}
                         disabled={authBusy}
                       />
@@ -1157,7 +1400,7 @@ export default function NasDownloadScreen() {
                           </Pressable>
                         </View>
                       )}
-                      {pinnedFingerprint && schemeInput === 'https' && (
+                      {pinnedFingerprint && schemeInput === 'https' && connectionMode === 'direct' && (
                         <View style={styles.trustedCertRow}>
                           <Ionicons name="shield-checkmark-outline" size={13} color={AppTheme.success} />
                           <Text style={styles.trustedCertText}>已信任当前 NAS 自签名证书</Text>
@@ -1185,6 +1428,12 @@ export default function NasDownloadScreen() {
         </View>
         {loginStep === 'otp' ? (
           <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.otp} />
+        ) : connectionMode === 'quickconnect' ? (
+          <>
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.qcId} />
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.account} />
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.password} />
+          </>
         ) : (
           <>
             <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.host} />
@@ -1699,6 +1948,20 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,179,71,0.45)',
     backgroundColor: 'rgba(255,179,71,0.08)',
+  },
+  hostWarnBoxCol: {
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.45)',
+    backgroundColor: 'rgba(255,179,71,0.08)',
+  },
+  hostWarnRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
   },
   hostWarnText: {
     flex: 1,
