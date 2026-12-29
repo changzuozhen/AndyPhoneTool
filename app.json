@@ -45,6 +45,7 @@
       "./plugins/withChinaMirrors.js",
       "./plugins/withAppleSigning.js",
       "./plugins/withIosDeploymentTarget.js",
+      "./plugins/withIosSceneDelegate.js",
       "./plugins/withNetSpeedOverlay.js",
       [
         "expo-media-library",
