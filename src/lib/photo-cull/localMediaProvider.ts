@@ -4,7 +4,7 @@
  */
 import type * as MediaLibraryTypes from 'expo-media-library';
 import { Platform } from 'react-native';
-import { clusterBurstAssets } from './cullEngine';
+import { clusterBurstAssets, DEFAULT_FAVORITE_ALBUM } from './cullEngine';
 import type { CullAsset } from './types';
 
 function getMediaLib(): typeof MediaLibraryTypes {
@@ -43,8 +43,16 @@ export async function fetchLocalAssets(limit = 180): Promise<CullAsset[]> {
     .limit(limit)
     .exeForMetadata();
 
-  const mapped: CullAsset[] = await Promise.all(
-    metas.map(async (meta) => {
+  const mapped: CullAsset[] = new Array(metas.length);
+  const concurrency = Math.min(16, Math.max(1, metas.length));
+  let cursor = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= metas.length) break;
+      const meta = metas[idx];
       const assetObj = new lib.Asset(meta.id);
       const uri = await assetObj.getUri().catch(() => meta.id);
       let isScreenshot = false;
@@ -71,7 +79,7 @@ export async function fetchLocalAssets(limit = 180): Promise<CullAsset[]> {
         ? Math.max(4_000_000, Math.round((durationSec || 5) * 2_200_000))
         : Math.max(600_000, Math.round((width * height) / 4));
 
-      return {
+      mapped[idx] = {
         id: meta.id,
         source: 'local',
         mediaType: isVideo ? 'video' : 'photo',
@@ -81,11 +89,15 @@ export async function fetchLocalAssets(limit = 180): Promise<CullAsset[]> {
         height,
         createdAt: meta.creationTime ?? meta.modificationTime ?? Date.now(),
         fileSize: estimatedBytes,
+        fileSizeEstimated: true,
+        durationSec: isVideo ? durationSec : undefined,
         isScreenshot,
         subtitle: isVideo ? `视频 · ${durationSec}s` : '本机相册',
       };
-    }),
-  );
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
   return clusterBurstAssets(mapped);
 }
@@ -99,7 +111,7 @@ export async function commitLocalFavoritesAndAlbums(
 
   const byAlbum = new Map<string, string[]>();
   for (const m of mutations) {
-    const album = m.targetAlbumName || '精选相册';
+    const album = m.targetAlbumName || DEFAULT_FAVORITE_ALBUM;
     const list = byAlbum.get(album) ?? [];
     list.push(m.assetId);
     byAlbum.set(album, list);

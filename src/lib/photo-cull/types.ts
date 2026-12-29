@@ -13,6 +13,12 @@ export type CullScopeId =
   | 'bursts'
   | 'nas_folder';
 
+export type CullSortOrder = 'newest' | 'oldest';
+
+export type CullGestureMode = 'four_way' | 'phoom_up';
+
+export type ReviewFilterId = 'all' | 'trash' | 'favorite' | 'album' | 'star';
+
 export type CullDecision = 'keep' | 'trash' | 'favorite' | 'skip';
 
 export interface FocusPoint {
@@ -31,6 +37,8 @@ export interface CullAsset {
   height: number;
   createdAt: number;
   fileSize: number;
+  fileSizeEstimated?: boolean;
+  durationSec?: number;
   isScreenshot?: boolean;
   groupStem?: string;
   sidecarBadges?: string[];
@@ -87,6 +95,13 @@ export interface CullDeckState {
   history: HistoryEntry[];
   zoomLocked: boolean;
   zoomScale: number;
+}
+
+export interface MonthSliceSummary {
+  key: string;
+  label: string;
+  total: number;
+  unreviewed: number;
 }
 
 export interface SynologyRawItem {

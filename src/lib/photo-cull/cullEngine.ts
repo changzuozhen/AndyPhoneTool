@@ -6,11 +6,16 @@ import type {
   CullDecision,
   CullDeckState,
   CullScopeId,
+  CullSortOrder,
   HistoryEntry,
+  MonthSliceSummary,
   PendingMutation,
   QuickCapsule,
+  ReviewFilterId,
   SynologyRawItem,
 } from './types';
+
+export const DEFAULT_FAVORITE_ALBUM = '光筛精选';
 
 const RAW_EXTS = new Set(['.arw', '.cr2', '.cr3', '.dng', '.raf', '.nef']);
 const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.hif', '.heic', '.heif', '.png', '.tif', '.tiff']);
@@ -111,6 +116,7 @@ export function groupSynologyStemAssets(items: SynologyRawItem[]): CullAsset[] {
       height: primary.height ?? 1067,
       createdAt: (primary.time || 0) * 1000,
       fileSize: totalSize,
+      fileSizeEstimated: false,
       groupStem: bucket.displayStem,
       sidecarBadges: badges,
       synologyItemIds: bucket.all.map((it) => it.id),
@@ -167,29 +173,116 @@ export function clusterBurstAssets(assets: CullAsset[], gapMs = 3000): CullAsset
   return assets.map((a) => annotatedById.get(a.id) ?? a);
 }
 
+export function formatMonthKey(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return 'unknown';
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+export function sortCullAssets(
+  assets: readonly CullAsset[],
+  sortOrder: CullSortOrder = 'newest',
+): CullAsset[] {
+  const copy = [...assets];
+  if (sortOrder === 'oldest') {
+    return copy.sort((a, b) => a.createdAt - b.createdAt);
+  }
+  return copy.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export function computeMonthSlices(
+  assets: readonly CullAsset[],
+  reviewedIds: Record<string, CullDecision> = {},
+): MonthSliceSummary[] {
+  const map = new Map<string, MonthSliceSummary>();
+  for (const asset of assets) {
+    const key = formatMonthKey(asset.createdAt);
+    if (key === 'unknown') continue;
+    let entry = map.get(key);
+    if (!entry) {
+      const [year, month] = key.split('-');
+      entry = {
+        key,
+        label: `${year}年${Number(month)}月`,
+        total: 0,
+        unreviewed: 0,
+      };
+      map.set(key, entry);
+    }
+    entry.total += 1;
+    if (!(asset.id in reviewedIds)) {
+      entry.unreviewed += 1;
+    }
+  }
+  return [...map.values()].sort((a, b) => b.key.localeCompare(a.key));
+}
+
+export function computeScopeCounts(
+  assets: readonly CullAsset[],
+  reviewedIds: Record<string, CullDecision> = {},
+  blindboxLimit = 30,
+): Record<CullScopeId, number> {
+  let all = 0;
+  let screenshots = 0;
+  let videos = 0;
+  let bursts = 0;
+  let nasFolder = 0;
+
+  for (const a of assets) {
+    if (a.id in reviewedIds) continue;
+    all += 1;
+    if (a.isScreenshot) screenshots += 1;
+    if (a.mediaType === 'video') videos += 1;
+    if (a.burstGroupId) bursts += 1;
+    if (a.source === 'synology') nasFolder += 1;
+  }
+
+  return {
+    all,
+    blindbox30: Math.min(all, blindboxLimit),
+    screenshots,
+    videos,
+    bursts,
+    nas_folder: nasFolder,
+  };
+}
+
 export function filterAssetsByScope(
   assets: CullAsset[],
   scope: CullScopeId,
   reviewedIds: Record<string, CullDecision> = {},
-  options: { blindboxLimit?: number; randomFn?: () => number } = {},
+  options: {
+    blindboxLimit?: number;
+    randomFn?: () => number;
+    sortOrder?: CullSortOrder;
+    monthKey?: string | null;
+  } = {},
 ): CullAsset[] {
-  const unreviewed = assets.filter((a) => !(a.id in reviewedIds));
-  if (scope === 'all') return unreviewed;
-  if (scope === 'screenshots') return unreviewed.filter((a) => Boolean(a.isScreenshot));
-  if (scope === 'videos') return unreviewed.filter((a) => a.mediaType === 'video');
-  if (scope === 'bursts') return unreviewed.filter((a) => Boolean(a.burstGroupId));
-  if (scope === 'nas_folder') return unreviewed.filter((a) => a.source === 'synology');
-  if (scope === 'blindbox30') {
+  let pool = assets.filter((a) => !(a.id in reviewedIds));
+  if (options.monthKey) {
+    pool = pool.filter((a) => formatMonthKey(a.createdAt) === options.monthKey);
+  }
+  if (scope === 'screenshots') pool = pool.filter((a) => Boolean(a.isScreenshot));
+  else if (scope === 'videos') pool = pool.filter((a) => a.mediaType === 'video');
+  else if (scope === 'bursts') pool = pool.filter((a) => Boolean(a.burstGroupId));
+  else if (scope === 'nas_folder') pool = pool.filter((a) => a.source === 'synology');
+  else if (scope === 'blindbox30') {
     const limit = options.blindboxLimit ?? 30;
     const rnd = options.randomFn ?? Math.random;
-    const pool = [...unreviewed];
-    for (let i = pool.length - 1; i > 0; i -= 1) {
+    const shuffled = [...pool];
+    for (let i = shuffled.length - 1; i > 0; i -= 1) {
       const j = Math.floor(rnd() * (i + 1));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
     }
-    return pool.slice(0, limit);
+    return shuffled.slice(0, limit);
   }
-  return unreviewed;
+
+  if (options.sortOrder) {
+    return sortCullAssets(pool, options.sortOrder);
+  }
+  return pool;
 }
 
 export function createInitialDeckState(
@@ -217,8 +310,11 @@ export type DeckAction =
     }
   | { type: 'UNDO' }
   | { type: 'JUMP_TO_ASSET'; assetId: string }
+  | { type: 'STEP_RELATIVE'; delta: number }
   | { type: 'RESCUE_PENDING'; assetId: string }
+  | { type: 'RESCUE_BATCH'; assetIds: string[] }
   | { type: 'TOGGLE_ZOOM_LOCK'; scale?: number }
+  | { type: 'SET_ZOOM_LOCK'; locked: boolean; scale?: number }
   | { type: 'COMMIT_PENDING_SUCCESS'; committedIds: string[] };
 
 export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullDeckState {
@@ -307,6 +403,14 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       return { ...state, currentIndex: idx };
     }
 
+    case 'STEP_RELATIVE': {
+      if (state.assets.length === 0) return state;
+      const maxIndex = Math.max(0, state.assets.length - 1);
+      const nextIdx = Math.min(maxIndex, Math.max(0, state.currentIndex + action.delta));
+      if (nextIdx === state.currentIndex) return state;
+      return { ...state, currentIndex: nextIdx };
+    }
+
     case 'RESCUE_PENDING': {
       const prevPending = state.pendingMutations[action.assetId];
       if (!prevPending) return state;
@@ -333,12 +437,51 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       };
     }
 
+    case 'RESCUE_BATCH': {
+      const validIds = action.assetIds.filter((id) => Boolean(state.pendingMutations[id]));
+      if (validIds.length === 0) return state;
+      const nextPending = { ...state.pendingMutations };
+      const nextReviewed = { ...state.reviewedIds };
+      const addedHistory: HistoryEntry[] = [];
+      for (const id of validIds) {
+        const prevPending = nextPending[id];
+        if (!prevPending) continue;
+        const prevDecision = nextReviewed[id];
+        delete nextPending[id];
+        nextReviewed[id] = 'keep';
+        addedHistory.push({
+          kind: 'rescue',
+          assetId: id,
+          assetFilename: prevPending.asset.filename,
+          prevIndex: state.currentIndex,
+          prevDecision,
+          decision: 'keep',
+          prevPending,
+          newPending: null,
+        });
+      }
+      return {
+        ...state,
+        reviewedIds: nextReviewed,
+        pendingMutations: nextPending,
+        history: [...state.history, ...addedHistory],
+      };
+    }
+
     case 'TOGGLE_ZOOM_LOCK': {
       const nextLock = !state.zoomLocked;
       return {
         ...state,
         zoomLocked: nextLock,
         zoomScale: nextLock ? (action.scale ?? 2.4) : 1,
+      };
+    }
+
+    case 'SET_ZOOM_LOCK': {
+      return {
+        ...state,
+        zoomLocked: action.locked,
+        zoomScale: action.locked ? (action.scale ?? 2.5) : 1,
       };
     }
 
@@ -401,4 +544,151 @@ export function formatLastActionLabel(entry: HistoryEntry): string {
   }
   const decisionLabel = entry.decision ? DECISION_LABELS[entry.decision] : '已处理';
   return `${decisionLabel}${suffix}`;
+}
+
+export function getCapsuleMonogram(label: string): string {
+  const clean = label.trim();
+  if (!clean) return 'TAG';
+  const starMatch = clean.match(/^([1-5]★)/);
+  if (starMatch) return starMatch[1];
+  if (/^[A-Za-z0-9\s]+$/.test(clean)) {
+    return clean.replace(/\s+/g, '').slice(0, 3).toUpperCase();
+  }
+  if (clean.includes('精选')) return '精选';
+  return clean.slice(0, 2);
+}
+
+export function matchesReviewFilter(item: PendingMutation, filter: ReviewFilterId): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'trash') return item.decision === 'trash';
+  if (filter === 'star') return typeof item.starRating === 'number';
+  if (filter === 'album') {
+    return (
+      Boolean(item.targetAlbumName) &&
+      item.decision !== 'trash' &&
+      typeof item.starRating !== 'number' &&
+      !(item.decision === 'favorite' && item.targetAlbumName === DEFAULT_FAVORITE_ALBUM)
+    );
+  }
+  if (filter === 'favorite') {
+    return item.decision === 'favorite' && typeof item.starRating !== 'number';
+  }
+  return true;
+}
+
+export function filterPendingByTab(
+  items: readonly PendingMutation[],
+  tab: ReviewFilterId,
+): PendingMutation[] {
+  return items.filter((item) => matchesReviewFilter(item, tab));
+}
+
+export function computePendingTabCounts(
+  items: readonly PendingMutation[],
+): Record<ReviewFilterId, number> {
+  const counts: Record<ReviewFilterId, number> = {
+    all: items.length,
+    trash: 0,
+    favorite: 0,
+    album: 0,
+    star: 0,
+  };
+  for (const item of items) {
+    if (matchesReviewFilter(item, 'trash')) counts.trash += 1;
+    if (matchesReviewFilter(item, 'favorite')) counts.favorite += 1;
+    if (matchesReviewFilter(item, 'album')) counts.album += 1;
+    if (matchesReviewFilter(item, 'star')) counts.star += 1;
+  }
+  return counts;
+}
+
+export function formatDurationSec(seconds?: number): string {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return '';
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatAssetDateTime(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+export function formatCompactSize(bytes: number, estimated?: boolean): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  const prefix = estimated ? '~' : '';
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${prefix}${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${prefix}${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${prefix}${Math.round(bytes / 1024)} KB`;
+  }
+  return `${prefix}${bytes} B`;
+}
+
+export function formatAssetMetaLine(asset: CullAsset): string {
+  const parts: string[] = [];
+  const dt = formatAssetDateTime(asset.createdAt);
+  if (dt) parts.push(dt);
+  if (asset.width > 0 && asset.height > 0) {
+    parts.push(`${asset.width}×${asset.height}`);
+  }
+  if (asset.mediaType === 'video' && asset.durationSec && asset.durationSec > 0) {
+    parts.push(formatDurationSec(asset.durationSec));
+  }
+  const sz = formatCompactSize(asset.fileSize, asset.fileSizeEstimated);
+  if (sz) parts.push(sz);
+  return parts.join(' · ');
+}
+
+export function computeLocalCommitMutations(
+  items: readonly PendingMutation[],
+): {
+  localAlbums: { assetId: string; targetAlbumName: string }[];
+  localTrashIds: string[];
+} {
+  const localAlbums: { assetId: string; targetAlbumName: string }[] = [];
+  const localTrashIds: string[] = [];
+  for (const m of items) {
+    if (m.asset.source !== 'local') continue;
+    if (m.decision === 'trash') {
+      localTrashIds.push(m.assetId);
+    } else if (m.decision === 'favorite' || Boolean(m.targetAlbumName)) {
+      localAlbums.push({
+        assetId: m.assetId,
+        targetAlbumName: m.targetAlbumName || DEFAULT_FAVORITE_ALBUM,
+      });
+    }
+  }
+  return { localAlbums, localTrashIds };
+}
+
+export function computeNearbyAssets(
+  assets: readonly CullAsset[],
+  currentIndex: number,
+  radius = 5,
+): { asset: CullAsset; index: number }[] {
+  if (assets.length <= 1) return [];
+  const start = Math.max(0, currentIndex - radius);
+  const end = Math.min(assets.length - 1, currentIndex + radius);
+  const result: { asset: CullAsset; index: number }[] = [];
+  for (let i = start; i <= end; i += 1) {
+    const asset = assets[i];
+    if (asset) result.push({ asset, index: i });
+  }
+  return result;
 }

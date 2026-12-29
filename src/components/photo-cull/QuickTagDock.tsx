@@ -1,4 +1,9 @@
+/**
+ * Phoom 风格快捷相册/星标胶囊栏：
+ * 采用圆角方形 2–3 字符 Monogram 磁贴 + 短标签，选中/按下高亮琥珀金边框。
+ */
 import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Keyboard,
@@ -16,6 +21,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { AppTheme } from '@/constants/theme';
+import { getCapsuleMonogram } from '@/lib/photo-cull/cullEngine';
 import type { QuickCapsule } from '@/lib/photo-cull/types';
 
 const QUICK_TAG_ACCESSORY_ID = 'quick-tag-dock-kb';
@@ -36,8 +42,16 @@ export function QuickTagDock({
   const insets = useSafeAreaInsets();
   const [modalOpen, setModalOpen] = useState(false);
   const [draftName, setDraftName] = useState('');
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const activeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = useRef<TextInput>(null);
   const iosAccessoryId = Platform.OS === 'ios' ? QUICK_TAG_ACCESSORY_ID : undefined;
+
+  useEffect(() => {
+    return () => {
+      if (activeTimerRef.current) clearTimeout(activeTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!modalOpen || Platform.OS !== 'web') return;
@@ -59,37 +73,78 @@ export function QuickTagDock({
     setModalOpen(false);
   };
 
+  const handleTilePress = (cap: QuickCapsule) => {
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+    setActiveId(cap.id);
+    if (activeTimerRef.current) clearTimeout(activeTimerRef.current);
+    activeTimerRef.current = setTimeout(() => setActiveId(null), 260);
+    onPressCapsule(cap);
+  };
+
   return (
     <View style={styles.container}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.scrollRow}>
-        {capsules.map((cap) => (
-          <Pressable
-            key={cap.id}
-            onPress={() => onPressCapsule(cap)}
-            style={({ pressed }) => [
-              styles.pill,
-              { borderColor: cap.accentColor },
-              pressed && { opacity: 0.72 },
-            ]}
-          >
-            <Ionicons
-              name={cap.icon as React.ComponentProps<typeof Ionicons>['name']}
-              size={14}
-              color={cap.accentColor}
-            />
-            <Text style={styles.pillText}>{cap.label}</Text>
-          </Pressable>
-        ))}
-
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.scrollRow}
+      >
         {allowCreateAlbum && (
           <Pressable
             onPress={() => setModalOpen(true)}
-            style={({ pressed }) => [styles.pill, styles.addPill, pressed && { opacity: 0.72 }]}
+            accessibilityRole="button"
+            accessibilityLabel="新增快捷相册"
+            style={({ pressed }) => [styles.tileWrap, pressed && { opacity: 0.72 }]}
           >
-            <Ionicons name="add" size={15} color={AppTheme.textSecondary} />
-            <Text style={[styles.pillText, { color: AppTheme.textSecondary }]}>新建胶囊</Text>
+            <View style={[styles.tileBox, styles.addTileBox]}>
+              <Ionicons name="add" size={20} color={AppTheme.textSecondary} />
+            </View>
+            <Text style={[styles.tileLabel, { color: AppTheme.textSecondary }]} numberOfLines={1}>
+              新建
+            </Text>
           </Pressable>
         )}
+
+        {capsules.map((cap) => {
+          const monogram = getCapsuleMonogram(cap.label);
+          const highlighted = activeId === cap.id;
+          return (
+            <Pressable
+              key={cap.id}
+              onPress={() => handleTilePress(cap)}
+              accessibilityRole="button"
+              accessibilityLabel={`快捷归档：${cap.label}`}
+              style={({ pressed }) => [styles.tileWrap, pressed && { opacity: 0.75, transform: [{ scale: 0.94 }] }]}
+            >
+              <View
+                style={[
+                  styles.tileBox,
+                  {
+                    borderColor: highlighted ? AppTheme.accentWarm : `${cap.accentColor}66`,
+                    backgroundColor: highlighted ? 'rgba(255,179,71,0.18)' : '#14171F',
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.monogram,
+                    { color: highlighted ? AppTheme.accentWarm : cap.accentColor },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {monogram}
+                </Text>
+              </View>
+              <Text
+                style={[styles.tileLabel, highlighted && { color: AppTheme.accentWarm }]}
+                numberOfLines={1}
+              >
+                {cap.label}
+              </Text>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
       <Modal
@@ -122,7 +177,7 @@ export function QuickTagDock({
             >
               <View style={styles.dialog}>
                 <View style={styles.dialogHeader}>
-                  <Text style={styles.dialogTitle}>新增快捷相册胶囊</Text>
+                  <Text style={styles.dialogTitle}>新增快捷相册磁贴</Text>
                   <View style={styles.dialogHeaderActions}>
                     <Pressable
                       onPress={Keyboard.dismiss}
@@ -153,12 +208,14 @@ export function QuickTagDock({
                   keyboardDismissMode="on-drag"
                   showsVerticalScrollIndicator={false}
                 >
-                  <Text style={styles.dialogDesc}>点击胶囊将直接把当前照片归入该相册并滑向下一张。</Text>
+                  <Text style={styles.dialogDesc}>
+                    点击磁贴将直接把当前照片归入该相册，并带飞出动画切到下一张。
+                  </Text>
                   <TextInput
                     ref={inputRef}
                     value={draftName}
                     onChangeText={setDraftName}
-                    placeholder="例如：宠物 / 建筑 / 凭证"
+                    placeholder="例如：宠物 / 建筑 / 凭证 / Barcelona"
                     placeholderTextColor={AppTheme.textSecondary}
                     style={styles.input}
                     returnKeyType="done"
@@ -187,34 +244,46 @@ export function QuickTagDock({
 
 const styles = StyleSheet.create({
   container: {
-    paddingVertical: 6,
+    paddingTop: 4,
+    paddingBottom: 4,
   },
   scrollRow: {
     paddingHorizontal: 14,
-    gap: 8,
+    gap: 10,
   },
-  pill: {
-    flexDirection: 'row',
+  tileWrap: {
+    width: 54,
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 999,
-    borderWidth: 1,
-    backgroundColor: AppTheme.surfaceElevated,
+    gap: 4,
   },
-  addPill: {
+  tileBox: {
+    width: 50,
+    height: 40,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#14171F',
+  },
+  addTileBox: {
     borderColor: AppTheme.border,
     borderStyle: 'dashed',
+    backgroundColor: 'rgba(255,255,255,0.03)',
   },
-  pillText: {
-    color: AppTheme.textPrimary,
-    fontSize: 13,
+  monogram: {
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  tileLabel: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
     fontWeight: '600',
+    textAlign: 'center',
   },
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.7)',
+    backgroundColor: 'rgba(0,0,0,0.74)',
   },
   kav: {
     flex: 1,
@@ -315,14 +384,14 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   btnPrimary: {
-    backgroundColor: AppTheme.accent,
+    backgroundColor: AppTheme.accentWarm,
     borderRadius: 10,
     paddingHorizontal: 16,
     paddingVertical: 8,
   },
   btnPrimaryText: {
-    color: '#fff',
+    color: '#090D14',
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '800',
   },
 });

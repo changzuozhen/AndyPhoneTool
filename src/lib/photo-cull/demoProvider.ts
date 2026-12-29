@@ -109,6 +109,8 @@ export function loadDemoAssets(): CullAsset[] {
       height: 1080,
       createdAt: baseTs - 400_000,
       fileSize: 148_500_000,
+      fileSizeEstimated: false,
+      durationSec: 28,
       groupStem: 'C0091',
       sidecarBadges: ['MP4+XML'],
       subtitle: '视频 · 28 秒',

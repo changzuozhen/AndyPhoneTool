@@ -123,15 +123,26 @@ export async function fetchNasPhotoAssets(
 export async function updateNasPhotoRatings(
   cfg: NasServerConfig,
   sid: string,
-  updates: { itemIds: number[]; rating: number }[],
-): Promise<{ succeededCount: number; failedCount: number }> {
+  updates: { assetId?: string; itemIds: number[]; rating: number }[],
+): Promise<{
+  succeededCount: number;
+  failedCount: number;
+  succeededAssetIds: string[];
+  failedAssetIds: string[];
+}> {
   const baseUrl = buildNasBaseUrl(cfg);
   const api = cfg.photosSpace === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
   let succeededCount = 0;
   let failedCount = 0;
+  const succeededAssetIds: string[] = [];
+  const failedAssetIds: string[] = [];
 
   for (const u of updates) {
-    if (u.itemIds.length === 0) continue;
+    if (u.itemIds.length === 0) {
+      failedCount += 1;
+      if (u.assetId) failedAssetIds.push(u.assetId);
+      continue;
+    }
     try {
       const resp = await postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
         api,
@@ -141,11 +152,17 @@ export async function updateNasPhotoRatings(
         rating: String(u.rating),
         _sid: sid,
       });
-      if (resp.success) succeededCount += 1;
-      else failedCount += 1;
+      if (resp.success) {
+        succeededCount += 1;
+        if (u.assetId) succeededAssetIds.push(u.assetId);
+      } else {
+        failedCount += 1;
+        if (u.assetId) failedAssetIds.push(u.assetId);
+      }
     } catch {
       failedCount += 1;
+      if (u.assetId) failedAssetIds.push(u.assetId);
     }
   }
-  return { succeededCount, failedCount };
+  return { succeededCount, failedCount, succeededAssetIds, failedAssetIds };
 }

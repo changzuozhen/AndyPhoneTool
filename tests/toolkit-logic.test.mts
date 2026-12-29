@@ -17,10 +17,21 @@ import {
 } from '../src/lib/net-speed/speedMetrics.ts';
 import {
   clusterBurstAssets,
+  computeLocalCommitMutations,
+  computeMonthSlices,
+  computeNearbyAssets,
+  computePendingTabCounts,
+  computeScopeCounts,
   createInitialDeckState,
   cullDeckReducer,
+  DEFAULT_FAVORITE_ALBUM,
   filterAssetsByScope,
+  filterPendingByTab,
+  formatAssetMetaLine,
+  formatCompactSize,
+  formatDurationSec,
   formatLastActionLabel,
+  getCapsuleMonogram,
   groupSynologyStemAssets,
   normalizePhotoStem,
   reconcileReviewedIds,
@@ -552,4 +563,178 @@ test('PhotoCull: 图片双指捏合焦点不漂移、双击坐标放大与边界
   assert.equal(focusLocked.scale, 2.5);
   assert.ok(Math.abs(focusLocked.panX) <= 270);
   assert.ok(Math.abs(focusLocked.panY) <= 360);
+});
+
+test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排序、Monogram、批量救回与复查筛选）', () => {
+  const mk = (
+    id: string,
+    createdAt: number,
+    overrides: Partial<CullAsset> = {},
+  ): CullAsset => ({
+    id,
+    source: 'local',
+    mediaType: 'photo',
+    filename: `${id}.HEIC`,
+    uri: `ph://${id}`,
+    width: 4032,
+    height: 3024,
+    createdAt,
+    fileSize: 3_400_000,
+    fileSizeEstimated: true,
+    ...overrides,
+  });
+
+  const decTs = Date.UTC(2026, 11, 15, 10, 30);
+  const novTs = Date.UTC(2026, 10, 5, 8, 15);
+  const assets: CullAsset[] = [
+    mk('p1', decTs, { isScreenshot: true }),
+    mk('p2', decTs - 1000, { mediaType: 'video', durationSec: 83, fileSize: 25_000_000 }),
+    mk('p3', novTs, { burstGroupId: 'burst-1', burstIndex: 1, burstTotal: 2 }),
+    mk('p4', novTs - 500, { burstGroupId: 'burst-1', burstIndex: 2, burstTotal: 2 }),
+    mk('n1', novTs - 2000, { source: 'synology', fileSize: 40_000_000, fileSizeEstimated: false }),
+  ];
+
+  // 单次统计 Scope 数量，避免重复过滤或重排 blindbox30
+  const counts = computeScopeCounts(assets, { p4: 'keep' }, 2);
+  assert.deepEqual(counts, {
+    all: 4,
+    blindbox30: 2,
+    screenshots: 1,
+    videos: 1,
+    bursts: 1,
+    nas_folder: 1,
+  });
+
+  // 月份切片与最新/最早排序
+  const months = computeMonthSlices(assets, { p4: 'keep' });
+  assert.equal(months.length, 2);
+  assert.equal(months[0].key, '2026-12');
+  assert.equal(months[0].unreviewed, 2);
+  assert.equal(months[1].key, '2026-11');
+  assert.equal(months[1].total, 3);
+  assert.equal(months[1].unreviewed, 2);
+
+  const oldestFirst = filterAssetsByScope(assets, 'all', { p4: 'keep' }, { sortOrder: 'oldest' });
+  assert.equal(oldestFirst[0].id, 'n1');
+  assert.equal(oldestFirst[oldestFirst.length - 1].id, 'p1');
+
+  const decOnly = filterAssetsByScope(assets, 'all', {}, { monthKey: '2026-12' });
+  assert.deepEqual(
+    decOnly.map((a) => a.id),
+    ['p1', 'p2'],
+  );
+
+  // Monogram 标签与元数据格式化
+  assert.equal(getCapsuleMonogram('旅行记忆'), '旅行');
+  assert.equal(getCapsuleMonogram('光筛精选'), '精选');
+  assert.equal(getCapsuleMonogram('Barcelona'), 'BAR');
+  assert.equal(getCapsuleMonogram('5★ 精选'), '5★');
+  assert.equal(formatDurationSec(83), '1:23');
+  assert.equal(formatDurationSec(3725), '1:02:05');
+  assert.equal(formatCompactSize(3_400_000, true), '~3.2 MB');
+  assert.equal(formatCompactSize(40_000_000, false), '38.1 MB');
+  const metaLine = formatAssetMetaLine(assets[1]);
+  assert.match(metaLine, /4032×3024/);
+  assert.match(metaLine, /1:23/);
+  assert.match(metaLine, /~23\.8 MB/);
+
+  // 邻近胶片条
+  const nearby = computeNearbyAssets(assets, 2, 1);
+  assert.deepEqual(
+    nearby.map((x) => `${x.index}:${x.asset.id}`),
+    ['1:p2', '2:p3', '3:p4'],
+  );
+
+  // 状态机：STEP_RELATIVE、SET_ZOOM_LOCK、RESCUE_BATCH 与 swipe-up favorite 提交修复
+  let s = createInitialDeckState(assets);
+  s = cullDeckReducer(s, { type: 'STEP_RELATIVE', delta: 1 });
+  assert.equal(s.currentIndex, 1);
+  s = cullDeckReducer(s, { type: 'STEP_RELATIVE', delta: -5 });
+  assert.equal(s.currentIndex, 0);
+
+  s = cullDeckReducer(s, { type: 'SET_ZOOM_LOCK', locked: true, scale: 3.5 });
+  assert.equal(s.zoomLocked, true);
+  assert.equal(s.zoomScale, 3.5);
+  s = cullDeckReducer(s, { type: 'SET_ZOOM_LOCK', locked: false });
+  assert.equal(s.zoomLocked, false);
+  assert.equal(s.zoomScale, 1);
+
+  // p1 -> trash, p2 -> swipe-up favorite (无 targetAlbumName!), p3 -> album capsule, p4 -> keep, n1 -> nas star
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'trash', now: 10 });
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'favorite', now: 20 });
+  s = cullDeckReducer(s, {
+    type: 'DECIDE_CURRENT',
+    decision: 'keep',
+    capsule: {
+      id: 'c-travel',
+      label: '旅行记忆',
+      icon: 'airplane',
+      actionKind: 'album',
+      targetAlbumName: '旅行记忆',
+      decision: 'keep',
+      accentColor: '#4DA3FF',
+    },
+    now: 30,
+  });
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'keep', now: 40 });
+  s = cullDeckReducer(s, {
+    type: 'DECIDE_CURRENT',
+    decision: 'favorite',
+    capsule: {
+      id: 'nas-5',
+      label: '5★ 精选',
+      icon: 'star',
+      actionKind: 'synology_star',
+      starRating: 5,
+      decision: 'favorite',
+      accentColor: '#FFB347',
+    },
+    now: 50,
+  });
+
+  const pendingList = Object.values(s.pendingMutations);
+  const tabCounts = computePendingTabCounts(pendingList);
+  assert.deepEqual(tabCounts, {
+    all: 4,
+    trash: 1,
+    favorite: 1,
+    album: 1,
+    star: 1,
+  });
+  // 确保默认精选胶囊（favorite + 光筛精选）仅计入「精选」而不与「相册」重复统计
+  const favCapsulePending = {
+    assetId: 'p-fav-cap',
+    asset: assets[0],
+    decision: 'favorite' as const,
+    targetAlbumName: DEFAULT_FAVORITE_ALBUM,
+    createdAt: 60,
+  };
+  assert.deepEqual(computePendingTabCounts([...pendingList, favCapsulePending]), {
+    all: 5,
+    trash: 1,
+    favorite: 2,
+    album: 1,
+    star: 1,
+  });
+  assert.equal(filterPendingByTab(pendingList, 'favorite')[0]?.assetId, 'p2');
+  assert.equal(filterPendingByTab(pendingList, 'star')[0]?.assetId, 'n1');
+
+  // 关键 bug 修复验证：swipe-up favorite 必须归入 DEFAULT_FAVORITE_ALBUM（光筛精选）而非被静默丢弃
+  const localCommit = computeLocalCommitMutations(pendingList);
+  assert.deepEqual(localCommit.localTrashIds, ['p1']);
+  assert.deepEqual(localCommit.localAlbums, [
+    { assetId: 'p2', targetAlbumName: DEFAULT_FAVORITE_ALBUM },
+    { assetId: 'p3', targetAlbumName: '旅行记忆' },
+  ]);
+
+  // 批量救回支持逐条 Undo
+  s = cullDeckReducer(s, { type: 'RESCUE_BATCH', assetIds: ['p1', 'p2'] });
+  assert.equal(s.pendingMutations.p1, undefined);
+  assert.equal(s.pendingMutations.p2, undefined);
+  assert.equal(s.reviewedIds.p1, 'keep');
+  assert.equal(s.reviewedIds.p2, 'keep');
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.pendingMutations.p2?.decision, 'favorite');
+  assert.equal(s.reviewedIds.p2, 'favorite');
+  assert.equal(s.pendingMutations.p1, undefined);
 });

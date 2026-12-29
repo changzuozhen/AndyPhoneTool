@@ -1,7 +1,9 @@
 /**
- * 光筛 · 相册滑卡整理（Phoom 风格）：
- * 集成「任务切片台 ↔ 全屏沉浸滑卡台 ↔ 待结算网格复查页 ↔ NAS 相册连接弹窗」闭环。
- * 与「NAS 下载管理」共享 nasKeychain 原生钥匙串连接配置。
+ * 光筛 · 相册滑卡整理（Phoom 风格重构版）：
+ * - Collections 整理台：未整理主卡 + 排序切换 + 智能分类分组列表 + 月份切片 + 快捷相册 Monogram 预览
+ * - 全屏沉浸滑卡台：四向快筛 / Phoom 上滑删双模式、背景卡与底栏按钮 60/120fps 跟手联动、照片下方单行等宽元数据、二层底栏 + 实时待删角标胶囊
+ * - 待结算复查网格：分类筛选 Tab + 3 列暗房网格 + 大图预览弹窗（防误救回）+ Phoom 批量多选救回
+ * - 完整保留：Reanimated worklet 缩放状态机、一键撤销与 AsyncStorage 对账、NAS 登录弹窗 1:1 键盘工具栏
  */
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -22,23 +24,40 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import Animated, {
+  Extrapolation,
+  interpolate,
+  useAnimatedStyle,
+  useSharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
-import { SectionHeader } from '@/components/SectionHeader';
+import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
 import { SwipeDeckCard, type SwipeDeckCardHandle } from '@/components/photo-cull/SwipeDeckCard';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import {
+  computeLocalCommitMutations,
+  computeMonthSlices,
+  computePendingTabCounts,
+  computeScopeCounts,
   createInitialDeckState,
   cullDeckReducer,
+  DEFAULT_FAVORITE_ALBUM,
   filterAssetsByScope,
+  filterPendingByTab,
+  formatAssetMetaLine,
+  formatCompactSize,
+  formatDurationSec,
   formatLastActionLabel,
+  getCapsuleMonogram,
   reconcileReviewedIds,
 } from '@/lib/photo-cull/cullEngine';
 import { loadDemoAssets } from '@/lib/photo-cull/demoProvider';
@@ -54,10 +73,13 @@ import type {
   CullAsset,
   CullDecision,
   CullDeckState,
+  CullGestureMode,
   CullScopeId,
+  CullSortOrder,
   PendingMutation,
   PhotoSourceKind,
   QuickCapsule,
+  ReviewFilterId,
 } from '@/lib/photo-cull/types';
 import { formatBytes, normalizeNasServerEndpoint } from '@/lib/synology/formEncoding';
 import {
@@ -88,7 +110,7 @@ const DEFAULT_LOCAL_CAPSULES: QuickCapsule[] = [
     label: '精选保留',
     icon: 'star',
     actionKind: 'album',
-    targetAlbumName: '光筛精选',
+    targetAlbumName: DEFAULT_FAVORITE_ALBUM,
     decision: 'favorite',
     accentColor: AppTheme.accentWarm,
   },
@@ -152,29 +174,56 @@ const NAS_STAR_CAPSULES: QuickCapsule[] = [
 ];
 
 const SCOPES: { id: CullScopeId; title: string; desc: string; icon: string; tint: string }[] = [
-  { id: 'all', title: '未审全部', desc: '按时间倒序逐张速筛', icon: 'sparkles', tint: AppTheme.accent },
-  { id: 'blindbox30', title: '随机盲盒 30 张', desc: '每天轻松清理一小把', icon: 'dice', tint: '#A78BFA' },
-  { id: 'bursts', title: '连拍对比优选', desc: '同簇胶片条挑最佳表情', icon: 'copy', tint: AppTheme.success },
-  { id: 'screenshots', title: '截图专项清理', desc: '清理取件码/临时截图', icon: 'crop', tint: AppTheme.accentWarm },
-  { id: 'videos', title: '大体积视频', desc: '快速定位高占用视频', icon: 'videocam', tint: AppTheme.accent },
+  { id: 'all', title: '未整理全部', desc: '按拍摄时间逐张速筛', icon: 'sparkles', tint: AppTheme.accentWarm },
+  { id: 'bursts', title: '连拍与相似', desc: '同簇胶片条挑最佳表情', icon: 'copy', tint: AppTheme.success },
+  { id: 'screenshots', title: '屏幕截图', desc: '清理取件码与临时截图', icon: 'crop', tint: AppTheme.accentWarm },
+  { id: 'videos', title: '大体积视频', desc: '优先定位高占用录像', icon: 'videocam', tint: AppTheme.accent },
+  { id: 'blindbox30', title: '随机 30 张', desc: '每天轻松清理一小把', icon: 'dice', tint: '#A78BFA' },
   { id: 'nas_folder', title: 'NAS 成组审片', desc: 'RAW+JPG 同词干打星标记', icon: 'camera', tint: AppTheme.danger },
+];
+
+const REVIEW_TABS: { id: ReviewFilterId; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'trash', label: '待删' },
+  { id: 'favorite', label: '精选' },
+  { id: 'album', label: '相册' },
+  { id: 'star', label: '星标' },
 ];
 
 export default function PhotoCullScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { width: screenWidth } = useWindowDimensions();
+  const reviewCellSize = Math.max(80, Math.floor((screenWidth - 12 - 6) / 3));
   const topCardRef = useRef<SwipeDeckCardHandle>(null);
+  const pendingCapsuleRef = useRef<QuickCapsule | null>(null);
 
   const [viewMode, setViewMode] = useState<'home' | 'deck' | 'review'>('home');
   const [source, setSource] = useState<PhotoSourceKind>('demo');
   const [scope, setScope] = useState<CullScopeId>('all');
+  const [activeMonthKey, setActiveMonthKey] = useState<string | null>(null);
+  const [sortOrder, setSortOrder] = useState<CullSortOrder>('newest');
+  const [gestureMode, setGestureMode] = useState<CullGestureMode>('four_way');
+  const [albumDockOpen, setAlbumDockOpen] = useState(true);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+
   const [allAssets, setAllAssets] = useState<CullAsset[]>(() => loadDemoAssets());
   const [reviewedIds, setReviewedIds] = useState<Record<string, CullDecision>>({});
   const [localCapsules, setLocalCapsules] = useState<QuickCapsule[]>(DEFAULT_LOCAL_CAPSULES);
   const [localPerm, setLocalPerm] = useState<'unknown' | 'all' | 'limited' | 'denied'>('unknown');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [commitNotice, setCommitNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Review 过滤、多选与预览弹窗
+  const [reviewTab, setReviewTab] = useState<ReviewFilterId>('all');
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedReviewIds, setSelectedReviewIds] = useState<Record<string, boolean>>({});
+  const [previewState, setPreviewState] = useState<{
+    mode: 'review' | 'asset';
+    asset: CullAsset;
+  } | null>(null);
 
   // 群晖 NAS 相册会话
   const [nasCfg, setNasCfg] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
@@ -200,6 +249,10 @@ export default function PhotoCullScreen() {
   const otpInputRef = useRef<TextInput>(null);
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
+  // 拖拽进度共享值：在 UI 线程同步驱动下一张卡片放大与底栏按钮高亮
+  const dragX = useSharedValue(0);
+  const dragY = useSharedValue(0);
+
   const openNasModal = useCallback(() => {
     setNasModalError(null);
     setNasModalOpen(true);
@@ -224,6 +277,7 @@ export default function PhotoCullScreen() {
 
   const handleUndo = useCallback(() => {
     if (deckState.history.length === 0) return;
+    pendingCapsuleRef.current = null;
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     }
@@ -239,6 +293,14 @@ export default function PhotoCullScreen() {
     },
     [dispatchDeck],
   );
+
+  // 切卡或离开滑卡台时重置拖拽共享值与胶囊暂存
+  const currentDeckAssetId = deckState.assets[deckState.currentIndex]?.id ?? null;
+  useEffect(() => {
+    dragX.value = 0;
+    dragY.value = 0;
+    pendingCapsuleRef.current = null;
+  }, [currentDeckAssetId, dragX, dragY, viewMode]);
 
   useEffect(() => {
     (async () => {
@@ -271,7 +333,12 @@ export default function PhotoCullScreen() {
         } else {
           lastPersistedReviewedRef.current = '{}';
         }
-        if (capRaw) setLocalCapsules(JSON.parse(capRaw));
+        if (capRaw) {
+          const parsedCaps = JSON.parse(capRaw);
+          if (Array.isArray(parsedCaps)) {
+            setLocalCapsules(parsedCaps as QuickCapsule[]);
+          }
+        }
         setNasCfg(cfg);
         setHostInput(cfg.host);
         setPortInput(String(cfg.port));
@@ -282,7 +349,6 @@ export default function PhotoCullScreen() {
         if (pass) setPasswordInput(pass);
         if (sid) setFotoSid(sid);
       } catch {
-        // 忽略损坏缓存
         lastPersistedReviewedRef.current = '{}';
       } finally {
         setStorageHydrated(true);
@@ -320,11 +386,16 @@ export default function PhotoCullScreen() {
       nextScope: CullScopeId,
       rev: Record<string, CullDecision>,
       pend: Record<string, PendingMutation>,
+      nextSortOrder: CullSortOrder = sortOrder,
+      nextMonthKey: string | null = activeMonthKey,
     ) => {
-      const filtered = filterAssetsByScope(pool, nextScope, rev);
+      const filtered = filterAssetsByScope(pool, nextScope, rev, {
+        sortOrder: nextSortOrder,
+        monthKey: nextMonthKey,
+      });
       setDeckState(createInitialDeckState(filtered, rev, pend));
     },
-    [],
+    [activeMonthKey, sortOrder],
   );
 
   const refreshSource = useCallback(
@@ -332,6 +403,7 @@ export default function PhotoCullScreen() {
       const active = targetSource ?? source;
       setLoading(true);
       setErrorMsg(null);
+      setCommitNotice(null);
       try {
         let loaded: CullAsset[] = [];
         if (active === 'demo') {
@@ -351,28 +423,77 @@ export default function PhotoCullScreen() {
           loaded = await fetchNasPhotoAssets(nasCfg, fotoSid, 160);
         }
         setAllAssets(loaded);
-        rebuildDeck(loaded, scope, reviewedIds, deckState.pendingMutations);
+        setActiveMonthKey(null);
+        rebuildDeck(loaded, scope, reviewedIds, deckState.pendingMutations, sortOrder, null);
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
     },
-    [deckState.pendingMutations, fotoSid, nasCfg, openNasModal, rebuildDeck, reviewedIds, scope, source],
+    [deckState.pendingMutations, fotoSid, nasCfg, openNasModal, rebuildDeck, reviewedIds, scope, sortOrder, source],
   );
 
   const handleSourceSwitch = (next: PhotoSourceKind) => {
     setSource(next);
     const nextScope: CullScopeId = next === 'synology' ? 'nas_folder' : 'all';
     setScope(nextScope);
+    setActiveMonthKey(null);
     void refreshSource(next);
   };
 
-  const openScopeDeck = (nextScope: CullScopeId) => {
+  const openScopeDeck = (nextScope: CullScopeId, monthKey: string | null = null) => {
     setScope(nextScope);
-    rebuildDeck(allAssets, nextScope, reviewedIds, deckState.pendingMutations);
+    setActiveMonthKey(monthKey);
+    rebuildDeck(allAssets, nextScope, reviewedIds, deckState.pendingMutations, sortOrder, monthKey);
     setViewMode('deck');
   };
+
+  const handleToggleSortOrder = (next: CullSortOrder) => {
+    setSortOrder(next);
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    rebuildDeck(allAssets, scope, reviewedIds, deckState.pendingMutations, next, activeMonthKey);
+  };
+
+  const handleCycleZoomLock = () => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    if (!deckState.zoomLocked) {
+      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 2.5 });
+    } else if (deckState.zoomScale < 3.2) {
+      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 3.5 });
+    } else {
+      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+    }
+  };
+
+  const handleCapsulePress = useCallback(
+    (capsule: QuickCapsule) => {
+      if (topCardRef.current) {
+        pendingCapsuleRef.current = capsule;
+        topCardRef.current.triggerSwipe(capsule.decision);
+      } else {
+        dispatchDeck({ type: 'DECIDE_CURRENT', decision: capsule.decision, capsule });
+      }
+    },
+    [dispatchDeck],
+  );
+
+  const handleCardSwipeDecision = useCallback(
+    (decision: CullDecision) => {
+      const cap = pendingCapsuleRef.current;
+      pendingCapsuleRef.current = null;
+      if (cap && cap.decision === decision) {
+        dispatchDeck({ type: 'DECIDE_CURRENT', decision, capsule: cap });
+      } else {
+        dispatchDeck({ type: 'DECIDE_CURRENT', decision });
+      }
+    },
+    [dispatchDeck],
+  );
 
   const handleNasLogin = async () => {
     Keyboard.dismiss();
@@ -408,10 +529,11 @@ export default function PhotoCullScreen() {
       setNasModalOpen(false);
       setSource('synology');
       setScope('nas_folder');
+      setActiveMonthKey(null);
       setLoading(true);
       const loaded = await fetchNasPhotoAssets(nextCfg, res.sid, 160);
       setAllAssets(loaded);
-      rebuildDeck(loaded, 'nas_folder', reviewedIds, deckState.pendingMutations);
+      rebuildDeck(loaded, 'nas_folder', reviewedIds, deckState.pendingMutations, sortOrder, null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setNasModalError(msg);
@@ -432,7 +554,7 @@ export default function PhotoCullScreen() {
   const handleAddAlbumCapsule = async (albumName: string) => {
     const clean = albumName.trim();
     if (!clean) return;
-    const palette = [AppTheme.accent, '#A78BFA', '#F472B6', AppTheme.success, AppTheme.accentWarm];
+    const palette = [AppTheme.accentWarm, AppTheme.accent, '#A78BFA', '#F472B6', AppTheme.success];
     const nextCap: QuickCapsule = {
       id: `cap-${Date.now()}`,
       label: clean,
@@ -447,77 +569,156 @@ export default function PhotoCullScreen() {
     await AsyncStorage.setItem(CAPSULES_KEY, JSON.stringify(next));
   };
 
+  const performResetReviewed = useCallback(() => {
+    lastPersistedReviewedRef.current = '{}';
+    setReviewedIds({});
+    setResetConfirmOpen(false);
+    AsyncStorage.removeItem(REVIEWED_KEY).catch(() => {});
+    rebuildDeck(allAssets, scope, {}, deckState.pendingMutations, sortOrder, activeMonthKey);
+    setCommitNotice('已清空本地已审/跳过记录，待结算变更已保留。');
+    setErrorMsg(null);
+  }, [activeMonthKey, allAssets, deckState.pendingMutations, rebuildDeck, scope, sortOrder]);
+
+  const handleResetPress = () => {
+    if (Platform.OS === 'web') {
+      setResetConfirmOpen(true);
+      return;
+    }
+    Alert.alert(
+      '重置已审跳过记录',
+      '将清空本地记住的已审/跳过进度（待结算队列仍保留），确定继续吗？',
+      [
+        { text: '取消', style: 'cancel' },
+        { text: '确定重置', style: 'destructive', onPress: performResetReviewed },
+      ],
+    );
+  };
+
   const handleCommitBatch = async () => {
     const items = Object.values(deckState.pendingMutations);
     if (items.length === 0) return;
     setSubmitting(true);
+    setErrorMsg(null);
+    setCommitNotice(null);
     try {
       const committedIds: string[] = [];
-      const notes: string[] = [];
+      const removedLocalTrashIds = new Set<string>();
+      const successNotes: string[] = [];
+      const failureNotes: string[] = [];
 
-      const localAlbums = items.filter(
-        (m) => m.asset.source === 'local' && m.decision !== 'trash' && m.targetAlbumName,
-      );
-      const localTrash = items.filter((m) => m.asset.source === 'local' && m.decision === 'trash');
+      const { localAlbums, localTrashIds } = computeLocalCommitMutations(items);
       const synoItems = items.filter((m) => m.asset.source === 'synology');
       const demoItems = items.filter((m) => m.asset.source === 'demo');
 
       if (localAlbums.length > 0) {
-        const res = await commitLocalFavoritesAndAlbums(
-          localAlbums.map((m) => ({ assetId: m.assetId, targetAlbumName: m.targetAlbumName })),
-        );
+        const res = await commitLocalFavoritesAndAlbums(localAlbums);
         committedIds.push(...res.succeeded);
-        if (res.succeeded.length > 0) notes.push(`归入相册 ${res.succeeded.length} 项`);
-      }
-
-      if (localTrash.length > 0) {
-        const ok = await commitLocalTrashBatch(localTrash.map((m) => m.assetId));
-        if (ok) {
-          committedIds.push(...localTrash.map((m) => m.assetId));
-          notes.push(`移入系统「最近删除」${localTrash.length} 项`);
-        } else {
-          notes.push('已取消系统删除确认');
+        if (res.succeeded.length > 0) {
+          successNotes.push(`归入相册/精选 ${res.succeeded.length} 项`);
+        }
+        if (res.failed.length > 0) {
+          failureNotes.push(`相册写入失败 ${res.failed.length} 项`);
         }
       }
 
-      if (synoItems.length > 0 && fotoSid) {
-        const res = await updateNasPhotoRatings(
-          nasCfg,
-          fotoSid,
-          synoItems.map((m) => ({
-            itemIds: m.asset.synologyItemIds ?? [],
-            rating: m.starRating ?? (m.decision === 'trash' ? 1 : m.decision === 'favorite' ? 5 : 3),
-          })),
-        );
-        if (res.succeededCount > 0) {
-          committedIds.push(...synoItems.map((m) => m.assetId));
-          notes.push(`写回群晖星标 ${res.succeededCount} 组`);
+      if (localTrashIds.length > 0) {
+        const ok = await commitLocalTrashBatch(localTrashIds);
+        if (ok) {
+          committedIds.push(...localTrashIds);
+          for (const id of localTrashIds) removedLocalTrashIds.add(id);
+          successNotes.push(`移入系统「最近删除」${localTrashIds.length} 项`);
+        } else {
+          failureNotes.push('已取消系统删除确认');
+        }
+      }
+
+      if (synoItems.length > 0) {
+        if (!fotoSid) {
+          failureNotes.push(`NAS 未登录，跳过星标回写 ${synoItems.length} 组`);
+        } else {
+          const res = await updateNasPhotoRatings(
+            nasCfg,
+            fotoSid,
+            synoItems.map((m) => ({
+              assetId: m.assetId,
+              itemIds: m.asset.synologyItemIds ?? [],
+              rating: m.starRating ?? (m.decision === 'trash' ? 1 : m.decision === 'favorite' ? 5 : 3),
+            })),
+          );
+          if (res.succeededAssetIds.length > 0) {
+            committedIds.push(...res.succeededAssetIds);
+          }
+          if (res.succeededCount > 0) {
+            successNotes.push(`写回群晖星标 ${res.succeededCount} 组`);
+          }
+          if (res.failedCount > 0) {
+            failureNotes.push(`群晖星标失败 ${res.failedCount} 组`);
+          }
         }
       }
 
       if (demoItems.length > 0) {
         committedIds.push(...demoItems.map((m) => m.assetId));
-        notes.push(`演示结算 ${demoItems.length} 项`);
+        successNotes.push(`演示结算 ${demoItems.length} 项`);
       }
 
       if (committedIds.length > 0) {
         dispatchDeck({ type: 'COMMIT_PENDING_SUCCESS', committedIds });
       }
-      const summary = notes.join('；') || '已完成';
-      if (Platform.OS !== 'web') Alert.alert('结算完成', summary);
-      else setErrorMsg(summary);
+      if (removedLocalTrashIds.size > 0) {
+        setAllAssets((prev) => prev.filter((a) => !removedLocalTrashIds.has(a.id)));
+      }
+      setSelectedReviewIds({});
+      setMultiSelectMode(false);
+
+      const okSummary = successNotes.join('；');
+      const failSummary = failureNotes.join('；');
+      if (okSummary) setCommitNotice(okSummary);
+      if (failSummary) setErrorMsg(failSummary);
+      if (Platform.OS !== 'web') {
+        if (okSummary && !failSummary) {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        } else if (failSummary) {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        }
+        Alert.alert(
+          failSummary ? '部分完成' : '结算完成',
+          [okSummary, failSummary].filter(Boolean).join('\n') || '已完成',
+        );
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
+  // === 衍生状态（单次 Memo 汇总，避免重复遍历/随机洗牌） ===
   const pendingItems = useMemo(
-    () => Object.values(deckState.pendingMutations),
+    () => Object.values(deckState.pendingMutations).sort((a, b) => b.createdAt - a.createdAt),
     [deckState.pendingMutations],
   );
   const trashBytes = useMemo(
     () => pendingItems.filter((m) => m.decision === 'trash').reduce((a, m) => a + m.asset.fileSize, 0),
     [pendingItems],
+  );
+  const scopeCounts = useMemo(
+    () => computeScopeCounts(allAssets, reviewedIds),
+    [allAssets, reviewedIds],
+  );
+  const monthSlices = useMemo(
+    () => computeMonthSlices(allAssets, reviewedIds),
+    [allAssets, reviewedIds],
+  );
+  const reviewTabCounts = useMemo(
+    () => computePendingTabCounts(pendingItems),
+    [pendingItems],
+  );
+  const filteredReviewItems = useMemo(
+    () => filterPendingByTab(pendingItems, reviewTab),
+    [pendingItems, reviewTab],
+  );
+  const selectedReviewList = useMemo(
+    () => filteredReviewItems.filter((it) => selectedReviewIds[it.assetId]),
+    [filteredReviewItems, selectedReviewIds],
   );
   const activeCapsules = source === 'synology' ? NAS_STAR_CAPSULES : localCapsules;
   const undoCount = deckState.history.length;
@@ -527,61 +728,170 @@ export default function PhotoCullScreen() {
     [lastHistoryEntry],
   );
 
-  // === 视图 2：全屏 Phoom 滑卡台 ===
+  // 底栏动作按钮随拖拽实时高亮缩放（UI 线程）
+  const isPhoomUp = gestureMode === 'phoom_up';
+  const trashBtnAnim = useAnimatedStyle(() => {
+    const progress = isPhoomUp
+      ? interpolate(dragY.value, [-88, -16], [1, 0], Extrapolation.CLAMP)
+      : interpolate(dragX.value, [-96, -16], [1, 0], Extrapolation.CLAMP);
+    return {
+      transform: [{ scale: 1 + progress * 0.16 }],
+      opacity: 0.9 + progress * 0.1,
+    };
+  });
+  const keepBtnAnim = useAnimatedStyle(() => {
+    const progress = isPhoomUp
+      ? 0
+      : interpolate(dragX.value, [16, 96], [0, 1], Extrapolation.CLAMP);
+    return {
+      transform: [{ scale: 1 + progress * 0.16 }],
+    };
+  });
+  const favBtnAnim = useAnimatedStyle(() => {
+    const progress = isPhoomUp
+      ? 0
+      : interpolate(dragY.value, [-88, -16], [1, 0], Extrapolation.CLAMP);
+    return {
+      transform: [{ scale: 1 + progress * 0.16 }],
+    };
+  });
+  const skipBtnAnim = useAnimatedStyle(() => {
+    const progress = interpolate(dragY.value, [16, 88], [0, 1], Extrapolation.CLAMP);
+    return {
+      transform: [{ scale: 1 + progress * 0.16 }],
+    };
+  });
+
+  const activeScopeTitle = useMemo(() => {
+    if (activeMonthKey) {
+      const m = monthSlices.find((it) => it.key === activeMonthKey);
+      return m ? m.label : activeMonthKey;
+    }
+    return SCOPES.find((s) => s.id === scope)?.title ?? '相册整理';
+  }, [activeMonthKey, monthSlices, scope]);
+
+  // Review 预览上下张切换索引
+  const previewReviewIdx = useMemo(() => {
+    if (!previewState || previewState.mode !== 'review') return -1;
+    return filteredReviewItems.findIndex((it) => it.assetId === previewState.asset.id);
+  }, [filteredReviewItems, previewState]);
+
+  const handleToggleSelectReview = (assetId: string) => {
+    setSelectedReviewIds((prev) => ({ ...prev, [assetId]: !prev[assetId] }));
+  };
+
+  const handleBatchRescue = () => {
+    const ids = selectedReviewList.map((it) => it.assetId);
+    if (ids.length === 0) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    }
+    dispatchDeck({ type: 'RESCUE_BATCH', assetIds: ids });
+    setSelectedReviewIds({});
+    setMultiSelectMode(false);
+    setCommitNotice(`已批量撤回 ${ids.length} 项变更`);
+  };
+
+  const handleFilmstripSelect = (assetId: string, inDeck: boolean) => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    if (inDeck) {
+      dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
+      return;
+    }
+    const found = allAssets.find((a) => a.id === assetId);
+    if (found) {
+      setPreviewState({ mode: 'asset', asset: found });
+    }
+  };
+
+  // === 视图 2：全屏 Phoom 沉浸滑卡台 ===
   if (viewMode === 'deck') {
     const currentAsset = deckState.assets[deckState.currentIndex];
     const nextAsset = deckState.assets[deckState.currentIndex + 1];
     const total = deckState.assets.length;
     const progress = total > 0 ? Math.min(1, deckState.currentIndex / total) : 1;
+    const canStepPrev = deckState.currentIndex > 0;
+    const canStepNext = deckState.currentIndex < total - 1;
 
     return (
-      <View style={[styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+      <View style={[styles.rootDark, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <Stack.Screen options={{ headerShown: false }} />
+
+        {/* 超精简 Phoom 顶栏 */}
         <View style={styles.deckTopBar}>
-          <Pressable onPress={() => setViewMode('home')} style={styles.iconBtn}>
+          <Pressable
+            onPress={() => setViewMode('home')}
+            accessibilityRole="button"
+            accessibilityLabel="返回分类"
+            style={styles.slimIconBtn}
+          >
             <Ionicons name="chevron-down" size={20} color={AppTheme.textPrimary} />
           </Pressable>
-          <View style={styles.progressWrap}>
-            <Text style={styles.progressLabel}>
-              {currentAsset ? `${deckState.currentIndex + 1} / ${total}` : `完成 (${total})`}
+
+          <View style={styles.deckTitleWrap}>
+            <Text style={styles.deckTitle} numberOfLines={1}>
+              {activeScopeTitle}
             </Text>
-            <View style={styles.progressTrack}>
-              <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
-            </View>
+            <Pressable
+              onPress={() => {
+                if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
+              }}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="切换手势模式"
+              style={[styles.modeChip, isPhoomUp && styles.modeChipPhoom]}
+            >
+              <Text style={[styles.modeChipText, isPhoomUp && { color: AppTheme.accentWarm }]}>
+                {isPhoomUp ? '上滑删' : '四向'}
+              </Text>
+            </Pressable>
           </View>
-          <Pressable
-            onPress={handleUndo}
-            disabled={undoCount === 0}
-            accessibilityRole="button"
-            accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
-            style={[
-              styles.iconBtn,
-              undoCount > 0 && styles.iconBtnUndoReady,
-              undoCount === 0 && { opacity: 0.35 },
-            ]}
-          >
-            <Ionicons
-              name="arrow-undo"
-              size={18}
-              color={undoCount > 0 ? AppTheme.accentWarm : AppTheme.textPrimary}
-            />
-          </Pressable>
-          <Pressable
-            onPress={() => dispatchDeck({ type: 'TOGGLE_ZOOM_LOCK', scale: 2.5 })}
-            style={[styles.iconBtn, deckState.zoomLocked && styles.iconBtnActive]}
-          >
-            <Ionicons
-              name={deckState.zoomLocked ? 'lock-closed' : 'scan'}
-              size={17}
-              color={deckState.zoomLocked ? '#fff' : AppTheme.textPrimary}
-            />
-          </Pressable>
-          <Pressable onPress={() => setViewMode('review')} style={styles.reviewPill}>
-            <Ionicons name="layers" size={14} color={AppTheme.danger} />
-            <Text style={styles.reviewCount}>{pendingItems.length}</Text>
-          </Pressable>
+
+          <View style={styles.deckTopRight}>
+            <Pressable
+              onPress={() => dispatchDeck({ type: 'STEP_RELATIVE', delta: -1 })}
+              disabled={!canStepPrev}
+              accessibilityRole="button"
+              accessibilityLabel="上一张"
+              style={[styles.slimIconBtn, !canStepPrev && { opacity: 0.28 }]}
+            >
+              <Ionicons name="chevron-back" size={18} color={AppTheme.textPrimary} />
+            </Pressable>
+            <Pressable
+              onPress={() => dispatchDeck({ type: 'STEP_RELATIVE', delta: 1 })}
+              disabled={!canStepNext}
+              accessibilityRole="button"
+              accessibilityLabel="下一张"
+              style={[styles.slimIconBtn, !canStepNext && { opacity: 0.28 }]}
+            >
+              <Ionicons name="chevron-forward" size={18} color={AppTheme.textPrimary} />
+            </Pressable>
+            <Pressable
+              onPress={handleCycleZoomLock}
+              accessibilityRole="button"
+              accessibilityLabel="切换对焦点锁定倍率"
+              style={[styles.zoomLockPill, deckState.zoomLocked && styles.zoomLockPillActive]}
+            >
+              <Ionicons
+                name={deckState.zoomLocked ? 'lock-closed' : 'scan'}
+                size={13}
+                color={deckState.zoomLocked ? '#090D14' : AppTheme.textPrimary}
+              />
+              {deckState.zoomLocked && (
+                <Text style={styles.zoomLockText}>{deckState.zoomScale.toFixed(1)}x</Text>
+              )}
+            </Pressable>
+          </View>
         </View>
 
+        <View style={styles.slimProgressTrack}>
+          <View style={[styles.slimProgressFill, { width: `${progress * 100}%` }]} />
+        </View>
+
+        {/* 最大化暗房摄影画布 */}
         <View style={styles.deckStage}>
           {currentAsset ? (
             <>
@@ -592,6 +902,9 @@ export default function PhotoCullScreen() {
                   isTop={false}
                   zoomLocked={false}
                   zoomScale={1}
+                  gestureMode={gestureMode}
+                  dragX={dragX}
+                  dragY={dragY}
                   onSwipeDecision={() => {}}
                 />
               )}
@@ -602,20 +915,29 @@ export default function PhotoCullScreen() {
                 isTop={true}
                 zoomLocked={deckState.zoomLocked}
                 zoomScale={deckState.zoomScale}
-                onSwipeDecision={(decision) => dispatchDeck({ type: 'DECIDE_CURRENT', decision })}
+                gestureMode={gestureMode}
+                dragX={dragX}
+                dragY={dragY}
+                onSwipeDecision={handleCardSwipeDecision}
+                onStepRelative={(delta) => dispatchDeck({ type: 'STEP_RELATIVE', delta })}
               />
             </>
           ) : (
             <View style={styles.emptyCard}>
-              <Ionicons name="checkmark-done-circle" size={52} color={AppTheme.success} />
-              <Text style={styles.emptyTitle}>本切片已筛完</Text>
-              <Text style={styles.emptyDesc}>共有 {pendingItems.length} 项待结算，点击下方统一确认执行。</Text>
+              <Ionicons name="checkmark-done-circle" size={54} color={AppTheme.accentWarm} />
+              <Text style={styles.emptyTitle}>本切片已整理完毕</Text>
+              <Text style={styles.emptyDesc}>
+                待结算 {pendingItems.length} 项 · 预计释放 {formatBytes(trashBytes)}
+              </Text>
               {lastHistoryEntry && (
                 <Text style={styles.emptyLastAction} numberOfLines={1}>
-                  最近操作：{lastActionSummary}
+                  最近：{lastActionSummary}
                 </Text>
               )}
-              <PrimaryButton label={`前往待结算 (${pendingItems.length})`} onPress={() => setViewMode('review')} />
+              <PrimaryButton
+                label={`前往待结算队列 (${pendingItems.length})`}
+                onPress={() => setViewMode('review')}
+              />
               {undoCount > 0 && (
                 <Pressable
                   onPress={handleUndo}
@@ -633,267 +955,589 @@ export default function PhotoCullScreen() {
           )}
         </View>
 
+        {/* 照片下方单行等宽元数据条（Phoom 标志性排布，不遮挡照片主体） */}
+        {currentAsset && (
+          <View style={styles.metaStrip}>
+            <Text style={styles.metaIndex}>
+              {deckState.currentIndex + 1}/{total}
+            </Text>
+            <Text style={styles.metaDot}>·</Text>
+            <Text style={styles.metaDetail} numberOfLines={1} ellipsizeMode="middle">
+              {currentAsset.groupStem ? `${currentAsset.groupStem} · ` : ''}
+              {formatAssetMetaLine(currentAsset)}
+            </Text>
+          </View>
+        )}
+
+        {/* 连拍优选 / 邻近时间线胶片条 */}
+        {currentAsset && (
+          <BurstFilmstrip
+            currentAsset={currentAsset}
+            allAssets={allAssets}
+            deckAssets={deckState.assets}
+            currentIndex={deckState.currentIndex}
+            reviewedIds={reviewedIds}
+            showNearbyFallback={true}
+            onSelectAsset={handleFilmstripSelect}
+          />
+        )}
+
+        {/* 二层 Phoom 拇指区底栏 */}
         {currentAsset && (
           <View style={styles.bottomDeckBar}>
-            <BurstFilmstrip
-              currentAsset={currentAsset}
-              allAssets={allAssets}
-              onSelectAsset={(assetId) => dispatchDeck({ type: 'JUMP_TO_ASSET', assetId })}
-            />
-            <QuickTagDock
-              capsules={activeCapsules}
-              allowCreateAlbum={source !== 'synology'}
-              onPressCapsule={(capsule) =>
-                dispatchDeck({ type: 'DECIDE_CURRENT', decision: capsule.decision, capsule })
-              }
-              onCreateAlbum={handleAddAlbumCapsule}
-            />
+            {albumDockOpen && (
+              <QuickTagDock
+                capsules={activeCapsules}
+                allowCreateAlbum={source !== 'synology'}
+                onPressCapsule={handleCapsulePress}
+                onCreateAlbum={handleAddAlbumCapsule}
+              />
+            )}
+
+            {/* 单行轻提示（仅显示上一步状态，不重复占用多余 Undo 按钮行高） */}
             {lastHistoryEntry && (
               <Pressable
                 onPress={handleUndo}
                 accessibilityRole="button"
-                accessibilityLabel={`一键撤销：${lastActionSummary}`}
-                style={({ pressed }) => [styles.undoBanner, pressed && { opacity: 0.82 }]}
+                accessibilityLabel={`点此撤销：${lastActionSummary}`}
+                style={({ pressed }) => [styles.slimUndoToast, pressed && { opacity: 0.78 }]}
               >
-                <View style={styles.undoBannerLeft}>
-                  <Ionicons name="arrow-undo-circle" size={18} color={AppTheme.accentWarm} />
-                  <Text style={styles.undoBannerSummary} numberOfLines={1} ellipsizeMode="tail">
-                    上一步：{lastActionSummary}
-                  </Text>
-                </View>
-                <View style={styles.undoBannerCta}>
-                  <Text style={styles.undoBannerCtaText}>
-                    {undoCount > 1 ? `一键撤销 (${undoCount})` : '一键撤销'}
-                  </Text>
-                </View>
+                <Ionicons name="return-up-back" size={13} color={AppTheme.accentWarm} />
+                <Text style={styles.slimUndoToastText} numberOfLines={1} ellipsizeMode="tail">
+                  {lastActionSummary}
+                </Text>
+                <Text style={styles.slimUndoToastLink}>撤回</Text>
               </Pressable>
             )}
-            <View style={styles.actionRow}>
-              <Pressable
-                onPress={() => topCardRef.current?.triggerSwipe('trash')}
-                accessibilityRole="button"
-                accessibilityLabel="待删"
-                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
-              >
-                <View style={[styles.circleBtn, { borderColor: AppTheme.danger }]}>
-                  <Ionicons name="close" size={24} color={AppTheme.danger} />
-                </View>
-                <Text style={[styles.actionCaption, { color: AppTheme.danger }]}>待删</Text>
-              </Pressable>
 
-              <Pressable
-                onPress={() => topCardRef.current?.triggerSwipe('skip')}
-                accessibilityRole="button"
-                accessibilityLabel="跳过"
-                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
-              >
-                <View style={[styles.circleBtn, styles.circleSmall, { borderColor: AppTheme.accent }]}>
-                  <Ionicons name="arrow-down" size={18} color={AppTheme.accent} />
-                </View>
-                <Text style={[styles.actionCaption, { color: AppTheme.accent }]}>跳过</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={handleUndo}
-                disabled={undoCount === 0}
-                accessibilityRole="button"
-                accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
-                style={({ pressed }) => [
-                  styles.actionItem,
-                  undoCount === 0 && { opacity: 0.35 },
-                  pressed && undoCount > 0 && { opacity: 0.72 },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.circleBtn,
-                    styles.circleUndo,
-                    undoCount > 0 && styles.circleUndoActive,
-                  ]}
+            <View style={styles.phoomToolbar}>
+              <View style={styles.toolbarLeft}>
+                <Pressable
+                  onPress={() => {
+                    if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                    setAlbumDockOpen((v) => !v);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="展开或收起相册栏"
+                  style={styles.toolItem}
                 >
                   <Ionicons
-                    name="arrow-undo"
-                    size={19}
-                    color={undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                    name={albumDockOpen ? 'albums' : 'albums-outline'}
+                    size={21}
+                    color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
                   />
-                  {undoCount > 1 && (
-                    <View style={styles.undoStepBadge}>
-                      <Text style={styles.undoStepBadgeText}>
-                        {undoCount > 99 ? '99+' : undoCount}
-                      </Text>
-                    </View>
+                  <Text
+                    style={[
+                      styles.toolLabel,
+                      albumDockOpen && { color: AppTheme.accentWarm },
+                    ]}
+                  >
+                    相册
+                  </Text>
+                </Pressable>
+
+                {isPhoomUp ? (
+                  <>
+                    <Animated.View style={favBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                        accessibilityRole="button"
+                        accessibilityLabel="收藏精选"
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="heart-outline" size={21} color={AppTheme.accentWarm} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>精选</Text>
+                      </Pressable>
+                    </Animated.View>
+
+                    <Animated.View style={trashBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('trash')}
+                        accessibilityRole="button"
+                        accessibilityLabel="待删"
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="trash-outline" size={21} color={AppTheme.danger} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>删除</Text>
+                      </Pressable>
+                    </Animated.View>
+                  </>
+                ) : (
+                  <>
+                    <Animated.View style={trashBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('trash')}
+                        accessibilityRole="button"
+                        accessibilityLabel="待删"
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="close-circle-outline" size={22} color={AppTheme.danger} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>待删</Text>
+                      </Pressable>
+                    </Animated.View>
+
+                    <Animated.View style={skipBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('skip')}
+                        accessibilityRole="button"
+                        accessibilityLabel="跳过"
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="arrow-down-circle-outline" size={21} color={AppTheme.accent} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>跳过</Text>
+                      </Pressable>
+                    </Animated.View>
+
+                    <Animated.View style={favBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                        accessibilityRole="button"
+                        accessibilityLabel="精选"
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="star-outline" size={21} color={AppTheme.accentWarm} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>精选</Text>
+                      </Pressable>
+                    </Animated.View>
+
+                    <Animated.View style={keepBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('keep')}
+                        accessibilityRole="button"
+                        accessibilityLabel="保留"
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="checkmark-circle-outline" size={22} color={AppTheme.success} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.success }]}>保留</Text>
+                      </Pressable>
+                    </Animated.View>
+                  </>
+                )}
+
+                <Pressable
+                  onPress={handleUndo}
+                  disabled={undoCount === 0}
+                  accessibilityRole="button"
+                  accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
+                  style={[styles.toolItem, undoCount === 0 && { opacity: 0.3 }]}
+                >
+                  <View style={styles.undoIconWrap}>
+                    <Ionicons
+                      name="arrow-undo"
+                      size={20}
+                      color={undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                    />
+                    {undoCount > 1 && (
+                      <View style={styles.undoMiniBadge}>
+                        <Text style={styles.undoMiniBadgeText}>
+                          {undoCount > 99 ? '99' : undoCount}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text
+                    style={[
+                      styles.toolLabel,
+                      { color: undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary },
+                    ]}
+                  >
+                    撤销
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* Phoom 右下常驻实时待结算/待删计数胶囊 */}
+              <Pressable
+                onPress={() => setViewMode('review')}
+                accessibilityRole="button"
+                accessibilityLabel={`打开待结算队列，共 ${pendingItems.length} 项`}
+                style={({ pressed }) => [
+                  styles.liveTrashPill,
+                  pendingItems.length > 0 && styles.liveTrashPillActive,
+                  pressed && { opacity: 0.78 },
+                ]}
+              >
+                <View style={styles.liveTrashTextCol}>
+                  <Text style={styles.liveTrashCount}>
+                    {String(pendingItems.length).padStart(2, '0')}
+                  </Text>
+                  {trashBytes > 0 && (
+                    <Text style={styles.liveTrashBytes} numberOfLines={1}>
+                      {formatCompactSize(trashBytes)}
+                    </Text>
                   )}
                 </View>
-                <Text
-                  style={[
-                    styles.actionCaption,
-                    { color: undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary },
-                  ]}
-                >
-                  撤销
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                accessibilityRole="button"
-                accessibilityLabel="精选"
-                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
-              >
-                <View style={[styles.circleBtn, styles.circleSmall, { borderColor: AppTheme.accentWarm }]}>
-                  <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
-                </View>
-                <Text style={[styles.actionCaption, { color: AppTheme.accentWarm }]}>精选</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => topCardRef.current?.triggerSwipe('keep')}
-                accessibilityRole="button"
-                accessibilityLabel="保留"
-                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
-              >
-                <View style={[styles.circleBtn, { borderColor: AppTheme.success }]}>
-                  <Ionicons name="checkmark" size={24} color={AppTheme.success} />
-                </View>
-                <Text style={[styles.actionCaption, { color: AppTheme.success }]}>保留</Text>
+                <Ionicons
+                  name="trash-outline"
+                  size={16}
+                  color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                />
+                <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
               </Pressable>
             </View>
           </View>
         )}
+
+        <AssetPreviewModal
+          visible={previewState?.mode === 'asset'}
+          asset={previewState?.mode === 'asset' ? previewState.asset : null}
+          reviewedDecision={
+            previewState?.mode === 'asset' ? reviewedIds[previewState.asset.id] : undefined
+          }
+          onClose={() => setPreviewState(null)}
+        />
       </View>
     );
   }
 
-  // === 视图 3：待结算网格复查页 ===
+  // === 视图 3：待结算网格复查页（Phoom 多选 + 大图预览） ===
   if (viewMode === 'review') {
+    const allFilteredSelected =
+      filteredReviewItems.length > 0 &&
+      selectedReviewList.length === filteredReviewItems.length;
+
     return (
-      <View style={[styles.root, { paddingBottom: insets.bottom }]}>
+      <View style={[styles.rootDark, { paddingBottom: insets.bottom }]}>
         <Stack.Screen options={{ headerShown: false }} />
         <ScreenHeader
-          title={`待结算队列 (${pendingItems.length})`}
-          onBack={() => setViewMode('home')}
+          title={multiSelectMode ? `已选 ${selectedReviewList.length} 项` : `待结算 (${pendingItems.length})`}
+          onBack={() => {
+            if (multiSelectMode) {
+              setMultiSelectMode(false);
+              setSelectedReviewIds({});
+            } else {
+              setViewMode('home');
+            }
+          }}
           rightSlot={
-            undoCount > 0 ? (
-              <Pressable
-                onPress={handleUndo}
-                accessibilityRole="button"
-                accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
-                style={[styles.iconBtn, styles.iconBtnUndoReady]}
-              >
-                <Ionicons name="arrow-undo" size={17} color={AppTheme.accentWarm} />
-              </Pressable>
-            ) : undefined
+            <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+              {filteredReviewItems.length > 0 && (
+                <Pressable
+                  onPress={() => {
+                    if (multiSelectMode) {
+                      setMultiSelectMode(false);
+                      setSelectedReviewIds({});
+                    } else {
+                      setMultiSelectMode(true);
+                    }
+                  }}
+                  style={[styles.selectModeBtn, multiSelectMode && styles.selectModeBtnActive]}
+                >
+                  <Text
+                    style={[
+                      styles.selectModeText,
+                      multiSelectMode && { color: '#090D14' },
+                    ]}
+                  >
+                    {multiSelectMode ? '完成' : '多选'}
+                  </Text>
+                </Pressable>
+              )}
+              {undoCount > 0 && (
+                <Pressable
+                  onPress={handleUndo}
+                  accessibilityRole="button"
+                  accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
+                  style={[styles.slimIconBtn, styles.iconBtnUndoReady]}
+                >
+                  <Ionicons name="arrow-undo" size={16} color={AppTheme.accentWarm} />
+                </Pressable>
+              )}
+            </View>
           }
         />
-        <Text style={styles.reviewSub}>
-          预计清理 {formatBytes(trashBytes)} · 点击任意缩略图可立即「救回」
-        </Text>
+
+        <View style={styles.reviewTopMeta}>
+          <Text style={styles.reviewFreedHeadline}>
+            预计清理 <Text style={{ color: AppTheme.accentWarm }}>{formatBytes(trashBytes)}</Text>
+          </Text>
+          <Text style={styles.reviewSubHint}>
+            {multiSelectMode ? '点选缩略图批量撤回' : '点击查看大图 · 长按进入多选'}
+          </Text>
+        </View>
+
+        {/* Phoom 分段筛选 Tab */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.reviewTabsRow}
+          style={styles.reviewTabsScroll}
+        >
+          {REVIEW_TABS.map((tab) => {
+            const active = reviewTab === tab.id;
+            const count = reviewTabCounts[tab.id];
+            return (
+              <Pressable
+                key={tab.id}
+                onPress={() => {
+                  setReviewTab(tab.id);
+                  setSelectedReviewIds({});
+                }}
+                style={[styles.reviewTabPill, active && styles.reviewTabPillActive]}
+              >
+                <Text style={[styles.reviewTabLabel, active && styles.reviewTabLabelActive]}>
+                  {tab.label}
+                </Text>
+                <Text style={[styles.reviewTabCount, active && styles.reviewTabCountActive]}>
+                  {count}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
+        {(commitNotice || errorMsg) && (
+          <View style={{ paddingHorizontal: 14, paddingBottom: 6, gap: 6 }}>
+            {commitNotice && (
+              <View style={styles.successBanner}>
+                <Ionicons name="checkmark-circle" size={15} color={AppTheme.success} />
+                <Text style={styles.successBannerText}>{commitNotice}</Text>
+              </View>
+            )}
+            {errorMsg && (
+              <View style={styles.dangerBanner}>
+                <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
+                <Text style={styles.dangerBannerText}>{errorMsg}</Text>
+              </View>
+            )}
+          </View>
+        )}
 
         <FlatList
-          data={pendingItems}
+          data={filteredReviewItems}
           keyExtractor={(it) => it.assetId}
           numColumns={3}
           contentContainerStyle={styles.reviewGrid}
-          columnWrapperStyle={pendingItems.length > 0 ? { gap: 8 } : undefined}
+          columnWrapperStyle={filteredReviewItems.length > 0 ? { gap: 3 } : undefined}
           ListEmptyComponent={
-            <View style={styles.emptyCard}>
-              <Text style={styles.emptyDesc}>当前没有待提交的删除或星标记录</Text>
+            <View style={styles.emptyReviewBox}>
+              <Ionicons name="images-outline" size={38} color={AppTheme.textSecondary} />
+              <Text style={styles.emptyDesc}>
+                {pendingItems.length === 0
+                  ? '当前没有待提交的删除、精选或星标记录'
+                  : '当前筛选分类下暂无记录'}
+              </Text>
             </View>
           }
-          renderItem={({ item }) => (
-            <Pressable
-              onPress={() => handleRescuePending(item.assetId)}
-              style={styles.reviewCell}
-            >
-              <Image source={{ uri: item.asset.uri }} style={styles.cellImg} contentFit="cover" />
-              <View
+          renderItem={({ item }) => {
+            const isSelected = Boolean(selectedReviewIds[item.assetId]);
+            const durationText =
+              item.asset.mediaType === 'video' ? formatDurationSec(item.asset.durationSec) : '';
+            const badgeColor =
+              item.decision === 'trash'
+                ? AppTheme.danger
+                : item.targetAlbumName
+                  ? AppTheme.accent
+                  : AppTheme.accentWarm;
+            const badgeLabel = item.starRating
+              ? `${item.starRating}★`
+              : item.decision === 'trash'
+                ? '待删'
+                : item.targetAlbumName || '精选';
+
+            return (
+              <Pressable
+                onPress={() => {
+                  if (multiSelectMode) {
+                    handleToggleSelectReview(item.assetId);
+                  } else {
+                    setPreviewState({ mode: 'review', asset: item.asset });
+                  }
+                }}
+                onLongPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                  }
+                  setMultiSelectMode(true);
+                  setSelectedReviewIds((prev) => ({ ...prev, [item.assetId]: true }));
+                }}
                 style={[
-                  styles.cellBadge,
-                  {
-                    backgroundColor:
-                      item.decision === 'trash'
-                        ? AppTheme.danger
-                        : item.targetAlbumName
-                          ? AppTheme.accent
-                          : AppTheme.accentWarm,
-                  },
+                  styles.reviewCell,
+                  { width: reviewCellSize, height: reviewCellSize },
                 ]}
               >
-                <Text style={styles.cellBadgeText} numberOfLines={1}>
-                  {item.starRating
-                    ? `${item.starRating}★`
-                    : item.decision === 'trash'
-                      ? '待删'
-                      : item.targetAlbumName || '精选'}
-                </Text>
-              </View>
-            </Pressable>
-          )}
+                <Image
+                  source={{ uri: item.asset.uri }}
+                  style={[styles.cellImg, isSelected && { opacity: 0.45 }]}
+                  contentFit="cover"
+                />
+                <View style={[styles.cellBadge, { backgroundColor: badgeColor }]}>
+                  <Text style={styles.cellBadgeText} numberOfLines={1}>
+                    {badgeLabel}
+                  </Text>
+                </View>
+
+                <View style={styles.cellBottomMeta} pointerEvents="none">
+                  {durationText ? (
+                    <Text style={styles.cellBottomText}>{durationText}</Text>
+                  ) : (
+                    <Text style={styles.cellBottomText}>
+                      {formatCompactSize(item.asset.fileSize, item.asset.fileSizeEstimated)}
+                    </Text>
+                  )}
+                </View>
+
+                {multiSelectMode && (
+                  <View
+                    style={[
+                      styles.selectCircle,
+                      isSelected && styles.selectCircleActive,
+                    ]}
+                  >
+                    {isSelected && <Ionicons name="checkmark" size={13} color="#090D14" />}
+                  </View>
+                )}
+              </Pressable>
+            );
+          }}
         />
 
         {(undoCount > 0 || pendingItems.length > 0) && (
           <View style={styles.reviewFooter}>
-            {lastHistoryEntry && (
-              <Pressable
-                onPress={handleUndo}
-                accessibilityRole="button"
-                accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
-                style={({ pressed }) => [styles.reviewUndoBanner, pressed && { opacity: 0.82 }]}
-              >
-                <View style={styles.undoBannerLeft}>
-                  <Ionicons name="arrow-undo-circle" size={18} color={AppTheme.accentWarm} />
-                  <Text style={styles.undoBannerSummary} numberOfLines={1} ellipsizeMode="tail">
-                    最近操作：{lastActionSummary}
+            {multiSelectMode ? (
+              <View style={styles.batchBar}>
+                <Pressable
+                  onPress={() => {
+                    if (allFilteredSelected) {
+                      setSelectedReviewIds({});
+                    } else {
+                      const next: Record<string, boolean> = {};
+                      for (const it of filteredReviewItems) next[it.assetId] = true;
+                      setSelectedReviewIds(next);
+                    }
+                  }}
+                  style={styles.batchGhostBtn}
+                >
+                  <Text style={styles.batchGhostText}>
+                    {allFilteredSelected ? '取消全选' : '全选本类'}
                   </Text>
-                </View>
-                <View style={styles.undoBannerCta}>
-                  <Text style={styles.undoBannerCtaText}>
-                    {undoCount > 1 ? `撤销最近操作 (${undoCount})` : '撤销最近操作'}
+                </Pressable>
+                <Pressable
+                  onPress={handleBatchRescue}
+                  disabled={selectedReviewList.length === 0}
+                  style={[
+                    styles.batchPrimaryBtn,
+                    selectedReviewList.length === 0 && { opacity: 0.35 },
+                  ]}
+                >
+                  <Ionicons name="arrow-undo" size={16} color="#090D14" />
+                  <Text style={styles.batchPrimaryText}>
+                    撤回所选 ({selectedReviewList.length})
                   </Text>
-                </View>
-              </Pressable>
-            )}
-            {pendingItems.length > 0 && (
-              <PrimaryButton
-                label={submitting ? '正在提交...' : `一次性确认提交 (${pendingItems.length} 项)`}
-                onPress={() => void handleCommitBatch()}
-                disabled={submitting}
-              />
+                </Pressable>
+              </View>
+            ) : (
+              <>
+                {lastHistoryEntry && (
+                  <Pressable
+                    onPress={handleUndo}
+                    accessibilityRole="button"
+                    accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
+                    style={({ pressed }) => [styles.reviewUndoBanner, pressed && { opacity: 0.82 }]}
+                  >
+                    <View style={styles.undoBannerLeft}>
+                      <Ionicons name="arrow-undo-circle" size={18} color={AppTheme.accentWarm} />
+                      <Text style={styles.undoBannerSummary} numberOfLines={1} ellipsizeMode="tail">
+                        最近：{lastActionSummary}
+                      </Text>
+                    </View>
+                    <View style={styles.undoBannerCta}>
+                      <Text style={styles.undoBannerCtaText}>
+                        {undoCount > 1 ? `撤销 (${undoCount})` : '撤销'}
+                      </Text>
+                    </View>
+                  </Pressable>
+                )}
+                {pendingItems.length > 0 && (
+                  <PrimaryButton
+                    label={submitting ? '正在提交...' : `一次性确认提交 (${pendingItems.length} 项)`}
+                    onPress={() => void handleCommitBatch()}
+                    disabled={submitting}
+                  />
+                )}
+              </>
             )}
           </View>
         )}
+
+        <AssetPreviewModal
+          visible={previewState?.mode === 'review'}
+          asset={previewState?.mode === 'review' ? previewState.asset : null}
+          pendingItem={
+            previewState?.mode === 'review'
+              ? deckState.pendingMutations[previewState.asset.id] ?? null
+              : null
+          }
+          indexLabel={
+            previewReviewIdx >= 0
+              ? `${previewReviewIdx + 1} / ${filteredReviewItems.length}`
+              : undefined
+          }
+          canStepPrev={previewReviewIdx > 0}
+          canStepNext={previewReviewIdx >= 0 && previewReviewIdx < filteredReviewItems.length - 1}
+          onStepPrev={() => {
+            if (previewReviewIdx > 0) {
+              setPreviewState({ mode: 'review', asset: filteredReviewItems[previewReviewIdx - 1].asset });
+            }
+          }}
+          onStepNext={() => {
+            if (previewReviewIdx >= 0 && previewReviewIdx < filteredReviewItems.length - 1) {
+              setPreviewState({ mode: 'review', asset: filteredReviewItems[previewReviewIdx + 1].asset });
+            }
+          }}
+          onRescue={(assetId) => {
+            handleRescuePending(assetId);
+            setPreviewState(null);
+          }}
+          onClose={() => setPreviewState(null)}
+        />
       </View>
     );
   }
 
-  // === 视图 1：整理台首页 ===
+  // === 视图 1：Phoom Collections 整理台首页 ===
+  const visibleSmartScopes = SCOPES.filter(
+    (sc) => sc.id !== 'all' && (sc.id !== 'nas_folder' || source === 'synology' || scopeCounts.nas_folder > 0),
+  );
+
   return (
-    <View style={styles.root}>
+    <View style={styles.rootDark}>
       <Stack.Screen options={{ headerShown: false }} />
       <ScreenHeader
-        title="相册滑卡整理"
+        title="相册整理"
         onBack={() => router.back()}
         rightSlot={
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Pressable onPress={openNasModal} style={styles.iconBtn}>
+            <Pressable
+              onPress={openNasModal}
+              accessibilityRole="button"
+              accessibilityLabel="连接群晖 NAS"
+              style={styles.slimIconBtn}
+            >
               <Ionicons
                 name={fotoSid ? 'server' : 'server-outline'}
-                size={17}
-                color={fotoSid ? AppTheme.success : AppTheme.textSecondary}
+                size={16}
+                color={fotoSid ? AppTheme.success : AppTheme.accentWarm}
               />
             </Pressable>
-            <Pressable onPress={() => void refreshSource()} style={styles.iconBtn}>
+            <Pressable
+              onPress={() => void refreshSource()}
+              accessibilityRole="button"
+              accessibilityLabel="刷新相册"
+              style={styles.slimIconBtn}
+            >
               {loading ? (
-                <ActivityIndicator size="small" color={AppTheme.accent} />
+                <ActivityIndicator size="small" color={AppTheme.accentWarm} />
               ) : (
-                <Ionicons name="refresh" size={17} color={AppTheme.accent} />
+                <Ionicons name="refresh" size={16} color={AppTheme.accentWarm} />
               )}
             </Pressable>
           </View>
         }
       />
 
-      <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 24 }]}>
+      <ScrollView contentContainerStyle={[styles.homeScroll, { paddingBottom: insets.bottom + 28 }]}>
+        {/* 数据源切换条 */}
         <View style={styles.sourceBar}>
           {[
             { id: 'local' as const, label: '本机相册' },
@@ -917,68 +1561,199 @@ export default function PhotoCullScreen() {
             onPress={() => {
               void openLimitedLibraryPicker().then(() => refreshSource('local'));
             }}
-            style={styles.noticeBox}
+            style={styles.warnNoticeBox}
           >
+            <Ionicons name="images-outline" size={16} color={AppTheme.accentWarm} />
             <Text style={styles.noticeText}>当前为受限照片权限，点此扩展允许访问的照片范围</Text>
           </Pressable>
         )}
 
-        {errorMsg && (
-          <View style={[styles.noticeBox, { borderColor: AppTheme.danger }]}>
-            <Text style={[styles.noticeText, { color: AppTheme.danger }]}>{errorMsg}</Text>
+        {commitNotice && (
+          <View style={styles.successBanner}>
+            <Ionicons name="checkmark-circle" size={15} color={AppTheme.success} />
+            <Text style={styles.successBannerText}>{commitNotice}</Text>
           </View>
         )}
 
-        <View style={styles.kpiRow}>
-          <View style={styles.kpiCard}>
-            <Text style={styles.kpiLabel}>待筛池总数</Text>
-            <Text style={styles.kpiValue}>{allAssets.length}</Text>
-            <Text style={styles.kpiHint}>已累计审过 {Object.keys(reviewedIds).length} 张</Text>
+        {errorMsg && (
+          <View style={styles.dangerBanner}>
+            <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
+            <Text style={styles.dangerBannerText}>{errorMsg}</Text>
           </View>
-          <Pressable onPress={() => setViewMode('review')} style={styles.kpiCard}>
-            <Text style={styles.kpiLabel}>待结算变更</Text>
-            <Text style={[styles.kpiValue, { color: pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textPrimary }]}>
-              {pendingItems.length}
-            </Text>
-            <Text style={styles.kpiHint}>预计清理 {formatBytes(trashBytes)}</Text>
+        )}
+
+        {/* 主角优先卡：未整理 (Unsorted) + 待结算入口 */}
+        <View style={styles.heroCard}>
+          <Pressable
+            onPress={() => openScopeDeck('all')}
+            style={({ pressed }) => [styles.heroRow, pressed && { opacity: 0.8 }]}
+          >
+            <View style={styles.heroIconBox}>
+              <Ionicons name="sparkles" size={22} color={AppTheme.accentWarm} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.heroTitle}>未整理 (Unsorted)</Text>
+              <Text style={styles.heroSubtitle}>
+                池内 {allAssets.length} 项 · 已审 {Object.keys(reviewedIds).length} 项
+              </Text>
+            </View>
+            <Text style={styles.heroCount}>{scopeCounts.all}</Text>
+            <Ionicons name="chevron-forward" size={18} color={AppTheme.textSecondary} />
           </Pressable>
+
+          <View style={styles.heroDivider} />
+
+          <View style={styles.heroBottomRow}>
+            <Pressable
+              onPress={() => setViewMode('review')}
+              style={styles.heroPendingPill}
+            >
+              <Ionicons
+                name="trash-outline"
+                size={15}
+                color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+              />
+              <Text style={styles.heroPendingText}>
+                待结算 {pendingItems.length} 项 · {formatBytes(trashBytes)}
+              </Text>
+              <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
+            </Pressable>
+
+            <View style={styles.sortToggle}>
+              {(
+                [
+                  { id: 'newest', label: '最新' },
+                  { id: 'oldest', label: '最早' },
+                ] as const
+              ).map((opt) => (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => handleToggleSortOrder(opt.id)}
+                  style={[styles.sortChip, sortOrder === opt.id && styles.sortChipActive]}
+                >
+                  <Text
+                    style={[
+                      styles.sortChipText,
+                      sortOrder === opt.id && { color: AppTheme.accentWarm },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
         </View>
 
-        <SectionHeader title="选择整理切片" />
-        <View style={styles.scopeGrid}>
-          {SCOPES.map((sc) => {
-            const count = filterAssetsByScope(allAssets, sc.id, reviewedIds).length;
+        {/* 智能分类 grouped list（Phoom Collections 样式） */}
+        <Text style={styles.groupHeader}>智能分类</Text>
+        <View style={styles.groupedCard}>
+          {visibleSmartScopes.map((sc, idx) => {
+            const count = scopeCounts[sc.id];
             return (
-              <Pressable key={sc.id} onPress={() => openScopeDeck(sc.id)} style={styles.scopeCard}>
-                <View style={styles.scopeTop}>
-                  <Ionicons
-                    name={sc.icon as React.ComponentProps<typeof Ionicons>['name']}
-                    size={20}
-                    color={sc.tint}
-                  />
-                  <Text style={styles.scopeCount}>{count}</Text>
-                </View>
-                <Text style={styles.scopeTitle}>{sc.title}</Text>
-                <Text style={styles.scopeDesc}>{sc.desc}</Text>
-              </Pressable>
+              <React.Fragment key={sc.id}>
+                {idx > 0 && <View style={styles.rowDivider} />}
+                <Pressable
+                  onPress={() => openScopeDeck(sc.id)}
+                  style={({ pressed }) => [styles.listRow, pressed && styles.listRowPressed]}
+                >
+                  <View style={[styles.rowIconBox, { borderColor: `${sc.tint}44` }]}>
+                    <Ionicons
+                      name={sc.icon as React.ComponentProps<typeof Ionicons>['name']}
+                      size={17}
+                      color={sc.tint}
+                    />
+                  </View>
+                  <View style={styles.rowTextCol}>
+                    <Text style={styles.rowTitle}>{sc.title}</Text>
+                    <Text style={styles.rowDesc}>{sc.desc}</Text>
+                  </View>
+                  <Text style={[styles.rowCount, count === 0 && { opacity: 0.45 }]}>{count}</Text>
+                  <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
+                </Pressable>
+              </React.Fragment>
             );
           })}
         </View>
 
-        <Pressable
-          onPress={() => {
-            lastPersistedReviewedRef.current = '{}';
-            setReviewedIds({});
-            AsyncStorage.removeItem(REVIEWED_KEY).catch(() => {});
-            rebuildDeck(allAssets, scope, {}, deckState.pendingMutations);
-          }}
-          style={styles.resetBtn}
-        >
-          <Text style={styles.resetText}>重置本地已审跳过记录</Text>
-        </Pressable>
+        {/* 按月份整理切片 */}
+        {monthSlices.length > 0 && (
+          <>
+            <Text style={styles.groupHeader}>按月份整理</Text>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.monthRow}
+            >
+              {monthSlices.map((ms) => (
+                <Pressable
+                  key={ms.key}
+                  onPress={() => openScopeDeck('all', ms.key)}
+                  style={({ pressed }) => [styles.monthCard, pressed && { opacity: 0.78 }]}
+                >
+                  <Text style={styles.monthLabel}>{ms.label}</Text>
+                  <Text style={styles.monthCount}>
+                    待筛 {ms.unreviewed} / {ms.total}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </>
+        )}
+
+        {/* 快捷相册 Monogram 预览 */}
+        <Text style={styles.groupHeader}>
+          {source === 'synology' ? 'NAS 星标规则' : '常用相册胶囊'}
+        </Text>
+        <View style={styles.groupedCard}>
+          {activeCapsules.map((cap, idx) => (
+            <React.Fragment key={cap.id}>
+              {idx > 0 && <View style={styles.rowDivider} />}
+              <Pressable
+                onPress={() => openScopeDeck('all')}
+                style={({ pressed }) => [styles.listRow, pressed && styles.listRowPressed]}
+              >
+                <View style={[styles.monogramCircle, { borderColor: `${cap.accentColor}88` }]}>
+                  <Text style={[styles.monogramCircleText, { color: cap.accentColor }]}>
+                    {getCapsuleMonogram(cap.label)}
+                  </Text>
+                </View>
+                <View style={styles.rowTextCol}>
+                  <Text style={styles.rowTitle}>{cap.label}</Text>
+                  <Text style={styles.rowDesc}>
+                    {cap.targetAlbumName
+                      ? `点击归入系统相册「${cap.targetAlbumName}」`
+                      : `写回群晖 ${cap.starRating}★ 星标`}
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
+              </Pressable>
+            </React.Fragment>
+          ))}
+        </View>
+
+        {resetConfirmOpen ? (
+          <View style={styles.resetConfirmBox}>
+            <Text style={styles.resetConfirmText}>
+              确定清空本地已审/跳过进度吗？（待结算队列仍保留）
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Pressable onPress={() => setResetConfirmOpen(false)} style={styles.resetCancelBtn}>
+                <Text style={styles.resetText}>取消</Text>
+              </Pressable>
+              <Pressable onPress={performResetReviewed} style={styles.resetDangerBtn}>
+                <Text style={styles.resetDangerText}>确定重置</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <Pressable onPress={handleResetPress} style={styles.resetBtn}>
+            <Text style={styles.resetText}>重置本地已审跳过记录</Text>
+          </Pressable>
+        )}
       </ScrollView>
 
-      {/* 群晖相册配置弹窗 */}
+      {/* 群晖相册配置弹窗（严格保留 KeyboardAvoidingView + ScrollView + 1:1 唯一 KeyboardDoneAccessory） */}
       <Modal visible={nasModalOpen} transparent animationType="slide" onRequestClose={closeNasModal}>
         <View style={styles.modalBackdrop}>
           <Pressable
@@ -1041,11 +1816,15 @@ export default function PhotoCullScreen() {
                         key={s}
                         onPress={() => {
                           setSchemeInput(s);
-                          if (portInput === '5001' || portInput === '5000') setPortInput(s === 'https' ? '5001' : '5000');
+                          if (portInput === '5001' || portInput === '5000') {
+                            setPortInput(s === 'https' ? '5001' : '5000');
+                          }
                         }}
                         style={[styles.segBtn, schemeInput === s && styles.segActive]}
                       >
-                        <Text style={[styles.segText, schemeInput === s && { color: '#fff' }]}>{s.toUpperCase()}</Text>
+                        <Text style={[styles.segText, schemeInput === s && { color: '#090D14' }]}>
+                          {s.toUpperCase()}
+                        </Text>
                       </Pressable>
                     ))}
                   </View>
@@ -1102,7 +1881,9 @@ export default function PhotoCullScreen() {
                         onPress={() => setSpaceInput(sp.id)}
                         style={[styles.segBtn, spaceInput === sp.id && styles.segActive]}
                       >
-                        <Text style={[styles.segText, spaceInput === sp.id && { color: '#fff' }]}>{sp.label}</Text>
+                        <Text style={[styles.segText, spaceInput === sp.id && { color: '#090D14' }]}>
+                          {sp.label}
+                        </Text>
                       </Pressable>
                     ))}
                   </View>
@@ -1198,108 +1979,339 @@ export default function PhotoCullScreen() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: AppTheme.background },
-  scroll: { paddingHorizontal: AppLayout.screenPaddingX, paddingTop: 12, gap: 14 },
-  iconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 12,
-    backgroundColor: AppTheme.surface,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
+  rootDark: { flex: 1, backgroundColor: '#090B10' },
+  homeScroll: { paddingHorizontal: AppLayout.screenPaddingX, paddingTop: 10, gap: 14 },
+
+  slimIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: '#161922',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
     justifyContent: 'center',
     alignItems: 'center',
   },
-  iconBtnActive: { backgroundColor: AppTheme.accent, borderColor: AppTheme.accent },
   iconBtnUndoReady: {
     borderColor: 'rgba(255, 179, 71, 0.55)',
     backgroundColor: 'rgba(255, 179, 71, 0.14)',
   },
+
   sourceBar: {
     flexDirection: 'row',
-    backgroundColor: AppTheme.surface,
+    backgroundColor: '#141720',
     borderRadius: 12,
-    padding: 4,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    gap: 4,
+    padding: 3,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+    gap: 3,
   },
   sourceBtn: { flex: 1, paddingVertical: 8, borderRadius: 9, alignItems: 'center' },
-  sourceBtnActive: { backgroundColor: AppTheme.accent },
+  sourceBtnActive: { backgroundColor: AppTheme.accentWarm },
   sourceText: { color: AppTheme.textSecondary, fontSize: 13, fontWeight: '700' },
-  sourceTextActive: { color: '#fff' },
-  noticeBox: {
-    backgroundColor: AppTheme.surface,
+  sourceTextActive: { color: '#090D14' },
+
+  warnNoticeBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(255,179,71,0.1)',
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: AppTheme.accentWarm,
+    borderColor: 'rgba(255,179,71,0.45)',
     padding: 12,
   },
-  noticeText: { color: AppTheme.textPrimary, fontSize: 12 },
-  kpiRow: { flexDirection: 'row', gap: 10 },
-  kpiCard: {
-    flex: 1,
-    backgroundColor: AppTheme.surface,
-    borderRadius: AppLayout.cardRadius,
+  noticeText: { color: AppTheme.textPrimary, fontSize: 12, flex: 1 },
+  successBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(74,222,128,0.1)',
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: AppTheme.border,
-    padding: 14,
+    borderColor: 'rgba(74,222,128,0.45)',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  kpiLabel: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' },
-  kpiValue: { color: AppTheme.textPrimary, fontSize: 24, fontWeight: '800', marginTop: 4 },
-  kpiHint: { color: AppTheme.textSecondary, fontSize: 11, marginTop: 2 },
-  scopeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
-  scopeCard: {
-    width: '48.3%',
-    backgroundColor: AppTheme.surface,
-    borderRadius: AppLayout.cardRadius,
+  successBannerText: { color: AppTheme.success, fontSize: 12, fontWeight: '600', flex: 1 },
+  dangerBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(255,107,107,0.1)',
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: AppTheme.border,
-    padding: 13,
-    gap: 6,
+    borderColor: 'rgba(255,107,107,0.45)',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  scopeTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  scopeCount: { color: AppTheme.textSecondary, fontSize: 15, fontWeight: '800' },
-  scopeTitle: { color: AppTheme.textPrimary, fontSize: 14, fontWeight: '700' },
-  scopeDesc: { color: AppTheme.textSecondary, fontSize: 11, lineHeight: 15 },
+  dangerBannerText: { color: AppTheme.danger, fontSize: 12, fontWeight: '600', flex: 1 },
+
+  // Hero / Unsorted Card
+  heroCard: {
+    backgroundColor: '#141720',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.28)',
+    overflow: 'hidden',
+  },
+  heroRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+  },
+  heroIconBox: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255,179,71,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.38)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heroTitle: { color: AppTheme.textPrimary, fontSize: 16, fontWeight: '800' },
+  heroSubtitle: { color: AppTheme.textSecondary, fontSize: 12, marginTop: 2, fontVariant: ['tabular-nums'] },
+  heroCount: {
+    color: AppTheme.accentWarm,
+    fontSize: 22,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  heroDivider: { height: StyleSheet.hairlineWidth, backgroundColor: 'rgba(255,255,255,0.08)' },
+  heroBottomRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  heroPendingPill: { flexDirection: 'row', alignItems: 'center', gap: 5, flex: 1 },
+  heroPendingText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  sortToggle: {
+    flexDirection: 'row',
+    backgroundColor: '#0E1016',
+    borderRadius: 8,
+    padding: 2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+  },
+  sortChip: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 6 },
+  sortChipActive: { backgroundColor: 'rgba(255,179,71,0.16)' },
+  sortChipText: { color: AppTheme.textSecondary, fontSize: 11, fontWeight: '700' },
+
+  groupHeader: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+    marginTop: 4,
+    paddingHorizontal: 4,
+  },
+  groupedCard: {
+    backgroundColor: '#141720',
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+    overflow: 'hidden',
+  },
+  listRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  listRowPressed: { backgroundColor: 'rgba(255,255,255,0.04)' },
+  rowDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255,255,255,0.07)',
+    marginLeft: 62,
+  },
+  rowIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#0D1017',
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rowTextCol: { flex: 1, minWidth: 0 },
+  rowTitle: { color: AppTheme.textPrimary, fontSize: 14, fontWeight: '700' },
+  rowDesc: { color: AppTheme.textSecondary, fontSize: 11, marginTop: 2 },
+  rowCount: {
+    color: AppTheme.textPrimary,
+    fontSize: 15,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  monogramCircle: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: 1.5,
+    backgroundColor: '#0D1017',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  monogramCircleText: { fontSize: 10, fontWeight: '800' },
+
+  monthRow: { gap: 8, paddingRight: 8 },
+  monthCard: {
+    backgroundColor: '#141720',
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 3,
+  },
+  monthLabel: { color: AppTheme.textPrimary, fontSize: 13, fontWeight: '700' },
+  monthCount: { color: AppTheme.accentWarm, fontSize: 11, fontWeight: '600', fontVariant: ['tabular-nums'] },
+
   resetBtn: {
-    borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
     borderRadius: 12,
     paddingVertical: 11,
     alignItems: 'center',
+    marginTop: 4,
   },
   resetText: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' },
-  deckTopBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8 },
-  progressWrap: { flex: 1, gap: 4 },
-  progressLabel: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700', textAlign: 'center' },
-  progressTrack: { height: 4, borderRadius: 2, backgroundColor: AppTheme.surfaceElevated, overflow: 'hidden' },
-  progressFill: { height: '100%', backgroundColor: AppTheme.accent },
-  reviewPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    height: 36,
+  resetConfirmBox: {
+    backgroundColor: '#1A1516',
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.45)',
     borderRadius: 12,
-    backgroundColor: AppTheme.surface,
+    padding: 12,
+    gap: 10,
+  },
+  resetConfirmText: { color: AppTheme.textPrimary, fontSize: 12 },
+  resetCancelBtn: {
+    flex: 1,
+    borderRadius: 10,
     borderWidth: 1,
     borderColor: AppTheme.border,
+    paddingVertical: 9,
+    alignItems: 'center',
   },
-  reviewCount: { color: AppTheme.textPrimary, fontSize: 13, fontWeight: '800' },
-  deckStage: { flex: 1, marginHorizontal: 14, marginVertical: 4 },
+  resetDangerBtn: {
+    flex: 1,
+    borderRadius: 10,
+    backgroundColor: AppTheme.danger,
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  resetDangerText: { color: '#090D14', fontSize: 12, fontWeight: '800' },
+
+  // === Deck ===
+  deckTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  deckTitleWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  deckTitle: { color: AppTheme.textPrimary, fontSize: 15, fontWeight: '800', flexShrink: 1 },
+  modeChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.2)',
+    backgroundColor: '#161922',
+  },
+  modeChipPhoom: {
+    borderColor: 'rgba(255,179,71,0.65)',
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  modeChipText: { color: AppTheme.textSecondary, fontSize: 10, fontWeight: '700' },
+  deckTopRight: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  zoomLockPill: {
+    height: 34,
+    minWidth: 34,
+    paddingHorizontal: 8,
+    borderRadius: 10,
+    backgroundColor: '#161922',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  zoomLockPillActive: {
+    backgroundColor: AppTheme.accentWarm,
+    borderColor: AppTheme.accentWarm,
+  },
+  zoomLockText: {
+    color: '#090D14',
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
+  slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
+  deckStage: { flex: 1, marginHorizontal: 10, marginTop: 6, marginBottom: 4 },
+
+  metaStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    gap: 6,
+  },
+  metaIndex: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  metaDot: { color: AppTheme.textSecondary, fontSize: 11 },
+  metaDetail: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+
   emptyCard: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     padding: 24,
     gap: 12,
-    backgroundColor: AppTheme.surface,
+    backgroundColor: '#141720',
     borderRadius: 20,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
   },
-  emptyTitle: { color: AppTheme.textPrimary, fontSize: 18, fontWeight: '800' },
+  emptyReviewBox: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 36,
+    gap: 10,
+  },
+  emptyTitle: { color: AppTheme.textPrimary, fontSize: 19, fontWeight: '800' },
   emptyDesc: { color: AppTheme.textSecondary, fontSize: 13, textAlign: 'center', lineHeight: 19 },
   emptyLastAction: {
     color: AppTheme.accentWarm,
@@ -1320,25 +2332,202 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingHorizontal: 18,
   },
-  emptyUndoBtnText: {
-    color: AppTheme.accentWarm,
-    fontSize: 15,
-    fontWeight: '700',
+  emptyUndoBtnText: { color: AppTheme.accentWarm, fontSize: 15, fontWeight: '700' },
+
+  bottomDeckBar: {
+    paddingTop: 2,
+    paddingBottom: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#0B0D12',
   },
-  bottomDeckBar: { paddingBottom: 6 },
-  undoBanner: {
-    marginHorizontal: 14,
-    marginBottom: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 179, 71, 0.45)',
-    backgroundColor: 'rgba(255, 179, 71, 0.14)',
+  slimUndoToast: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'center',
+    gap: 5,
+    maxWidth: '92%',
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    marginBottom: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,179,71,0.12)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.38)',
+  },
+  slimUndoToastText: { color: AppTheme.textPrimary, fontSize: 11, fontWeight: '600', flexShrink: 1 },
+  slimUndoToastLink: { color: AppTheme.accentWarm, fontSize: 11, fontWeight: '800' },
+
+  phoomToolbar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    paddingHorizontal: 10,
+    paddingTop: 4,
+    paddingBottom: 4,
+    gap: 8,
+  },
+  toolbarLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 2,
+    minWidth: 0,
+  },
+  toolItem: { alignItems: 'center', gap: 2, minWidth: 26, flexShrink: 1 },
+  toolLabel: { color: AppTheme.textSecondary, fontSize: 9, fontWeight: '700' },
+  undoIconWrap: { position: 'relative' },
+  undoMiniBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -7,
+    minWidth: 14,
+    height: 14,
+    borderRadius: 7,
+    paddingHorizontal: 3,
+    backgroundColor: AppTheme.accentWarm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  undoMiniBadgeText: { color: '#090D14', fontSize: 9, fontWeight: '800', fontVariant: ['tabular-nums'] },
+
+  liveTrashPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 6,
+    borderRadius: 11,
+    backgroundColor: '#161922',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    flexShrink: 0,
+    maxWidth: 96,
+  },
+  liveTrashPillActive: {
+    borderColor: 'rgba(255,179,71,0.55)',
+    backgroundColor: 'rgba(255,179,71,0.12)',
+  },
+  liveTrashTextCol: { alignItems: 'flex-end' },
+  liveTrashCount: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    lineHeight: 15,
+  },
+  liveTrashBytes: {
+    color: AppTheme.accentWarm,
+    fontSize: 9,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+
+  // === Review ===
+  reviewTopMeta: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    paddingBottom: 8,
+  },
+  reviewFreedHeadline: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  reviewSubHint: { color: AppTheme.textSecondary, fontSize: 11 },
+  selectModeBtn: {
+    paddingHorizontal: 11,
+    height: 34,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.5)',
+    backgroundColor: 'rgba(255,179,71,0.12)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  selectModeBtnActive: { backgroundColor: AppTheme.accentWarm, borderColor: AppTheme.accentWarm },
+  selectModeText: { color: AppTheme.accentWarm, fontSize: 12, fontWeight: '800' },
+
+  reviewTabsScroll: { flexGrow: 0 },
+  reviewTabsRow: { paddingHorizontal: 14, paddingBottom: 10, gap: 6 },
+  reviewTabPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#141720',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+  },
+  reviewTabPillActive: {
+    backgroundColor: 'rgba(255,179,71,0.16)',
+    borderColor: 'rgba(255,179,71,0.65)',
+  },
+  reviewTabLabel: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700' },
+  reviewTabLabelActive: { color: AppTheme.accentWarm },
+  reviewTabCount: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  reviewTabCountActive: { color: AppTheme.accentWarm },
+
+  reviewGrid: { paddingHorizontal: 6, paddingBottom: 12, gap: 3, flexGrow: 1 },
+  reviewCell: {
+    borderRadius: 4,
+    overflow: 'hidden',
+    backgroundColor: '#141720',
+  },
+  cellImg: { width: '100%', height: '100%' },
+  cellBadge: { position: 'absolute', top: 4, left: 4, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 2 },
+  cellBadgeText: { color: '#090D14', fontSize: 9, fontWeight: '800' },
+  cellBottomMeta: {
+    position: 'absolute',
+    right: 4,
+    bottom: 4,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  cellBottomText: {
+    color: AppTheme.textPrimary,
+    fontSize: 9,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  selectCircle: {
+    position: 'absolute',
+    left: 5,
+    bottom: 5,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 2,
+    borderColor: '#fff',
+    backgroundColor: 'rgba(0,0,0,0.42)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selectCircleActive: {
+    backgroundColor: AppTheme.accentWarm,
+    borderColor: AppTheme.accentWarm,
+  },
+
+  reviewFooter: {
+    padding: 14,
     gap: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: '#11141B',
   },
   reviewUndoBanner: {
     paddingHorizontal: 12,
@@ -1352,113 +2541,39 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
   },
-  undoBannerLeft: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    minWidth: 0,
-  },
-  undoBannerSummary: {
-    flex: 1,
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  undoBannerCta: {
-    backgroundColor: AppTheme.accentWarm,
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
-  undoBannerCtaText: {
-    color: '#090D14',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  actionRow: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'flex-end',
-    gap: 14,
-    paddingHorizontal: 14,
-    paddingTop: 4,
-    paddingBottom: 6,
-  },
-  actionItem: {
-    alignItems: 'center',
-    gap: 4,
-  },
-  actionCaption: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  circleBtn: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    borderWidth: 2,
-    backgroundColor: AppTheme.surfaceElevated,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  circleSmall: { width: 40, height: 40, borderRadius: 20 },
-  circleUndo: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    borderColor: AppTheme.border,
-    position: 'relative',
-  },
-  circleUndoActive: {
-    borderColor: AppTheme.accentWarm,
-    backgroundColor: 'rgba(255, 179, 71, 0.14)',
-  },
-  undoStepBadge: {
-    position: 'absolute',
-    top: -5,
-    right: -6,
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
-    paddingHorizontal: 4,
-    backgroundColor: AppTheme.accentWarm,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  undoStepBadgeText: {
-    color: '#090D14',
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  reviewSub: { color: AppTheme.textSecondary, fontSize: 12, paddingHorizontal: 16, paddingBottom: 8 },
-  reviewGrid: { padding: 12, gap: 8, flexGrow: 1 },
-  reviewCell: {
-    flex: 1 / 3,
-    aspectRatio: 1,
-    borderRadius: 10,
-    overflow: 'hidden',
-    backgroundColor: AppTheme.surface,
+  undoBannerLeft: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0 },
+  undoBannerSummary: { flex: 1, color: AppTheme.textPrimary, fontSize: 12, fontWeight: '600' },
+  undoBannerCta: { backgroundColor: AppTheme.accentWarm, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
+  undoBannerCtaText: { color: '#090D14', fontSize: 12, fontWeight: '800' },
+
+  batchBar: { flexDirection: 'row', gap: 10 },
+  batchGhostBtn: {
+    paddingHorizontal: 16,
+    minHeight: 46,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: AppTheme.border,
-  },
-  cellImg: { width: '100%', height: '100%' },
-  cellBadge: { position: 'absolute', top: 5, left: 5, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
-  cellBadgeText: { color: '#090D14', fontSize: 10, fontWeight: '800' },
-  reviewFooter: {
-    padding: 16,
-    gap: 10,
-    borderTopWidth: 1,
-    borderTopColor: AppTheme.border,
     backgroundColor: AppTheme.surface,
-  },
-  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.72)' },
-  modalKav: { flex: 1 },
-  modalCardWrap: {
-    flex: 1,
+    alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 20,
   },
+  batchGhostText: { color: AppTheme.textPrimary, fontSize: 13, fontWeight: '700' },
+  batchPrimaryBtn: {
+    flex: 1,
+    minHeight: 46,
+    borderRadius: 12,
+    backgroundColor: AppTheme.accentWarm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  batchPrimaryText: { color: '#090D14', fontSize: 14, fontWeight: '800' },
+
+  // === NAS Modal ===
+  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.74)' },
+  modalKav: { flex: 1 },
+  modalCardWrap: { flex: 1, justifyContent: 'center', paddingHorizontal: 20 },
   modalCard: {
     backgroundColor: AppTheme.surface,
     borderRadius: 18,
@@ -1479,11 +2594,7 @@ const styles = StyleSheet.create({
     marginBottom: 10,
     flexShrink: 0,
   },
-  modalHeaderActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
+  modalHeaderActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   dismissKbBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1495,25 +2606,10 @@ const styles = StyleSheet.create({
     borderColor: AppTheme.border,
     backgroundColor: AppTheme.background,
   },
-  dismissKbText: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  modalCloseBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modalScroll: {
-    flexGrow: 0,
-    flexShrink: 1,
-  },
-  modalScrollContent: {
-    gap: 10,
-  },
+  dismissKbText: { color: AppTheme.textSecondary, fontSize: 11, fontWeight: '600' },
+  modalCloseBtn: { width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  modalScroll: { flexGrow: 0, flexShrink: 1 },
+  modalScrollContent: { gap: 10 },
   modalErrorBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1525,11 +2621,7 @@ const styles = StyleSheet.create({
     borderColor: AppTheme.danger,
     backgroundColor: AppTheme.background,
   },
-  modalErrorText: {
-    flex: 1,
-    color: AppTheme.danger,
-    fontSize: 12,
-  },
+  modalErrorText: { flex: 1, color: AppTheme.danger, fontSize: 12 },
   modalTitle: { flex: 1, color: AppTheme.textPrimary, fontSize: 16, fontWeight: '800' },
   segRow: { flexDirection: 'row', gap: 8 },
   segBtn: {
@@ -1541,7 +2633,7 @@ const styles = StyleSheet.create({
     backgroundColor: AppTheme.background,
     alignItems: 'center',
   },
-  segActive: { backgroundColor: AppTheme.accent, borderColor: AppTheme.accent },
+  segActive: { backgroundColor: AppTheme.accentWarm, borderColor: AppTheme.accentWarm },
   segText: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700' },
   input: {
     backgroundColor: AppTheme.background,
