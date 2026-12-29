@@ -3,7 +3,7 @@ import ExpoModulesCore
 import Foundation
 import Security
 
-private struct RejectedCertificate {
+internal struct RejectedCertificate {
   let fingerprint: String
   let subject: String?
 }
@@ -68,7 +68,7 @@ private func makeEphemeralSession(
   return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
 }
 
-private final class NasServerTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
+internal final class NasServerTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
   @unchecked Sendable
 {
   private let pinnedFingerprint: String
@@ -94,7 +94,7 @@ private final class NasServerTrustDelegate: NSObject, URLSessionDelegate, URLSes
     rejectedCert = cert
   }
 
-  func urlSession(
+  @objc func urlSession(
     _ session: URLSession,
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
@@ -102,7 +102,7 @@ private final class NasServerTrustDelegate: NSObject, URLSessionDelegate, URLSes
     handleChallenge(challenge, completionHandler: completionHandler)
   }
 
-  func urlSession(
+  @objc func urlSession(
     _ session: URLSession,
     task: URLSessionTask,
     didReceive challenge: URLAuthenticationChallenge,
@@ -179,6 +179,7 @@ private func buildErrorDict(
   let nsError = error as NSError
   let mapped = mapUrlError(nsError)
   dict["errorCode"] = mapped.code
+  dict["osErrorCode"] = nsError.code
   dict["errorMessage"] = mapped.message
   return dict
 }

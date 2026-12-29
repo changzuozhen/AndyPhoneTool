@@ -14,6 +14,7 @@ import {
 import {
   buildNasBaseUrl,
   postSynologyForm,
+  SynologyApiError,
   uploadSynologyMultipart,
   type NasServerConfig,
 } from './nasKeychain';
@@ -97,7 +98,8 @@ export async function listDownloadTasks(
     },
   );
   if (!resp.success) {
-    throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
   }
 
   return (resp.data?.tasks ?? []).map((t) => {
@@ -150,7 +152,8 @@ export async function createTaskFromUri(
     params,
   );
   if (!resp.success) {
-    throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
   }
 }
 
@@ -189,7 +192,8 @@ export async function createTaskFromTorrentFile(
     },
   );
   if (!decoded.success) {
-    throw new Error(mapSynologyError(decoded.error?.code ?? -1, 'ds'));
+    const code = decoded.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
   }
 }
 
@@ -210,7 +214,10 @@ export async function pauseDownloadTasks(
       _sid: sid,
     },
   );
-  if (!resp.success) throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+  if (!resp.success) {
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
+  }
 }
 
 export async function resumeDownloadTasks(
@@ -230,7 +237,10 @@ export async function resumeDownloadTasks(
       _sid: sid,
     },
   );
-  if (!resp.success) throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+  if (!resp.success) {
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
+  }
 }
 
 export async function deleteDownloadTasks(
@@ -252,7 +262,10 @@ export async function deleteDownloadTasks(
       _sid: sid,
     },
   );
-  if (!resp.success) throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+  if (!resp.success) {
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
+  }
 }
 
 export async function listNasShares(cfg: NasServerConfig, sid: string): Promise<NasFolderNode[]> {
@@ -266,7 +279,10 @@ export async function listNasShares(cfg: NasServerConfig, sid: string): Promise<
       _sid: sid,
     },
   );
-  if (!resp.success) throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+  if (!resp.success) {
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
+  }
   return (resp.data?.shares ?? []).map((s) => ({
     name: s.name,
     path: s.path,
@@ -291,7 +307,10 @@ export async function listNasSubfolders(
       _sid: sid,
     },
   );
-  if (!resp.success) throw new Error(mapSynologyError(resp.error?.code ?? -1, 'ds'));
+  if (!resp.success) {
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'ds'));
+  }
   return (resp.data?.files ?? []).map((f) => ({
     name: f.name,
     path: f.path,

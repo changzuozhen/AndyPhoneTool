@@ -8,15 +8,21 @@ import * as SecureStore from 'expo-secure-store';
 import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
 import {
+  buildNasDeviceTrustKey,
   buildNasTrustKey,
   classifyNasNetworkError,
   encodeSynologyForm,
+  formatNasDiagnosticDetail,
+  isSynologySessionExpiredCode,
   mapSynologyError,
   normalizeCertFingerprint,
   normalizeNasServerEndpoint,
+  sanitizeOtpCode,
 } from './formEncoding';
 
 export type SynologySessionName = 'DownloadStation' | 'Foto';
+
+export const DEFAULT_NAS_DEVICE_NAME = 'AndyPhoneTool';
 
 export interface NasServerConfig {
   scheme: 'https' | 'http';
@@ -25,6 +31,75 @@ export interface NasServerConfig {
   account: string;
   photosSpace: 'shared' | 'personal';
   photosFolder: string;
+}
+
+export class SynologyApiError extends Error {
+  readonly code: number;
+  readonly isSessionExpired: boolean;
+
+  constructor(code: number, message: string) {
+    super(message);
+    this.name = 'SynologyApiError';
+    this.code = code;
+    this.isSessionExpired = isSynologySessionExpiredCode(code);
+  }
+}
+
+export class SynologyTwoFactorRequiredError extends Error {
+  readonly deviceTokenExpired: boolean;
+
+  constructor(deviceTokenExpired = false) {
+    super(
+      deviceTokenExpired
+        ? '此设备的可信状态已失效，请重新输入 6 位双重验证（2FA）动态码'
+        : '需要 6 位双重验证（2FA）动态码，请打开 Synology Secure SignIn 或验证器获取',
+    );
+    this.name = 'SynologyTwoFactorRequiredError';
+    this.deviceTokenExpired = deviceTokenExpired;
+  }
+}
+
+export class SynologyOtpInvalidError extends Error {
+  constructor() {
+    super('双重验证动态码错误或已过期（404），请重新复制最新 6 位验证码');
+    this.name = 'SynologyOtpInvalidError';
+  }
+}
+
+export class SynologyNetworkError extends Error {
+  readonly endpointUrl: string;
+  readonly errorCode: string;
+  readonly osErrorCode?: number;
+  readonly transport: 'native' | 'fetch';
+  readonly rawMessage?: string;
+  readonly canSwitchToHttp: boolean;
+  readonly diagnosticDetail: string;
+
+  constructor(params: {
+    message: string;
+    endpointUrl: string;
+    errorCode: string;
+    osErrorCode?: number;
+    transport: 'native' | 'fetch';
+    rawMessage?: string;
+    canSwitchToHttp: boolean;
+  }) {
+    super(params.message);
+    this.name = 'SynologyNetworkError';
+    this.endpointUrl = params.endpointUrl;
+    this.errorCode = params.errorCode;
+    this.osErrorCode = params.osErrorCode;
+    this.transport = params.transport;
+    this.rawMessage = params.rawMessage;
+    this.canSwitchToHttp = params.canSwitchToHttp;
+    this.diagnosticDetail = formatNasDiagnosticDetail({
+      endpointUrl: params.endpointUrl,
+      errorCode: params.errorCode,
+      osErrorCode: params.osErrorCode,
+      transport: params.transport,
+      rawMessage: params.rawMessage,
+    });
+  }
 }
 
 export class SynologyTlsUntrustedError extends Error {
@@ -72,6 +147,7 @@ const PASSWORD_KEY = 'andy_nas_password_v1';
 const DS_SID_KEY = 'andy_nas_ds_sid_v1';
 const FOTO_SID_KEY = 'andy_nas_foto_sid_v1';
 const TRUSTED_CERTS_KEY = 'andy_nas_trusted_certs_v1';
+const DEVICE_TOKENS_KEY = 'andy_nas_device_tokens_v1';
 
 // Web 预览模式下仅保活于当前内存会话，不持久化敏感信息
 const webMemorySecrets = new Map<string, string>();
@@ -136,7 +212,63 @@ export async function clearAllNasSecrets(): Promise<void> {
     deleteSecret(DS_SID_KEY),
     deleteSecret(FOTO_SID_KEY),
     deleteSecret(TRUSTED_CERTS_KEY),
+    deleteSecret(DEVICE_TOKENS_KEY),
   ]);
+}
+
+async function readDeviceTokenMap(): Promise<Record<string, string>> {
+  try {
+    const raw = await getSecret(DEVICE_TOKENS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+export async function getStoredDeviceId(
+  host: string,
+  port: number,
+  account: string,
+): Promise<string | null> {
+  const cleanHost = host.trim();
+  const cleanAccount = account.trim();
+  if (!cleanHost || !cleanAccount) return null;
+  const map = await readDeviceTokenMap();
+  const value = map[buildNasDeviceTrustKey(cleanHost, port, cleanAccount)];
+  return value && value.trim() ? value.trim() : null;
+}
+
+export async function saveStoredDeviceId(
+  host: string,
+  port: number,
+  account: string,
+  deviceId: string,
+): Promise<void> {
+  const cleanHost = host.trim();
+  const cleanAccount = account.trim();
+  const cleanId = deviceId.trim();
+  if (!cleanHost || !cleanAccount || !cleanId) return;
+  const map = await readDeviceTokenMap();
+  map[buildNasDeviceTrustKey(cleanHost, port, cleanAccount)] = cleanId;
+  await setSecret(DEVICE_TOKENS_KEY, JSON.stringify(map));
+}
+
+export async function clearStoredDeviceId(
+  host: string,
+  port: number,
+  account: string,
+): Promise<void> {
+  const cleanHost = host.trim();
+  const cleanAccount = account.trim();
+  if (!cleanHost || !cleanAccount) return;
+  const map = await readDeviceTokenMap();
+  const key = buildNasDeviceTrustKey(cleanHost, port, cleanAccount);
+  if (!(key in map)) return;
+  delete map[key];
+  await setSecret(DEVICE_TOKENS_KEY, JSON.stringify(map));
 }
 
 function parseEndpointFromUrl(urlString: string): { scheme: 'https' | 'http'; host: string; port: number } {
@@ -194,12 +326,14 @@ export async function clearPinnedCertFingerprint(host: string, port: number): Pr
 }
 
 function handleNativeTlsFailure(
+  endpointUrl: string,
   endpoint: { scheme: 'https' | 'http'; host: string; port: number },
   res: {
     tlsUntrusted?: boolean;
     certFingerprint?: string;
     certSubject?: string;
     errorCode?: string;
+    osErrorCode?: number;
     errorMessage?: string;
   },
   pinnedSha256: string | null,
@@ -218,7 +352,15 @@ function handleNativeTlsFailure(
     errorMessage: res.errorMessage,
     scheme: endpoint.scheme,
   });
-  throw new Error(classified.message);
+  throw new SynologyNetworkError({
+    message: classified.message,
+    endpointUrl,
+    errorCode: (res.errorCode ?? classified.kind).toUpperCase(),
+    osErrorCode: res.osErrorCode,
+    transport: 'native',
+    rawMessage: res.errorMessage,
+    canSwitchToHttp: classified.canSwitchToHttp,
+  });
 }
 
 export async function postSynologyForm<T>(
@@ -249,7 +391,7 @@ export async function postSynologyForm<T>(
         if (nativeRes.status >= 400) {
           throw new Error(`HTTP ${nativeRes.status}`);
         }
-        handleNativeTlsFailure(endpoint, nativeRes, pinnedSha256);
+        handleNativeTlsFailure(fullUrl, endpoint, nativeRes, pinnedSha256);
       }
       try {
         return JSON.parse(nativeRes.bodyText) as {
@@ -275,11 +417,19 @@ export async function postSynologyForm<T>(
       body,
     });
   } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
     const classified = classifyNasNetworkError({
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: rawMessage,
       scheme: endpoint.scheme,
     });
-    throw new Error(classified.message);
+    throw new SynologyNetworkError({
+      message: classified.message,
+      endpointUrl: fullUrl,
+      errorCode: classified.kind.toUpperCase(),
+      transport: 'fetch',
+      rawMessage,
+      canSwitchToHttp: classified.canSwitchToHttp,
+    });
   }
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
@@ -333,7 +483,7 @@ export async function uploadSynologyMultipart(
         if (nativeRes.status >= 400) {
           throw new Error(`HTTP ${nativeRes.status}`);
         }
-        handleNativeTlsFailure(endpoint, nativeRes, pinnedSha256);
+        handleNativeTlsFailure(fullUrl, endpoint, nativeRes, pinnedSha256);
       }
       try {
         return JSON.parse(nativeRes.bodyText) as { success: boolean; error?: { code?: number } };
@@ -366,11 +516,19 @@ export async function uploadSynologyMultipart(
       body: form,
     });
   } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
     const classified = classifyNasNetworkError({
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: rawMessage,
       scheme: endpoint.scheme,
     });
-    throw new Error(classified.message);
+    throw new SynologyNetworkError({
+      message: classified.message,
+      endpointUrl: fullUrl,
+      errorCode: classified.kind.toUpperCase(),
+      transport: 'fetch',
+      rawMessage,
+      canSwitchToHttp: classified.canSwitchToHttp,
+    });
   }
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
@@ -400,37 +558,131 @@ export async function downloadSynologyThumbToCache(
   return res?.ok && res.fileUri ? res.fileUri : null;
 }
 
+export interface LoginSynologyOptions {
+  otpCode?: string;
+  rememberPassword?: boolean;
+  rememberDevice?: boolean;
+}
+
+/**
+ * SYNO.API.Auth v7 两段式登录：
+ * - 不传 enable_syno_token，保持纯 _sid 无 Cookie 模式以规避 DSM 105 错误循环；
+ * - 若钥匙串已有该 host:port:account 的 device_id，自动附带实现免 OTP 登录；
+ * - 传入 6 位 otpCode 且 rememberDevice !== false 时请求 enable_device_token=yes，登录成功后保存返回的 did / device_id。
+ */
 export async function loginSynologySession(
   cfg: NasServerConfig,
   password: string,
   sessionName: SynologySessionName,
-  otpCode?: string,
-  rememberPassword = true,
-): Promise<{ sid: string }> {
-  const baseUrl = buildNasBaseUrl(cfg);
+  options?: LoginSynologyOptions,
+): Promise<{ sid: string; deviceTrusted: boolean }> {
+  const normalized = normalizeNasServerEndpoint(cfg.host, cfg.scheme, cfg.port);
+  const cleanAccount = cfg.account.trim();
+  const baseUrl = `${normalized.scheme}://${normalized.host}:${normalized.port}`;
+  const cleanOtp = sanitizeOtpCode(options?.otpCode ?? '');
+  const rememberPassword = options?.rememberPassword ?? true;
+  const rememberDevice = options?.rememberDevice ?? true;
+
   const params: Record<string, string> = {
     api: 'SYNO.API.Auth',
-    version: '6',
+    version: '7',
     method: 'login',
-    account: cfg.account.trim(),
+    account: cleanAccount,
     passwd: password,
     session: sessionName,
     format: 'sid',
   };
-  if (otpCode && otpCode.trim()) {
-    params.otp_code = otpCode.trim();
+
+  let usedDeviceId: string | null = null;
+  if (cleanOtp) {
+    params.otp_code = cleanOtp;
+    if (rememberDevice) {
+      params.enable_device_token = 'yes';
+      params.device_name = DEFAULT_NAS_DEVICE_NAME;
+    }
+  } else {
+    usedDeviceId = await getStoredDeviceId(normalized.host, normalized.port, cleanAccount);
+    if (usedDeviceId) {
+      params.device_id = usedDeviceId;
+      params.device_name = DEFAULT_NAS_DEVICE_NAME;
+    }
   }
 
-  const resp = await postSynologyForm<{ sid?: string }>(baseUrl, '/webapi/auth.cgi', params);
+  const resp = await postSynologyForm<{ sid?: string; did?: string; device_id?: string }>(
+    baseUrl,
+    '/webapi/entry.cgi',
+    params,
+  );
   if (!resp.success || !resp.data?.sid) {
     const code = resp.error?.code ?? -1;
-    throw new Error(mapSynologyError(code, 'auth'));
+    if (code === 403) {
+      if (usedDeviceId) {
+        await clearStoredDeviceId(normalized.host, normalized.port, cleanAccount);
+      }
+      throw new SynologyTwoFactorRequiredError(Boolean(usedDeviceId));
+    }
+    if (code === 404) {
+      throw new SynologyOtpInvalidError();
+    }
+    throw new SynologyApiError(code, mapSynologyError(code, 'auth'));
+  }
+
+  const returnedDeviceId = resp.data.did || resp.data.device_id;
+  if (returnedDeviceId && returnedDeviceId.trim()) {
+    await saveStoredDeviceId(
+      normalized.host,
+      normalized.port,
+      cleanAccount,
+      returnedDeviceId.trim(),
+    );
   }
 
   await setSecret(sessionName === 'DownloadStation' ? DS_SID_KEY : FOTO_SID_KEY, resp.data.sid);
   if (rememberPassword && password) {
     await setSecret(PASSWORD_KEY, password);
   }
-  await saveNasConfig(cfg);
-  return { sid: resp.data.sid };
+  await saveNasConfig({
+    ...cfg,
+    scheme: normalized.scheme,
+    host: normalized.host,
+    port: normalized.port,
+    account: cleanAccount,
+  });
+  return { sid: resp.data.sid, deviceTrusted: Boolean(returnedDeviceId || usedDeviceId) };
+}
+
+export type SilentReloginResult =
+  | { ok: true; sid: string }
+  | { ok: false; reason: 'no_password' }
+  | { ok: false; reason: 'two_factor_required'; deviceTokenExpired: boolean }
+  | { ok: false; reason: 'error'; message: string };
+
+/**
+ * 会话过期时的单次静默续期：使用钥匙串保存的密码与 device_id 自动重登。
+ */
+export async function trySilentRelogin(
+  cfg: NasServerConfig,
+  sessionName: SynologySessionName,
+): Promise<SilentReloginResult> {
+  const savedPassword = await getStoredPassword();
+  if (!savedPassword) {
+    return { ok: false, reason: 'no_password' };
+  }
+  try {
+    const res = await loginSynologySession(cfg, savedPassword, sessionName);
+    return { ok: true, sid: res.sid };
+  } catch (err) {
+    if (err instanceof SynologyTwoFactorRequiredError) {
+      return {
+        ok: false,
+        reason: 'two_factor_required',
+        deviceTokenExpired: err.deviceTokenExpired,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'error',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

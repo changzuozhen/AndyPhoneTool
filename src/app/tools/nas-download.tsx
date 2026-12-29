@@ -13,6 +13,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -27,6 +28,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
+import {
+  NasCertTrustCard,
+  NasLoginErrorBox,
+  NasOtpStepSection,
+} from '@/components/NasLoginStatusCards';
 import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
@@ -49,22 +55,31 @@ import {
 import {
   classifyNasNetworkError,
   detectSuspiciousNasHost,
+  extractOtpFromClipboard,
   formatBytes,
   formatEta,
   formatSpeedBps,
   normalizeNasServerEndpoint,
+  sanitizeOtpCode,
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
+  clearStoredDeviceId,
   clearStoredSid,
   DEFAULT_NAS_CONFIG,
   getPinnedCertFingerprint,
+  getStoredDeviceId,
   getStoredPassword,
   getStoredSid,
   loadNasConfig,
   loginSynologySession,
   pinCertFingerprint,
+  SynologyApiError,
+  SynologyNetworkError,
+  SynologyOtpInvalidError,
   SynologyTlsUntrustedError,
+  SynologyTwoFactorRequiredError,
+  trySilentRelogin,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
 
@@ -113,8 +128,9 @@ export default function NasDownloadScreen() {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 登录抽屉状态
+  // 登录抽屉状态（两段式 OTP + 可信设备 device_id）
   const [loginOpen, setLoginOpen] = useState(false);
+  const [loginStep, setLoginStep] = useState<'credentials' | 'otp'>('credentials');
   const [hostInput, setHostInput] = useState('');
   const [portInput, setPortInput] = useState('5001');
   const [schemeInput, setSchemeInput] = useState<'https' | 'http'>('https');
@@ -122,10 +138,18 @@ export default function NasDownloadScreen() {
   const [passwordInput, setPasswordInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [otpInput, setOtpInput] = useState('');
+  const [rememberDevice, setRememberDevice] = useState(true);
+  const [hasTrustedDevice, setHasTrustedDevice] = useState(false);
+  const [otpRequiredNotice, setOtpRequiredNotice] = useState<string | null>(null);
+  const [clipboardHasContent, setClipboardHasContent] = useState(false);
+  const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginErrorDetail, setLoginErrorDetail] = useState<string | null>(null);
+  const [loginCanSwitchHttp, setLoginCanSwitchHttp] = useState(false);
   const [pendingCertTrust, setPendingCertTrust] = useState<SynologyTlsUntrustedError | null>(null);
   const [pinnedFingerprint, setPinnedFingerprint] = useState<string | null>(null);
+  const silentReloginInFlightRef = useRef(false);
 
   // 新建下载弹窗状态
   const [addOpen, setAddOpen] = useState(false);
@@ -148,19 +172,68 @@ export default function NasDownloadScreen() {
 
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
-  const openLoginModal = useCallback(() => {
+  const clearLoginErrors = useCallback(() => {
     setLoginError(null);
+    setLoginErrorDetail(null);
+    setLoginCanSwitchHttp(false);
+  }, []);
+
+  const checkClipboardForOtp = useCallback(async () => {
+    try {
+      const has = await Clipboard.hasStringAsync();
+      setClipboardHasContent(has);
+    } catch {
+      setClipboardHasContent(false);
+    }
+  }, []);
+
+  const enterOtpStep = useCallback(
+    (notice?: string) => {
+      setLoginStep('otp');
+      setOtpInput('');
+      setOtpRequiredNotice(notice ?? null);
+      setClipboardNotice(null);
+      clearLoginErrors();
+      setPendingCertTrust(null);
+      setLoginOpen(true);
+      void checkClipboardForOtp();
+      setTimeout(() => otpInputRef.current?.focus(), 180);
+    },
+    [checkClipboardForOtp, clearLoginErrors],
+  );
+
+  const openLoginModal = useCallback(() => {
+    clearLoginErrors();
     setPendingCertTrust(null);
     setShowPassword(false);
+    setLoginStep('credentials');
+    setOtpInput('');
+    setOtpRequiredNotice(null);
+    setClipboardNotice(null);
     setLoginOpen(true);
-  }, []);
+  }, [clearLoginErrors]);
 
   const closeLoginModal = useCallback(() => {
     Keyboard.dismiss();
     setShowPassword(false);
     setPendingCertTrust(null);
+    setLoginStep('credentials');
+    setOtpInput('');
+    setOtpRequiredNotice(null);
+    setClipboardNotice(null);
     setLoginOpen(false);
   }, []);
+
+  useEffect(() => {
+    if (!loginOpen || loginStep !== 'otp') return;
+    void checkClipboardForOtp();
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void checkClipboardForOtp();
+      }
+    });
+    return () => sub.remove();
+  }, [checkClipboardForOtp, loginOpen, loginStep]);
 
   const openAddModal = useCallback(() => {
     setAddError(null);
@@ -225,13 +298,37 @@ export default function NasDownloadScreen() {
         setTasks(list);
         setErrorMsg(null);
       } catch (err) {
+        if (err instanceof SynologyApiError && err.isSessionExpired && !silentReloginInFlightRef.current) {
+          silentReloginInFlightRef.current = true;
+          try {
+            const relogin = await trySilentRelogin(config, 'DownloadStation');
+            if (relogin.ok) {
+              setSid(relogin.sid);
+              const list = await listDownloadTasks(config, relogin.sid);
+              setTasks(list);
+              setErrorMsg(null);
+              return;
+            }
+            if (relogin.reason === 'two_factor_required') {
+              enterOtpStep(
+                relogin.deviceTokenExpired
+                  ? '此设备的可信状态已失效，请重新输入 6 位验证码续期登录'
+                  : '登录会话已过期，请输入 6 位验证码重新验证',
+              );
+              setErrorMsg('登录会话已过期，请完成 2FA 验证');
+              return;
+            }
+          } finally {
+            silentReloginInFlightRef.current = false;
+          }
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMsg(msg);
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [config, mode, sid],
+    [config, enterOtpStep, mode, sid],
   );
 
   useEffect(() => {
@@ -264,57 +361,98 @@ export default function NasDownloadScreen() {
     return tasks.filter((t) => t.status === filter);
   }, [filter, tasks]);
 
-  const refreshPinnedFingerprint = useCallback(async (rawHost: string, rawPort: string, rawScheme: 'https' | 'http') => {
-    const fallbackPort = Number(rawPort) || (rawScheme === 'https' ? 5001 : 5000);
-    const normalized = normalizeNasServerEndpoint(rawHost, rawScheme, fallbackPort);
-    if (!normalized.host || normalized.scheme !== 'https') {
-      setPinnedFingerprint(null);
-      return;
-    }
-    const fp = await getPinnedCertFingerprint(normalized.host, normalized.port);
-    setPinnedFingerprint(fp);
-  }, []);
+  const refreshTrustStatus = useCallback(
+    async (rawHost: string, rawPort: string, rawScheme: 'https' | 'http', rawAccount: string) => {
+      const fallbackPort = Number(rawPort) || (rawScheme === 'https' ? 5001 : 5000);
+      const normalized = normalizeNasServerEndpoint(rawHost, rawScheme, fallbackPort);
+      if (!normalized.host) {
+        setPinnedFingerprint(null);
+        setHasTrustedDevice(false);
+        return;
+      }
+      const [fp, did] = await Promise.all([
+        normalized.scheme === 'https'
+          ? getPinnedCertFingerprint(normalized.host, normalized.port)
+          : Promise.resolve(null),
+        rawAccount.trim()
+          ? getStoredDeviceId(normalized.host, normalized.port, rawAccount.trim())
+          : Promise.resolve(null),
+      ]);
+      setPinnedFingerprint(fp);
+      setHasTrustedDevice(Boolean(did));
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!loginOpen) return;
-    void refreshPinnedFingerprint(hostInput, portInput, schemeInput);
-  }, [hostInput, loginOpen, portInput, refreshPinnedFingerprint, schemeInput]);
+    void refreshTrustStatus(hostInput, portInput, schemeInput, accountInput);
+  }, [accountInput, hostInput, loginOpen, portInput, refreshTrustStatus, schemeInput]);
 
   const suspiciousHostHint = useMemo(
     () => detectSuspiciousNasHost(hostInput, accountInput),
     [accountInput, hostInput],
   );
 
-  const canOfferHttpSwitch = useMemo(() => {
-    if (!loginError || pendingCertTrust || schemeInput !== 'https') return false;
-    return classifyNasNetworkError({ errorMessage: loginError, scheme: schemeInput }).canSwitchToHttp;
-  }, [loginError, pendingCertTrust, schemeInput]);
+  const loginEndpointSummary = useMemo(() => {
+    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
+    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
+    return `${normalized.scheme}://${normalized.host}:${normalized.port} · ${accountInput.trim()}`;
+  }, [accountInput, hostInput, portInput, schemeInput]);
 
-  const handleLoginSubmit = async (override?: { scheme?: 'https' | 'http'; port?: number }) => {
+  const handlePasteOtpFromClipboard = async () => {
+    try {
+      const text = await Clipboard.getStringAsync();
+      const extracted = extractOtpFromClipboard(text);
+      if (extracted) {
+        setOtpInput(extracted);
+        clearLoginErrors();
+        setClipboardNotice('已从剪贴板填入 6 位验证码，点击下方验证');
+      } else {
+        setClipboardNotice('剪贴板中未识别到 6 位数字验证码，请先在 Secure SignIn 复制验证码');
+      }
+    } catch {
+      setClipboardNotice('无法读取剪贴板，请手动输入 6 位验证码');
+    }
+  };
+
+  const handleLoginSubmit = async (override?: {
+    scheme?: 'https' | 'http';
+    port?: number;
+    otpCode?: string;
+  }) => {
     Keyboard.dismiss();
     const targetScheme = override?.scheme ?? schemeInput;
     const fallbackPort =
       override?.port ?? (Number(portInput) || (targetScheme === 'https' ? 5001 : 5000));
-    const normalized = normalizeNasServerEndpoint(
-      hostInput,
-      targetScheme,
-      fallbackPort,
-    );
+    const normalized = normalizeNasServerEndpoint(hostInput, targetScheme, fallbackPort);
     const effectiveScheme = override?.scheme ?? normalized.scheme;
     const effectivePort = override?.port ?? normalized.port;
     const cleanAcc = accountInput.trim();
     if (!normalized.host || !cleanAcc || !passwordInput) {
       const msg = '请填写 NAS 地址、账号和密码';
       setPendingCertTrust(null);
+      clearLoginErrors();
       setLoginError(msg);
       setErrorMsg(msg);
       return;
     }
+    const effectiveOtp =
+      override?.otpCode !== undefined
+        ? sanitizeOtpCode(override.otpCode)
+        : loginStep === 'otp'
+          ? sanitizeOtpCode(otpInput)
+          : '';
+    if (loginStep === 'otp' && override?.otpCode === undefined && effectiveOtp.length !== 6) {
+      setLoginError('请输入或粘贴完整的 6 位数字验证码');
+      return;
+    }
+
     setSchemeInput(effectiveScheme);
     setHostInput(normalized.host);
     setPortInput(String(effectivePort));
     setAuthBusy(true);
-    setLoginError(null);
+    clearLoginErrors();
     setPendingCertTrust(null);
     setErrorMsg(null);
     try {
@@ -325,24 +463,55 @@ export default function NasDownloadScreen() {
         port: effectivePort,
         account: cleanAcc,
       };
-      const res = await loginSynologySession(nextCfg, passwordInput, 'DownloadStation', otpInput);
+      const res = await loginSynologySession(nextCfg, passwordInput, 'DownloadStation', {
+        otpCode: effectiveOtp || undefined,
+        rememberDevice,
+      });
       setConfig(nextCfg);
       setSid(res.sid);
+      setHasTrustedDevice(res.deviceTrusted);
       setMode('nas');
       setOtpInput('');
+      setLoginStep('credentials');
+      setOtpRequiredNotice(null);
+      setClipboardNotice(null);
       setShowPassword(false);
-      setLoginError(null);
+      clearLoginErrors();
       setPendingCertTrust(null);
       setLoginOpen(false);
     } catch (err) {
       if (err instanceof SynologyTlsUntrustedError) {
+        setLoginStep('credentials');
         setPendingCertTrust(err);
         setLoginError(err.message);
+        setErrorMsg(err.message);
+      } else if (err instanceof SynologyTwoFactorRequiredError) {
+        setHasTrustedDevice(false);
+        enterOtpStep(err.message);
+      } else if (err instanceof SynologyOtpInvalidError) {
+        setLoginStep('otp');
+        setLoginError(err.message);
+        setErrorMsg(err.message);
+      } else if (err instanceof SynologyApiError && err.code === 400) {
+        setLoginStep('credentials');
+        setLoginError(err.message);
+        setErrorMsg(err.message);
+      } else if (err instanceof SynologyNetworkError) {
+        const hostPrefix = detectSuspiciousNasHost(normalized.host, cleanAcc);
+        const msg = hostPrefix ? `${hostPrefix}\n\n${err.message}` : err.message;
+        setPendingCertTrust(null);
+        setLoginError(msg);
+        setLoginErrorDetail(err.diagnosticDetail);
+        setLoginCanSwitchHttp(err.canSwitchToHttp);
         setErrorMsg(err.message);
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         setPendingCertTrust(null);
         setLoginError(msg);
+        setLoginCanSwitchHttp(
+          effectiveScheme === 'https' &&
+            classifyNasNetworkError({ errorMessage: msg, scheme: effectiveScheme }).canSwitchToHttp,
+        );
         setErrorMsg(msg);
       }
     } finally {
@@ -359,7 +528,7 @@ export default function NasDownloadScreen() {
     );
     setPinnedFingerprint(pendingCertTrust.fingerprint);
     setPendingCertTrust(null);
-    await handleLoginSubmit();
+    await handleLoginSubmit({ otpCode: '' });
   };
 
   const handleSwitchHttpAndLogin = async () => {
@@ -367,7 +536,7 @@ export default function NasDownloadScreen() {
     setSchemeInput('http');
     setPortInput(String(nextPort));
     setPendingCertTrust(null);
-    await handleLoginSubmit({ scheme: 'http', port: nextPort });
+    await handleLoginSubmit({ scheme: 'http', port: nextPort, otpCode: '' });
   };
 
   const handleClearPinnedCert = async () => {
@@ -376,6 +545,14 @@ export default function NasDownloadScreen() {
     if (!normalized.host) return;
     await clearPinnedCertFingerprint(normalized.host, normalized.port);
     setPinnedFingerprint(null);
+  };
+
+  const handleClearTrustedDevice = async () => {
+    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
+    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
+    if (!normalized.host || !accountInput.trim()) return;
+    await clearStoredDeviceId(normalized.host, normalized.port, accountInput.trim());
+    setHasTrustedDevice(false);
   };
 
   const handleOtpSubmit = () => {
@@ -791,237 +968,205 @@ export default function NasDownloadScreen() {
                   <Text style={styles.modalHint}>
                     凭据仅加密存放在本机原生钥匙串，与相册审片模块共享连接配置。
                   </Text>
-                  <View style={styles.segRow}>
-                    {(['https', 'http'] as const).map((s) => (
-                      <Pressable
-                        key={s}
-                        onPress={() => {
-                          setSchemeInput(s);
-                          setLoginError(null);
-                          setPendingCertTrust(null);
-                          if (portInput === '5001' || portInput === '5000') {
-                            setPortInput(s === 'https' ? '5001' : '5000');
-                          }
-                        }}
-                        style={[styles.segBtn, schemeInput === s && styles.segActive]}
-                      >
-                        <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
-                          {s.toUpperCase()}
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </View>
-
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
-                    <TextInput
-                      ref={hostInputRef}
-                      value={hostInput}
-                      onChangeText={(text) => {
-                        setHostInput(text);
-                        setLoginError(null);
-                        setPendingCertTrust(null);
+                  {loginStep === 'otp' ? (
+                    <NasOtpStepSection
+                      endpointSummary={loginEndpointSummary}
+                      noticeText={otpRequiredNotice}
+                      otpValue={otpInput}
+                      onChangeOtp={(text) => {
+                        setOtpInput(sanitizeOtpCode(text));
+                        clearLoginErrors();
+                        setClipboardNotice(null);
                       }}
-                      placeholder="如 192.168.1.10 或 nas.local"
-                      placeholderTextColor={AppTheme.textSecondary}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      spellCheck={false}
-                      keyboardType="url"
-                      textContentType="URL"
-                      autoComplete="off"
-                      returnKeyType="next"
-                      submitBehavior="submit"
-                      inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.host)}
-                      onSubmitEditing={() => portInputRef.current?.focus()}
-                      style={styles.input}
-                    />
-                    {suspiciousHostHint && (
-                      <View style={styles.hostWarnBox}>
-                        <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
-                        <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>端口</Text>
-                    <TextInput
-                      ref={portInputRef}
-                      value={portInput}
-                      onChangeText={(text) => {
-                        setPortInput(text);
-                        setLoginError(null);
-                        setPendingCertTrust(null);
-                      }}
-                      placeholder={schemeInput === 'https' ? '5001' : '5000'}
-                      placeholderTextColor={AppTheme.textSecondary}
-                      keyboardType="number-pad"
-                      textContentType="none"
-                      autoComplete="off"
-                      returnKeyType="next"
-                      submitBehavior="submit"
-                      inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.port)}
-                      onSubmitEditing={() => accountInputRef.current?.focus()}
-                      style={styles.input}
-                    />
-                  </View>
-
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>DSM 账号</Text>
-                    <TextInput
-                      ref={accountInputRef}
-                      value={accountInput}
-                      onChangeText={(text) => {
-                        setAccountInput(text);
-                        setLoginError(null);
-                      }}
-                      placeholder="建议使用非管理员专用下载账号"
-                      placeholderTextColor={AppTheme.textSecondary}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      spellCheck={false}
-                      textContentType="username"
-                      autoComplete="username"
-                      returnKeyType="next"
-                      submitBehavior="submit"
-                      inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.account)}
-                      onSubmitEditing={() => passwordInputRef.current?.focus()}
-                      style={styles.input}
-                    />
-                  </View>
-
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>DSM 密码</Text>
-                    <NasPasswordInput
-                      ref={passwordInputRef}
-                      value={passwordInput}
-                      onChangeText={(text) => {
-                        setPasswordInput(text);
-                        setLoginError(null);
-                      }}
-                      visible={showPassword}
-                      onToggleVisible={() => setShowPassword((v) => !v)}
-                      placeholder="请输入 DSM 密码"
-                      returnKeyType="next"
-                      submitBehavior="submit"
-                      inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.password)}
-                      onFocus={() => {
-                        setTimeout(() => loginScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                      }}
-                      onSubmitEditing={() => otpInputRef.current?.focus()}
-                    />
-                  </View>
-
-                  <View style={styles.fieldGroup}>
-                    <Text style={styles.fieldLabel}>双重验证 2FA 动态码（选填）</Text>
-                    <TextInput
-                      ref={otpInputRef}
-                      value={otpInput}
-                      onChangeText={(text) => {
-                        setOtpInput(text);
-                        setLoginError(null);
-                      }}
-                      placeholder="开启 2FA 时填写 6 位动态码"
-                      placeholderTextColor={AppTheme.textSecondary}
-                      keyboardType="number-pad"
-                      textContentType="oneTimeCode"
-                      autoComplete="one-time-code"
-                      returnKeyType="done"
-                      submitBehavior="blurAndSubmit"
+                      otpInputRef={otpInputRef}
                       inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.otp)}
-                      onFocus={() => {
+                      onFocusOtp={() => {
                         setTimeout(() => loginScrollRef.current?.scrollToEnd({ animated: true }), 120);
                       }}
-                      onSubmitEditing={handleOtpSubmit}
-                      style={styles.input}
+                      onSubmitOtp={handleOtpSubmit}
+                      clipboardHasContent={clipboardHasContent}
+                      clipboardNotice={clipboardNotice}
+                      onPasteFromClipboard={() => void handlePasteOtpFromClipboard()}
+                      rememberDevice={rememberDevice}
+                      onToggleRememberDevice={() => setRememberDevice((v) => !v)}
+                      errorMessage={loginError}
+                      diagnosticDetail={loginErrorDetail}
+                      busy={authBusy}
+                      submitLabel="验证并登录"
+                      onBack={() => {
+                        setLoginStep('credentials');
+                        clearLoginErrors();
+                        setClipboardNotice(null);
+                      }}
                     />
-                  </View>
+                  ) : (
+                    <>
+                      <View style={styles.segRow}>
+                        {(['https', 'http'] as const).map((s) => (
+                          <Pressable
+                            key={s}
+                            onPress={() => {
+                              setSchemeInput(s);
+                              clearLoginErrors();
+                              setPendingCertTrust(null);
+                              if (portInput === '5001' || portInput === '5000') {
+                                setPortInput(s === 'https' ? '5001' : '5000');
+                              }
+                            }}
+                            style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                          >
+                            <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
+                              {s.toUpperCase()}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
 
-                  {pendingCertTrust && (
-                    <View style={styles.certCard}>
-                      <View style={styles.certCardHeader}>
-                        <Ionicons
-                          name={
-                            pendingCertTrust.previousPinnedFingerprint
-                              ? 'alert-circle'
-                              : 'shield-outline'
-                          }
-                          size={16}
-                          color={
-                            pendingCertTrust.previousPinnedFingerprint
-                              ? AppTheme.danger
-                              : AppTheme.accentWarm
-                          }
+                      <View style={styles.fieldGroup}>
+                        <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
+                        <TextInput
+                          ref={hostInputRef}
+                          value={hostInput}
+                          onChangeText={(text) => {
+                            setHostInput(text);
+                            clearLoginErrors();
+                            setPendingCertTrust(null);
+                          }}
+                          placeholder="如 192.168.1.10 或 nas.local（勿填账号）"
+                          placeholderTextColor={AppTheme.textSecondary}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          spellCheck={false}
+                          keyboardType="url"
+                          textContentType="none"
+                          autoComplete="off"
+                          importantForAutofill="no"
+                          returnKeyType="next"
+                          submitBehavior="submit"
+                          inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.host)}
+                          onSubmitEditing={() => portInputRef.current?.focus()}
+                          style={styles.input}
                         />
-                        <Text style={styles.certCardTitle}>
-                          {pendingCertTrust.previousPinnedFingerprint
-                            ? '证书指纹已变更，请重新确认'
-                            : '检测到自签名 HTTPS 证书'}
-                        </Text>
+                        {suspiciousHostHint && (
+                          <View style={styles.hostWarnBox}>
+                            <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
+                            <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
+                          </View>
+                        )}
                       </View>
-                      <Text style={styles.certMetaText}>
-                        主机：{pendingCertTrust.host}:{pendingCertTrust.port}
-                        {pendingCertTrust.subject ? `（${pendingCertTrust.subject}）` : ''}
-                      </Text>
-                      <Text style={styles.certFpLabel}>SHA-256 指纹：</Text>
-                      <Text selectable style={styles.certFpValue}>
-                        {pendingCertTrust.fingerprint}
-                      </Text>
-                      {pendingCertTrust.previousPinnedFingerprint && (
-                        <Text style={styles.certChangedHint}>
-                          先前已信任：{pendingCertTrust.previousPinnedFingerprint}
-                        </Text>
-                      )}
-                      <View style={styles.certActionsRow}>
-                        <Pressable
-                          onPress={() => void handleTrustCertAndLogin()}
-                          disabled={authBusy}
-                          style={[styles.certPrimaryBtn, authBusy && { opacity: 0.6 }]}
-                        >
-                          <Text style={styles.certPrimaryBtnText}>信任此证书并继续登录</Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => void handleSwitchHttpAndLogin()}
-                          disabled={authBusy}
-                          style={[styles.certSecondaryBtn, authBusy && { opacity: 0.6 }]}
-                        >
-                          <Text style={styles.certSecondaryBtnText}>改用 HTTP（5000）登录</Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                  )}
 
-                  {loginError && !pendingCertTrust && (
-                    <View style={styles.modalErrorBoxCol}>
-                      <View style={styles.modalErrorRow}>
-                        <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
-                        <Text style={styles.modalErrorText}>{loginError}</Text>
+                      <View style={styles.fieldGroup}>
+                        <Text style={styles.fieldLabel}>端口</Text>
+                        <TextInput
+                          ref={portInputRef}
+                          value={portInput}
+                          onChangeText={(text) => {
+                            setPortInput(text);
+                            clearLoginErrors();
+                            setPendingCertTrust(null);
+                          }}
+                          placeholder={schemeInput === 'https' ? '5001' : '5000'}
+                          placeholderTextColor={AppTheme.textSecondary}
+                          keyboardType="number-pad"
+                          textContentType="none"
+                          autoComplete="off"
+                          importantForAutofill="no"
+                          returnKeyType="next"
+                          submitBehavior="submit"
+                          inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.port)}
+                          onSubmitEditing={() => accountInputRef.current?.focus()}
+                          style={styles.input}
+                        />
                       </View>
-                      {canOfferHttpSwitch && (
-                        <Pressable
-                          onPress={() => void handleSwitchHttpAndLogin()}
-                          disabled={authBusy}
-                          style={styles.inlineActionBtn}
-                        >
-                          <Text style={styles.inlineActionBtnText}>切换 HTTP（5000）重试</Text>
-                        </Pressable>
+
+                      <View style={styles.fieldGroup}>
+                        <Text style={styles.fieldLabel}>DSM 账号</Text>
+                        <TextInput
+                          ref={accountInputRef}
+                          value={accountInput}
+                          onChangeText={(text) => {
+                            setAccountInput(text);
+                            clearLoginErrors();
+                          }}
+                          placeholder="建议使用非管理员专用下载账号"
+                          placeholderTextColor={AppTheme.textSecondary}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          spellCheck={false}
+                          textContentType="username"
+                          autoComplete="username"
+                          returnKeyType="next"
+                          submitBehavior="submit"
+                          inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.account)}
+                          onSubmitEditing={() => passwordInputRef.current?.focus()}
+                          style={styles.input}
+                        />
+                      </View>
+
+                      <View style={styles.fieldGroup}>
+                        <Text style={styles.fieldLabel}>DSM 密码</Text>
+                        <NasPasswordInput
+                          ref={passwordInputRef}
+                          value={passwordInput}
+                          onChangeText={(text) => {
+                            setPasswordInput(text);
+                            clearLoginErrors();
+                          }}
+                          visible={showPassword}
+                          onToggleVisible={() => setShowPassword((v) => !v)}
+                          placeholder="请输入 DSM 密码"
+                          returnKeyType="done"
+                          submitBehavior="blurAndSubmit"
+                          inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.password)}
+                          onFocus={() => {
+                            setTimeout(() => loginScrollRef.current?.scrollToEnd({ animated: true }), 120);
+                          }}
+                          onSubmitEditing={() => void handleLoginSubmit({ otpCode: '' })}
+                        />
+                      </View>
+
+                      {pendingCertTrust && (
+                        <NasCertTrustCard
+                          cert={pendingCertTrust}
+                          busy={authBusy}
+                          onTrust={() => void handleTrustCertAndLogin()}
+                          onSwitchHttp={() => void handleSwitchHttpAndLogin()}
+                        />
                       )}
-                    </View>
-                  )}
-                  <PrimaryButton
-                    label={authBusy ? '正在验证...' : '登录并同步'}
-                    onPress={() => void handleLoginSubmit()}
-                    disabled={authBusy}
-                  />
-                  {pinnedFingerprint && schemeInput === 'https' && (
-                    <View style={styles.trustedCertRow}>
-                      <Ionicons name="shield-checkmark-outline" size={13} color={AppTheme.success} />
-                      <Text style={styles.trustedCertText}>已信任当前 NAS 自签名证书</Text>
-                      <Pressable onPress={() => void handleClearPinnedCert()} hitSlop={6}>
-                        <Text style={styles.trustedCertClear}>清除信任</Text>
-                      </Pressable>
-                    </View>
+
+                      {loginError && !pendingCertTrust && (
+                        <NasLoginErrorBox
+                          message={loginError}
+                          diagnosticDetail={loginErrorDetail}
+                          showSwitchHttp={loginCanSwitchHttp}
+                          busy={authBusy}
+                          onSwitchHttp={() => void handleSwitchHttpAndLogin()}
+                        />
+                      )}
+                      <PrimaryButton
+                        label={authBusy ? '正在验证...' : '登录并同步'}
+                        onPress={() => void handleLoginSubmit({ otpCode: '' })}
+                        disabled={authBusy}
+                      />
+                      {hasTrustedDevice && (
+                        <View style={styles.trustedCertRow}>
+                          <Ionicons name="checkmark-circle-outline" size={13} color={AppTheme.success} />
+                          <Text style={styles.trustedCertText}>已记住本机可信设备 · 免重复输入 2FA</Text>
+                          <Pressable onPress={() => void handleClearTrustedDevice()} hitSlop={6}>
+                            <Text style={styles.trustedCertClear}>清除</Text>
+                          </Pressable>
+                        </View>
+                      )}
+                      {pinnedFingerprint && schemeInput === 'https' && (
+                        <View style={styles.trustedCertRow}>
+                          <Ionicons name="shield-checkmark-outline" size={13} color={AppTheme.success} />
+                          <Text style={styles.trustedCertText}>已信任当前 NAS 自签名证书</Text>
+                          <Pressable onPress={() => void handleClearPinnedCert()} hitSlop={6}>
+                            <Text style={styles.trustedCertClear}>清除信任</Text>
+                          </Pressable>
+                        </View>
+                      )}
+                    </>
                   )}
                   <View style={styles.modalFooterRow}>
                     {sid && (
@@ -1038,9 +1183,16 @@ export default function NasDownloadScreen() {
             </View>
           </KeyboardAvoidingView>
         </View>
-        {Object.values(NAS_LOGIN_ACCESSORY_IDS).map((nativeID) => (
-          <KeyboardDoneAccessory key={nativeID} nativeID={nativeID} />
-        ))}
+        {loginStep === 'otp' ? (
+          <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.otp} />
+        ) : (
+          <>
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.host} />
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.port} />
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.account} />
+            <KeyboardDoneAccessory nativeID={NAS_LOGIN_ACCESSORY_IDS.password} />
+          </>
+        )}
       </Modal>
 
       {/* 新建下载弹窗 */}

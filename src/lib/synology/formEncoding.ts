@@ -49,9 +49,84 @@ export function mapSynologyError(code: number, scope: 'auth' | 'ds' | 'foto' = '
       return '需要 6 位双重验证（2FA）动态码（403）';
     case 404:
       return '双重验证动态码错误或已过期（404）';
+    case 406:
+      return '该账号已强制要求双重验证（2FA），请先在 DSM 网页端完成绑定（406）';
+    case 407:
+      return '当前设备 IP 因多次失败已被群晖临时封锁，请在 DSM 控制面板解除后重试（407）';
     default:
       return `群晖接口返回异常（错误码 ${code}）`;
   }
+}
+
+export function isSynologySessionExpiredCode(code: number): boolean {
+  return code === 105 || code === 106 || code === 107 || code === 119;
+}
+
+export function buildNasDeviceTrustKey(host: string, port: number, account: string): string {
+  return `${host.trim().toLowerCase()}:${port}:${account.trim().toLowerCase()}`;
+}
+
+export function sanitizeOtpCode(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 6);
+}
+
+/**
+ * 从剪贴板文本中智能提取 6 位动态验证码（兼容 `648 841`、`648-841`、`验证码：648841`），
+ * 自动过滤磁力链、URL、超长文本以及 7 位以上连续数字串。
+ */
+export function extractOtpFromClipboard(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 200) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('magnet:') || lower.includes('http://') || lower.includes('https://')) {
+    return null;
+  }
+
+  const compact = trimmed.replace(/[\s-]+/g, '');
+  if (/^\d{6}$/.test(compact)) {
+    return compact;
+  }
+
+  const splitMatch = trimmed.match(/(?:^|[^\d])(\d{3})[\s-](\d{3})(?:$|[^\d])/);
+  if (splitMatch) {
+    return `${splitMatch[1]}${splitMatch[2]}`;
+  }
+
+  const sixDigitMatch = trimmed.match(/(?:^|[^\d])(\d{6})(?:$|[^\d])/);
+  if (sixDigitMatch) {
+    return sixDigitMatch[1];
+  }
+
+  return null;
+}
+
+export interface NasDiagnosticDetailInput {
+  endpointUrl?: string;
+  errorCode?: string;
+  osErrorCode?: number;
+  transport?: 'native' | 'fetch';
+  rawMessage?: string;
+}
+
+/**
+ * 生成单行脱敏网络诊断信息（不含账号密码、SID 或令牌），便于真机快速定位连接问题。
+ */
+export function formatNasDiagnosticDetail(info: NasDiagnosticDetailInput): string {
+  const parts: string[] = [];
+  if (info.endpointUrl) {
+    parts.push(`目标：${info.endpointUrl}`);
+  }
+  const code = (info.errorCode ?? '').trim();
+  const hasOsCode = typeof info.osErrorCode === 'number' && Number.isFinite(info.osErrorCode);
+  if (code || hasOsCode) {
+    const codeText = code && hasOsCode ? `${code} (${info.osErrorCode})` : code || String(info.osErrorCode);
+    parts.push(`诊断：${codeText}`);
+  }
+  if (info.transport) {
+    parts.push(`通道：${info.transport === 'native' ? '原生TLS' : 'fetch'}`);
+  }
+  return parts.join(' · ');
 }
 
 export interface NormalizedNasEndpoint {

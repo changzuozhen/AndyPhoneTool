@@ -34,6 +34,7 @@ export type NativeTlsHttpResponse = {
   certFingerprint?: string;
   certSubject?: string;
   errorCode?: string;
+  osErrorCode?: number;
   errorMessage?: string;
 };
 
@@ -45,5 +46,6 @@ export type NativeTlsDownloadResponse = {
   certFingerprint?: string;
   certSubject?: string;
   errorCode?: string;
+  osErrorCode?: number;
   errorMessage?: string;
 };

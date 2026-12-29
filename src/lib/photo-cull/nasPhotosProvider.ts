@@ -7,6 +7,7 @@ import {
   buildNasBaseUrl,
   downloadSynologyThumbToCache,
   postSynologyForm,
+  SynologyApiError,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
 import { groupSynologyStemAssets } from './cullEngine';
@@ -54,7 +55,8 @@ async function resolvePhotosFolderId(
       _sid: sid,
     });
     if (!resp.success) {
-      throw new Error(mapSynologyError(resp.error?.code ?? -1, 'foto'));
+      const code = resp.error?.code ?? -1;
+      throw new SynologyApiError(code, mapSynologyError(code, 'foto'));
     }
     const found = (resp.data?.list ?? []).find(
       (f) => f.name.toLowerCase() === seg.toLowerCase(),
@@ -88,7 +90,8 @@ export async function fetchNasPhotoAssets(
     _sid: sid,
   });
   if (!resp.success) {
-    throw new Error(mapSynologyError(resp.error?.code ?? -1, 'foto'));
+    const code = resp.error?.code ?? -1;
+    throw new SynologyApiError(code, mapSynologyError(code, 'foto'));
   }
 
   const rawItems: SynologyRawItem[] = (resp.data?.list ?? []).map((it) => {

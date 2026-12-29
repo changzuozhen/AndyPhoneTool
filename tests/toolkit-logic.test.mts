@@ -46,13 +46,18 @@ import {
 } from '../src/lib/photo-cull/zoomMath.ts';
 import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
+  buildNasDeviceTrustKey,
   buildNasTrustKey,
   classifyNasNetworkError,
   detectSuspiciousNasHost,
   encodeSynologyForm,
+  extractOtpFromClipboard,
+  formatNasDiagnosticDetail,
+  isSynologySessionExpiredCode,
   mapSynologyError,
   normalizeCertFingerprint,
   normalizeNasServerEndpoint,
+  sanitizeOtpCode,
   sanitizeTorrentFilename,
 } from '../src/lib/synology/formEncoding.ts';
 
@@ -455,6 +460,50 @@ test('Synology: 证书指纹标准化、疑似误填地址检测与网络错误�
       scheme: 'http',
     }).kind,
     'ats_blocked',
+  );
+});
+
+test('Synology: 两段式 OTP 清洗、剪贴板提取、可信设备键、会话过期码与诊断详情', () => {
+  assert.equal(buildNasDeviceTrustKey('NAS.Local ', 5001, ' Alice '), 'nas.local:5001:alice');
+  assert.equal(isSynologySessionExpiredCode(105), true);
+  assert.equal(isSynologySessionExpiredCode(106), true);
+  assert.equal(isSynologySessionExpiredCode(107), true);
+  assert.equal(isSynologySessionExpiredCode(119), true);
+  assert.equal(isSynologySessionExpiredCode(400), false);
+  assert.equal(isSynologySessionExpiredCode(403), false);
+  assert.match(mapSynologyError(406, 'auth'), /406/);
+  assert.match(mapSynologyError(407, 'auth'), /407/);
+
+  assert.equal(sanitizeOtpCode('648 841-99'), '648841');
+  assert.equal(extractOtpFromClipboard('648841'), '648841');
+  assert.equal(extractOtpFromClipboard(' 648 841 '), '648841');
+  assert.equal(extractOtpFromClipboard('648-841'), '648841');
+  assert.equal(extractOtpFromClipboard('您的验证码：648841，30 秒内有效'), '648841');
+  assert.equal(extractOtpFromClipboard('Verification code: 123 456'), '123456');
+
+  // 过滤空串、超长数字、磁力链与 HTTP URL
+  assert.equal(extractOtpFromClipboard(''), null);
+  assert.equal(extractOtpFromClipboard('12345678'), null);
+  assert.equal(extractOtpFromClipboard('magnet:?xt=urn:btih:123456ABCDEF'), null);
+  assert.equal(extractOtpFromClipboard('https://example.com/item/648841'), null);
+  assert.equal(extractOtpFromClipboard('a'.repeat(201)), null);
+
+  assert.equal(
+    formatNasDiagnosticDetail({
+      endpointUrl: 'https://192.168.1.10:5001/webapi/entry.cgi',
+      errorCode: 'TLS_ERROR',
+      osErrorCode: -1200,
+      transport: 'native',
+    }),
+    '目标：https://192.168.1.10:5001/webapi/entry.cgi · 诊断：TLS_ERROR (-1200) · 通道：原生TLS',
+  );
+  assert.equal(
+    formatNasDiagnosticDetail({
+      endpointUrl: 'http://nas.local:5000/webapi/entry.cgi',
+      errorCode: 'TIMEOUT',
+      transport: 'fetch',
+    }),
+    '目标：http://nas.local:5000/webapi/entry.cgi · 诊断：TIMEOUT · 通道：fetch',
   );
 });
 
