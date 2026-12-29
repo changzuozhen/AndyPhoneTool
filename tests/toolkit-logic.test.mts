@@ -37,6 +37,7 @@ import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-
 import {
   encodeSynologyForm,
   mapSynologyError,
+  normalizeNasServerEndpoint,
   sanitizeTorrentFilename,
 } from '../src/lib/synology/formEncoding.ts';
 
@@ -364,6 +365,28 @@ test('Synology: RFC 3986 magnet 编码、文件名 ASCII 清洗与错误码映�
   assert.equal(sanitizeTorrentFilename('ubuntu-26.04'), 'ubuntu-26.04.torrent');
   assert.match(mapSynologyError(403, 'auth'), /2FA/);
   assert.match(mapSynologyError(105, 'ds'), /Download Station/);
+
+  // 清洗用户粘贴的完整 NAS URL / 带端口主机名 / IPv6 字面量
+  assert.deepEqual(
+    normalizeNasServerEndpoint('http://192.168.1.10:5000/', 'https', 5001),
+    { scheme: 'http', host: '192.168.1.10', port: 5000 },
+  );
+  assert.deepEqual(
+    normalizeNasServerEndpoint('https://nas.example.com/photo/', 'http', 5000),
+    { scheme: 'https', host: 'nas.example.com', port: 5001 },
+  );
+  assert.deepEqual(
+    normalizeNasServerEndpoint('192.168.1.10:5000', 'https', 5001),
+    { scheme: 'https', host: '192.168.1.10', port: 5000 },
+  );
+  assert.deepEqual(
+    normalizeNasServerEndpoint('nas.local', 'https', 5001),
+    { scheme: 'https', host: 'nas.local', port: 5001 },
+  );
+  assert.deepEqual(
+    normalizeNasServerEndpoint('https://[fd00::1]:5001/webapi', 'http', 5000),
+    { scheme: 'https', host: '[fd00::1]', port: 5001 },
+  );
 });
 
 test('NetSpeed: byte/bit 单位换算、60 点波形归一化与延迟抖动评级', () => {

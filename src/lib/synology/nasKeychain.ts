@@ -6,7 +6,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
-import { encodeSynologyForm, mapSynologyError } from './formEncoding';
+import { encodeSynologyForm, mapSynologyError, normalizeNasServerEndpoint } from './formEncoding';
 
 export type SynologySessionName = 'DownloadStation' | 'Foto';
 
@@ -60,8 +60,8 @@ async function deleteSecret(key: string): Promise<void> {
 }
 
 export function buildNasBaseUrl(cfg: NasServerConfig): string {
-  const cleanHost = cfg.host.trim();
-  return `${cfg.scheme}://${cleanHost}:${cfg.port}`;
+  const normalized = normalizeNasServerEndpoint(cfg.host, cfg.scheme, cfg.port);
+  return `${normalized.scheme}://${normalized.host}:${normalized.port}`;
 }
 
 export async function loadNasConfig(): Promise<NasServerConfig> {

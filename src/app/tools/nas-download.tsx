@@ -9,10 +9,12 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Keyboard,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -24,6 +26,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
@@ -42,7 +45,12 @@ import {
   type DownloadTaskItem,
   type NasFolderNode,
 } from '@/lib/synology/downloadStationClient';
-import { formatBytes, formatEta, formatSpeedBps } from '@/lib/synology/formEncoding';
+import {
+  formatBytes,
+  formatEta,
+  formatSpeedBps,
+  normalizeNasServerEndpoint,
+} from '@/lib/synology/formEncoding';
 import {
   clearStoredSid,
   DEFAULT_NAS_CONFIG,
@@ -52,6 +60,19 @@ import {
   loginSynologySession,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
+
+const NAS_LOGIN_ACCESSORY_IDS = {
+  host: 'nas-download-login-host-kb',
+  port: 'nas-download-login-port-kb',
+  account: 'nas-download-login-account-kb',
+  password: 'nas-download-login-password-kb',
+  otp: 'nas-download-login-otp-kb',
+} as const;
+
+const NAS_ADD_ACCESSORY_IDS = {
+  uri: 'nas-download-add-uri-kb',
+  dest: 'nas-download-add-dest-kb',
+} as const;
 
 const FILTERS: { key: DownloadFilterKey; label: string }[] = [
   { key: 'all', label: '全部' },
@@ -94,6 +115,7 @@ export default function NasDownloadScreen() {
   const [passwordInput, setPasswordInput] = useState('');
   const [otpInput, setOtpInput] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
 
   // 新建下载弹窗状态
   const [addOpen, setAddOpen] = useState(false);
@@ -101,6 +123,40 @@ export default function NasDownloadScreen() {
   const [destInput, setDestInput] = useState('');
   const [pickedFile, setPickedFile] = useState<DocumentPicker.DocumentPickerAsset | null>(null);
   const [addBusy, setAddBusy] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
+
+  const loginScrollRef = useRef<ScrollView>(null);
+  const hostInputRef = useRef<TextInput>(null);
+  const portInputRef = useRef<TextInput>(null);
+  const accountInputRef = useRef<TextInput>(null);
+  const passwordInputRef = useRef<TextInput>(null);
+  const otpInputRef = useRef<TextInput>(null);
+
+  const addScrollRef = useRef<ScrollView>(null);
+  const uriInputRef = useRef<TextInput>(null);
+  const destInputRef = useRef<TextInput>(null);
+
+  const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
+
+  const openLoginModal = useCallback(() => {
+    setLoginError(null);
+    setLoginOpen(true);
+  }, []);
+
+  const closeLoginModal = useCallback(() => {
+    Keyboard.dismiss();
+    setLoginOpen(false);
+  }, []);
+
+  const openAddModal = useCallback(() => {
+    setAddError(null);
+    setAddOpen(true);
+  }, []);
+
+  const closeAddModal = useCallback(() => {
+    Keyboard.dismiss();
+    setAddOpen(false);
+  }, []);
 
   // 目录浏览状态
   const [folderModalOpen, setFolderModalOpen] = useState(false);
@@ -134,9 +190,9 @@ export default function NasDownloadScreen() {
     if (typeof params.magnet === 'string' && params.magnet.startsWith('magnet:')) {
       setUriInput(params.magnet);
       setPickedFile(null);
-      setAddOpen(true);
+      openAddModal();
     }
-  }, [params.magnet]);
+  }, [openAddModal, params.magnet]);
 
   const refreshTasks = useCallback(
     async (silent = false) => {
@@ -195,20 +251,28 @@ export default function NasDownloadScreen() {
   }, [filter, tasks]);
 
   const handleLoginSubmit = async () => {
-    const cleanHost = hostInput.trim();
+    Keyboard.dismiss();
+    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
+    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
     const cleanAcc = accountInput.trim();
-    if (!cleanHost || !cleanAcc || !passwordInput) {
-      setErrorMsg('请填写 NAS 地址、账号和密码');
+    if (!normalized.host || !cleanAcc || !passwordInput) {
+      const msg = '请填写 NAS 地址、账号和密码';
+      setLoginError(msg);
+      setErrorMsg(msg);
       return;
     }
+    setSchemeInput(normalized.scheme);
+    setHostInput(normalized.host);
+    setPortInput(String(normalized.port));
     setAuthBusy(true);
+    setLoginError(null);
     setErrorMsg(null);
     try {
       const nextCfg: NasServerConfig = {
         ...config,
-        scheme: schemeInput,
-        host: cleanHost,
-        port: Number(portInput) || (schemeInput === 'https' ? 5001 : 5000),
+        scheme: normalized.scheme,
+        host: normalized.host,
+        port: normalized.port,
         account: cleanAcc,
       };
       const res = await loginSynologySession(nextCfg, passwordInput, 'DownloadStation', otpInput);
@@ -216,15 +280,26 @@ export default function NasDownloadScreen() {
       setSid(res.sid);
       setMode('nas');
       setOtpInput('');
+      setLoginError(null);
       setLoginOpen(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoginError(msg);
+      setErrorMsg(msg);
     } finally {
       setAuthBusy(false);
     }
   };
 
+  const handleOtpSubmit = () => {
+    Keyboard.dismiss();
+    if (!authBusy && hostInput.trim() && accountInput.trim() && passwordInput) {
+      void handleLoginSubmit();
+    }
+  };
+
   const handleLogout = async () => {
+    Keyboard.dismiss();
     await clearStoredSid('DownloadStation');
     setSid(null);
     setMode('demo');
@@ -283,6 +358,7 @@ export default function NasDownloadScreen() {
   };
 
   const openFolderPicker = async () => {
+    Keyboard.dismiss();
     if (mode === 'demo' || !sid) {
       setFolders([
         { name: 'downloads', path: '/downloads', isShare: true },
@@ -323,8 +399,11 @@ export default function NasDownloadScreen() {
   };
 
   const handleCreateTask = async () => {
+    Keyboard.dismiss();
     if (!uriInput.trim() && !pickedFile) {
-      setErrorMsg('请输入磁力/HTTP 链接或选择一个 .torrent 文件');
+      const msg = '请输入磁力/HTTP 链接或选择一个 .torrent 文件';
+      setAddError(msg);
+      setErrorMsg(msg);
       return;
     }
     if (mode === 'demo') {
@@ -346,16 +425,19 @@ export default function NasDownloadScreen() {
         },
         ...prev,
       ]);
+      setAddError(null);
       setAddOpen(false);
       setUriInput('');
       setPickedFile(null);
       return;
     }
     if (!sid) {
-      setLoginOpen(true);
+      setAddOpen(false);
+      openLoginModal();
       return;
     }
     setAddBusy(true);
+    setAddError(null);
     setErrorMsg(null);
     try {
       if (pickedFile) {
@@ -373,14 +455,24 @@ export default function NasDownloadScreen() {
       } else {
         await createTaskFromUri(config, sid, uriInput.trim(), destInput);
       }
+      setAddError(null);
       setAddOpen(false);
       setUriInput('');
       setPickedFile(null);
       await refreshTasks(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setAddError(msg);
+      setErrorMsg(msg);
     } finally {
       setAddBusy(false);
+    }
+  };
+
+  const handleDestSubmit = () => {
+    Keyboard.dismiss();
+    if (!addBusy && (uriInput.trim() || pickedFile)) {
+      void handleCreateTask();
     }
   };
 
@@ -392,14 +484,14 @@ export default function NasDownloadScreen() {
         onBack={() => router.back()}
         rightSlot={
           <View style={styles.headerActions}>
-            <Pressable onPress={() => setLoginOpen(true)} style={styles.headerBtn}>
+            <Pressable onPress={openLoginModal} style={styles.headerBtn}>
               <Ionicons
                 name={sid ? 'key' : 'key-outline'}
                 size={18}
                 color={sid ? AppTheme.success : AppTheme.textSecondary}
               />
             </Pressable>
-            <Pressable onPress={() => setAddOpen(true)} style={styles.headerBtn}>
+            <Pressable onPress={openAddModal} style={styles.headerBtn}>
               <Ionicons name="add" size={20} color={AppTheme.accent} />
             </Pressable>
           </View>
@@ -416,7 +508,7 @@ export default function NasDownloadScreen() {
             <Pressable
               key={m.id}
               onPress={() => {
-                if (m.id === 'nas' && !sid) setLoginOpen(true);
+                if (m.id === 'nas' && !sid) openLoginModal();
                 setMode(m.id);
               }}
               style={[styles.modeBtn, mode === m.id && styles.modeBtnActive]}
@@ -553,151 +645,330 @@ export default function NasDownloadScreen() {
       </ScrollView>
 
       {/* NAS 登录弹窗 */}
-      <Modal visible={loginOpen} transparent animationType="slide" onRequestClose={() => setLoginOpen(false)}>
+      <Modal visible={loginOpen} transparent animationType="slide" onRequestClose={closeLoginModal}>
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>连接群晖 NAS</Text>
-            <Text style={styles.modalHint}>
-              凭据仅加密存放在本机原生钥匙串，与相册审片模块共享连接配置。
-            </Text>
-            <View style={styles.segRow}>
-              {(['https', 'http'] as const).map((s) => (
-                <Pressable
-                  key={s}
-                  onPress={() => {
-                    setSchemeInput(s);
-                    if (portInput === '5001' || portInput === '5000') {
-                      setPortInput(s === 'https' ? '5001' : '5000');
-                    }
-                  }}
-                  style={[styles.segBtn, schemeInput === s && styles.segActive]}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={Keyboard.dismiss}
+            accessible={false}
+          />
+          <KeyboardAvoidingView
+            style={styles.modalKav}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            pointerEvents="box-none"
+          >
+            <View
+              style={[
+                styles.modalCardWrap,
+                {
+                  paddingTop: Math.max(insets.top + 12, 20),
+                  paddingBottom: Math.max(insets.bottom + 12, 20),
+                },
+              ]}
+              pointerEvents="box-none"
+            >
+              <View style={styles.modalCard}>
+                <View style={styles.modalHeader}>
+                  <Text style={styles.modalTitle}>连接群晖 NAS</Text>
+                  <View style={styles.modalHeaderActions}>
+                    <Pressable
+                      onPress={Keyboard.dismiss}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="收起键盘"
+                      style={({ pressed }) => [styles.dismissKbBtn, pressed && { opacity: 0.72 }]}
+                    >
+                      <Ionicons name="chevron-down" size={14} color={AppTheme.textSecondary} />
+                      <Text style={styles.dismissKbText}>收起键盘</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={closeLoginModal}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="关闭弹窗"
+                      style={({ pressed }) => [styles.modalCloseBtn, pressed && { opacity: 0.72 }]}
+                    >
+                      <Ionicons name="close" size={18} color={AppTheme.textSecondary} />
+                    </Pressable>
+                  </View>
+                </View>
+
+                <ScrollView
+                  ref={loginScrollRef}
+                  style={styles.modalScroll}
+                  contentContainerStyle={styles.modalScrollContent}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode="on-drag"
+                  showsVerticalScrollIndicator={false}
                 >
-                  <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
-                    {s.toUpperCase()}
+                  <Text style={styles.modalHint}>
+                    凭据仅加密存放在本机原生钥匙串，与相册审片模块共享连接配置。
                   </Text>
-                </Pressable>
-              ))}
+                  <View style={styles.segRow}>
+                    {(['https', 'http'] as const).map((s) => (
+                      <Pressable
+                        key={s}
+                        onPress={() => {
+                          setSchemeInput(s);
+                          if (portInput === '5001' || portInput === '5000') {
+                            setPortInput(s === 'https' ? '5001' : '5000');
+                          }
+                        }}
+                        style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                      >
+                        <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
+                          {s.toUpperCase()}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                  <TextInput
+                    ref={hostInputRef}
+                    value={hostInput}
+                    onChangeText={setHostInput}
+                    placeholder="NAS 主机名或局域网 IP（如 nas.local）"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.host)}
+                    onSubmitEditing={() => portInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <TextInput
+                    ref={portInputRef}
+                    value={portInput}
+                    onChangeText={setPortInput}
+                    placeholder="端口 5001"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    keyboardType="number-pad"
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.port)}
+                    onSubmitEditing={() => accountInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <TextInput
+                    ref={accountInputRef}
+                    value={accountInput}
+                    onChangeText={setAccountInput}
+                    placeholder="DSM 账号（建议使用非管理员专用下载账号）"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    textContentType="username"
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.account)}
+                    onSubmitEditing={() => passwordInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <TextInput
+                    ref={passwordInputRef}
+                    value={passwordInput}
+                    onChangeText={setPasswordInput}
+                    placeholder="DSM 密码"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    secureTextEntry
+                    textContentType="password"
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.password)}
+                    onFocus={() => {
+                      setTimeout(() => loginScrollRef.current?.scrollToEnd({ animated: true }), 120);
+                    }}
+                    onSubmitEditing={() => otpInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <TextInput
+                    ref={otpInputRef}
+                    value={otpInput}
+                    onChangeText={setOtpInput}
+                    placeholder="6 位动态验证码（开启 2FA 时填写）"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    keyboardType="number-pad"
+                    textContentType="oneTimeCode"
+                    returnKeyType="done"
+                    submitBehavior="blurAndSubmit"
+                    inputAccessoryViewID={iosAccessoryId(NAS_LOGIN_ACCESSORY_IDS.otp)}
+                    onFocus={() => {
+                      setTimeout(() => loginScrollRef.current?.scrollToEnd({ animated: true }), 120);
+                    }}
+                    onSubmitEditing={handleOtpSubmit}
+                    style={styles.input}
+                  />
+                  {loginError && (
+                    <View style={styles.modalErrorBox}>
+                      <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
+                      <Text style={styles.modalErrorText}>{loginError}</Text>
+                    </View>
+                  )}
+                  <PrimaryButton
+                    label={authBusy ? '正在验证...' : '登录并同步'}
+                    onPress={() => void handleLoginSubmit()}
+                    disabled={authBusy}
+                  />
+                  <View style={styles.modalFooterRow}>
+                    {sid && (
+                      <Pressable onPress={() => void handleLogout()}>
+                        <Text style={{ color: AppTheme.danger, fontSize: 13, fontWeight: '600' }}>退出登录</Text>
+                      </Pressable>
+                    )}
+                    <Pressable onPress={closeLoginModal} style={{ marginLeft: 'auto' }}>
+                      <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
+                    </Pressable>
+                  </View>
+                </ScrollView>
+              </View>
             </View>
-            <TextInput
-              value={hostInput}
-              onChangeText={setHostInput}
-              placeholder="NAS 主机名或局域网 IP（如 nas.local）"
-              placeholderTextColor={AppTheme.textSecondary}
-              autoCapitalize="none"
-              style={styles.input}
-            />
-            <TextInput
-              value={portInput}
-              onChangeText={setPortInput}
-              placeholder="端口 5001"
-              placeholderTextColor={AppTheme.textSecondary}
-              keyboardType="number-pad"
-              style={styles.input}
-            />
-            <TextInput
-              value={accountInput}
-              onChangeText={setAccountInput}
-              placeholder="DSM 账号（建议使用非管理员专用下载账号）"
-              placeholderTextColor={AppTheme.textSecondary}
-              autoCapitalize="none"
-              style={styles.input}
-            />
-            <TextInput
-              value={passwordInput}
-              onChangeText={setPasswordInput}
-              placeholder="DSM 密码"
-              placeholderTextColor={AppTheme.textSecondary}
-              secureTextEntry
-              style={styles.input}
-            />
-            <TextInput
-              value={otpInput}
-              onChangeText={setOtpInput}
-              placeholder="6 位动态验证码（开启 2FA 时填写）"
-              placeholderTextColor={AppTheme.textSecondary}
-              keyboardType="number-pad"
-              style={styles.input}
-            />
-            <PrimaryButton
-              label={authBusy ? '正在验证...' : '登录并同步'}
-              onPress={() => void handleLoginSubmit()}
-              disabled={authBusy}
-            />
-            <View style={styles.modalFooterRow}>
-              {sid && (
-                <Pressable onPress={() => void handleLogout()}>
-                  <Text style={{ color: AppTheme.danger, fontSize: 13, fontWeight: '600' }}>退出登录</Text>
-                </Pressable>
-              )}
-              <Pressable onPress={() => setLoginOpen(false)} style={{ marginLeft: 'auto' }}>
-                <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
-              </Pressable>
-            </View>
-          </View>
+          </KeyboardAvoidingView>
         </View>
+        {Object.values(NAS_LOGIN_ACCESSORY_IDS).map((nativeID) => (
+          <KeyboardDoneAccessory key={nativeID} nativeID={nativeID} />
+        ))}
       </Modal>
 
       {/* 新建下载弹窗 */}
-      <Modal visible={addOpen} transparent animationType="slide" onRequestClose={() => setAddOpen(false)}>
+      <Modal visible={addOpen} transparent animationType="slide" onRequestClose={closeAddModal}>
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>新建下载任务</Text>
-            <View style={styles.quickBtnRow}>
-              <Pressable onPress={() => void handlePasteClipboard()} style={styles.secondaryBtn}>
-                <Ionicons name="clipboard-outline" size={14} color={AppTheme.accent} />
-                <Text style={styles.secondaryText}>粘贴剪贴板链接</Text>
-              </Pressable>
-              <Pressable onPress={() => void handlePickTorrent()} style={styles.secondaryBtn}>
-                <Ionicons name="document-attach-outline" size={14} color={AppTheme.accentWarm} />
-                <Text style={styles.secondaryText}>选择 .torrent 文件</Text>
-              </Pressable>
-            </View>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={Keyboard.dismiss}
+            accessible={false}
+          />
+          <KeyboardAvoidingView
+            style={styles.modalKav}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            pointerEvents="box-none"
+          >
+            <View
+              style={[
+                styles.modalCardWrap,
+                {
+                  paddingTop: Math.max(insets.top + 12, 20),
+                  paddingBottom: Math.max(insets.bottom + 12, 20),
+                },
+              ]}
+              pointerEvents="box-none"
+            >
+              <View style={styles.modalCard}>
+                <View style={styles.modalHeader}>
+                  <Text style={styles.modalTitle}>新建下载任务</Text>
+                  <View style={styles.modalHeaderActions}>
+                    <Pressable
+                      onPress={Keyboard.dismiss}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="收起键盘"
+                      style={({ pressed }) => [styles.dismissKbBtn, pressed && { opacity: 0.72 }]}
+                    >
+                      <Ionicons name="chevron-down" size={14} color={AppTheme.textSecondary} />
+                      <Text style={styles.dismissKbText}>收起键盘</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={closeAddModal}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="关闭弹窗"
+                      style={({ pressed }) => [styles.modalCloseBtn, pressed && { opacity: 0.72 }]}
+                    >
+                      <Ionicons name="close" size={18} color={AppTheme.textSecondary} />
+                    </Pressable>
+                  </View>
+                </View>
 
-            {pickedFile ? (
-              <View style={styles.pickedBox}>
-                <Text style={styles.pickedName} numberOfLines={1}>
-                  种子文件：{pickedFile.name}
-                </Text>
-                <Pressable onPress={() => setPickedFile(null)}>
-                  <Ionicons name="close-circle" size={18} color={AppTheme.textSecondary} />
-                </Pressable>
+                <ScrollView
+                  ref={addScrollRef}
+                  style={styles.modalScroll}
+                  contentContainerStyle={styles.modalScrollContent}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode="on-drag"
+                  showsVerticalScrollIndicator={false}
+                >
+                  <View style={styles.quickBtnRow}>
+                    <Pressable onPress={() => void handlePasteClipboard()} style={styles.secondaryBtn}>
+                      <Ionicons name="clipboard-outline" size={14} color={AppTheme.accent} />
+                      <Text style={styles.secondaryText}>粘贴剪贴板链接</Text>
+                    </Pressable>
+                    <Pressable onPress={() => void handlePickTorrent()} style={styles.secondaryBtn}>
+                      <Ionicons name="document-attach-outline" size={14} color={AppTheme.accentWarm} />
+                      <Text style={styles.secondaryText}>选择 .torrent 文件</Text>
+                    </Pressable>
+                  </View>
+
+                  {pickedFile ? (
+                    <View style={styles.pickedBox}>
+                      <Text style={styles.pickedName} numberOfLines={1}>
+                        种子文件：{pickedFile.name}
+                      </Text>
+                      <Pressable onPress={() => setPickedFile(null)}>
+                        <Ionicons name="close-circle" size={18} color={AppTheme.textSecondary} />
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <TextInput
+                      ref={uriInputRef}
+                      value={uriInput}
+                      onChangeText={setUriInput}
+                      placeholder="magnet:?xt=urn:btih:... 或 https://..."
+                      placeholderTextColor={AppTheme.textSecondary}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      multiline
+                      returnKeyType="next"
+                      submitBehavior="submit"
+                      inputAccessoryViewID={iosAccessoryId(NAS_ADD_ACCESSORY_IDS.uri)}
+                      onSubmitEditing={() => destInputRef.current?.focus()}
+                      style={[styles.input, { minHeight: 72, textAlignVertical: 'top' }]}
+                    />
+                  )}
+
+                  <View style={styles.destRow}>
+                    <TextInput
+                      ref={destInputRef}
+                      value={destInput}
+                      onChangeText={setDestInput}
+                      placeholder="保存目录（留空使用默认）"
+                      placeholderTextColor={AppTheme.textSecondary}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      returnKeyType="done"
+                      submitBehavior="blurAndSubmit"
+                      inputAccessoryViewID={iosAccessoryId(NAS_ADD_ACCESSORY_IDS.dest)}
+                      onFocus={() => {
+                        setTimeout(() => addScrollRef.current?.scrollToEnd({ animated: true }), 120);
+                      }}
+                      onSubmitEditing={handleDestSubmit}
+                      style={[styles.input, { flex: 1 }]}
+                    />
+                    <Pressable onPress={() => void openFolderPicker()} style={styles.browseBtn}>
+                      <Ionicons name="folder-open-outline" size={18} color={AppTheme.textPrimary} />
+                    </Pressable>
+                  </View>
+
+                  {addError && (
+                    <View style={styles.modalErrorBox}>
+                      <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
+                      <Text style={styles.modalErrorText}>{addError}</Text>
+                    </View>
+                  )}
+
+                  <PrimaryButton
+                    label={addBusy ? '正在提交...' : '添加到 Download Station'}
+                    onPress={() => void handleCreateTask()}
+                    disabled={addBusy}
+                  />
+                  <Pressable onPress={closeAddModal} style={{ alignSelf: 'flex-end', paddingTop: 4 }}>
+                    <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>取消</Text>
+                  </Pressable>
+                </ScrollView>
               </View>
-            ) : (
-              <TextInput
-                value={uriInput}
-                onChangeText={setUriInput}
-                placeholder="magnet:?xt=urn:btih:... 或 https://..."
-                placeholderTextColor={AppTheme.textSecondary}
-                autoCapitalize="none"
-                multiline
-                style={[styles.input, { minHeight: 72 }]}
-              />
-            )}
-
-            <View style={styles.destRow}>
-              <TextInput
-                value={destInput}
-                onChangeText={setDestInput}
-                placeholder="保存目录（留空使用默认）"
-                placeholderTextColor={AppTheme.textSecondary}
-                autoCapitalize="none"
-                style={[styles.input, { flex: 1 }]}
-              />
-              <Pressable onPress={() => void openFolderPicker()} style={styles.browseBtn}>
-                <Ionicons name="folder-open-outline" size={18} color={AppTheme.textPrimary} />
-              </Pressable>
             </View>
-
-            <PrimaryButton
-              label={addBusy ? '正在提交...' : '添加到 Download Station'}
-              onPress={() => void handleCreateTask()}
-              disabled={addBusy}
-            />
-            <Pressable onPress={() => setAddOpen(false)} style={{ alignSelf: 'flex-end', paddingTop: 4 }}>
-              <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>取消</Text>
-            </Pressable>
-          </View>
+          </KeyboardAvoidingView>
         </View>
+        {!pickedFile && <KeyboardDoneAccessory nativeID={NAS_ADD_ACCESSORY_IDS.uri} />}
+        <KeyboardDoneAccessory nativeID={NAS_ADD_ACCESSORY_IDS.dest} />
       </Modal>
 
       {/* NAS 目录选择器弹窗 */}
@@ -707,8 +978,8 @@ export default function NasDownloadScreen() {
         animationType="fade"
         onRequestClose={() => setFolderModalOpen(false)}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { maxHeight: '72%' }]}>
+        <View style={styles.folderModalBackdrop}>
+          <View style={[styles.folderModalCard, { maxHeight: '72%' }]}>
             <Text style={styles.modalTitle}>选择 NAS 目标目录</Text>
             {folderStack.length > 0 && (
               <Text style={styles.modalHint}>
@@ -949,10 +1220,93 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.7)',
+  },
+  modalKav: {
+    flex: 1,
+  },
+  modalCardWrap: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
+  modalCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 18,
+    maxHeight: '100%',
+    flexShrink: 1,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 10,
+    flexShrink: 0,
+  },
+  modalHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  dismissKbBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+  },
+  dismissKbText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  modalCloseBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalScroll: {
+    flexGrow: 0,
+    flexShrink: 1,
+  },
+  modalScrollContent: {
+    gap: 10,
+  },
+  modalErrorBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.danger,
+    backgroundColor: AppTheme.background,
+  },
+  modalErrorText: {
+    flex: 1,
+    color: AppTheme.danger,
+    fontSize: 12,
+  },
+  folderModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.7)',
     justifyContent: 'center',
     padding: 20,
   },
-  modalCard: {
+  folderModalCard: {
     backgroundColor: AppTheme.surface,
     borderRadius: 18,
     borderWidth: 1,
@@ -961,6 +1315,7 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   modalTitle: {
+    flexShrink: 1,
     color: AppTheme.textPrimary,
     fontSize: 17,
     fontWeight: '800',

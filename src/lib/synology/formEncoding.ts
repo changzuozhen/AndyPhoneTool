@@ -54,6 +54,98 @@ export function mapSynologyError(code: number, scope: 'auth' | 'ds' | 'foto' = '
   }
 }
 
+export interface NormalizedNasEndpoint {
+  scheme: 'https' | 'http';
+  host: string;
+  port: number;
+}
+
+/**
+ * 清洗用户输入的 NAS 地址：容忍粘贴完整 URL（如 `http://192.168.1.10:5000/` 或 `nas.local:5001/photo`），
+ * 自动提取协议、主机名（含方括号 IPv6）与有效端口，避免拼出双重协议或重复端口。
+ */
+export function normalizeNasServerEndpoint(
+  rawHost: string,
+  fallbackScheme: 'https' | 'http',
+  fallbackPort: number,
+): NormalizedNasEndpoint {
+  let scheme: 'https' | 'http' = fallbackScheme;
+  let port =
+    Number.isInteger(fallbackPort) && fallbackPort >= 1 && fallbackPort <= 65535
+      ? fallbackPort
+      : fallbackScheme === 'https'
+        ? 5001
+        : 5000;
+
+  let text = rawHost.trim();
+  const schemeMatch = text.match(/^(https?):\/\//i);
+  let schemeOverridden = false;
+  if (schemeMatch) {
+    const parsedScheme = schemeMatch[1].toLowerCase() === 'http' ? 'http' : 'https';
+    schemeOverridden = parsedScheme !== scheme;
+    scheme = parsedScheme;
+    text = text.slice(schemeMatch[0].length);
+  }
+
+  // 去掉误粘贴的路径、查询串、锚点与末尾斜杠
+  text = text.split(/[/?#]/, 1)[0]?.trim() ?? '';
+
+  // 去掉误粘贴的 userinfo（如 user@nas.local）
+  const atIdx = text.lastIndexOf('@');
+  if (atIdx !== -1) {
+    text = text.slice(atIdx + 1).trim();
+  }
+
+  if (!text) {
+    return { scheme, host: '', port };
+  }
+
+  let hasExplicitPort = false;
+
+  // 支持 IPv6 字面量：[fd00::1] 或 [fd00::1]:5001
+  if (text.startsWith('[')) {
+    const closeIdx = text.indexOf(']');
+    if (closeIdx !== -1) {
+      const ipv6Host = text.slice(0, closeIdx + 1);
+      const rest = text.slice(closeIdx + 1);
+      const portMatch = rest.match(/^:(\d+)$/);
+      if (portMatch) {
+        const parsed = Number(portMatch[1]);
+        if (parsed >= 1 && parsed <= 65535) {
+          port = parsed;
+          hasExplicitPort = true;
+        }
+      }
+      if (!hasExplicitPort && schemeOverridden && (port === 5000 || port === 5001)) {
+        port = scheme === 'https' ? 5001 : 5000;
+      }
+      return { scheme, host: ipv6Host, port };
+    }
+  }
+
+  // 普通主机名或 IPv4，提取末尾 :port（单个冒号才视为端口，避免破坏未加方括号的 IPv6）
+  const firstColon = text.indexOf(':');
+  const lastColon = text.lastIndexOf(':');
+  if (firstColon !== -1 && firstColon === lastColon) {
+    const maybePort = text.slice(lastColon + 1);
+    const maybeHost = text.slice(0, lastColon).trim();
+    if (/^\d+$/.test(maybePort) && maybeHost) {
+      const parsed = Number(maybePort);
+      if (parsed >= 1 && parsed <= 65535) {
+        port = parsed;
+        hasExplicitPort = true;
+      }
+      text = maybeHost;
+    }
+  }
+
+  if (!hasExplicitPort && schemeOverridden && (port === 5000 || port === 5001)) {
+    port = scheme === 'https' ? 5001 : 5000;
+  }
+
+  return { scheme, host: text, port };
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

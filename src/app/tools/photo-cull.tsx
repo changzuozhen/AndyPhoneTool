@@ -13,6 +13,8 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Keyboard,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -24,6 +26,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
@@ -56,7 +59,7 @@ import type {
   PhotoSourceKind,
   QuickCapsule,
 } from '@/lib/photo-cull/types';
-import { formatBytes } from '@/lib/synology/formEncoding';
+import { formatBytes, normalizeNasServerEndpoint } from '@/lib/synology/formEncoding';
 import {
   clearStoredSid,
   DEFAULT_NAS_CONFIG,
@@ -70,6 +73,14 @@ import {
 
 const REVIEWED_KEY = 'andy_tool_photo_cull_reviewed_v1';
 const CAPSULES_KEY = 'andy_tool_photo_cull_capsules_v1';
+const PHOTO_CULL_NAS_ACCESSORY_IDS = {
+  host: 'photo-cull-nas-host-kb',
+  port: 'photo-cull-nas-port-kb',
+  folder: 'photo-cull-nas-folder-kb',
+  account: 'photo-cull-nas-account-kb',
+  password: 'photo-cull-nas-password-kb',
+  otp: 'photo-cull-nas-otp-kb',
+} as const;
 
 const DEFAULT_LOCAL_CAPSULES: QuickCapsule[] = [
   {
@@ -178,6 +189,26 @@ export default function PhotoCullScreen() {
   const [passwordInput, setPasswordInput] = useState('');
   const [otpInput, setOtpInput] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [nasModalError, setNasModalError] = useState<string | null>(null);
+
+  const nasScrollRef = useRef<ScrollView>(null);
+  const hostInputRef = useRef<TextInput>(null);
+  const portInputRef = useRef<TextInput>(null);
+  const folderInputRef = useRef<TextInput>(null);
+  const accountInputRef = useRef<TextInput>(null);
+  const passwordInputRef = useRef<TextInput>(null);
+  const otpInputRef = useRef<TextInput>(null);
+  const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
+
+  const openNasModal = useCallback(() => {
+    setNasModalError(null);
+    setNasModalOpen(true);
+  }, []);
+
+  const closeNasModal = useCallback(() => {
+    Keyboard.dismiss();
+    setNasModalOpen(false);
+  }, []);
 
   const [deckState, setDeckState] = useState<CullDeckState>(() =>
     createInitialDeckState(loadDemoAssets()),
@@ -314,7 +345,7 @@ export default function PhotoCullScreen() {
           loaded = await fetchLocalAssets(180);
         } else if (active === 'synology') {
           if (!nasCfg.host || !fotoSid) {
-            setNasModalOpen(true);
+            openNasModal();
             throw new Error('请先连接群晖 NAS 相册账号');
           }
           loaded = await fetchNasPhotoAssets(nasCfg, fotoSid, 160);
@@ -327,7 +358,7 @@ export default function PhotoCullScreen() {
         setLoading(false);
       }
     },
-    [deckState.pendingMutations, fotoSid, nasCfg, rebuildDeck, reviewedIds, scope, source],
+    [deckState.pendingMutations, fotoSid, nasCfg, openNasModal, rebuildDeck, reviewedIds, scope, source],
   );
 
   const handleSourceSwitch = (next: PhotoSourceKind) => {
@@ -344,17 +375,26 @@ export default function PhotoCullScreen() {
   };
 
   const handleNasLogin = async () => {
-    if (!hostInput.trim() || !accountInput.trim() || !passwordInput) {
-      setErrorMsg('请填写 NAS 地址、账号与密码');
+    Keyboard.dismiss();
+    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
+    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
+    if (!normalized.host || !accountInput.trim() || !passwordInput) {
+      const msg = '请填写 NAS 地址、账号与密码';
+      setNasModalError(msg);
+      setErrorMsg(msg);
       return;
     }
+    setSchemeInput(normalized.scheme);
+    setHostInput(normalized.host);
+    setPortInput(String(normalized.port));
     setAuthBusy(true);
+    setNasModalError(null);
     setErrorMsg(null);
     try {
       const nextCfg: NasServerConfig = {
-        scheme: schemeInput,
-        host: hostInput.trim(),
-        port: Number(portInput) || (schemeInput === 'https' ? 5001 : 5000),
+        scheme: normalized.scheme,
+        host: normalized.host,
+        port: normalized.port,
         account: accountInput.trim(),
         photosSpace: spaceInput,
         photosFolder: folderInput.trim() || '/camera',
@@ -364,6 +404,7 @@ export default function PhotoCullScreen() {
       setNasCfg(nextCfg);
       setFotoSid(res.sid);
       setOtpInput('');
+      setNasModalError(null);
       setNasModalOpen(false);
       setSource('synology');
       setScope('nas_folder');
@@ -372,10 +413,19 @@ export default function PhotoCullScreen() {
       setAllAssets(loaded);
       rebuildDeck(loaded, 'nas_folder', reviewedIds, deckState.pendingMutations);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setNasModalError(msg);
+      setErrorMsg(msg);
     } finally {
       setAuthBusy(false);
       setLoading(false);
+    }
+  };
+
+  const handleOtpSubmit = () => {
+    Keyboard.dismiss();
+    if (!authBusy && hostInput.trim() && accountInput.trim() && passwordInput) {
+      void handleNasLogin();
     }
   };
 
@@ -825,7 +875,7 @@ export default function PhotoCullScreen() {
         onBack={() => router.back()}
         rightSlot={
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Pressable onPress={() => setNasModalOpen(true)} style={styles.iconBtn}>
+            <Pressable onPress={openNasModal} style={styles.iconBtn}>
               <Ionicons
                 name={fotoSid ? 'server' : 'server-outline'}
                 size={17}
@@ -929,112 +979,219 @@ export default function PhotoCullScreen() {
       </ScrollView>
 
       {/* 群晖相册配置弹窗 */}
-      <Modal visible={nasModalOpen} transparent animationType="slide" onRequestClose={() => setNasModalOpen(false)}>
+      <Modal visible={nasModalOpen} transparent animationType="slide" onRequestClose={closeNasModal}>
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>连接群晖 Synology Photos</Text>
-            <View style={styles.segRow}>
-              {(['https', 'http'] as const).map((s) => (
-                <Pressable
-                  key={s}
-                  onPress={() => {
-                    setSchemeInput(s);
-                    if (portInput === '5001' || portInput === '5000') setPortInput(s === 'https' ? '5001' : '5000');
-                  }}
-                  style={[styles.segBtn, schemeInput === s && styles.segActive]}
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={Keyboard.dismiss}
+            accessible={false}
+          />
+          <KeyboardAvoidingView
+            style={styles.modalKav}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            pointerEvents="box-none"
+          >
+            <View
+              style={[
+                styles.modalCardWrap,
+                {
+                  paddingTop: Math.max(insets.top + 12, 20),
+                  paddingBottom: Math.max(insets.bottom + 12, 20),
+                },
+              ]}
+              pointerEvents="box-none"
+            >
+              <View style={styles.modalCard}>
+                <View style={styles.modalHeader}>
+                  <Text style={styles.modalTitle}>连接群晖 Synology Photos</Text>
+                  <View style={styles.modalHeaderActions}>
+                    <Pressable
+                      onPress={Keyboard.dismiss}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="收起键盘"
+                      style={({ pressed }) => [styles.dismissKbBtn, pressed && { opacity: 0.72 }]}
+                    >
+                      <Ionicons name="chevron-down" size={14} color={AppTheme.textSecondary} />
+                      <Text style={styles.dismissKbText}>收起键盘</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={closeNasModal}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="关闭弹窗"
+                      style={({ pressed }) => [styles.modalCloseBtn, pressed && { opacity: 0.72 }]}
+                    >
+                      <Ionicons name="close" size={18} color={AppTheme.textSecondary} />
+                    </Pressable>
+                  </View>
+                </View>
+
+                <ScrollView
+                  ref={nasScrollRef}
+                  style={styles.modalScroll}
+                  contentContainerStyle={styles.modalScrollContent}
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode="on-drag"
+                  showsVerticalScrollIndicator={false}
                 >
-                  <Text style={[styles.segText, schemeInput === s && { color: '#fff' }]}>{s.toUpperCase()}</Text>
-                </Pressable>
-              ))}
+                  <View style={styles.segRow}>
+                    {(['https', 'http'] as const).map((s) => (
+                      <Pressable
+                        key={s}
+                        onPress={() => {
+                          setSchemeInput(s);
+                          if (portInput === '5001' || portInput === '5000') setPortInput(s === 'https' ? '5001' : '5000');
+                        }}
+                        style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                      >
+                        <Text style={[styles.segText, schemeInput === s && { color: '#fff' }]}>{s.toUpperCase()}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                  <TextInput
+                    ref={hostInputRef}
+                    value={hostInput}
+                    onChangeText={setHostInput}
+                    placeholder="NAS 主机名或局域网 IP（如 nas.local）"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.host)}
+                    onSubmitEditing={() => portInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <TextInput
+                      ref={portInputRef}
+                      value={portInput}
+                      onChangeText={setPortInput}
+                      placeholder="5001"
+                      placeholderTextColor={AppTheme.textSecondary}
+                      keyboardType="number-pad"
+                      returnKeyType="next"
+                      submitBehavior="submit"
+                      inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.port)}
+                      onSubmitEditing={() => folderInputRef.current?.focus()}
+                      style={[styles.input, { flex: 1 }]}
+                    />
+                    <TextInput
+                      ref={folderInputRef}
+                      value={folderInput}
+                      onChangeText={setFolderInput}
+                      placeholder="相册目录如 /camera"
+                      placeholderTextColor={AppTheme.textSecondary}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      returnKeyType="next"
+                      submitBehavior="submit"
+                      inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.folder)}
+                      onSubmitEditing={() => accountInputRef.current?.focus()}
+                      style={[styles.input, { flex: 2 }]}
+                    />
+                  </View>
+                  <View style={styles.segRow}>
+                    {[
+                      { id: 'shared' as const, label: '共享空间' },
+                      { id: 'personal' as const, label: '个人空间' },
+                    ].map((sp) => (
+                      <Pressable
+                        key={sp.id}
+                        onPress={() => setSpaceInput(sp.id)}
+                        style={[styles.segBtn, spaceInput === sp.id && styles.segActive]}
+                      >
+                        <Text style={[styles.segText, spaceInput === sp.id && { color: '#fff' }]}>{sp.label}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                  <TextInput
+                    ref={accountInputRef}
+                    value={accountInput}
+                    onChangeText={setAccountInput}
+                    placeholder="DSM 账号"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    textContentType="username"
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.account)}
+                    onSubmitEditing={() => passwordInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <TextInput
+                    ref={passwordInputRef}
+                    value={passwordInput}
+                    onChangeText={setPasswordInput}
+                    placeholder="DSM 密码"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    secureTextEntry
+                    textContentType="password"
+                    returnKeyType="next"
+                    submitBehavior="submit"
+                    inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.password)}
+                    onFocus={() => {
+                      setTimeout(() => nasScrollRef.current?.scrollToEnd({ animated: true }), 120);
+                    }}
+                    onSubmitEditing={() => otpInputRef.current?.focus()}
+                    style={styles.input}
+                  />
+                  <TextInput
+                    ref={otpInputRef}
+                    value={otpInput}
+                    onChangeText={setOtpInput}
+                    placeholder="6 位动态验证码（开启 2FA 时填写）"
+                    placeholderTextColor={AppTheme.textSecondary}
+                    keyboardType="number-pad"
+                    textContentType="oneTimeCode"
+                    returnKeyType="done"
+                    submitBehavior="blurAndSubmit"
+                    inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.otp)}
+                    onFocus={() => {
+                      setTimeout(() => nasScrollRef.current?.scrollToEnd({ animated: true }), 120);
+                    }}
+                    onSubmitEditing={handleOtpSubmit}
+                    style={styles.input}
+                  />
+                  {nasModalError && (
+                    <View style={styles.modalErrorBox}>
+                      <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
+                      <Text style={styles.modalErrorText}>{nasModalError}</Text>
+                    </View>
+                  )}
+                  <PrimaryButton
+                    label={authBusy ? '正在拉取相册...' : '登录并加载目录'}
+                    onPress={() => void handleNasLogin()}
+                    disabled={authBusy}
+                  />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', paddingTop: 2 }}>
+                    {fotoSid && (
+                      <Pressable
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          void clearStoredSid('Foto').then(() => {
+                            setFotoSid(null);
+                            setNasModalOpen(false);
+                          });
+                        }}
+                      >
+                        <Text style={{ color: AppTheme.danger, fontSize: 13 }}>退出相册会话</Text>
+                      </Pressable>
+                    )}
+                    <Pressable onPress={closeNasModal} style={{ marginLeft: 'auto' }}>
+                      <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
+                    </Pressable>
+                  </View>
+                </ScrollView>
+              </View>
             </View>
-            <TextInput
-              value={hostInput}
-              onChangeText={setHostInput}
-              placeholder="NAS 主机名或局域网 IP（如 nas.local）"
-              placeholderTextColor={AppTheme.textSecondary}
-              autoCapitalize="none"
-              style={styles.input}
-            />
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              <TextInput
-                value={portInput}
-                onChangeText={setPortInput}
-                placeholder="5001"
-                placeholderTextColor={AppTheme.textSecondary}
-                keyboardType="number-pad"
-                style={[styles.input, { flex: 1 }]}
-              />
-              <TextInput
-                value={folderInput}
-                onChangeText={setFolderInput}
-                placeholder="相册目录如 /camera"
-                placeholderTextColor={AppTheme.textSecondary}
-                autoCapitalize="none"
-                style={[styles.input, { flex: 2 }]}
-              />
-            </View>
-            <View style={styles.segRow}>
-              {[
-                { id: 'shared' as const, label: '共享空间' },
-                { id: 'personal' as const, label: '个人空间' },
-              ].map((sp) => (
-                <Pressable
-                  key={sp.id}
-                  onPress={() => setSpaceInput(sp.id)}
-                  style={[styles.segBtn, spaceInput === sp.id && styles.segActive]}
-                >
-                  <Text style={[styles.segText, spaceInput === sp.id && { color: '#fff' }]}>{sp.label}</Text>
-                </Pressable>
-              ))}
-            </View>
-            <TextInput
-              value={accountInput}
-              onChangeText={setAccountInput}
-              placeholder="DSM 账号"
-              placeholderTextColor={AppTheme.textSecondary}
-              autoCapitalize="none"
-              style={styles.input}
-            />
-            <TextInput
-              value={passwordInput}
-              onChangeText={setPasswordInput}
-              placeholder="DSM 密码"
-              placeholderTextColor={AppTheme.textSecondary}
-              secureTextEntry
-              style={styles.input}
-            />
-            <TextInput
-              value={otpInput}
-              onChangeText={setOtpInput}
-              placeholder="6 位动态验证码（开启 2FA 时填写）"
-              placeholderTextColor={AppTheme.textSecondary}
-              keyboardType="number-pad"
-              style={styles.input}
-            />
-            <PrimaryButton
-              label={authBusy ? '正在拉取相册...' : '登录并加载目录'}
-              onPress={() => void handleNasLogin()}
-              disabled={authBusy}
-            />
-            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-              {fotoSid && (
-                <Pressable
-                  onPress={() => {
-                    void clearStoredSid('Foto').then(() => {
-                      setFotoSid(null);
-                      setNasModalOpen(false);
-                    });
-                  }}
-                >
-                  <Text style={{ color: AppTheme.danger, fontSize: 13 }}>退出相册会话</Text>
-                </Pressable>
-              )}
-              <Pressable onPress={() => setNasModalOpen(false)} style={{ marginLeft: 'auto' }}>
-                <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
-              </Pressable>
-            </View>
-          </View>
+          </KeyboardAvoidingView>
         </View>
+        {Object.values(PHOTO_CULL_NAS_ACCESSORY_IDS).map((nativeID) => (
+          <KeyboardDoneAccessory key={nativeID} nativeID={nativeID} />
+        ))}
       </Modal>
     </View>
   );
@@ -1295,16 +1452,85 @@ const styles = StyleSheet.create({
     borderTopColor: AppTheme.border,
     backgroundColor: AppTheme.surface,
   },
-  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.72)', justifyContent: 'center', padding: 20 },
+  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.72)' },
+  modalKav: { flex: 1 },
+  modalCardWrap: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
   modalCard: {
     backgroundColor: AppTheme.surface,
     borderRadius: 18,
     borderWidth: 1,
     borderColor: AppTheme.border,
     padding: 18,
+    maxHeight: '100%',
+    flexShrink: 1,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 10,
+    flexShrink: 0,
+  },
+  modalHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  dismissKbBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+  },
+  dismissKbText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  modalCloseBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalScroll: {
+    flexGrow: 0,
+    flexShrink: 1,
+  },
+  modalScrollContent: {
     gap: 10,
   },
-  modalTitle: { color: AppTheme.textPrimary, fontSize: 17, fontWeight: '800' },
+  modalErrorBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.danger,
+    backgroundColor: AppTheme.background,
+  },
+  modalErrorText: {
+    flex: 1,
+    color: AppTheme.danger,
+    fontSize: 12,
+  },
+  modalTitle: { flex: 1, color: AppTheme.textPrimary, fontSize: 16, fontWeight: '800' },
   segRow: { flexDirection: 'row', gap: 8 },
   segBtn: {
     flex: 1,
