@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildDiagnosticMarkdownReport,
+  computeTiltAndCompass,
+  estimateBatteryPowerWatts,
+  formatThermalState,
+  maskIpAddress,
+} from '../src/lib/device-info/deviceDiagnostics.ts';
+import {
+  appendSpeedHistory,
+  computeJitterMs,
+  computeSparklineSeries,
+  evaluateLatencyGrade,
+  formatSpeedByUnit,
+  formatTrafficTotal,
+} from '../src/lib/net-speed/speedMetrics.ts';
+import {
   clusterBurstAssets,
   createInitialDeckState,
   cullDeckReducer,
@@ -123,4 +138,90 @@ test('Synology: RFC 3986 magnet 编码、文件名 ASCII 清洗与错误码映�
   assert.equal(sanitizeTorrentFilename('ubuntu-26.04'), 'ubuntu-26.04.torrent');
   assert.match(mapSynologyError(403, 'auth'), /2FA/);
   assert.match(mapSynologyError(105, 'ds'), /Download Station/);
+});
+
+test('NetSpeed: byte/bit 单位换算、60 点波形归一化与延迟抖动评级', () => {
+  assert.equal(formatSpeedByUnit(1_572_864, 'byte').text, '1.5 MB/s');
+  assert.equal(formatSpeedByUnit(125_000, 'bit').text, '1.0 Mbps');
+  assert.equal(formatTrafficTotal(5 * 1024 * 1024), '5.0 MB');
+
+  let history = [] as ReturnType<typeof appendSpeedHistory>;
+  for (let i = 0; i < 65; i += 1) {
+    history = appendSpeedHistory(
+      history,
+      { timestamp: i, downloadBps: 512, uploadBps: 256 },
+      60,
+    );
+  }
+  assert.equal(history.length, 60);
+
+  const idleSeries = computeSparklineSeries(history);
+  assert.equal(idleSeries.isIdle, true);
+  assert.equal(idleSeries.maxScaleBps, 16 * 1024);
+
+  const activeSeries = computeSparklineSeries([
+    ...history.slice(-3),
+    { timestamp: 99, downloadBps: 2_097_152, uploadBps: 524_288 },
+  ]);
+  assert.equal(activeSeries.isIdle, false);
+  assert.equal(activeSeries.downloadRatios[3], 1);
+  assert.equal(activeSeries.uploadRatios[3], 0.25);
+
+  assert.equal(computeJitterMs([30, 50, 40]), 15);
+  assert.equal(evaluateLatencyGrade(35, 10).grade, 'excellent');
+  assert.equal(evaluateLatencyGrade(null).grade, 'offline');
+});
+
+test('DeviceInfo: 水平仪倾角/罗盘方位角、电源功率估算、IP 脱敏与诊断报告', () => {
+  const flatTilt = computeTiltAndCompass({ x: 0, y: 0, z: 1 }, { x: 0, y: 40, z: 0 });
+  assert.equal(flatTilt.isLevel, true);
+  assert.equal(flatTilt.headingDeg, 0);
+  assert.equal(flatTilt.cardinal, '北');
+
+  const eastTilt = computeTiltAndCompass({ x: 0, y: 0, z: 1 }, { x: 35, y: 0, z: 0 });
+  assert.equal(eastTilt.headingDeg, 90);
+  assert.equal(eastTilt.cardinal, '东');
+
+  // 同时兼容 μA 与 mA 量级的电流读数
+  assert.equal(estimateBatteryPowerWatts(4200, 2_500_000), 10.5);
+  assert.equal(estimateBatteryPowerWatts(4000, -1500), 6);
+  assert.equal(formatThermalState('serious').tone, 'danger');
+
+  assert.equal(maskIpAddress('198.51.100.18'), '198.51.*.*');
+  assert.equal(maskIpAddress('2001:db8:85a3::8a2e:370:7334'), '2001:db8:*:*');
+
+  const maskedReport = buildDiagnosticMarkdownReport(
+    {
+      brand: 'Apple',
+      modelName: 'iPhone',
+      osLabel: 'iOS 26.0',
+      arch: 'arm64',
+      uptimeLabel: '01:20',
+      batteryPercent: 86,
+      batteryStateLabel: '充电中',
+      lowPowerMode: false,
+      networkType: 'WIFI',
+      isConnected: true,
+      isInternetReachable: true,
+      ipAddress: '203.0.113.7',
+      liveFps: 120,
+      telemetry: {
+        platform: 'ios',
+        timestamp: 1,
+        thermalState: 'nominal',
+        interfaces: [
+          {
+            name: 'en0',
+            kind: 'wifi',
+            ipv4: '203.0.113.7',
+            mtu: 1500,
+            up: true,
+          },
+        ],
+      },
+    },
+    true,
+  );
+  assert.match(maskedReport, /203\.0\.\*\.\*/);
+  assert.doesNotMatch(maskedReport, /203\.0\.113\.7/);
 });

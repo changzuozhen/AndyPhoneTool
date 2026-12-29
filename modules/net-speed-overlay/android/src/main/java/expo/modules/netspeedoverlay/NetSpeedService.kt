@@ -12,29 +12,53 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 
 class NetSpeedService : Service() {
   private val handler = Handler(Looper.getMainLooper())
-  private val monitor = NetSpeedMonitor()
   private var overlayManager: NetSpeedOverlayManager? = null
+  private var lastNotificationUpdateAt = 0L
 
   private val pollRunnable = object : Runnable {
     override fun run() {
+      val config = NetSpeedRuntime.getConfig(this@NetSpeedService)
+      val monitor = NetSpeedRuntime.getMonitor(this@NetSpeedService)
       val sample = monitor.sample()
-      NetSpeedService.updateLastSample(sample.downloadBps, sample.uploadBps)
-      overlayManager?.updateSpeed(sample.downloadBps, sample.uploadBps)
-      handler.postDelayed(this, POLL_INTERVAL_MS)
+      updateLastSample(sample)
+      overlayManager?.updateSpeed(sample, monitor.recentHistory())
+
+      val now = SystemClock.elapsedRealtime()
+      if (now - lastNotificationUpdateAt >= 1000L) {
+        lastNotificationUpdateAt = now
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification(sample, config))
+      }
+
+      handler.postDelayed(this, config.intervalMs)
     }
   }
 
   override fun onCreate() {
     super.onCreate()
     try {
+      val initialConfig = NetSpeedRuntime.getConfig(this)
       createNotificationChannel()
-      startAsForeground()
-      overlayManager = NetSpeedOverlayManager(this).also { it.show() }
+      startAsForeground(SpeedSample(0, 0), initialConfig)
+      overlayManager = NetSpeedOverlayManager(this) { newStyle ->
+        val updated = NetSpeedRuntime.updateConfig(this, mapOf("style" to newStyle))
+        overlayManager?.applyConfig(updated)
+      }.also { it.show(initialConfig) }
+
+      NetSpeedRuntime.configChangeListener = { updated ->
+        handler.post {
+          overlayManager?.applyConfig(updated)
+          handler.removeCallbacks(pollRunnable)
+          handler.post(pollRunnable)
+        }
+      }
+
       isActive = true
       handler.post(pollRunnable)
     } catch (error: RuntimeException) {
@@ -51,12 +75,12 @@ class NetSpeedService : Service() {
         return START_NOT_STICKY
       }
     }
-
     return START_STICKY
   }
 
   override fun onDestroy() {
     isActive = false
+    NetSpeedRuntime.configChangeListener = null
     handler.removeCallbacksAndMessages(null)
     overlayManager?.hide()
     overlayManager = null
@@ -65,8 +89,8 @@ class NetSpeedService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
-  private fun startAsForeground() {
-    val notification = buildNotification()
+  private fun startAsForeground(sample: SpeedSample, config: OverlayConfigData) {
+    val notification = buildNotification(sample, config)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(
@@ -80,7 +104,7 @@ class NetSpeedService : Service() {
     }
   }
 
-  private fun buildNotification(): Notification {
+  private fun buildNotification(sample: SpeedSample, config: OverlayConfigData): Notification {
     val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
       flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
     }
@@ -102,11 +126,18 @@ class NetSpeedService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    val dl = NetSpeedFormatter.format(sample.downloadBps, config.unitMode)
+    val ul = NetSpeedFormatter.format(sample.uploadBps, config.unitMode)
+    val totalDl = NetSpeedFormatter.formatTotal(sample.sessionRxBytes)
+    val totalUl = NetSpeedFormatter.formatTotal(sample.sessionTxBytes)
+
     return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setContentTitle("网速悬浮窗运行中")
-      .setContentText("正在显示实时网速")
+      .setContentTitle("↓ $dl  ·  ↑ $ul")
+      .setContentText("本次累计 ↓$totalDl / ↑$totalUl")
       .setSmallIcon(android.R.drawable.stat_sys_download_done)
       .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .setSilent(true)
       .setContentIntent(pendingIntent)
       .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", stopPendingIntent)
       .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -136,23 +167,17 @@ class NetSpeedService : Service() {
     private const val CHANNEL_ID = "net_speed_overlay"
     private const val NOTIFICATION_ID = 0x4E53
     private const val ACTION_STOP = "expo.modules.netspeedoverlay.action.STOP"
-    private const val POLL_INTERVAL_MS = 1000L
 
     @Volatile
     var isActive: Boolean = false
       private set
 
     @Volatile
-    var lastDownloadBps: Long = 0
+    var lastSampleSnapshot: SpeedSample = SpeedSample(0, 0)
       private set
 
-    @Volatile
-    var lastUploadBps: Long = 0
-      private set
-
-    fun updateLastSample(downloadBps: Long, uploadBps: Long) {
-      lastDownloadBps = downloadBps
-      lastUploadBps = uploadBps
+    fun updateLastSample(sample: SpeedSample) {
+      lastSampleSnapshot = sample
     }
   }
 }

@@ -48,5 +48,30 @@ public class NetSpeedOverlayModule: Module {
         promise.resolve(NetSpeedPiPSession.shared.getLastSpeed())
       }
     }
+
+    AsyncFunction("sampleNow") { (promise: Promise) in
+      DispatchQueue.main.async {
+        promise.resolve(NetSpeedPiPSession.shared.sampleNow())
+      }
+    }
+
+    AsyncFunction("getConfig") { (promise: Promise) in
+      DispatchQueue.main.async {
+        promise.resolve(NetSpeedPiPSession.shared.getConfig())
+      }
+    }
+
+    AsyncFunction("updateConfig") { (patch: [String: Any], promise: Promise) in
+      DispatchQueue.main.async {
+        promise.resolve(NetSpeedPiPSession.shared.updateConfig(patch: patch))
+      }
+    }
+
+    AsyncFunction("resetSessionStats") { (promise: Promise) in
+      DispatchQueue.main.async {
+        NetSpeedPiPSession.shared.resetSessionStats()
+        promise.resolve()
+      }
+    }
   }
 }

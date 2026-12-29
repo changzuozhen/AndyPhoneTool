@@ -8,6 +8,7 @@ const {
 } = require('expo/config-plugins');
 
 const ANDROID_PERMISSIONS = [
+  'android.permission.ACCESS_NETWORK_STATE',
   'android.permission.SYSTEM_ALERT_WINDOW',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',

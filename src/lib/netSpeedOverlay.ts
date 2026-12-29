@@ -1,4 +1,49 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Linking, PermissionsAndroid, Platform } from 'react-native';
+
+import type { OverlayConfig } from 'net-speed-overlay';
+import {
+  computeJitterMs,
+  evaluateLatencyGrade,
+  formatSpeedByUnit,
+  type LatencyProbeResult,
+  type SpeedUnitMode,
+} from './net-speed/speedMetrics';
+
+const PREFS_STORAGE_KEY = 'andy_net_speed_overlay_prefs_v1';
+
+export const DEFAULT_OVERLAY_PREFS: OverlayConfig = {
+  style: 'sparkline',
+  unitMode: 'byte',
+  intervalMs: 1000,
+  idleFade: true,
+  edgeSnap: true,
+  mixAudio: true,
+};
+
+export type ProbeTarget = {
+  id: string;
+  label: string;
+  url: string;
+};
+
+export const DEFAULT_PROBE_TARGETS: ProbeTarget[] = [
+  {
+    id: 'cloudflare',
+    label: 'Cloudflare 边缘节点',
+    url: 'https://1.1.1.1/cdn-cgi/trace',
+  },
+  {
+    id: 'apple',
+    label: 'Apple 连通性节点',
+    url: 'https://captive.apple.com/hotspot-detect.html',
+  },
+  {
+    id: 'cn',
+    label: '国内网络探测',
+    url: 'https://connectivitycheck.platform.hicloud.com/generate_204',
+  },
+];
 
 const ERROR_PATTERNS: Array<{ match: RegExp; message: string }> = [
   {
@@ -37,22 +82,92 @@ export function mapOverlayError(error: unknown): string {
   return matched?.message ?? (message || '操作失败，请稍后重试');
 }
 
-export function formatSpeed(bytesPerSecond: number): string {
-  if (bytesPerSecond < 1024) {
-    return `${bytesPerSecond} B/s`;
+export function formatSpeed(
+  bytesPerSecond: number,
+  unitMode: SpeedUnitMode = 'byte',
+): string {
+  return formatSpeedByUnit(bytesPerSecond, unitMode).text;
+}
+
+export async function loadOverlayPrefs(): Promise<OverlayConfig> {
+  try {
+    const raw = await AsyncStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_OVERLAY_PREFS;
+    return { ...DEFAULT_OVERLAY_PREFS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_OVERLAY_PREFS;
+  }
+}
+
+export async function saveOverlayPrefs(config: OverlayConfig): Promise<void> {
+  try {
+    await AsyncStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // 忽略本地存储写入异常
+  }
+}
+
+async function measureSingleRtt(url: string, timeoutMs = 3500): Promise<number> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const startedAt = Date.now();
+  try {
+    await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    return Math.max(1, Date.now() - startedAt);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probeEndpointLatency(
+  target: ProbeTarget,
+  rounds = 3,
+): Promise<LatencyProbeResult> {
+  const rtts: number[] = [];
+  let lastError: string | undefined;
+
+  for (let i = 0; i < rounds; i += 1) {
+    try {
+      const rtt = await measureSingleRtt(target.url);
+      rtts.push(rtt);
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
   }
 
-  const kb = bytesPerSecond / 1024;
-  if (kb < 1024) {
-    return `${kb.toFixed(1)} KB/s`;
+  if (rtts.length === 0) {
+    const grade = evaluateLatencyGrade(null);
+    return {
+      id: target.id,
+      label: target.label,
+      url: target.url,
+      rttMs: null,
+      jitterMs: 0,
+      grade: grade.grade,
+      gradeLabel: grade.label,
+      ok: false,
+      error: lastError ?? '请求超时或不可达',
+    };
   }
 
-  const mb = kb / 1024;
-  if (mb < 1024) {
-    return `${mb.toFixed(1)} MB/s`;
-  }
+  const avgRtt = Math.round(rtts.reduce((sum, v) => sum + v, 0) / rtts.length);
+  const jitterMs = computeJitterMs(rtts);
+  const grade = evaluateLatencyGrade(avgRtt, jitterMs);
 
-  return `${(mb / 1024).toFixed(2)} GB/s`;
+  return {
+    id: target.id,
+    label: target.label,
+    url: target.url,
+    rttMs: avgRtt,
+    jitterMs,
+    grade: grade.grade,
+    gradeLabel: grade.label,
+    ok: true,
+  };
 }
 
 export async function ensureAndroidNotificationPermission(): Promise<boolean> {
@@ -68,7 +183,7 @@ export async function ensureAndroidNotificationPermission(): Promise<boolean> {
 
   const result = await PermissionsAndroid.request(permission, {
     title: '通知权限',
-    message: '网速悬浮窗需要通知权限以显示前台服务通知，便于你从通知栏停止监控。',
+    message: '网速悬浮窗需要通知权限以显示实时速率通知，便于你从通知栏停止监控。',
     buttonPositive: '允许',
     buttonNegative: '暂不',
   });
@@ -83,27 +198,27 @@ export function openAppSettings(): void {
 export function getPlatformHint(running: boolean): string {
   if (Platform.OS === 'ios') {
     return running
-      ? '画中画已启动。请切到桌面或其他 App 查看小窗（App 内不会显示悬浮条）。'
-      : 'iOS 通过画中画显示网速；开启后需切到后台才能看到小窗。';
+      ? '画中画运行中。切到桌面或其他 App 后可看到宽幅网速小窗；在样式区切换形态将实时调整画幅。'
+      : 'iOS 通过画中画显示网速，默认开启音频混音以免打断后台音乐；未启动画中画时本页也会实时采样。';
   }
 
   return running
-    ? '悬浮窗运行中。可切到其他 App 验证，按住浮窗可拖动；也可从通知栏停止。'
-    : 'Android 使用系统悬浮窗显示全局网速（含其他 App 流量）。';
+    ? '系统悬浮窗运行中（已过滤 VPN 隧道双重计数）。支持拖动贴边、双击浮窗切换样式，以及闲时自动半透明降噪。'
+    : 'Android 使用 SYSTEM_ALERT_WINDOW 显示全局网速，并在未开浮窗时同样可在页内观察实时波形。';
 }
 
 export function getHeroDescription(): string {
   if (Platform.OS === 'ios') {
-    return '开启后系统会启动画中画；请切到桌面或其他 App 查看网速小窗。';
+    return '宽幅画中画渲染 + 本页 60 点双轨波形 + 多节点延迟探测。';
   }
 
-  return '开启后可在任意 App 上方看到悬浮网速条，按住可拖动位置。';
+  return '可定制形态的系统悬浮条（防 VPN 双重计数、贴边磁吸、闲时降噪）+ 实时延迟诊断。';
 }
 
 export function getPermissionGuide(): string {
   if (Platform.OS === 'android') {
-    return '请在系统设置中为 AndyPhoneTool 开启「显示在其他应用上层」，返回 App 后点「刷新状态」。';
+    return '请在系统设置中为 AndyPhoneTool 开启「显示在其他应用上层」，返回 App 后会自动刷新状态。';
   }
 
-  return '请确认设备支持画中画。开启后若 App 内看不到浮窗，属于正常现象，请切到后台查看。';
+  return '请确认设备支持画中画。开启后需切到后台查看系统小窗，本页顶部卡片可直接预览采样速率。';
 }

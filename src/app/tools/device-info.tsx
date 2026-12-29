@@ -1,25 +1,70 @@
+import { Ionicons } from '@expo/vector-icons';
+import DeviceTelemetry from 'device-telemetry';
 import {
   BatteryState,
   useBatteryLevel,
   useBatteryState,
   useLowPowerMode,
 } from 'expo-battery';
+import * as Clipboard from 'expo-clipboard';
 import * as Device from 'expo-device';
+import * as Haptics from 'expo-haptics';
 import { getIpAddressAsync, useNetworkState } from 'expo-network';
 import { Stack, useRouter } from 'expo-router';
-import { Accelerometer, Gyroscope, Magnetometer } from 'expo-sensors';
-import { useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  Accelerometer,
+  Barometer,
+  Gyroscope,
+  LightSensor,
+  Magnetometer,
+} from 'expo-sensors';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AppState,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import {
+  buildDiagnosticMarkdownReport,
+  computeTiltAndCompass,
+  estimateBatteryPowerWatts,
+  formatStorageOrMemoryBytes,
+  formatThermalState,
+  maskIpAddress,
+  type DeviceTelemetrySnapshot,
+  type Vector3,
+} from '@/lib/device-info/deviceDiagnostics';
+import { formatTrafficTotal } from '@/lib/net-speed/speedMetrics';
 
-type Vector = { x: number; y: number; z: number };
+type CategoryKey =
+  | 'all'
+  | 'hardware'
+  | 'memory'
+  | 'battery'
+  | 'network'
+  | 'display'
+  | 'sensors';
 
-const ZERO_VECTOR: Vector = { x: 0, y: 0, z: 0 };
-const SENSOR_INTERVAL_MS = 300;
+const CATEGORIES: Array<{ key: CategoryKey; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'hardware', label: '硬件系统' },
+  { key: 'memory', label: '内存存储' },
+  { key: 'battery', label: '电池散热' },
+  { key: 'network', label: '网络网卡' },
+  { key: 'display', label: '屏幕显示' },
+  { key: 'sensors', label: '传感器实验室' },
+];
+
+const ZERO_VECTOR: Vector3 = { x: 0, y: 0, z: 0 };
 
 const BATTERY_STATE_LABEL: Record<number, string> = {
   [BatteryState.UNKNOWN]: '未知',
@@ -38,73 +83,271 @@ function formatUptime(ms: number): string {
   return days > 0 ? `${days} 天 ${hhmm}` : hhmm;
 }
 
-function formatMemory(bytes: number | null): string | null {
-  if (bytes == null) return null;
-  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+function getToneColor(tone: 'success' | 'warn' | 'danger' | 'neutral'): string {
+  switch (tone) {
+    case 'success':
+      return AppTheme.success;
+    case 'warn':
+      return AppTheme.accentWarm;
+    case 'danger':
+      return AppTheme.danger;
+    default:
+      return AppTheme.textSecondary;
+  }
 }
 
 export default function DeviceInfoScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
-  const [uptime, setUptime] = useState<string | null>(null);
+  const [category, setCategory] = useState<CategoryKey>('all');
+  const [maskSensitive, setMaskSensitive] = useState(true);
+  const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
+  const [uptime, setUptime] = useState<string>('—');
   const [ipAddress, setIpAddress] = useState<string | null>(null);
-  const [accel, setAccel] = useState<Vector>(ZERO_VECTOR);
-  const [gyro, setGyro] = useState<Vector>(ZERO_VECTOR);
-  const [magnet, setMagnet] = useState<Vector>(ZERO_VECTOR);
+  const [telemetry, setTelemetry] = useState<DeviceTelemetrySnapshot | null>(null);
+  const [liveFps, setLiveFps] = useState<number | null>(null);
+
+  const [sensorPaused, setSensorPaused] = useState(false);
+  const [sensorIntervalMs, setSensorIntervalMs] = useState<100 | 300>(100);
+  const [accel, setAccel] = useState<Vector3>(ZERO_VECTOR);
+  const [gyro, setGyro] = useState<Vector3>(ZERO_VECTOR);
+  const [magnet, setMagnet] = useState<Vector3>(ZERO_VECTOR);
+  const [pressureHpa, setPressureHpa] = useState<number | null>(null);
+  const [illuminanceLx, setIlluminanceLx] = useState<number | null>(null);
 
   const batteryLevel = useBatteryLevel();
   const batteryState = useBatteryState();
   const lowPowerMode = useLowPowerMode();
   const network = useNetworkState();
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
-    let mounted = true;
+  const showToast = useCallback((message: string) => {
+    setCopiedBanner(message);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedBanner(null), 1800);
+  }, []);
+
+  const copyText = useCallback(
+    async (label: string, value: string) => {
+      await Clipboard.setStringAsync(value);
+      if (Platform.OS !== 'web') {
+        Haptics.selectionAsync().catch(() => {});
+      }
+      showToast(`已复制：${label}`);
+    },
+    [showToast],
+  );
+
+  const refreshStaticAndTelemetry = useCallback(async () => {
     Device.getUptimeAsync()
-      .then((ms) => mounted && setUptime(formatUptime(ms)))
+      .then((ms) => setUptime(formatUptime(ms)))
       .catch(() => {});
     getIpAddressAsync()
-      .then((ip) => mounted && setIpAddress(ip))
+      .then((ip) => setIpAddress(ip))
       .catch(() => {});
-    return () => {
-      mounted = false;
-    };
+    const snap = await DeviceTelemetry.getSnapshotAsync();
+    if (snap) {
+      setTelemetry(snap as DeviceTelemetrySnapshot);
+    }
   }, []);
 
   useEffect(() => {
-    Accelerometer.setUpdateInterval(SENSOR_INTERVAL_MS);
-    Gyroscope.setUpdateInterval(SENSOR_INTERVAL_MS);
-    Magnetometer.setUpdateInterval(SENSOR_INTERVAL_MS);
-    const subs = [
+    refreshStaticAndTelemetry().catch(() => {});
+    const timer = setInterval(() => {
+      refreshStaticAndTelemetry().catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [refreshStaticAndTelemetry]);
+
+  // 实时渲染 FPS 计数器
+  useEffect(() => {
+    let active = true;
+    let rafId = 0;
+    let frameCount = 0;
+    let windowStart = Date.now();
+
+    const tick = () => {
+      if (!active) return;
+      frameCount += 1;
+      const now = Date.now();
+      const elapsed = now - windowStart;
+      if (elapsed >= 1000) {
+        setLiveFps(Math.round((frameCount * 1000) / elapsed));
+        frameCount = 0;
+        windowStart = now;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        windowStart = Date.now();
+        frameCount = 0;
+      }
+    });
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      cancelAnimationFrame(rafId);
+      sub.remove();
+    };
+  }, []);
+
+  // 传感器订阅（Web 端与暂停态安全跳过）
+  useEffect(() => {
+    if (Platform.OS === 'web' || sensorPaused) {
+      return;
+    }
+
+    Accelerometer.setUpdateInterval(sensorIntervalMs);
+    Gyroscope.setUpdateInterval(sensorIntervalMs);
+    Magnetometer.setUpdateInterval(sensorIntervalMs);
+
+    const subs: Array<{ remove: () => void }> = [
       Accelerometer.addListener(setAccel),
       Gyroscope.addListener(setGyro),
       Magnetometer.addListener(setMagnet),
     ];
-    return () => subs.forEach((sub) => sub.remove());
-  }, []);
 
-  const deviceRows: { label: string; value: string }[] = [
-    { label: '品牌', value: Device.brand ?? Device.manufacturer ?? '—' },
-    { label: '型号', value: Device.modelName ?? '—' },
-    {
-      label: '系统',
-      value: `${Device.osName ?? '—'} ${Device.osVersion ?? ''}`.trim(),
-    },
-    {
-      label: 'CPU 架构',
-      value: Device.supportedCpuArchitectures?.[0] ?? '—',
-    },
-    { label: '运行内存', value: formatMemory(Device.totalMemory) ?? '—' },
-    { label: '开机时长', value: uptime ?? '—' },
-  ];
+    let cancelled = false;
+    Barometer.isAvailableAsync()
+      .then((ok) => {
+        if (!ok || cancelled) return;
+        Barometer.setUpdateInterval(500);
+        subs.push(
+          Barometer.addListener((data) => {
+            setPressureHpa(data.pressure);
+          }),
+        );
+      })
+      .catch(() => {});
 
-  const batteryPercent =
-    batteryLevel >= 0 ? Math.round(batteryLevel * 100) : null;
+    if (Platform.OS === 'android') {
+      LightSensor.isAvailableAsync()
+        .then((ok) => {
+          if (!ok || cancelled) return;
+          LightSensor.setUpdateInterval(500);
+          subs.push(
+            LightSensor.addListener((data) => {
+              setIlluminanceLx(data.illuminance);
+            }),
+          );
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      subs.forEach((s) => s.remove());
+    };
+  }, [sensorIntervalMs, sensorPaused]);
+
+  const brand = Device.brand ?? Device.manufacturer ?? '—';
+  const modelName = Device.modelName ?? '—';
+  const osLabel = `${Device.osName ?? '—'} ${Device.osVersion ?? ''}`.trim();
+  const arch = Device.supportedCpuArchitectures?.[0] ?? '—';
+  const batteryPercent = batteryLevel >= 0 ? Math.round(batteryLevel * 100) : null;
+  const batteryStateLabel = BATTERY_STATE_LABEL[batteryState] ?? '未知';
+
+  const memTotal = telemetry?.memoryTotalBytes ?? Device.totalMemory ?? null;
+  const memUsed = telemetry?.memoryUsedBytes ?? null;
+  const memRatio =
+    memTotal && memUsed && memTotal > 0 ? Math.min(1, memUsed / memTotal) : null;
+
+  const diskTotal = telemetry?.storageTotalBytes ?? null;
+  const diskAvail = telemetry?.storageAvailableBytes ?? null;
+  const diskUsed =
+    diskTotal != null && diskAvail != null ? Math.max(0, diskTotal - diskAvail) : null;
+  const diskRatio =
+    diskTotal && diskUsed != null && diskTotal > 0
+      ? Math.min(1, diskUsed / diskTotal)
+      : null;
+
+  const thermal = formatThermalState(telemetry?.thermalState ?? 'unknown');
+  const powerWatts = estimateBatteryPowerWatts(
+    telemetry?.batteryVoltageMv,
+    telemetry?.batteryCurrentMicroAmps,
+  );
+  const tilt = useMemo(() => computeTiltAndCompass(accel, magnet), [accel, magnet]);
+
+  const displayIp = maskSensitive ? maskIpAddress(ipAddress) : ipAddress ?? '—';
+
+  const handleCopyReport = async () => {
+    const md = buildDiagnosticMarkdownReport(
+      {
+        brand,
+        modelName,
+        osLabel,
+        arch,
+        uptimeLabel: uptime,
+        batteryPercent,
+        batteryStateLabel,
+        lowPowerMode,
+        networkType: network.type ?? '未知',
+        isConnected: Boolean(network.isConnected),
+        isInternetReachable: Boolean(network.isInternetReachable),
+        ipAddress,
+        liveFps,
+        telemetry,
+      },
+      maskSensitive,
+    );
+    await Clipboard.setStringAsync(md);
+    if (Platform.OS !== 'web') {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    }
+    showToast('已复制完整 Markdown 诊断报告');
+  };
+
+  const shouldShow = (key: Exclude<CategoryKey, 'all'>) =>
+    category === 'all' || category === key;
 
   return (
     <View style={styles.root}>
       <Stack.Screen options={{ headerShown: false }} />
       <ScreenHeader title="设备信息中心" onBack={() => router.back()} />
+
+      {/* 顶部工具栏 */}
+      <View style={styles.toolbar}>
+        <Pressable
+          style={[styles.toolChip, maskSensitive && styles.toolChipActive]}
+          onPress={() => setMaskSensitive((prev) => !prev)}>
+          <Ionicons
+            name={maskSensitive ? 'eye-off-outline' : 'eye-outline'}
+            size={14}
+            color={maskSensitive ? AppTheme.accent : AppTheme.textSecondary}
+          />
+          <Text
+            style={[
+              styles.toolChipText,
+              maskSensitive && styles.toolChipTextActive,
+            ]}>
+            {maskSensitive ? 'IP 已脱敏' : '显示完整 IP'}
+          </Text>
+        </Pressable>
+
+        <View style={styles.toolbarRight}>
+          <Pressable
+            style={styles.toolChip}
+            onPress={() => refreshStaticAndTelemetry().catch(() => {})}>
+            <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
+            <Text style={styles.toolChipText}>刷新</Text>
+          </Pressable>
+
+          <Pressable style={styles.reportButton} onPress={handleCopyReport}>
+            <Ionicons name="copy-outline" size={14} color={AppTheme.background} />
+            <Text style={styles.reportButtonText}>复制报告</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {copiedBanner ? (
+        <View style={styles.toastBanner}>
+          <Text style={styles.toastText}>{copiedBanner}</Text>
+        </View>
+      ) : null}
 
       <ScrollView
         contentContainerStyle={[
@@ -112,56 +355,399 @@ export default function DeviceInfoScreen() {
           { paddingBottom: insets.bottom + 32 },
         ]}
         showsVerticalScrollIndicator={false}>
-        <Section title="设备参数">
-          <View style={styles.card}>
-            {deviceRows.map((row, index) => (
+        {/* 四宫格实时概览仪表盘 */}
+        <View style={styles.dashboardGrid}>
+          <DashTile
+            title="运行内存"
+            primary={
+              memRatio != null
+                ? `${Math.round(memRatio * 100)}%`
+                : formatStorageOrMemoryBytes(memTotal)
+            }
+            secondary={
+              memUsed != null && memTotal != null
+                ? `${formatStorageOrMemoryBytes(memUsed)} / ${formatStorageOrMemoryBytes(memTotal)}`
+                : '总内存'
+            }
+            ratio={memRatio}
+            barColor={AppTheme.accent}
+          />
+          <DashTile
+            title="内部存储"
+            primary={
+              diskAvail != null ? `余 ${formatStorageOrMemoryBytes(diskAvail)}` : '—'
+            }
+            secondary={
+              diskTotal != null
+                ? `总容量 ${formatStorageOrMemoryBytes(diskTotal)}`
+                : '需原生遥测'
+            }
+            ratio={diskRatio}
+            barColor={AppTheme.accentWarm}
+          />
+          <DashTile
+            title="电池与散热"
+            primary={batteryPercent != null ? `${batteryPercent}%` : '—'}
+            secondary={`${thermal.label}${
+              telemetry?.batteryTemperatureC != null
+                ? ` · ${telemetry.batteryTemperatureC.toFixed(1)}°C`
+                : ''
+            }${powerWatts != null ? ` · ${powerWatts}W` : ''}`}
+            ratio={batteryPercent != null ? batteryPercent / 100 : null}
+            barColor={getToneColor(thermal.tone)}
+          />
+          <DashTile
+            title="显示与帧率"
+            primary={liveFps != null ? `${liveFps} FPS` : '—'}
+            secondary={`上限 ${
+              telemetry?.maxRefreshRateHz
+                ? `${Math.round(telemetry.maxRefreshRateHz)} Hz`
+                : '—'
+            }`}
+            ratio={
+              liveFps != null && telemetry?.maxRefreshRateHz
+                ? Math.min(1, liveFps / telemetry.maxRefreshRateHz)
+                : null
+            }
+            barColor={AppTheme.success}
+          />
+        </View>
+
+        {/* 分类过滤胶囊栏 */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.filterBar}>
+          {CATEGORIES.map((item) => {
+            const selected = category === item.key;
+            return (
+              <Pressable
+                key={item.key}
+                style={[styles.filterPill, selected && styles.filterPillActive]}
+                onPress={() => setCategory(item.key)}>
+                <Text
+                  style={[
+                    styles.filterPillText,
+                    selected && styles.filterPillTextActive,
+                  ]}>
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
+        {shouldShow('hardware') ? (
+          <Section title="硬件与系统（轻点任意行复制）">
+            <View style={styles.card}>
+              <InfoRow label="品牌 / 型号" value={`${brand} ${modelName}`.trim()} onCopy={copyText} />
+              <InfoRow label="底层硬件代号" value={telemetry?.deviceModelId ?? telemetry?.board ?? '—'} onCopy={copyText} />
               <InfoRow
-                key={row.label}
-                label={row.label}
-                value={row.value}
-                last={index === deviceRows.length - 1}
+                label="芯片 / 架构"
+                value={
+                  [telemetry?.socManufacturer, telemetry?.socModel, arch]
+                    .filter((x) => x && x !== '—')
+                    .join(' · ') || '—'
+                }
+                onCopy={copyText}
               />
-            ))}
-          </View>
-        </Section>
+              <InfoRow
+                label="CPU 核心"
+                value={
+                  telemetry?.cpuCount != null
+                    ? `${telemetry.activeCpuCount ?? telemetry.cpuCount} 活跃 / ${telemetry.cpuCount} 核心`
+                    : '—'
+                }
+                onCopy={copyText}
+              />
+              {telemetry?.cpuFrequenciesKhz && telemetry.cpuFrequenciesKhz.length > 0 ? (
+                <InfoRow
+                  label="核心实时主频"
+                  value={telemetry.cpuFrequenciesKhz
+                    .slice(0, 8)
+                    .map((khz) => `${Math.round(khz / 1000)}MHz`)
+                    .join(' · ')}
+                  onCopy={copyText}
+                />
+              ) : null}
+              <InfoRow label="操作系统" value={osLabel} onCopy={copyText} />
+              <InfoRow label="开机运行时长" value={uptime} onCopy={copyText} />
+              <InfoRow
+                label="热状态评级"
+                value={`${thermal.label} · ${thermal.detail}`}
+                valueColor={getToneColor(thermal.tone)}
+                onCopy={copyText}
+                last
+              />
+            </View>
+          </Section>
+        ) : null}
 
-        <Section title="电量">
-          <View style={styles.card}>
-            <InfoRow
-              label="电量"
-              value={batteryPercent != null ? `${batteryPercent}%` : '不可用'}
-            />
-            <InfoRow
-              label="状态"
-              value={BATTERY_STATE_LABEL[batteryState] ?? '未知'}
-            />
-            <InfoRow
-              label="低电量模式"
-              value={lowPowerMode ? '开启' : '关闭'}
-              last
-            />
-          </View>
-        </Section>
+        {shouldShow('memory') ? (
+          <Section title="内存与存储分布">
+            <View style={styles.card}>
+              <InfoRow
+                label="物理内存"
+                value={`${formatStorageOrMemoryBytes(memUsed)} 已用 / ${formatStorageOrMemoryBytes(memTotal)}`}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="可用内存"
+                value={formatStorageOrMemoryBytes(telemetry?.memoryAvailableBytes)}
+                onCopy={copyText}
+              />
+              {telemetry?.memoryActiveBytes != null ? (
+                <InfoRow
+                  label="Mach 分布 (Active / Wired / 压缩)"
+                  value={`${formatStorageOrMemoryBytes(telemetry.memoryActiveBytes)} / ${formatStorageOrMemoryBytes(telemetry.memoryWiredBytes)} / ${formatStorageOrMemoryBytes(telemetry.memoryCompressedBytes)}`}
+                  onCopy={copyText}
+                />
+              ) : null}
+              <InfoRow
+                label="本 App 可用余量"
+                value={formatStorageOrMemoryBytes(telemetry?.appAvailableMemoryBytes)}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="存储空间"
+                value={`可用 ${formatStorageOrMemoryBytes(diskAvail)} / 总计 ${formatStorageOrMemoryBytes(diskTotal)}`}
+                onCopy={copyText}
+                last
+              />
+            </View>
+          </Section>
+        ) : null}
 
-        <Section title="网络">
-          <View style={styles.card}>
-            <InfoRow label="类型" value={network.type ?? '未知'} />
-            <InfoRow label="已连接" value={network.isConnected ? '是' : '否'} />
-            <InfoRow
-              label="互联网可达"
-              value={network.isInternetReachable ? '是' : '否'}
-            />
-            <InfoRow label="IP 地址" value={ipAddress ?? '—'} last />
-          </View>
-        </Section>
+        {shouldShow('battery') ? (
+          <Section title="电池与电源遥测">
+            <View style={styles.card}>
+              <InfoRow
+                label="剩余电量"
+                value={batteryPercent != null ? `${batteryPercent}% · ${batteryStateLabel}` : '不可用'}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="低电量模式"
+                value={lowPowerMode ? '已开启' : '关闭'}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="电池温度"
+                value={
+                  telemetry?.batteryTemperatureC != null
+                    ? `${telemetry.batteryTemperatureC.toFixed(1)} °C`
+                    : 'iOS 未开放电芯温度'
+                }
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="电压 / 估算功率"
+                value={
+                  telemetry?.batteryVoltageMv != null
+                    ? `${telemetry.batteryVoltageMv} mV${powerWatts != null ? ` · ${powerWatts} W` : ''}`
+                    : '—'
+                }
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="健康度 / 供电方式"
+                value={
+                  [telemetry?.batteryHealth, telemetry?.batteryTechnology, telemetry?.batteryPlugged]
+                    .filter(Boolean)
+                    .join(' · ') || batteryStateLabel
+                }
+                onCopy={copyText}
+                last
+              />
+            </View>
+          </Section>
+        ) : null}
 
-        <Section title="传感器 · 实时">
-          <View style={styles.sensorRow}>
-            <SensorCard title="加速度计" data={accel} axis="x" />
-            <SensorCard title="陀螺仪" data={gyro} axis="y" />
-            <SensorCard title="磁力计" data={magnet} axis="z" />
-          </View>
-        </Section>
+        {shouldShow('display') ? (
+          <Section title="屏幕与刷新率">
+            <View style={styles.card}>
+              <InfoRow
+                label="原生像素分辨率"
+                value={
+                  telemetry?.screenWidthPx && telemetry?.screenHeightPx
+                    ? `${telemetry.screenWidthPx} × ${telemetry.screenHeightPx} px`
+                    : '—'
+                }
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="屏幕缩放倍率"
+                value={telemetry?.screenScale != null ? `${telemetry.screenScale}x` : '—'}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="屏幕最高刷新率"
+                value={telemetry?.maxRefreshRateHz != null ? `${Math.round(telemetry.maxRefreshRateHz)} Hz` : '—'}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="当前 UI 渲染帧率"
+                value={liveFps != null ? `${liveFps} FPS` : '—'}
+                onCopy={copyText}
+                last
+              />
+            </View>
+          </Section>
+        ) : null}
+
+        {shouldShow('network') ? (
+          <Section title="网络状态与网卡接口表">
+            <View style={styles.card}>
+              <InfoRow label="主网络类型" value={network.type ?? '未知'} onCopy={copyText} />
+              <InfoRow
+                label="连通性"
+                value={`连接：${network.isConnected ? '是' : '否'} · 公网：${network.isInternetReachable ? '可达' : '未确认'}`}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="VPN 隧道"
+                value={telemetry?.vpnActive ? '检测到活跃隧道 (utun/tun)' : '未检测到'}
+                valueColor={telemetry?.vpnActive ? AppTheme.accentWarm : AppTheme.textPrimary}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="当前 IP 地址"
+                value={displayIp}
+                onCopy={copyText}
+                last={!telemetry?.interfaces || telemetry.interfaces.length === 0}
+              />
+
+              {telemetry?.interfaces && telemetry.interfaces.length > 0 ? (
+                <View style={styles.ifaceListWrap}>
+                  {telemetry.interfaces.map((iface) => {
+                    const v4 = maskSensitive ? maskIpAddress(iface.ipv4) : iface.ipv4;
+                    const v6 = maskSensitive ? maskIpAddress(iface.ipv6) : iface.ipv6;
+                    return (
+                      <Pressable
+                        key={iface.name}
+                        style={styles.ifaceCard}
+                        onPress={() =>
+                          copyText(
+                            iface.name,
+                            `${iface.name} (${iface.kind}) IPv4=${v4 ?? '—'} MTU=${iface.mtu ?? '—'}`,
+                          )
+                        }>
+                        <View style={styles.ifaceTop}>
+                          <Text style={styles.ifaceName}>
+                            {iface.name} · {iface.kind.toUpperCase()}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.ifaceState,
+                              { color: iface.up ? AppTheme.success : AppTheme.textSecondary },
+                            ]}>
+                            {iface.up ? 'UP' : 'DOWN'}
+                            {iface.mtu ? ` · MTU ${iface.mtu}` : ''}
+                          </Text>
+                        </View>
+                        {v4 ? <Text style={styles.ifaceAddr}>IPv4: {v4}{iface.netmask ? ` (${iface.netmask})` : ''}</Text> : null}
+                        {v6 ? <Text style={styles.ifaceAddr}>IPv6: {v6}</Text> : null}
+                        {iface.rxBytes != null || iface.txBytes != null ? (
+                          <Text style={styles.ifaceAddr}>
+                            累计流量: ↓ {formatTrafficTotal(iface.rxBytes ?? 0)} / ↑{' '}
+                            {formatTrafficTotal(iface.txBytes ?? 0)}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </View>
+          </Section>
+        ) : null}
+
+        {shouldShow('sensors') ? (
+          <Section title="传感器实验室 · 实时">
+            <View style={styles.card}>
+              <View style={styles.sensorControls}>
+                <Pressable
+                  style={[styles.toolChip, !sensorPaused && styles.toolChipActive]}
+                  onPress={() => setSensorPaused((p) => !p)}>
+                  <Ionicons
+                    name={sensorPaused ? 'play-outline' : 'pause-outline'}
+                    size={14}
+                    color={!sensorPaused ? AppTheme.accent : AppTheme.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.toolChipText,
+                      !sensorPaused && styles.toolChipTextActive,
+                    ]}>
+                    {sensorPaused ? '已冻结 · 点击恢复' : '实时采集'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.toolChip}
+                  onPress={() =>
+                    setSensorIntervalMs((prev) => (prev === 100 ? 300 : 100))
+                  }>
+                  <Text style={styles.toolChipText}>间隔 {sensorIntervalMs}ms</Text>
+                </Pressable>
+              </View>
+
+              {/* 2D 电子水平仪靶心与罗盘方位 */}
+              <View style={styles.levelLabRow}>
+                <View style={styles.levelTarget}>
+                  <View style={styles.levelCrossH} />
+                  <View style={styles.levelCrossV} />
+                  <View
+                    style={[
+                      styles.levelBubble,
+                      {
+                        backgroundColor: tilt.isLevel ? AppTheme.success : AppTheme.accent,
+                        transform: [
+                          { translateX: tilt.bubbleX * 34 },
+                          { translateY: tilt.bubbleY * 34 },
+                        ],
+                      },
+                    ]}
+                  />
+                </View>
+
+                <View style={styles.levelReadout}>
+                  <Text style={styles.levelTitle}>
+                    电子水平仪 {tilt.isLevel ? '· 已水平' : ''}
+                  </Text>
+                  <Text style={styles.levelMeta}>
+                    俯仰 {tilt.pitchDeg.toFixed(1)}° · 横滚 {tilt.rollDeg.toFixed(1)}°
+                  </Text>
+                  <Text style={styles.levelMeta}>合加速度 |G| {tilt.gForce.toFixed(2)} g</Text>
+                  <Text style={styles.levelCompass}>
+                    电子罗盘：{tilt.headingDeg != null ? `${tilt.headingDeg}° ${tilt.cardinal}` : '—'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.sensorGrid}>
+                <SensorTriAxisCard title="加速度计 (g)" vector={accel} unit="" />
+                <SensorTriAxisCard title="陀螺仪 (rad/s)" vector={gyro} unit="" />
+                <SensorTriAxisCard title="磁力计 (μT)" vector={magnet} unit="" />
+              </View>
+
+              {pressureHpa != null || illuminanceLx != null ? (
+                <View style={styles.envSensorRow}>
+                  {pressureHpa != null ? (
+                    <Text style={styles.envSensorText}>
+                      气压计：{pressureHpa.toFixed(1)} hPa
+                    </Text>
+                  ) : null}
+                  {illuminanceLx != null ? (
+                    <Text style={styles.envSensorText}>
+                      环境照度：{Math.round(illuminanceLx)} lx
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          </Section>
+        ) : null}
       </ScrollView>
     </View>
   );
@@ -176,40 +762,85 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-function InfoRow({
-  label,
-  value,
-  last,
+function DashTile({
+  title,
+  primary,
+  secondary,
+  ratio,
+  barColor,
 }: {
-  label: string;
-  value: string;
-  last?: boolean;
+  title: string;
+  primary: string;
+  secondary: string;
+  ratio: number | null;
+  barColor: string;
 }) {
   return (
-    <View style={[styles.infoRow, !last && styles.infoRowBorder]}>
-      <Text style={styles.infoLabel}>{label}</Text>
-      <Text style={styles.infoValue} numberOfLines={1}>
-        {value}
+    <View style={styles.dashTile}>
+      <Text style={styles.dashTitle}>{title}</Text>
+      <Text style={styles.dashPrimary} numberOfLines={1}>
+        {primary}
       </Text>
+      <Text style={styles.dashSecondary} numberOfLines={1}>
+        {secondary}
+      </Text>
+      <View style={styles.dashBarTrack}>
+        <View
+          style={[
+            styles.dashBarFill,
+            {
+              width: ratio != null ? `${Math.max(4, Math.round(ratio * 100))}%` : '0%',
+              backgroundColor: barColor,
+            },
+          ]}
+        />
+      </View>
     </View>
   );
 }
 
-function SensorCard({
+function InfoRow({
+  label,
+  value,
+  valueColor,
+  onCopy,
+  last,
+}: {
+  label: string;
+  value: string;
+  valueColor?: string;
+  onCopy: (label: string, value: string) => void;
+  last?: boolean;
+}) {
+  return (
+    <Pressable
+      style={[styles.infoRow, !last && styles.infoRowBorder]}
+      onPress={() => onCopy(label, value)}>
+      <Text style={styles.infoLabel}>{label}</Text>
+      <Text
+        style={[styles.infoValue, valueColor ? { color: valueColor } : null]}
+        numberOfLines={2}>
+        {value}
+      </Text>
+    </Pressable>
+  );
+}
+
+function SensorTriAxisCard({
   title,
-  data,
-  axis,
+  vector,
+  unit,
 }: {
   title: string;
-  data: Vector;
-  axis: 'x' | 'y' | 'z';
+  vector: Vector3;
+  unit: string;
 }) {
   return (
     <View style={styles.sensorCard}>
       <Text style={styles.sensorTitle}>{title}</Text>
-      <Text style={styles.sensorData}>
-        {axis}:{data[axis].toFixed(2)}
-      </Text>
+      <Text style={styles.sensorData}>X: {vector.x.toFixed(2)}{unit}</Text>
+      <Text style={styles.sensorData}>Y: {vector.y.toFixed(2)}{unit}</Text>
+      <Text style={styles.sensorData}>Z: {vector.z.toFixed(2)}{unit}</Text>
     </View>
   );
 }
@@ -219,10 +850,139 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: AppTheme.background,
   },
-  content: {
-    paddingTop: 8,
+  toolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     paddingHorizontal: AppLayout.screenPaddingX,
-    gap: AppLayout.sectionGap,
+    paddingBottom: 10,
+  },
+  toolbarRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  toolChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  toolChipActive: {
+    borderColor: AppTheme.accent,
+    backgroundColor: 'rgba(77, 163, 255, 0.14)',
+  },
+  toolChipText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  toolChipTextActive: {
+    color: AppTheme.accent,
+  },
+  reportButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: AppTheme.accent,
+  },
+  reportButtonText: {
+    color: AppTheme.background,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  toastBanner: {
+    marginHorizontal: AppLayout.screenPaddingX,
+    marginBottom: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: 'rgba(74, 222, 128, 0.16)',
+    borderWidth: 1,
+    borderColor: AppTheme.success,
+  },
+  toastText: {
+    color: AppTheme.success,
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  content: {
+    paddingTop: 4,
+    paddingHorizontal: AppLayout.screenPaddingX,
+    gap: 18,
+  },
+  dashboardGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  dashTile: {
+    width: '48.4%',
+    padding: 13,
+    borderRadius: AppLayout.cardRadius,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    gap: 5,
+  },
+  dashTitle: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  dashPrimary: {
+    color: AppTheme.textPrimary,
+    fontSize: 20,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  dashSecondary: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+  },
+  dashBarTrack: {
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: AppTheme.surfaceElevated,
+    overflow: 'hidden',
+    marginTop: 2,
+  },
+  dashBarFill: {
+    height: '100%',
+    borderRadius: 2,
+  },
+  filterBar: {
+    gap: 8,
+    paddingVertical: 2,
+  },
+  filterPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  filterPillActive: {
+    backgroundColor: 'rgba(77, 163, 255, 0.16)',
+    borderColor: AppTheme.accent,
+  },
+  filterPillText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  filterPillTextActive: {
+    color: AppTheme.accent,
   },
   section: {
     gap: 10,
@@ -233,13 +993,14 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AppTheme.border,
     overflow: 'hidden',
+    padding: 4,
   },
   infoRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 14,
-    paddingHorizontal: 16,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
     gap: 12,
   },
   infoRowBorder: {
@@ -248,36 +1009,142 @@ const styles = StyleSheet.create({
   },
   infoLabel: {
     color: AppTheme.textSecondary,
-    fontSize: 14,
+    fontSize: 13,
   },
   infoValue: {
     flexShrink: 1,
     color: AppTheme.textPrimary,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
     textAlign: 'right',
+    fontVariant: ['tabular-nums'],
   },
-  sensorRow: {
+  ifaceListWrap: {
+    padding: 10,
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: AppTheme.border,
+  },
+  ifaceCard: {
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: AppTheme.surfaceElevated,
+    gap: 3,
+  },
+  ifaceTop: {
     flexDirection: 'row',
-    gap: 10,
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  ifaceName: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  ifaceState: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  ifaceAddr: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  sensorControls: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+    paddingTop: 8,
+    paddingBottom: 10,
+  },
+  levelLabRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    paddingHorizontal: 12,
+    paddingBottom: 12,
+  },
+  levelTarget: {
+    width: 84,
+    height: 84,
+    borderRadius: 42,
+    backgroundColor: AppTheme.background,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  levelCrossH: {
+    position: 'absolute',
+    width: '80%',
+    height: 1,
+    backgroundColor: AppTheme.border,
+  },
+  levelCrossV: {
+    position: 'absolute',
+    width: 1,
+    height: '80%',
+    backgroundColor: AppTheme.border,
+  },
+  levelBubble: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+  },
+  levelReadout: {
+    flex: 1,
+    gap: 3,
+  },
+  levelTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  levelMeta: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
+  },
+  levelCompass: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  sensorGrid: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingBottom: 10,
   },
   sensorCard: {
     flex: 1,
-    backgroundColor: AppTheme.surface,
-    borderRadius: AppLayout.cardRadius,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    padding: 14,
-    gap: 8,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderRadius: 10,
+    padding: 10,
+    gap: 4,
   },
   sensorTitle: {
     color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '600',
+    fontSize: 11,
+    fontWeight: '700',
+    marginBottom: 2,
   },
   sensorData: {
     color: AppTheme.textSecondary,
     fontSize: 11,
-    lineHeight: 16,
+    fontVariant: ['tabular-nums'],
+  },
+  envSensorRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    paddingHorizontal: 12,
+    paddingBottom: 10,
+  },
+  envSensorText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
   },
 });

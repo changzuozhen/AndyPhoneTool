@@ -39,8 +39,17 @@ final class NetSpeedPiPSession: NSObject {
   private var lastSampleBuffer: CMSampleBuffer?
   private var frameIndex: Int64 = 0
   private var lastFrameAt = Date.distantPast
-  private var lastDownloadBps: Int64 = 0
-  private var lastUploadBps: Int64 = 0
+  private var lastRenderedSample = SpeedSample(
+    downloadBps: 0,
+    uploadBps: 0,
+    linkType: "unknown",
+    interfaceName: "",
+    sessionRxBytes: 0,
+    sessionTxBytes: 0,
+    peakDownloadBps: 0,
+    peakUploadBps: 0
+  )
+  private var idleStreak = 0
 
   private(set) var isActive = false
   private var isStarting = false
@@ -68,11 +77,13 @@ final class NetSpeedPiPSession: NSObject {
     isStarting = true
     startCompletion = completion
 
+    let config = OverlayConfigStore.shared.getConfig()
+
     do {
-      try configureAudioSession()
-      try setupDisplayView()
+      try configureAudioSession(mixAudio: config.mixAudio)
+      try setupDisplayView(style: config.style)
       try setupPiPController()
-      enqueueFrame(downloadBps: 0, uploadBps: 0)
+      enqueueFrame(sample: monitor.lastSample, config: config)
       observePiPAvailability()
       scheduleStartTimeout()
     } catch {
@@ -96,26 +107,63 @@ final class NetSpeedPiPSession: NSObject {
     try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
   }
 
-  func getLastSpeed() -> [String: Int64] {
-    let sample = monitor.lastSample
-    return [
-      "downloadBps": sample.downloadBps,
-      "uploadBps": sample.uploadBps,
-    ]
+  func getLastSpeed() -> [String: Any] {
+    monitor.lastSample.toDict()
   }
 
-  private func configureAudioSession() throws {
+  func sampleNow() -> [String: Any] {
+    if isActive {
+      return monitor.lastSample.toDict()
+    }
+    return monitor.sample().toDict()
+  }
+
+  func getConfig() -> [String: Any] {
+    OverlayConfigStore.shared.getConfig().toDict()
+  }
+
+  func updateConfig(patch: [String: Any]) -> [String: Any] {
+    let previous = OverlayConfigStore.shared.getConfig()
+    let updated = OverlayConfigStore.shared.updateConfig(patch: patch)
+
+    if isActive {
+      if previous.mixAudio != updated.mixAudio {
+        try? configureAudioSession(mixAudio: updated.mixAudio)
+      }
+      if previous.style != updated.style, let view = displayView {
+        view.bounds = CGRect(origin: .zero, size: SpeedFrameRenderer.frameSize(for: updated.style))
+      }
+      if previous.intervalMs != updated.intervalMs {
+        restartTimers(intervalSeconds: Double(updated.intervalMs) / 1000.0)
+      }
+      enqueueFrame(sample: monitor.lastSample, config: updated)
+    }
+
+    return updated.toDict()
+  }
+
+  func resetSessionStats() {
+    monitor.resetSession()
+    if isActive {
+      let config = OverlayConfigStore.shared.getConfig()
+      enqueueFrame(sample: monitor.lastSample, config: config)
+    }
+  }
+
+  private func configureAudioSession(mixAudio: Bool) throws {
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playback, mode: .moviePlayback, options: [])
+    let options: AVAudioSession.CategoryOptions = mixAudio ? [.mixWithOthers] : []
+    try session.setCategory(.playback, mode: .moviePlayback, options: options)
     try session.setActive(true)
   }
 
-  private func setupDisplayView() throws {
+  private func setupDisplayView(style: String) throws {
     guard let window = Self.keyWindow() else {
       throw NetSpeedPiPError.noWindow
     }
 
-    let view = SpeedPiPView(frame: CGRect(origin: .zero, size: SpeedFrameRenderer.frameSize))
+    let size = SpeedFrameRenderer.frameSize(for: style)
+    let view = SpeedPiPView(frame: CGRect(origin: .zero, size: size))
     view.isUserInteractionEnabled = false
     window.insertSubview(view, at: 0)
     view.layoutIfNeeded()
@@ -196,11 +244,11 @@ final class NetSpeedPiPSession: NSObject {
     completion?(result)
   }
 
-  private func startTimers() {
+  private func restartTimers(intervalSeconds: TimeInterval) {
     pollTimer?.invalidate()
     heartbeatTimer?.invalidate()
 
-    let poll = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+    let poll = Timer(timeInterval: max(0.5, intervalSeconds), repeats: true) { [weak self] _ in
       self?.pollSpeed()
     }
     let heartbeat = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -215,30 +263,37 @@ final class NetSpeedPiPSession: NSObject {
   }
 
   private func pollSpeed() {
+    let config = OverlayConfigStore.shared.getConfig()
     let sample = monitor.sample()
-    enqueueFrame(downloadBps: sample.downloadBps, uploadBps: sample.uploadBps)
+    if sample.downloadBps < 1024 && sample.uploadBps < 1024 {
+      idleStreak += 1
+    } else {
+      idleStreak = 0
+    }
+    enqueueFrame(sample: sample, config: config)
   }
 
   private func heartbeat() {
     guard Date().timeIntervalSince(lastFrameAt) >= 0.45, lastSampleBuffer != nil else {
       return
     }
-
-    enqueueFrame(downloadBps: lastDownloadBps, uploadBps: lastUploadBps)
+    let config = OverlayConfigStore.shared.getConfig()
+    enqueueFrame(sample: lastRenderedSample, config: config)
   }
 
-  private func enqueueFrame(downloadBps: Int64, uploadBps: Int64) {
+  private func enqueueFrame(sample: SpeedSample, config: OverlayConfigData) {
     guard let sampleBuffer = renderer.makeSampleBuffer(
-      downloadBps: downloadBps,
-      uploadBps: uploadBps,
+      sample: sample,
+      history: monitor.recentHistory(),
+      config: config,
+      isIdle: idleStreak >= 4,
       frameIndex: frameIndex
     ) else {
       return
     }
 
     frameIndex += 1
-    lastDownloadBps = downloadBps
-    lastUploadBps = uploadBps
+    lastRenderedSample = sample
     lastSampleBuffer = sampleBuffer
     enqueue(sampleBuffer: sampleBuffer)
   }
@@ -281,8 +336,7 @@ final class NetSpeedPiPSession: NSObject {
     lastSampleBuffer = nil
     frameIndex = 0
     lastFrameAt = .distantPast
-    lastDownloadBps = 0
-    lastUploadBps = 0
+    idleStreak = 0
 
     if resetActive {
       isActive = false
@@ -331,7 +385,8 @@ extension NetSpeedPiPSession: AVPictureInPictureControllerDelegate {
     _ pictureInPictureController: AVPictureInPictureController
   ) {
     isActive = true
-    startTimers()
+    let config = OverlayConfigStore.shared.getConfig()
+    restartTimers(intervalSeconds: Double(config.intervalMs) / 1000.0)
     pollSpeed()
     finishStart(.success(()), cleanupOnFailure: false)
   }

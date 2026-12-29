@@ -30,7 +30,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     id: 'device-info',
     title: '设备信息中心',
-    description: '查看设备参数、电量、网络与实时传感器数据',
+    description: 'Mach/Kernel 硬件遥测、实时 FPS、电池功率与 2D 水平仪实验室',
     icon: 'hardware-chip',
     route: '/tools/device-info',
     available: true,
@@ -38,7 +38,7 @@ export const TOOLS: ToolDefinition[] = [
   {
     id: 'net-speed',
     title: '网速悬浮窗',
-    description: '在其他 App 上方显示实时上/下行网速',
+    description: 'VPN 去重全局悬浮窗、60 点实时波形与多节点延迟诊断',
     icon: 'speedometer',
     route: '/tools/net-speed',
     available: true,

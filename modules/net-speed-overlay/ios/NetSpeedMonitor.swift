@@ -1,103 +1,403 @@
 import Darwin
+import Foundation
+
+struct OverlayConfigData {
+  var style: String = "sparkline"
+  var unitMode: String = "byte"
+  var intervalMs: Int = 1000
+  var idleFade: Bool = true
+  var edgeSnap: Bool = true
+  var mixAudio: Bool = true
+
+  func toDict() -> [String: Any] {
+    [
+      "style": style,
+      "unitMode": unitMode,
+      "intervalMs": intervalMs,
+      "idleFade": idleFade,
+      "edgeSnap": edgeSnap,
+      "mixAudio": mixAudio,
+    ]
+  }
+}
 
 struct SpeedSample {
   let downloadBps: Int64
   let uploadBps: Int64
+  let linkType: String
+  let interfaceName: String
+  let sessionRxBytes: Int64
+  let sessionTxBytes: Int64
+  let peakDownloadBps: Int64
+  let peakUploadBps: Int64
+
+  func toDict() -> [String: Any] {
+    [
+      "downloadBps": downloadBps,
+      "uploadBps": uploadBps,
+      "linkType": linkType,
+      "interfaceName": interfaceName,
+      "sessionRxBytes": sessionRxBytes,
+      "sessionTxBytes": sessionTxBytes,
+      "peakDownloadBps": peakDownloadBps,
+      "peakUploadBps": peakUploadBps,
+    ]
+  }
+}
+
+final class OverlayConfigStore {
+  static let shared = OverlayConfigStore()
+  private let defaultsKey = "andy_net_speed_overlay_config_v1"
+  private let lock = NSLock()
+  private var cached: OverlayConfigData?
+
+  private init() {}
+
+  func getConfig() -> OverlayConfigData {
+    lock.lock()
+    defer { lock.unlock() }
+    if let cached {
+      return cached
+    }
+    var cfg = OverlayConfigData()
+    if let dict = UserDefaults.standard.dictionary(forKey: defaultsKey) {
+      if let s = dict["style"] as? String { cfg.style = sanitizeStyle(s) }
+      if let u = dict["unitMode"] as? String { cfg.unitMode = (u == "bit") ? "bit" : "byte" }
+      if let i = dict["intervalMs"] as? Int { cfg.intervalMs = sanitizeInterval(i) }
+      if let f = dict["idleFade"] as? Bool { cfg.idleFade = f }
+      if let e = dict["edgeSnap"] as? Bool { cfg.edgeSnap = e }
+      if let m = dict["mixAudio"] as? Bool { cfg.mixAudio = m }
+    }
+    cached = cfg
+    return cfg
+  }
+
+  @discardableResult
+  func updateConfig(patch: [String: Any]) -> OverlayConfigData {
+    let next: OverlayConfigData = {
+      var cfg = getConfig()
+      lock.lock()
+      defer { lock.unlock() }
+      if let s = patch["style"] as? String { cfg.style = sanitizeStyle(s) }
+      if let u = patch["unitMode"] as? String { cfg.unitMode = (u == "bit") ? "bit" : "byte" }
+      if let i = patch["intervalMs"] as? Int { cfg.intervalMs = sanitizeInterval(i) }
+      else if let d = patch["intervalMs"] as? Double { cfg.intervalMs = sanitizeInterval(Int(d)) }
+      if let f = patch["idleFade"] as? Bool { cfg.idleFade = f }
+      if let e = patch["edgeSnap"] as? Bool { cfg.edgeSnap = e }
+      if let m = patch["mixAudio"] as? Bool { cfg.mixAudio = m }
+
+      UserDefaults.standard.set(cfg.toDict(), forKey: defaultsKey)
+      cached = cfg
+      return cfg
+    }()
+    return next
+  }
+
+  private func sanitizeStyle(_ raw: String) -> String {
+    switch raw {
+    case "sparkline", "compact", "minimal":
+      return raw
+    default:
+      return "sparkline"
+    }
+  }
+
+  private func sanitizeInterval(_ raw: Int) -> Int {
+    switch raw {
+    case 500, 1000, 2000:
+      return raw
+    default:
+      return 1000
+    }
+  }
 }
 
 final class NetSpeedMonitor {
-  private var lastRxBytes: UInt64?
-  private var lastTxBytes: UInt64?
+  private let lock = NSLock()
+  private var lastEnRxBytes: UInt64?
+  private var lastEnTxBytes: UInt64?
+  private var lastPdpRxBytes: UInt64?
+  private var lastPdpTxBytes: UInt64?
   private var lastSampleAt: TimeInterval?
 
-  private(set) var lastSample = SpeedSample(downloadBps: 0, uploadBps: 0)
+  private var sessionRxTotal: Int64 = 0
+  private var sessionTxTotal: Int64 = 0
+  private var peakDownload: Int64 = 0
+  private var peakUpload: Int64 = 0
+  private var historyPoints: [(Int64, Int64)] = []
+  private let maxHistoryCount = 30
+
+  private(set) var lastSample = SpeedSample(
+    downloadBps: 0,
+    uploadBps: 0,
+    linkType: "unknown",
+    interfaceName: "",
+    sessionRxBytes: 0,
+    sessionTxBytes: 0,
+    peakDownloadBps: 0,
+    peakUploadBps: 0
+  )
 
   func sample() -> SpeedSample {
-    let now = ProcessInfo.processInfo.systemUptime
-    let (rxBytes, txBytes) = readInterfaceBytes()
+    lock.lock()
+    defer { lock.unlock() }
 
-    guard let lastRxBytes, let lastTxBytes, let lastSampleAt else {
-      self.lastRxBytes = rxBytes
-      self.lastTxBytes = txBytes
+    let now = ProcessInfo.processInfo.systemUptime
+    let snapshot = readInterfaceBytes()
+
+    guard
+      let lastEnRx = lastEnRxBytes,
+      let lastEnTx = lastEnTxBytes,
+      let lastPdpRx = lastPdpRxBytes,
+      let lastPdpTx = lastPdpTxBytes,
+      let lastSampleAt
+    else {
+      lastEnRxBytes = snapshot.enRx
+      lastEnTxBytes = snapshot.enTx
+      lastPdpRxBytes = snapshot.pdpRx
+      lastPdpTxBytes = snapshot.pdpTx
       self.lastSampleAt = now
-      lastSample = SpeedSample(downloadBps: 0, uploadBps: 0)
+      lastSample = SpeedSample(
+        downloadBps: 0,
+        uploadBps: 0,
+        linkType: snapshot.defaultLinkType,
+        interfaceName: snapshot.defaultIfaceName,
+        sessionRxBytes: sessionRxTotal,
+        sessionTxBytes: sessionTxTotal,
+        peakDownloadBps: peakDownload,
+        peakUploadBps: peakUpload
+      )
       return lastSample
     }
 
     let elapsed = max(now - lastSampleAt, 0.001)
-    guard rxBytes >= lastRxBytes, txBytes >= lastTxBytes else {
-      self.lastRxBytes = rxBytes
-      self.lastTxBytes = txBytes
-      self.lastSampleAt = now
-      lastSample = SpeedSample(downloadBps: 0, uploadBps: 0)
-      return lastSample
-    }
-    let downloadBps = Int64(Double(rxBytes - lastRxBytes) / elapsed)
-    let uploadBps = Int64(Double(txBytes - lastTxBytes) / elapsed)
+    let enRxDelta = snapshot.enRx >= lastEnRx ? (snapshot.enRx - lastEnRx) : 0
+    let enTxDelta = snapshot.enTx >= lastEnTx ? (snapshot.enTx - lastEnTx) : 0
+    let pdpRxDelta = snapshot.pdpRx >= lastPdpRx ? (snapshot.pdpRx - lastPdpRx) : 0
+    let pdpTxDelta = snapshot.pdpTx >= lastPdpTx ? (snapshot.pdpTx - lastPdpTx) : 0
 
-    self.lastRxBytes = rxBytes
-    self.lastTxBytes = txBytes
+    let totalRxDelta = enRxDelta &+ pdpRxDelta
+    let totalTxDelta = enTxDelta &+ pdpTxDelta
+
+    let downloadBps = Int64(Double(totalRxDelta) / elapsed)
+    let uploadBps = Int64(Double(totalTxDelta) / elapsed)
+
+    let enActivity = enRxDelta &+ enTxDelta
+    let pdpActivity = pdpRxDelta &+ pdpTxDelta
+    let activeLinkType: String
+    let activeIface: String
+    if pdpActivity > enActivity {
+      activeLinkType = "cellular"
+      activeIface = snapshot.firstPdpIface.isEmpty ? "pdp_ip0" : snapshot.firstPdpIface
+    } else if enActivity > 0 {
+      activeLinkType = "wifi"
+      activeIface = snapshot.firstEnIface.isEmpty ? "en0" : snapshot.firstEnIface
+    } else {
+      activeLinkType = snapshot.defaultLinkType
+      activeIface = snapshot.defaultIfaceName
+    }
+
+    sessionRxTotal += Int64(min(totalRxDelta, UInt64(Int64.max / 2)))
+    sessionTxTotal += Int64(min(totalTxDelta, UInt64(Int64.max / 2)))
+    if downloadBps > peakDownload { peakDownload = downloadBps }
+    if uploadBps > peakUpload { peakUpload = uploadBps }
+
+    lastEnRxBytes = snapshot.enRx
+    lastEnTxBytes = snapshot.enTx
+    lastPdpRxBytes = snapshot.pdpRx
+    lastPdpTxBytes = snapshot.pdpTx
     self.lastSampleAt = now
+
+    historyPoints.append((max(downloadBps, 0), max(uploadBps, 0)))
+    if historyPoints.count > maxHistoryCount {
+      historyPoints.removeFirst(historyPoints.count - maxHistoryCount)
+    }
 
     lastSample = SpeedSample(
       downloadBps: max(downloadBps, 0),
-      uploadBps: max(uploadBps, 0)
+      uploadBps: max(uploadBps, 0),
+      linkType: activeLinkType,
+      interfaceName: activeIface,
+      sessionRxBytes: sessionRxTotal,
+      sessionTxBytes: sessionTxTotal,
+      peakDownloadBps: peakDownload,
+      peakUploadBps: peakUpload
     )
     return lastSample
   }
 
-  private func readInterfaceBytes() -> (UInt64, UInt64) {
+  func recentHistory() -> [(Int64, Int64)] {
+    lock.lock()
+    defer { lock.unlock() }
+    return historyPoints
+  }
+
+  func resetSession() {
+    lock.lock()
+    defer { lock.unlock() }
+    sessionRxTotal = 0
+    sessionTxTotal = 0
+    peakDownload = 0
+    peakUpload = 0
+    historyPoints.removeAll()
+    lastSample = SpeedSample(
+      downloadBps: lastSample.downloadBps,
+      uploadBps: lastSample.uploadBps,
+      linkType: lastSample.linkType,
+      interfaceName: lastSample.interfaceName,
+      sessionRxBytes: 0,
+      sessionTxBytes: 0,
+      peakDownloadBps: 0,
+      peakUploadBps: 0
+    )
+  }
+
+  private struct InterfaceSnapshot {
+    let enRx: UInt64
+    let enTx: UInt64
+    let pdpRx: UInt64
+    let pdpTx: UInt64
+    let firstEnIface: String
+    let firstPdpIface: String
+    let defaultLinkType: String
+    let defaultIfaceName: String
+  }
+
+  private func readInterfaceBytes() -> InterfaceSnapshot {
     var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPointer) == 0, let firstAddress = ifaddrPointer else {
-      return (0, 0)
+      return InterfaceSnapshot(
+        enRx: 0, enTx: 0, pdpRx: 0, pdpTx: 0,
+        firstEnIface: "", firstPdpIface: "",
+        defaultLinkType: "unknown", defaultIfaceName: ""
+      )
     }
 
     defer { freeifaddrs(ifaddrPointer) }
 
-    var rxBytes: UInt64 = 0
-    var txBytes: UInt64 = 0
-    var seenInterfaces = Set<String>()
+    var enRx: UInt64 = 0
+    var enTx: UInt64 = 0
+    var pdpRx: UInt64 = 0
+    var pdpTx: UInt64 = 0
+    var firstEnIface = ""
+    var firstPdpIface = ""
+    var enUpWithAddr = false
+    var pdpUpWithAddr = false
+    var seenLink = Set<String>()
     var pointer: UnsafeMutablePointer<ifaddrs>? = firstAddress
 
     while let current = pointer {
       let interface = current.pointee
       let name = String(cString: interface.ifa_name)
+      let flags = Int32(interface.ifa_flags)
+      let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
 
-      if (name == "en0" || name.hasPrefix("pdp_ip")),
-         let addr = interface.ifa_addr,
-         addr.pointee.sa_family == UInt8(AF_LINK),
-         interface.ifa_data != nil,
-         !seenInterfaces.contains(name) {
-        let data = interface.ifa_data!.assumingMemoryBound(to: if_data.self).pointee
-        rxBytes &+= UInt64(data.ifi_ibytes)
-        txBytes &+= UInt64(data.ifi_obytes)
-        seenInterfaces.insert(name)
+      if let addr = interface.ifa_addr {
+        let family = addr.pointee.sa_family
+        if family == UInt8(AF_LINK), interface.ifa_data != nil, !seenLink.contains(name) {
+          let data = interface.ifa_data!.assumingMemoryBound(to: if_data.self).pointee
+          if name.hasPrefix("en") {
+            enRx &+= UInt64(data.ifi_ibytes)
+            enTx &+= UInt64(data.ifi_obytes)
+            if firstEnIface.isEmpty || name == "en0" {
+              firstEnIface = name
+            }
+            seenLink.insert(name)
+          } else if name.hasPrefix("pdp_ip") {
+            pdpRx &+= UInt64(data.ifi_ibytes)
+            pdpTx &+= UInt64(data.ifi_obytes)
+            if firstPdpIface.isEmpty || name == "pdp_ip0" {
+              firstPdpIface = name
+            }
+            seenLink.insert(name)
+          }
+        } else if isUp && (family == UInt8(AF_INET) || family == UInt8(AF_INET6)) {
+          if name == "en0" { enUpWithAddr = true }
+          else if name.hasPrefix("pdp_ip") { pdpUpWithAddr = true }
+        }
       }
 
       pointer = interface.ifa_next
     }
 
-    return (rxBytes, txBytes)
+    let defaultLinkType: String
+    let defaultIface: String
+    if enUpWithAddr {
+      defaultLinkType = "wifi"
+      defaultIface = firstEnIface.isEmpty ? "en0" : firstEnIface
+    } else if pdpUpWithAddr {
+      defaultLinkType = "cellular"
+      defaultIface = firstPdpIface.isEmpty ? "pdp_ip0" : firstPdpIface
+    } else if !firstEnIface.isEmpty {
+      defaultLinkType = "wifi"
+      defaultIface = firstEnIface
+    } else if !firstPdpIface.isEmpty {
+      defaultLinkType = "cellular"
+      defaultIface = firstPdpIface
+    } else {
+      defaultLinkType = "unknown"
+      defaultIface = ""
+    }
+
+    return InterfaceSnapshot(
+      enRx: enRx,
+      enTx: enTx,
+      pdpRx: pdpRx,
+      pdpTx: pdpTx,
+      firstEnIface: firstEnIface,
+      firstPdpIface: firstPdpIface,
+      defaultLinkType: defaultLinkType,
+      defaultIfaceName: defaultIface
+    )
   }
 }
 
 enum NetSpeedFormatter {
-  static func format(bytesPerSecond: Int64) -> String {
-    if bytesPerSecond < 1024 {
-      return "\(bytesPerSecond) B/s"
+  static func format(bytesPerSecond: Int64, unitMode: String = "byte") -> String {
+    let safe = max(bytesPerSecond, 0)
+    if unitMode == "bit" {
+      let bits = Double(safe) * 8.0
+      if bits < 1000.0 {
+        return "\(Int64(bits)) bps"
+      }
+      let kbps = bits / 1000.0
+      if kbps < 1000.0 {
+        return String(format: "%.1f Kbps", kbps)
+      }
+      let mbps = kbps / 1000.0
+      if mbps < 1000.0 {
+        return String(format: "%.1f Mbps", mbps)
+      }
+      return String(format: "%.2f Gbps", mbps / 1000.0)
     }
 
-    let kilobytes = Double(bytesPerSecond) / 1024.0
-    if kilobytes < 1024 {
-      return String(format: "%.1f KB/s", kilobytes)
+    if safe < 1024 {
+      return "\(safe) B/s"
     }
-
-    let megabytes = kilobytes / 1024.0
-    if megabytes < 1024 {
-      return String(format: "%.1f MB/s", megabytes)
+    let kb = Double(safe) / 1024.0
+    if kb < 1024.0 {
+      return String(format: "%.1f KB/s", kb)
     }
+    let mb = kb / 1024.0
+    if mb < 1024.0 {
+      return String(format: "%.1f MB/s", mb)
+    }
+    return String(format: "%.2f GB/s", mb / 1024.0)
+  }
 
-    let gigabytes = megabytes / 1024.0
-    return String(format: "%.2f GB/s", gigabytes)
+  static func formatTotal(bytes: Int64) -> String {
+    let safe = max(bytes, 0)
+    if safe < 1024 {
+      return "\(safe) B"
+    }
+    let kb = Double(safe) / 1024.0
+    if kb < 1024.0 {
+      return String(format: "%.1f KB", kb)
+    }
+    let mb = kb / 1024.0
+    if mb < 1024.0 {
+      return String(format: "%.1f MB", mb)
+    }
+    return String(format: "%.2f GB", mb / 1024.0)
   }
 }

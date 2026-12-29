@@ -74,10 +74,52 @@ class NetSpeedOverlayModule : Module() {
     }
 
     AsyncFunction("getLastSpeed") {
-      mapOf(
-        "downloadBps" to NetSpeedService.lastDownloadBps,
-        "uploadBps" to NetSpeedService.lastUploadBps,
-      )
+      val context = appContext.reactContext
+      val sample = if (NetSpeedService.isActive) {
+        NetSpeedService.lastSampleSnapshot
+      } else if (context != null) {
+        NetSpeedRuntime.getMonitor(context).lastSample
+      } else {
+        SpeedSample(0, 0)
+      }
+      sample.toMap()
+    }
+
+    AsyncFunction("sampleNow") {
+      val context = appContext.reactContext
+        ?: return@AsyncFunction SpeedSample(0, 0).toMap()
+      val sample = if (NetSpeedService.isActive) {
+        NetSpeedService.lastSampleSnapshot
+      } else {
+        NetSpeedRuntime.getMonitor(context).sample()
+      }
+      sample.toMap()
+    }
+
+    AsyncFunction("getConfig") {
+      val context = appContext.reactContext
+      if (context != null) {
+        NetSpeedRuntime.getConfig(context).toMap()
+      } else {
+        OverlayConfigData().toMap()
+      }
+    }
+
+    AsyncFunction("updateConfig") { patch: Map<String, Any?> ->
+      val context = appContext.reactContext
+      if (context != null) {
+        NetSpeedRuntime.updateConfig(context, patch).toMap()
+      } else {
+        OverlayConfigData().toMap()
+      }
+    }
+
+    AsyncFunction("resetSessionStats") {
+      appContext.reactContext?.let { context ->
+        NetSpeedRuntime.getMonitor(context).resetSession()
+        NetSpeedService.updateLastSample(NetSpeedRuntime.getMonitor(context).lastSample)
+      }
+      Unit
     }
   }
 

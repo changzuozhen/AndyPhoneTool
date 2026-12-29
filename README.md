@@ -28,11 +28,13 @@ npm run ios                     # 启动 iOS 调试
   - 系统连续自动对焦 + 中心对焦框指示
   - 双指捏合缩放，实时显示缩放比例
 - **设备信息中心**：
-  - 展示设备硬件参数、内存、运行时间、电量/充电状态与网络 IP 信息
-  - 实时读取加速度计、陀螺仪与磁力计传感器数据
+  - 基于本地 Expo 原生模块 `device-telemetry` 采集 Mach VM / `ActivityManager` 内存拆解、存储空间、最高刷新率、`requestAnimationFrame` 实时 FPS、散热状态（Thermal State）与电池温压功率
+  - 完整多网卡与 VPN 隧道状态表，支持轻点复制任意行、IP 隐私脱敏与一键复制 Markdown 诊断报告
+  - 修复传感器实验室为完整三轴读数，新增 2D 电子水平仪靶心气泡盘、电子罗盘方位角及气压/环境光检测
 - **网速悬浮窗**：
   - 基于本地 Expo 原生模块 `net-speed-overlay` 在其他应用上方显示实时上/下行网速
-  - iOS 端采用画中画（PiP）实时视频帧渲染；Android 端采用原生前台服务与悬浮窗权限引导
+  - Android 端支持过滤 `TRANSPORT_VPN` 防虚拟网卡双重计数、Canvas 双色实时波形、松手贴边磁吸、双击循环切换形态与闲时半透明降噪
+  - iOS 端采用宽幅自适应画中画（PiP）视频帧渲染与 `AVAudioSession` 音频混音共存；页内常驻 60 点波形看板与多节点延迟抖动诊断
 - **相册滑卡整理（Phoom 风格）**：
   - 四向滑卡筛片（左滑入待删暂存池免中途弹窗、右滑保留、上滑精选、下滑跳过）+ 多步 Undo 撤销
   - 底部常驻快捷相册/星标胶囊栏（支持自定义新建胶囊）、3 秒连拍胶片条对比、双击 `2.4x` 对焦点放大与视口锁定
@@ -52,6 +54,7 @@ npm run ios                     # 启动 iOS 调试
 - `expo-secure-store` / `expo-document-picker` / `expo-clipboard`（钥匙串凭据与种子上传）
 - `react-native-gesture-handler` / `react-native-reanimated`（四向滑卡与捏合缩放）
 - `modules/net-speed-overlay`（Swift PiP / Kotlin 原生悬浮窗模块）
+- `modules/device-telemetry`（Swift Mach/Darwin / Kotlin 硬件、散热、电池与网卡遥测模块）
 - `aptool` CLI（开发/构建快捷入口）
 
 ## 设计

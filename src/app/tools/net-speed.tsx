@@ -1,12 +1,14 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
@@ -15,17 +17,40 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { HeroBlock } from '@/components/HeroBlock';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
+import { SectionHeader } from '@/components/SectionHeader';
 import { StatusRow } from '@/components/StatusRow';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import {
+  appendSpeedHistory,
+  computeSparklineSeries,
+  formatSpeedByUnit,
+  formatTrafficTotal,
+  getLinkTypeLabel,
+  type LatencyGrade,
+  type LatencyProbeResult,
+  type OverlayDisplayStyle,
+  type OverlayLinkType,
+  type SpeedHistoryPoint,
+} from '@/lib/net-speed/speedMetrics';
+import {
+  DEFAULT_OVERLAY_PREFS,
+  DEFAULT_PROBE_TARGETS,
   ensureAndroidNotificationPermission,
-  formatSpeed,
   getHeroDescription,
   getPermissionGuide,
   getPlatformHint,
+  loadOverlayPrefs,
   mapOverlayError,
+  probeEndpointLatency,
+  saveOverlayPrefs,
+  type ProbeTarget,
 } from '@/lib/netSpeedOverlay';
-import NetSpeedOverlay from 'net-speed-overlay';
+import { buildNasBaseUrl, loadNasConfig } from '@/lib/synology/nasKeychain';
+import NetSpeedOverlay, {
+  type NetSpeedSample,
+  type OverlayConfig,
+  type OverlayIntervalMs,
+} from 'net-speed-overlay';
 
 type OverlayState = {
   supported: boolean;
@@ -33,14 +58,16 @@ type OverlayState = {
   running: boolean;
 };
 
-type SpeedPreview = {
-  downloadBps: number;
-  uploadBps: number;
-};
-
-const RUNNING_REFRESH_MS = 1000;
 const START_POLL_MS = 150;
 const START_TIMEOUT_MS = 3000;
+
+const STYLE_OPTIONS: Array<{ id: OverlayDisplayStyle; label: string; desc: string }> = [
+  { id: 'sparkline', label: '波形灵动窗', desc: '含链路 + 累计 + 波形' },
+  { id: 'compact', label: '紧凑双项', desc: '清晰上下行胶囊' },
+  { id: 'minimal', label: '极简微标', desc: '单行下行速率' },
+];
+
+const INTERVAL_OPTIONS: OverlayIntervalMs[] = [500, 1000, 2000];
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -57,6 +84,19 @@ async function waitForOverlayStart(): Promise<void> {
   throw new Error('E_START_TIMEOUT: 悬浮窗启动超时');
 }
 
+function getGradeColor(grade: LatencyGrade): string {
+  switch (grade) {
+    case 'excellent':
+      return AppTheme.success;
+    case 'good':
+      return AppTheme.accent;
+    case 'fair':
+      return AppTheme.accentWarm;
+    default:
+      return AppTheme.danger;
+  }
+}
+
 export default function NetSpeedToolScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -68,89 +108,131 @@ export default function NetSpeedToolScreen() {
     hasPermission: false,
     running: false,
   });
-  const [speedPreview, setSpeedPreview] = useState<SpeedPreview | null>(null);
+  const [config, setConfig] = useState<OverlayConfig>(DEFAULT_OVERLAY_PREFS);
+  const [sample, setSample] = useState<NetSpeedSample>({
+    downloadBps: 0,
+    uploadBps: 0,
+    linkType: 'unknown',
+    interfaceName: '',
+    sessionRxBytes: 0,
+    sessionTxBytes: 0,
+    peakDownloadBps: 0,
+    peakUploadBps: 0,
+  });
+  const [history, setHistory] = useState<SpeedHistoryPoint[]>([]);
+  const [probing, setProbing] = useState(false);
+  const [probeResults, setProbeResults] = useState<LatencyProbeResult[]>([]);
 
-  const refreshState = useCallback(async () => {
-    const [hasPermission, running] = await Promise.all([
+  const refreshStatusAndConfig = useCallback(async () => {
+    const supported = NetSpeedOverlay.isSupported();
+    const [hasPermission, running, nativeCfg, prefs] = await Promise.all([
       NetSpeedOverlay.hasPermission(),
       NetSpeedOverlay.isRunning(),
+      NetSpeedOverlay.getConfig().catch(() => null),
+      loadOverlayPrefs(),
     ]);
 
-    setState({
-      supported: NetSpeedOverlay.isSupported(),
-      hasPermission,
-      running,
-    });
-
-    if (running && typeof NetSpeedOverlay.getLastSpeed === 'function') {
-      try {
-        const sample = await NetSpeedOverlay.getLastSpeed();
-        setSpeedPreview(sample);
-      } catch {
-        setSpeedPreview(null);
-      }
-    } else {
-      setSpeedPreview(null);
+    setState({ supported, hasPermission, running });
+    const mergedCfg = nativeCfg ? { ...prefs, ...nativeCfg } : prefs;
+    setConfig(mergedCfg);
+    if (supported && nativeCfg) {
+      await NetSpeedOverlay.updateConfig(mergedCfg).catch(() => {});
     }
+  }, []);
 
+  const pollSample = useCallback(async () => {
+    if (!NetSpeedOverlay.isSupported()) return;
+    try {
+      const next = await NetSpeedOverlay.sampleNow();
+      setSample(next);
+      setHistory((prev) =>
+        appendSpeedHistory(
+          prev,
+          {
+            timestamp: Date.now(),
+            downloadBps: next.downloadBps,
+            uploadBps: next.uploadBps,
+          },
+          60,
+        ),
+      );
+      const running = await NetSpeedOverlay.isRunning();
+      setState((prev) => (prev.running === running ? prev : { ...prev, running }));
+    } catch {
+      // 忽略单次采样失败
+    }
   }, []);
 
   useEffect(() => {
     let mounted = true;
-
-    refreshState()
+    refreshStatusAndConfig()
+      .then(() => (mounted ? pollSample() : undefined))
       .catch((e) => {
-        if (mounted) {
-          setError(mapOverlayError(e));
-        }
+        if (mounted) setError(mapOverlayError(e));
       })
       .finally(() => {
-        if (mounted) {
-          setLoading(false);
-        }
+        if (mounted) setLoading(false);
       });
-
     return () => {
       mounted = false;
     };
-  }, [refreshState]);
+  }, [refreshStatusAndConfig, pollSample]);
 
   useEffect(() => {
-    const subscription = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        refreshState().catch((e) => setError(mapOverlayError(e)));
+    const sub = AppState.addEventListener('change', (nextAppState) => {
+      if (nextAppState === 'active') {
+        refreshStatusAndConfig().catch((e) => setError(mapOverlayError(e)));
+        pollSample().catch(() => {});
       }
     });
-
-    return () => subscription.remove();
-  }, [refreshState]);
+    return () => sub.remove();
+  }, [refreshStatusAndConfig, pollSample]);
 
   useEffect(() => {
-    if (!state.running) {
-      return;
-    }
-
+    if (!state.supported) return;
     const timer = setInterval(() => {
-      refreshState().catch(() => {});
-    }, RUNNING_REFRESH_MS);
-
+      pollSample().catch(() => {});
+    }, config.intervalMs);
     return () => clearInterval(timer);
-  }, [state.running, refreshState]);
+  }, [state.supported, config.intervalMs, pollSample]);
+
+  const handlePatchConfig = async (patch: Partial<OverlayConfig>) => {
+    const optimistic = { ...config, ...patch };
+    setConfig(optimistic);
+    await saveOverlayPrefs(optimistic);
+    try {
+      const updated = await NetSpeedOverlay.updateConfig(patch);
+      setConfig(updated);
+      await saveOverlayPrefs(updated);
+    } catch (e) {
+      setError(mapOverlayError(e));
+    }
+  };
+
+  const handleResetStats = async () => {
+    try {
+      await NetSpeedOverlay.resetSessionStats();
+      setHistory([]);
+      setSample((prev) => ({
+        ...prev,
+        sessionRxBytes: 0,
+        sessionTxBytes: 0,
+        peakDownloadBps: 0,
+        peakUploadBps: 0,
+      }));
+    } catch (e) {
+      setError(mapOverlayError(e));
+    }
+  };
 
   const handleRequestPermission = async () => {
     setBusy(true);
     setError(null);
     try {
       const granted = await NetSpeedOverlay.requestPermission();
-      if (granted) {
-        await refreshState();
-        return;
-      }
-
-      if (Platform.OS === 'android') {
+      await refreshStatusAndConfig();
+      if (!granted && Platform.OS === 'android') {
         setError('请在系统设置中开启权限，返回 App 后会自动刷新状态。');
-      } else {
-        await refreshState();
       }
     } catch (e) {
       setError(mapOverlayError(e));
@@ -174,13 +256,43 @@ export default function NetSpeedToolScreen() {
           await waitForOverlayStart();
         }
       }
-      await refreshState();
+      await refreshStatusAndConfig();
     } catch (e) {
       setError(mapOverlayError(e));
     } finally {
       setBusy(false);
     }
   };
+
+  const handleProbeLatency = async () => {
+    setProbing(true);
+    try {
+      const targets: ProbeTarget[] = [...DEFAULT_PROBE_TARGETS];
+      const nasCfg = await loadNasConfig().catch(() => null);
+      if (
+        nasCfg &&
+        nasCfg.host.trim() &&
+        nasCfg.host.trim().toLowerCase() !== 'nas.local'
+      ) {
+        targets.unshift({
+          id: 'nas',
+          label: '已配置 NAS 节点',
+          url: `${buildNasBaseUrl(nasCfg)}/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query`,
+        });
+      }
+      const results = await Promise.all(
+        targets.map((target) => probeEndpointLatency(target, 2)),
+      );
+      setProbeResults(results);
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const series = useMemo(() => computeSparklineSeries(history), [history]);
+  const dlDisplay = formatSpeedByUnit(sample.downloadBps, config.unitMode);
+  const ulDisplay = formatSpeedByUnit(sample.uploadBps, config.unitMode);
+  const linkLabel = getLinkTypeLabel((sample.linkType ?? 'unknown') as OverlayLinkType);
 
   if (loading) {
     return (
@@ -190,107 +302,349 @@ export default function NetSpeedToolScreen() {
     );
   }
 
-  if (!state.supported) {
-    return (
-      <View style={styles.centered}>
-        <Stack.Screen options={{ title: '网速悬浮窗', headerShown: false }} />
-        <Ionicons name="speedometer-outline" size={48} color={AppTheme.textSecondary} />
-        <Text style={styles.unsupportedTitle}>当前平台不支持</Text>
-        <Text style={styles.unsupportedText}>
-          网速悬浮窗需要 Android 或 iOS 原生构建，Web 端暂不可用。
-        </Text>
-        <Pressable style={styles.secondaryButton} onPress={() => router.back()}>
-          <Text style={styles.secondaryButtonText}>返回</Text>
-        </Pressable>
-      </View>
-    );
-  }
-
   return (
-    <View style={[styles.root, { paddingBottom: insets.bottom + 24 }]}>
+    <View style={styles.root}>
       <Stack.Screen options={{ title: '网速悬浮窗', headerShown: false }} />
       <ScreenHeader title="网速悬浮窗" onBack={() => router.back()} />
 
-      <View style={styles.body}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: insets.bottom + 32 },
+        ]}
+        showsVerticalScrollIndicator={false}>
         <HeroBlock
           icon={
-            <Ionicons name="speedometer-outline" size={36} color={AppTheme.accentWarm} />
+            <Ionicons name="speedometer-outline" size={34} color={AppTheme.accentWarm} />
           }
-          title="实时网速 · 盖在其他 App 上"
+          title="实时网速 · 悬浮监控"
           description={getHeroDescription()}
         />
 
-        {state.running && speedPreview ? (
-          <View style={styles.previewCard}>
-            <Text style={styles.previewTitle}>当前采样</Text>
-            <Text style={styles.previewDownload}>
-              ↓ {formatSpeed(speedPreview.downloadBps)}
-            </Text>
-            <Text style={styles.previewUpload}>↑ {formatSpeed(speedPreview.uploadBps)}</Text>
-            {Platform.OS === 'ios' ? (
-              <Text style={styles.previewHint}>
-                以上为 App 内采样值。画中画小窗需切到后台后查看。
-              </Text>
-            ) : null}
-          </View>
-        ) : null}
-
+        {/* 实时采样与 60 点双轨波形看板 */}
         <View style={styles.card}>
-          <StatusRow
-            label="原生模块"
-            value={state.supported ? '已就绪' : '不可用'}
-            active={state.supported}
-          />
-          <StatusRow
-            label="权限状态"
-            value={state.hasPermission ? '已授权' : '未授权'}
-            active={state.hasPermission}
-          />
-          <StatusRow
-            label="运行状态"
-            value={state.running ? '运行中' : '已停止'}
-            active={state.running}
-          />
+          <View style={styles.cardTopBar}>
+            <View style={styles.linkBadge}>
+              <View
+                style={[
+                  styles.linkDot,
+                  {
+                    backgroundColor: state.supported
+                      ? series.isIdle
+                        ? AppTheme.textSecondary
+                        : AppTheme.success
+                      : AppTheme.danger,
+                  },
+                ]}
+              />
+              <Text style={styles.linkBadgeText}>
+                {linkLabel}
+                {sample.interfaceName ? ` · ${sample.interfaceName}` : ''}
+              </Text>
+            </View>
+            <Pressable style={styles.resetButton} onPress={handleResetStats}>
+              <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
+              <Text style={styles.resetButtonText}>清零统计</Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.speedMetricsRow}>
+            <View style={styles.speedMetricBlock}>
+              <Text style={styles.speedMetricLabel}>下行 ↓</Text>
+              <View style={styles.speedValueRow}>
+                <Text style={[styles.speedBigNumber, { color: AppTheme.success }]}>
+                  {dlDisplay.value}
+                </Text>
+                <Text style={styles.speedUnitText}>{dlDisplay.unit}</Text>
+              </View>
+            </View>
+
+            <View style={styles.speedDivider} />
+
+            <View style={styles.speedMetricBlock}>
+              <Text style={styles.speedMetricLabel}>上行 ↑</Text>
+              <View style={styles.speedValueRow}>
+                <Text style={[styles.speedBigNumber, { color: AppTheme.accent }]}>
+                  {ulDisplay.value}
+                </Text>
+                <Text style={styles.speedUnitText}>{ulDisplay.unit}</Text>
+              </View>
+            </View>
+          </View>
+
+          {/* 双轨 60 点微波形 */}
+          <View style={styles.sparklineBox}>
+            <View style={styles.sparklineHeader}>
+              <Text style={styles.sparklineCaption}>近 {Math.max(1, history.length)} 点趋势</Text>
+              <Text style={styles.sparklineCaption}>
+                满格 {formatSpeedByUnit(series.maxScaleBps, config.unitMode).text}
+              </Text>
+            </View>
+            <View style={styles.sparklineBars}>
+              {Array.from({ length: 48 }).map((_, idx) => {
+                const offset = series.downloadRatios.length - 48 + idx;
+                const dlRatio = offset >= 0 ? series.downloadRatios[offset] : 0;
+                const ulRatio = offset >= 0 ? series.uploadRatios[offset] : 0;
+                return (
+                  <View key={idx} style={styles.sparkBarCol}>
+                    <View
+                      style={[
+                        styles.sparkBarDl,
+                        { height: Math.max(2, Math.round(dlRatio * 44)) },
+                      ]}
+                    />
+                    <View
+                      style={[
+                        styles.sparkBarUl,
+                        { height: Math.max(2, Math.round(ulRatio * 20)) },
+                      ]}
+                    />
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={styles.statsFooter}>
+            <Text style={styles.statsFooterText}>
+              峰值 ↓ {formatSpeedByUnit(sample.peakDownloadBps ?? series.peakDownloadBps, config.unitMode).text} · ↑{' '}
+              {formatSpeedByUnit(sample.peakUploadBps ?? series.peakUploadBps, config.unitMode).text}
+            </Text>
+            <Text style={styles.statsFooterText}>
+              累计 ↓ {formatTrafficTotal(sample.sessionRxBytes ?? 0)} · ↑{' '}
+              {formatTrafficTotal(sample.sessionTxBytes ?? 0)}
+            </Text>
+          </View>
         </View>
 
-        {!state.hasPermission ? (
-          <View style={styles.guideCard}>
-            <Text style={styles.guideTitle}>需要权限</Text>
-            <Text style={styles.guideText}>{getPermissionGuide()}</Text>
+        {/* 系统悬浮窗状态与控制 */}
+        <View style={styles.section}>
+          <SectionHeader title="悬浮窗控制" />
+          <View style={styles.card}>
+            <StatusRow
+              label="原生模块"
+              value={state.supported ? '已就绪' : '当前平台未编译 / Web 预览'}
+              active={state.supported}
+            />
+            <StatusRow
+              label="系统权限"
+              value={state.hasPermission ? '已授权' : '未授权'}
+              active={state.hasPermission}
+            />
+            <StatusRow
+              label="悬浮窗状态"
+              value={state.running ? '运行中' : '已停止'}
+              active={state.running}
+            />
           </View>
-        ) : null}
 
-        {!state.hasPermission ? (
-          <PrimaryButton
-            label={
-              Platform.OS === 'android'
-                ? '前往授权「显示在其他应用上层」'
-                : '检查画中画可用性'
-            }
-            onPress={handleRequestPermission}
-            disabled={busy}
-          />
-        ) : null}
+          {state.supported && !state.hasPermission ? (
+            <View style={styles.guideCard}>
+              <Text style={styles.guideTitle}>需要授权</Text>
+              <Text style={styles.guideText}>{getPermissionGuide()}</Text>
+            </View>
+          ) : null}
 
-        {!state.running ? (
-          <PrimaryButton
-            label="开启悬浮窗"
-            onPress={handleToggle}
-            disabled={!state.hasPermission || busy}
-          />
-        ) : (
-          <PrimaryButton
-            label="停止悬浮窗"
-            onPress={handleToggle}
-            disabled={busy}
-            variant="stop"
-          />
-        )}
+          {state.supported && !state.hasPermission ? (
+            <PrimaryButton
+              label={
+                Platform.OS === 'android'
+                  ? '前往授权「显示在其他应用上层」'
+                  : '检查画中画可用性'
+              }
+              onPress={handleRequestPermission}
+              disabled={busy}
+            />
+          ) : null}
 
-        {error ? <Text style={styles.errorText}>{error}</Text> : null}
+          {state.supported ? (
+            !state.running ? (
+              <PrimaryButton
+                label="开启网速悬浮窗"
+                onPress={handleToggle}
+                disabled={!state.hasPermission || busy}
+              />
+            ) : (
+              <PrimaryButton
+                label="停止网速悬浮窗"
+                onPress={handleToggle}
+                disabled={busy}
+                variant="stop"
+              />
+            )
+          ) : null}
+          {error ? <Text style={styles.errorText}>{error}</Text> : null}
+        </View>
+
+        {/* 外观与行为定制 */}
+        <View style={styles.section}>
+          <SectionHeader title="浮窗外观与行为定制" />
+          <View style={styles.card}>
+            <Text style={styles.groupLabel}>悬浮窗形态（Android 支持双击浮窗循环切换）</Text>
+            <View style={styles.optionRow}>
+              {STYLE_OPTIONS.map((item) => {
+                const selected = config.style === item.id;
+                return (
+                  <Pressable
+                    key={item.id}
+                    style={[styles.optionChip, selected && styles.optionChipActive]}
+                    onPress={() => handlePatchConfig({ style: item.id })}>
+                    <Text
+                      style={[
+                        styles.optionChipTitle,
+                        selected && styles.optionChipTitleActive,
+                      ]}>
+                      {item.label}
+                    </Text>
+                    <Text style={styles.optionChipDesc}>{item.desc}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.inlineConfigRow}>
+              <Text style={styles.groupLabel}>采样周期</Text>
+              <View style={styles.segmentGroup}>
+                {INTERVAL_OPTIONS.map((ms) => {
+                  const selected = config.intervalMs === ms;
+                  return (
+                    <Pressable
+                      key={ms}
+                      style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
+                      onPress={() => handlePatchConfig({ intervalMs: ms })}>
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          selected && styles.segmentTextActive,
+                        ]}>
+                        {ms / 1000}s
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.inlineConfigRow}>
+              <Text style={styles.groupLabel}>速率单位</Text>
+              <View style={styles.segmentGroup}>
+                {(['byte', 'bit'] as const).map((unit) => {
+                  const selected = config.unitMode === unit;
+                  return (
+                    <Pressable
+                      key={unit}
+                      style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
+                      onPress={() => handlePatchConfig({ unitMode: unit })}>
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          selected && styles.segmentTextActive,
+                        ]}>
+                        {unit === 'byte' ? 'MB/s' : 'Mbps'}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.switchRow}>
+              <View style={styles.switchTextWrap}>
+                <Text style={styles.switchTitle}>闲时半透明降噪</Text>
+                <Text style={styles.switchSubtitle}>
+                  连续 4 次采样低于 1 KB/s 自动淡化存在感
+                </Text>
+              </View>
+              <Switch
+                value={config.idleFade}
+                onValueChange={(value) => handlePatchConfig({ idleFade: value })}
+                trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+              />
+            </View>
+
+            {Platform.OS !== 'ios' ? (
+              <View style={styles.switchRow}>
+                <View style={styles.switchTextWrap}>
+                  <Text style={styles.switchTitle}>松手贴边磁吸</Text>
+                  <Text style={styles.switchSubtitle}>
+                    拖动松手后自动吸附到屏幕左右安全边距
+                  </Text>
+                </View>
+                <Switch
+                  value={config.edgeSnap}
+                  onValueChange={(value) => handlePatchConfig({ edgeSnap: value })}
+                  trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+                />
+              </View>
+            ) : null}
+
+            {Platform.OS !== 'android' ? (
+              <View style={styles.switchRow}>
+                <View style={styles.switchTextWrap}>
+                  <Text style={styles.switchTitle}>后台音频混音共存（iOS）</Text>
+                  <Text style={styles.switchSubtitle}>
+                    开启画中画时不暂停音乐、播客或视频声音
+                  </Text>
+                </View>
+                <Switch
+                  value={config.mixAudio}
+                  onValueChange={(value) => handlePatchConfig({ mixAudio: value })}
+                  trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+                />
+              </View>
+            ) : null}
+          </View>
+        </View>
+
+        {/* 多节点网络延迟与抖动探测 */}
+        <View style={styles.section}>
+          <SectionHeader title="网络延迟与抖动诊断" />
+          <View style={styles.card}>
+            <View style={styles.probeHeader}>
+              <Text style={styles.switchSubtitle}>
+                按当前连接测算多次 HTTP RTT 平均延迟与抖动
+              </Text>
+              <Pressable
+                style={[styles.probeBtn, probing && styles.probeBtnDisabled]}
+                disabled={probing}
+                onPress={handleProbeLatency}>
+                {probing ? (
+                  <ActivityIndicator size="small" color={AppTheme.textPrimary} />
+                ) : (
+                  <Text style={styles.probeBtnText}>
+                    {probeResults.length > 0 ? '重新测速' : '立即测速'}
+                  </Text>
+                )}
+              </Pressable>
+            </View>
+
+            {probeResults.map((item) => (
+              <View key={item.id} style={styles.probeRow}>
+                <View style={styles.probeLabelCol}>
+                  <Text style={styles.probeLabel}>{item.label}</Text>
+                  <Text style={styles.probeUrl} numberOfLines={1}>
+                    {item.url}
+                  </Text>
+                </View>
+                <View style={styles.probeMetricCol}>
+                  <Text
+                    style={[
+                      styles.probeRtt,
+                      { color: getGradeColor(item.grade) },
+                    ]}>
+                    {item.ok && item.rttMs != null ? `${item.rttMs} ms` : item.gradeLabel}
+                  </Text>
+                  <Text style={styles.probeJitter}>
+                    {item.ok ? `抖动 ±${item.jitterMs} ms · ${item.gradeLabel}` : item.error}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </View>
+        </View>
 
         <Text style={styles.note}>{getPlatformHint(state.running)}</Text>
-      </View>
+      </ScrollView>
     </View>
   );
 }
@@ -300,19 +654,19 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: AppTheme.background,
   },
-  body: {
-    flex: 1,
-    gap: 16,
+  scrollContent: {
     paddingTop: 8,
     paddingHorizontal: AppLayout.screenPaddingX,
+    gap: 18,
   },
   centered: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 12,
-    paddingHorizontal: 32,
     backgroundColor: AppTheme.background,
+  },
+  section: {
+    gap: 10,
   },
   card: {
     gap: 12,
@@ -322,38 +676,127 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AppTheme.border,
   },
-  previewCard: {
+  cardTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  linkBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 6,
-    padding: 16,
-    borderRadius: AppLayout.toolCardRadius,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
     backgroundColor: AppTheme.surfaceElevated,
+  },
+  linkDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  linkBadgeText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  resetButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  resetButtonText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+  },
+  speedMetricsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  speedMetricBlock: {
+    flex: 1,
+    gap: 4,
+  },
+  speedDivider: {
+    width: 1,
+    height: 38,
+    backgroundColor: AppTheme.border,
+    marginHorizontal: 12,
+  },
+  speedMetricLabel: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  speedValueRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 5,
+  },
+  speedBigNumber: {
+    fontSize: 26,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  speedUnitText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  sparklineBox: {
+    gap: 6,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: AppTheme.background,
     borderWidth: 1,
     borderColor: AppTheme.border,
   },
-  previewTitle: {
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-    textTransform: 'uppercase',
+  sparklineHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
   },
-  previewDownload: {
-    color: AppTheme.success,
-    fontSize: 18,
-    fontWeight: '700',
+  sparklineCaption: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
     fontVariant: ['tabular-nums'],
   },
-  previewUpload: {
-    color: AppTheme.accent,
-    fontSize: 18,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
+  sparklineBars: {
+    height: 68,
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 2,
   },
-  previewHint: {
+  sparkBarCol: {
+    flex: 1,
+    height: '100%',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: 1,
+  },
+  sparkBarDl: {
+    width: '100%',
+    borderRadius: 2,
+    backgroundColor: AppTheme.success,
+    opacity: 0.9,
+  },
+  sparkBarUl: {
+    width: '100%',
+    borderRadius: 2,
+    backgroundColor: AppTheme.accent,
+    opacity: 0.85,
+  },
+  statsFooter: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  statsFooterText: {
     color: AppTheme.textSecondary,
-    fontSize: 12,
-    lineHeight: 18,
-    marginTop: 4,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   guideCard: {
     gap: 6,
@@ -373,25 +816,146 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
-  unsupportedTitle: {
+  groupLabel: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  optionRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  optionChip: {
+    flex: 1,
+    gap: 2,
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  optionChipActive: {
+    borderColor: AppTheme.accent,
+    backgroundColor: 'rgba(77, 163, 255, 0.14)',
+  },
+  optionChipTitle: {
     color: AppTheme.textPrimary,
-    fontSize: 20,
+    fontSize: 12,
     fontWeight: '700',
-    marginTop: 8,
   },
-  unsupportedText: {
+  optionChipTitleActive: {
+    color: AppTheme.accent,
+  },
+  optionChipDesc: {
     color: AppTheme.textSecondary,
-    fontSize: 14,
-    textAlign: 'center',
-    lineHeight: 20,
+    fontSize: 10,
   },
-  secondaryButton: {
-    paddingHorizontal: 16,
+  inlineConfigRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  segmentGroup: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  segmentBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  segmentBtnActive: {
+    borderColor: AppTheme.accent,
+    backgroundColor: 'rgba(77, 163, 255, 0.16)',
+  },
+  segmentText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  segmentTextActive: {
+    color: AppTheme.accent,
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingTop: 4,
+  },
+  switchTextWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  switchTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  switchSubtitle: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  probeHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  probeBtn: {
+    paddingHorizontal: 14,
     paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: AppTheme.accent,
+    minWidth: 84,
+    alignItems: 'center',
   },
-  secondaryButtonText: {
+  probeBtnDisabled: {
+    opacity: 0.6,
+  },
+  probeBtnText: {
+    color: AppTheme.background,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  probeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: AppTheme.border,
+    gap: 10,
+  },
+  probeLabelCol: {
+    flex: 1,
+    gap: 2,
+  },
+  probeLabel: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  probeUrl: {
     color: AppTheme.textSecondary,
+    fontSize: 11,
+  },
+  probeMetricCol: {
+    alignItems: 'flex-end',
+    gap: 2,
+  },
+  probeRtt: {
     fontSize: 14,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  probeJitter: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
   },
   errorText: {
     color: AppTheme.danger,

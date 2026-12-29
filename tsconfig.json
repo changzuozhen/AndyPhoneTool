@@ -8,6 +8,9 @@
       ],
       "net-speed-overlay": [
         "./modules/net-speed-overlay/index.ts"
+      ],
+      "device-telemetry": [
+        "./modules/device-telemetry/index.ts"
       ]
     }
   },

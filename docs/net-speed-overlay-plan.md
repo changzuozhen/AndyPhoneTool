@@ -112,3 +112,16 @@ type NetSpeedOverlay = {
 
 - iOS 目标：**仅自用 / 侧载**（不上架，PiP 非视频用途的审核风险不适用）。
 - 文档落地路径：`docs/net-speed-overlay-plan.md`（本文件）。
+
+## 9. 优化演进与开源方案借鉴记录
+
+在后续架构重构中，参考以下优秀开源实现升级了核心能力：
+
+- **Android 浮窗架构（参考 `Pixel-Tailor-CN/PixelMeter` & `teddybaerd/NowbarMeter`）**：
+  - API 31+ 通过 `ConnectivityManager` 排除 `TRANSPORT_VPN` 并按物理接口 `TrafficStats.getRxBytes(iface)` 累加，避免 VPN 隧道双重计数；
+  - 拖拽裁剪至屏幕安全边界、支持 `ValueAnimator` 松手左右贴边磁吸、`SharedPreferences` 位置与配置记忆，以及连续 4 次 `< 1 KB/s` 自动半透明降噪（Idle Fade）。
+- **多形态与波形看板（参考 `zhongyang219/TrafficMonitor` & `itsdrnoob/DataMonitor`）**：
+  - 新增 `sparkline` / `compact` / `minimal` 三种形态、`B/s` 与 `bps` 切换、`0.5s / 1.0s / 2.0s` 周期、双击浮窗切换样式，以及 `setOnlyAlertOnce(true)` 静默刷新累计流量的通知看板。
+- **iOS 画中画渲染优化（参考 `uakihir0/UIPiPDemo` & `Haizs/Nspeed`）**：
+  - 将 16:9 方框升级为按样式自适应的宽幅胶囊画幅（`540×176` / `480×132` / `360×108`），CoreGraphics 绘制双色波形与链路标签；
+  - `AVAudioSession` 默认开启 `.mixWithOthers` 避免打断后台音频。

@@ -1,132 +1,343 @@
 package expo.modules.netspeedoverlay
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.max
 
-class NetSpeedOverlayManager(private val context: Context) {
+class NetSpeedOverlayManager(
+  private val context: Context,
+  private val onStyleCycled: ((String) -> Unit)? = null,
+) {
   private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
   private var container: LinearLayout? = null
+  private var linkBadgeView: TextView? = null
   private var downloadView: TextView? = null
   private var uploadView: TextView? = null
+  private var totalView: TextView? = null
+  private var sparklineView: SparklineView? = null
   private var layoutParams: WindowManager.LayoutParams? = null
+  private var snapAnimator: ValueAnimator? = null
 
-  fun show() {
+  private var currentConfig = OverlayConfigData()
+  private var idleStreak = 0
+  private var isDimmed = false
+
+  fun show(config: OverlayConfigData) {
+    currentConfig = config
     if (container != null) {
+      applyConfig(config)
       return
     }
 
-    val download = createLineView("↓ --", Color.parseColor("#4ADE80"))
-    val upload = createLineView("↑ --", Color.parseColor("#4DA3FF"))
+    val badge = TextView(context).apply {
+      text = "NET"
+      setTextColor(Color.parseColor("#FFB347"))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+      typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+      setPadding(dp(6), dp(2), dp(6), dp(2))
+      background = GradientDrawable().apply {
+        setColor(Color.parseColor("#242833"))
+        cornerRadius = dp(6).toFloat()
+      }
+    }
 
+    val download = createSpeedText("↓ --", Color.parseColor("#4ADE80"), 12f)
+    val upload = createSpeedText("↑ --", Color.parseColor("#4DA3FF"), 12f)
+    val total = createSpeedText("Σ 0 B", Color.parseColor("#9CA3AF"), 10f)
+    val sparkline = SparklineView(context).apply {
+      layoutParams = LinearLayout.LayoutParams(dp(56), dp(24)).apply {
+        marginStart = dp(8)
+      }
+    }
+
+    linkBadgeView = badge
     downloadView = download
     uploadView = upload
+    totalView = total
+    sparklineView = sparkline
 
-    val gap = dp(8)
+    val speedColumn = LinearLayout(context).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER_VERTICAL
+      val rowTop = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(download)
+        addView(View(context).apply {
+          layoutParams = LinearLayout.LayoutParams(dp(8), 1)
+        })
+        addView(upload)
+      }
+      addView(rowTop)
+      addView(total)
+    }
+
     val overlay = LinearLayout(context).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      val paddingH = dp(12)
-      val paddingV = dp(8)
+      val paddingH = dp(10)
+      val paddingV = dp(7)
       setPadding(paddingH, paddingV, paddingH, paddingV)
       background = GradientDrawable().apply {
-        setColor(Color.parseColor("#E61A1D26"))
-        cornerRadius = dp(10).toFloat()
+        setColor(Color.parseColor("#EB141822"))
+        cornerRadius = dp(12).toFloat()
         setStroke(dp(1), Color.parseColor("#2E3340"))
       }
-      addView(download)
-      addView(View(context).apply {
-        layoutParams = LinearLayout.LayoutParams(gap, 1)
+      addView(badge, LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply {
+        marginEnd = dp(8)
       })
-      addView(upload)
+      addView(speedColumn)
+      addView(sparkline)
     }
+
+    val (savedX, savedY) = NetSpeedRuntime.loadPosition(context, dp(16), dp(120))
+    val screen = screenBounds()
 
     val params = WindowManager.LayoutParams(
       WindowManager.LayoutParams.WRAP_CONTENT,
       WindowManager.LayoutParams.WRAP_CONTENT,
       overlayType(),
       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
       PixelFormat.TRANSLUCENT,
     ).apply {
       gravity = Gravity.TOP or Gravity.START
-      x = dp(16)
-      y = dp(120)
+      x = savedX.coerceIn(dp(8), max(dp(8), screen.first - dp(120)))
+      y = savedY.coerceIn(dp(28), max(dp(28), screen.second - dp(72)))
     }
 
-    overlay.setOnTouchListener(createDragListener(params, overlay))
-
+    overlay.setOnTouchListener(createTouchListener(params, overlay))
     windowManager.addView(overlay, params)
     container = overlay
     layoutParams = params
+
+    applyStyleVisibility(config.style)
   }
 
-  fun updateSpeed(downloadBps: Long, uploadBps: Long) {
-    downloadView?.text = "↓ ${NetSpeedFormatter.format(downloadBps)}"
-    uploadView?.text = "↑ ${NetSpeedFormatter.format(uploadBps)}"
+  fun applyConfig(config: OverlayConfigData) {
+    currentConfig = config
+    applyStyleVisibility(config.style)
+    if (!config.idleFade && isDimmed) {
+      isDimmed = false
+      container?.animate()?.alpha(1.0f)?.setDuration(180L)?.start()
+    }
+  }
+
+  fun updateSpeed(sample: SpeedSample, history: List<Pair<Long, Long>>) {
+    val unitMode = currentConfig.unitMode
+    val dlText = "↓ ${NetSpeedFormatter.format(sample.downloadBps, unitMode)}"
+    val ulText = "↑ ${NetSpeedFormatter.format(sample.uploadBps, unitMode)}"
+
+    linkBadgeView?.text = when (sample.linkType) {
+      "wifi" -> "Wi-Fi"
+      "cellular" -> "CELL"
+      "ethernet" -> "ETH"
+      else -> "NET"
+    }
+
+    downloadView?.text = dlText
+    uploadView?.text = ulText
+    totalView?.text = "Σ ↓${NetSpeedFormatter.formatTotal(sample.sessionRxBytes)} ↑${NetSpeedFormatter.formatTotal(sample.sessionTxBytes)}"
+    sparklineView?.setSamples(history)
+
+    val idle = sample.downloadBps < 1024L && sample.uploadBps < 1024L
+    if (idle) {
+      idleStreak += 1
+    } else {
+      idleStreak = 0
+    }
+
+    val shouldDim = currentConfig.idleFade && idleStreak >= 4
+    if (shouldDim != isDimmed) {
+      isDimmed = shouldDim
+      container?.animate()?.alpha(if (shouldDim) 0.48f else 1.0f)?.setDuration(240L)?.start()
+    }
   }
 
   fun hide() {
+    snapAnimator?.cancel()
+    snapAnimator = null
     val overlay = container ?: return
     try {
       windowManager.removeView(overlay)
     } catch (_: IllegalArgumentException) {
     } finally {
       container = null
+      linkBadgeView = null
       downloadView = null
       uploadView = null
+      totalView = null
+      sparklineView = null
       layoutParams = null
     }
   }
 
-  private fun createLineView(text: String, color: Int): TextView {
-    return TextView(context).apply {
-      this.text = text
-      setTextColor(color)
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-      setTypeface(typeface, android.graphics.Typeface.BOLD)
+  private fun applyStyleVisibility(style: String) {
+    when (style) {
+      "minimal" -> {
+        linkBadgeView?.visibility = View.GONE
+        uploadView?.visibility = View.GONE
+        totalView?.visibility = View.GONE
+        sparklineView?.visibility = View.GONE
+      }
+      "compact" -> {
+        linkBadgeView?.visibility = View.VISIBLE
+        uploadView?.visibility = View.VISIBLE
+        totalView?.visibility = View.GONE
+        sparklineView?.visibility = View.GONE
+      }
+      else -> {
+        linkBadgeView?.visibility = View.VISIBLE
+        uploadView?.visibility = View.VISIBLE
+        totalView?.visibility = View.VISIBLE
+        sparklineView?.visibility = View.VISIBLE
+      }
     }
   }
 
-  private fun createDragListener(
+  private fun createSpeedText(text: String, color: Int, sp: Float): TextView {
+    return TextView(context).apply {
+      this.text = text
+      setTextColor(color)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+      typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+      fontFeatureSettings = "tnum"
+    }
+  }
+
+  private fun createTouchListener(
     params: WindowManager.LayoutParams,
     overlay: View,
   ): View.OnTouchListener {
+    val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     var initialX = 0
     var initialY = 0
     var initialTouchX = 0f
     var initialTouchY = 0f
+    var moved = false
+    var lastTapAt = 0L
 
     return View.OnTouchListener { _, event ->
       when (event.action) {
         MotionEvent.ACTION_DOWN -> {
+          snapAnimator?.cancel()
           initialX = params.x
           initialY = params.y
           initialTouchX = event.rawX
           initialTouchY = event.rawY
+          moved = false
+          if (isDimmed) {
+            isDimmed = false
+            overlay.animate().alpha(1.0f).setDuration(120L).start()
+          }
           true
         }
 
         MotionEvent.ACTION_MOVE -> {
-          params.x = initialX + (event.rawX - initialTouchX).toInt()
-          params.y = initialY + (event.rawY - initialTouchY).toInt()
-          windowManager.updateViewLayout(overlay, params)
+          val dx = event.rawX - initialTouchX
+          val dy = event.rawY - initialTouchY
+          if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+            moved = true
+          }
+          val (screenW, screenH) = screenBounds()
+          val viewW = overlay.width.takeIf { it > 0 } ?: dp(140)
+          val viewH = overlay.height.takeIf { it > 0 } ?: dp(44)
+          val maxX = max(dp(8), screenW - viewW - dp(8))
+          val maxY = max(dp(28), screenH - viewH - dp(28))
+          params.x = (initialX + dx.toInt()).coerceIn(dp(8), maxX)
+          params.y = (initialY + dy.toInt()).coerceIn(dp(28), maxY)
+          if (overlay.isAttachedToWindow) {
+            windowManager.updateViewLayout(overlay, params)
+          }
           true
+        }
+
+        MotionEvent.ACTION_UP -> {
+          if (!moved) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTapAt <= 320L) {
+              lastTapAt = 0L
+              val nextStyle = when (currentConfig.style) {
+                "sparkline" -> "compact"
+                "compact" -> "minimal"
+                else -> "sparkline"
+              }
+              onStyleCycled?.invoke(nextStyle)
+            } else {
+              lastTapAt = now
+            }
+            true
+          } else {
+            val (screenW, _) = screenBounds()
+            val viewW = overlay.width.takeIf { it > 0 } ?: dp(140)
+            if (currentConfig.edgeSnap) {
+              val centerX = params.x + viewW / 2
+              val leftEdge = dp(12)
+              val rightEdge = max(leftEdge, screenW - viewW - dp(12))
+              val targetX = if (centerX < screenW / 2) leftEdge else rightEdge
+              animateSnap(params, overlay, targetX)
+            } else {
+              NetSpeedRuntime.savePosition(context, params.x, params.y)
+            }
+            true
+          }
         }
 
         else -> false
       }
     }
+  }
+
+  private fun animateSnap(
+    params: WindowManager.LayoutParams,
+    overlay: View,
+    targetX: Int,
+  ) {
+    val startX = params.x
+    if (startX == targetX) {
+      NetSpeedRuntime.savePosition(context, params.x, params.y)
+      return
+    }
+    snapAnimator?.cancel()
+    snapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
+      duration = 180L
+      interpolator = DecelerateInterpolator()
+      addUpdateListener { anim ->
+        if (container != null && overlay.isAttachedToWindow) {
+          params.x = anim.animatedValue as Int
+          runCatching { windowManager.updateViewLayout(overlay, params) }
+        }
+      }
+      start()
+    }
+    NetSpeedRuntime.savePosition(context, targetX, params.y)
+  }
+
+  private fun screenBounds(): Pair<Int, Int> {
+    val metrics = context.resources.displayMetrics
+    return Pair(metrics.widthPixels, metrics.heightPixels)
   }
 
   private fun overlayType(): Int {
@@ -144,5 +355,94 @@ class NetSpeedOverlayManager(private val context: Context) {
       value.toFloat(),
       context.resources.displayMetrics,
     ).toInt()
+  }
+
+  private class SparklineView(context: Context) : View(context) {
+    private var samples: List<Pair<Long, Long>> = emptyList()
+
+    private val dlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.parseColor("#4ADE80")
+      strokeWidth = 3f
+      style = Paint.Style.STROKE
+      strokeCap = Paint.Cap.ROUND
+      strokeJoin = Paint.Join.ROUND
+    }
+
+    private val dlFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.parseColor("#2A4ADE80")
+      style = Paint.Style.FILL
+    }
+
+    private val ulPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.parseColor("#4DA3FF")
+      strokeWidth = 2.5f
+      style = Paint.Style.STROKE
+      strokeCap = Paint.Cap.ROUND
+      strokeJoin = Paint.Join.ROUND
+    }
+
+    private val baseLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.parseColor("#2E3340")
+      strokeWidth = 1.5f
+    }
+
+    private val dlPath = Path()
+    private val dlFillPath = Path()
+    private val ulPath = Path()
+
+    fun setSamples(next: List<Pair<Long, Long>>) {
+      samples = next
+      invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+      super.onDraw(canvas)
+      val w = width.toFloat()
+      val h = height.toFloat()
+      if (w <= 4f || h <= 4f) return
+
+      canvas.drawLine(0f, h - 2f, w, h - 2f, baseLinePaint)
+      if (samples.size < 2) return
+
+      val minFloor = 16L * 1024L
+      var peak = minFloor
+      for ((dl, ul) in samples) {
+        if (dl > peak) peak = dl
+        if (ul > peak) peak = ul
+      }
+
+      dlPath.reset()
+      dlFillPath.reset()
+      ulPath.reset()
+
+      val count = samples.size
+      val stepX = w / max(1, count - 1)
+      val drawH = h - 4f
+
+      for (i in samples.indices) {
+        val (dl, ul) = samples[i]
+        val x = i * stepX
+        val dlY = drawH * (1f - (dl.toFloat() / peak.toFloat()).coerceIn(0f, 1f)) + 2f
+        val ulY = drawH * (1f - (ul.toFloat() / peak.toFloat()).coerceIn(0f, 1f)) + 2f
+        if (i == 0) {
+          dlPath.moveTo(x, dlY)
+          dlFillPath.moveTo(x, drawH + 2f)
+          dlFillPath.lineTo(x, dlY)
+          ulPath.moveTo(x, ulY)
+        } else {
+          dlPath.lineTo(x, dlY)
+          dlFillPath.lineTo(x, dlY)
+          ulPath.lineTo(x, ulY)
+        }
+        if (i == count - 1) {
+          dlFillPath.lineTo(x, drawH + 2f)
+          dlFillPath.close()
+        }
+      }
+
+      canvas.drawPath(dlFillPath, dlFillPaint)
+      canvas.drawPath(ulPath, ulPaint)
+      canvas.drawPath(dlPath, dlPaint)
+    }
   }
 }
