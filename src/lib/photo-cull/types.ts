@@ -63,10 +63,18 @@ export interface PendingMutation {
   createdAt: number;
 }
 
+export type HistoryActionKind = 'decide' | 'rescue';
+
 export interface HistoryEntry {
+  kind: HistoryActionKind;
   assetId: string;
+  assetFilename: string;
   prevIndex: number;
-  prevReviewed: boolean;
+  prevDecision?: CullDecision;
+  decision?: CullDecision;
+  capsuleLabel?: string;
+  targetAlbumName?: string;
+  starRating?: number;
   prevPending: PendingMutation | null;
   newPending: PendingMutation | null;
 }

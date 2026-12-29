@@ -6,6 +6,7 @@ import type {
   CullDecision,
   CullDeckState,
   CullScopeId,
+  HistoryEntry,
   PendingMutation,
   QuickCapsule,
   SynologyRawItem,
@@ -227,7 +228,7 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       if (!current) return state;
 
       const prevPending = state.pendingMutations[current.id] ?? null;
-      const prevReviewed = current.id in state.reviewedIds;
+      const prevDecision = state.reviewedIds[current.id];
       const nextReviewed = { ...state.reviewedIds, [current.id]: action.decision };
       const nextPending = { ...state.pendingMutations };
 
@@ -260,9 +261,15 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         history: [
           ...state.history,
           {
+            kind: 'decide',
             assetId: current.id,
+            assetFilename: current.filename,
             prevIndex: state.currentIndex,
-            prevReviewed,
+            prevDecision,
+            decision: action.decision,
+            capsuleLabel: action.capsule?.label,
+            targetAlbumName: action.capsule?.targetAlbumName,
+            starRating: action.capsule?.starRating,
             prevPending,
             newPending: createdPending,
           },
@@ -274,10 +281,17 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       const last = state.history[state.history.length - 1];
       if (!last) return state;
       const nextReviewed = { ...state.reviewedIds };
-      if (!last.prevReviewed) delete nextReviewed[last.assetId];
+      if (last.prevDecision !== undefined) {
+        nextReviewed[last.assetId] = last.prevDecision;
+      } else {
+        delete nextReviewed[last.assetId];
+      }
       const nextPending = { ...state.pendingMutations };
-      if (last.prevPending) nextPending[last.assetId] = last.prevPending;
-      else delete nextPending[last.assetId];
+      if (last.prevPending) {
+        nextPending[last.assetId] = last.prevPending;
+      } else {
+        delete nextPending[last.assetId];
+      }
       return {
         ...state,
         currentIndex: last.prevIndex,
@@ -294,13 +308,28 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
     }
 
     case 'RESCUE_PENDING': {
-      if (!(action.assetId in state.pendingMutations)) return state;
+      const prevPending = state.pendingMutations[action.assetId];
+      if (!prevPending) return state;
+      const prevDecision = state.reviewedIds[action.assetId];
       const nextPending = { ...state.pendingMutations };
       delete nextPending[action.assetId];
       return {
         ...state,
         reviewedIds: { ...state.reviewedIds, [action.assetId]: 'keep' },
         pendingMutations: nextPending,
+        history: [
+          ...state.history,
+          {
+            kind: 'rescue',
+            assetId: action.assetId,
+            assetFilename: prevPending.asset.filename,
+            prevIndex: state.currentIndex,
+            prevDecision,
+            decision: 'keep',
+            prevPending,
+            newPending: null,
+          },
+        ],
       };
     }
 
@@ -317,10 +346,59 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       const committed = new Set(action.committedIds);
       const nextPending = { ...state.pendingMutations };
       for (const id of committed) delete nextPending[id];
-      return { ...state, pendingMutations: nextPending };
+      return {
+        ...state,
+        pendingMutations: nextPending,
+        history: state.history.filter((entry) => !committed.has(entry.assetId)),
+      };
     }
 
     default:
       return state;
   }
+}
+
+export function reconcileReviewedIds(
+  outerReviewed: Record<string, CullDecision>,
+  deckAssets: readonly CullAsset[],
+  deckReviewed: Record<string, CullDecision>,
+): Record<string, CullDecision> {
+  const next: Record<string, CullDecision> = { ...outerReviewed };
+  for (const asset of deckAssets) {
+    if (asset.id in deckReviewed) {
+      next[asset.id] = deckReviewed[asset.id];
+    } else {
+      delete next[asset.id];
+    }
+  }
+  for (const [assetId, decision] of Object.entries(deckReviewed)) {
+    next[assetId] = decision;
+  }
+  return next;
+}
+
+const DECISION_LABELS: Record<CullDecision, string> = {
+  trash: '待删',
+  keep: '保留',
+  favorite: '精选',
+  skip: '跳过',
+};
+
+export function formatLastActionLabel(entry: HistoryEntry): string {
+  const suffix = entry.assetFilename ? ` · ${entry.assetFilename}` : '';
+  if (entry.kind === 'rescue') {
+    return `已救回${suffix}`;
+  }
+  if (entry.targetAlbumName) {
+    return `归入「${entry.targetAlbumName}」${suffix}`;
+  }
+  if (typeof entry.starRating === 'number') {
+    const label = entry.capsuleLabel || `${entry.starRating}★`;
+    return `${label}${suffix}`;
+  }
+  if (entry.capsuleLabel) {
+    return `${entry.capsuleLabel}${suffix}`;
+  }
+  const decisionLabel = entry.decision ? DECISION_LABELS[entry.decision] : '已处理';
+  return `${decisionLabel}${suffix}`;
 }

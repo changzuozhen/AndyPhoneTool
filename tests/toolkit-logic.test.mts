@@ -20,8 +20,10 @@ import {
   createInitialDeckState,
   cullDeckReducer,
   filterAssetsByScope,
+  formatLastActionLabel,
   groupSynologyStemAssets,
   normalizePhotoStem,
+  reconcileReviewedIds,
 } from '../src/lib/photo-cull/cullEngine.ts';
 import {
   clampZoomPan,
@@ -132,6 +134,222 @@ test('PhotoCull: Phoom 四向滑卡 + 胶囊归档 + Undo + 结算救回状态�
   s = cullDeckReducer(s, { type: 'RESCUE_PENDING', assetId: 'p1' });
   assert.equal(s.pendingMutations.p1, undefined);
   assert.equal(s.reviewedIds.p1, 'keep');
+});
+
+test('PhotoCull: 单步/多步一键撤销、重选恢复原决策、末张撤销、救回撤销与 reviewedIds 对账', () => {
+  const mk = (id: string, filename: string): CullAsset => ({
+    id,
+    source: 'local',
+    mediaType: 'photo',
+    filename,
+    uri: `ph://${id}`,
+    width: 1200,
+    height: 1600,
+    createdAt: 1000,
+    fileSize: 2_000_000,
+  });
+
+  const assets: CullAsset[] = [
+    mk('a1', 'IMG_001.HEIC'),
+    mk('a2', 'IMG_002.HEIC'),
+    mk('a3', 'IMG_003.HEIC'),
+    mk('a4', 'IMG_004.HEIC'),
+    mk('a5', 'IMG_005.HEIC'),
+    mk('a6', 'DSC01001.JPG'),
+  ];
+
+  const albumCapsule: QuickCapsule = {
+    id: 'cap-travel',
+    label: '旅行记忆',
+    icon: 'airplane',
+    actionKind: 'album',
+    targetAlbumName: '旅行记忆',
+    decision: 'keep',
+    accentColor: '#4DA3FF',
+  };
+  const starCapsule: QuickCapsule = {
+    id: 'nas-5',
+    label: '5★ 精选',
+    icon: 'star',
+    actionKind: 'synology_star',
+    starRating: 5,
+    decision: 'favorite',
+    accentColor: '#FFB347',
+  };
+
+  let s = createInitialDeckState(assets);
+
+  // 空历史撤销应安全无副作用
+  assert.equal(cullDeckReducer(s, { type: 'UNDO' }), s);
+
+  // 依次执行 trash / keep / favorite / skip / 相册胶囊 / 星标胶囊，滑到末张完成态
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'trash', now: 1 });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '待删 · IMG_001.HEIC');
+
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'keep', now: 2 });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '保留 · IMG_002.HEIC');
+
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'favorite', now: 3 });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '精选 · IMG_003.HEIC');
+
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'skip', now: 4 });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '跳过 · IMG_004.HEIC');
+
+  s = cullDeckReducer(s, {
+    type: 'DECIDE_CURRENT',
+    decision: 'keep',
+    capsule: albumCapsule,
+    now: 5,
+  });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '归入「旅行记忆」 · IMG_005.HEIC');
+  assert.equal(
+    formatLastActionLabel({ ...s.history.at(-1)!, assetFilename: '' }),
+    '归入「旅行记忆」',
+  );
+
+  s = cullDeckReducer(s, {
+    type: 'DECIDE_CURRENT',
+    decision: 'favorite',
+    capsule: starCapsule,
+    now: 6,
+  });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '5★ 精选 · DSC01001.JPG');
+  assert.equal(s.currentIndex, assets.length); // 已到达「本切片已筛完」完成态
+  assert.equal(s.history.length, 6);
+
+  // 从末张完成态一键撤销：回到最后一张 a6 并清除其 reviewed/pending
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 5);
+  assert.equal(s.reviewedIds.a6, undefined);
+  assert.equal(s.pendingMutations.a6, undefined);
+
+  // 连续多步撤销 a5(胶囊) -> a4(skip) -> a3(favorite) -> a2(keep) -> a1(trash)
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 4);
+  assert.equal(s.reviewedIds.a5, undefined);
+  assert.equal(s.pendingMutations.a5, undefined);
+
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 3);
+  assert.equal(s.reviewedIds.a4, undefined);
+
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 2);
+  assert.equal(s.reviewedIds.a3, undefined);
+  assert.equal(s.pendingMutations.a3, undefined);
+
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 1);
+  assert.equal(s.reviewedIds.a2, undefined);
+
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 0);
+  assert.equal(s.reviewedIds.a1, undefined);
+  assert.equal(s.pendingMutations.a1, undefined);
+  assert.equal(s.history.length, 0);
+
+  // 重选同一张照片：先标 trash -> 跳回改标 keep -> 撤销应精确恢复 prevDecision='trash' 与原 pendingMutation
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'trash', now: 100 });
+  s = cullDeckReducer(s, { type: 'JUMP_TO_ASSET', assetId: 'a1' });
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'keep', now: 200 });
+  assert.equal(s.reviewedIds.a1, 'keep');
+  assert.equal(s.pendingMutations.a1, undefined);
+
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 0);
+  assert.equal(s.reviewedIds.a1, 'trash');
+  assert.equal(s.pendingMutations.a1?.decision, 'trash');
+  assert.equal(s.pendingMutations.a1?.createdAt, 100);
+
+  // 再撤销一次回到未审状态
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, 0);
+  assert.equal(s.reviewedIds.a1, undefined);
+  assert.equal(s.pendingMutations.a1, undefined);
+
+  // 对初始已审卡片（pre-reviewed）重选后撤销，应恢复原 decision 而非删除
+  let preReviewedState = createInitialDeckState([assets[0]], { a1: 'skip' });
+  preReviewedState = cullDeckReducer(preReviewedState, {
+    type: 'DECIDE_CURRENT',
+    decision: 'favorite',
+    now: 300,
+  });
+  assert.equal(preReviewedState.reviewedIds.a1, 'favorite');
+  assert.equal(preReviewedState.pendingMutations.a1?.decision, 'favorite');
+  preReviewedState = cullDeckReducer(preReviewedState, { type: 'UNDO' });
+  assert.equal(preReviewedState.reviewedIds.a1, 'skip');
+  assert.equal(preReviewedState.pendingMutations.a1, undefined);
+
+  // RESCUE_PENDING 记入 history 并支持一键撤销恢复 pendingMutations 与原 decision
+  s = createInitialDeckState(assets);
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'trash', now: 400 });
+  s = cullDeckReducer(s, {
+    type: 'DECIDE_CURRENT',
+    decision: 'keep',
+    capsule: albumCapsule,
+    now: 401,
+  });
+  const indexBeforeRescue = s.currentIndex; // 2
+  // 救回不存在的 assetId 不应污染 history
+  assert.equal(cullDeckReducer(s, { type: 'RESCUE_PENDING', assetId: 'missing' }), s);
+
+  s = cullDeckReducer(s, { type: 'RESCUE_PENDING', assetId: 'a1' });
+  assert.equal(s.pendingMutations.a1, undefined);
+  assert.equal(s.reviewedIds.a1, 'keep');
+  assert.equal(s.history.at(-1)?.kind, 'rescue');
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '已救回 · IMG_001.HEIC');
+
+  // 一键撤销救回：a1 回到待删队列，原 decision 恢复为 trash，且 currentIndex 保持不变
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.currentIndex, indexBeforeRescue);
+  assert.equal(s.reviewedIds.a1, 'trash');
+  assert.equal(s.pendingMutations.a1?.decision, 'trash');
+  assert.equal(s.pendingMutations.a1?.createdAt, 400);
+
+  // 救回相册胶囊待结算项后再撤销，保留 targetAlbumName
+  s = cullDeckReducer(s, { type: 'RESCUE_PENDING', assetId: 'a2' });
+  assert.equal(s.pendingMutations.a2, undefined);
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.pendingMutations.a2?.targetAlbumName, '旅行记忆');
+  assert.equal(s.reviewedIds.a2, 'keep');
+
+  // COMMIT_PENDING_SUCCESS 仅清理已提交资产的 history，保留未提交资产可撤销记录
+  const afterCommit = cullDeckReducer(s, {
+    type: 'COMMIT_PENDING_SUCCESS',
+    committedIds: ['a1'],
+  });
+  assert.equal(afterCommit.pendingMutations.a1, undefined);
+  assert.ok(afterCommit.pendingMutations.a2);
+  assert.deepEqual(
+    afterCommit.history.map((h) => h.assetId),
+    ['a2'],
+  );
+
+  // reconcileReviewedIds：删除当前 deck 中已撤销的资产，同时保留其他切片/来源的已审记录
+  const outerBefore = {
+    'other-scope-1': 'keep' as const,
+    'syno:stem:9': 'favorite' as const,
+    a1: 'trash' as const,
+    a2: 'keep' as const,
+  };
+  const reconciled = reconcileReviewedIds(outerBefore, [assets[0], assets[1]], {
+    a2: 'favorite',
+  });
+  assert.deepEqual(reconciled, {
+    'other-scope-1': 'keep',
+    'syno:stem:9': 'favorite',
+    a2: 'favorite',
+  });
+  // 不修改入参对象，且跨切片救回的决策变更也会同步到 outerReviewed
+  assert.equal(outerBefore.a1, 'trash');
+  const reconciledCrossScopeRescue = reconcileReviewedIds(
+    { 'other-scope-1': 'trash', a1: 'trash' },
+    [assets[0]],
+    { 'other-scope-1': 'keep' },
+  );
+  assert.deepEqual(reconciledCrossScopeRescue, {
+    'other-scope-1': 'keep',
+  });
 });
 
 test('Synology: RFC 3986 magnet 编码、文件名 ASCII 清洗与错误码映射', () => {

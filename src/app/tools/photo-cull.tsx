@@ -5,6 +5,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { Stack, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
@@ -34,6 +35,8 @@ import {
   createInitialDeckState,
   cullDeckReducer,
   filterAssetsByScope,
+  formatLastActionLabel,
+  reconcileReviewedIds,
 } from '@/lib/photo-cull/cullEngine';
 import { loadDemoAssets } from '@/lib/photo-cull/demoProvider';
 import {
@@ -179,12 +182,32 @@ export default function PhotoCullScreen() {
   const [deckState, setDeckState] = useState<CullDeckState>(() =>
     createInitialDeckState(loadDemoAssets()),
   );
-  const [, forceTick] = useReducer((x: number) => x + 1, 0);
+  const [deckMutationSeq, bumpDeckMutationSeq] = useReducer((x: number) => x + 1, 0);
+  const [storageHydrated, setStorageHydrated] = useState(false);
+  const lastPersistedReviewedRef = useRef<string | null>(null);
 
   const dispatchDeck = useCallback((action: Parameters<typeof cullDeckReducer>[1]) => {
     setDeckState((prev) => cullDeckReducer(prev, action));
-    forceTick();
+    bumpDeckMutationSeq();
   }, []);
+
+  const handleUndo = useCallback(() => {
+    if (deckState.history.length === 0) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+    dispatchDeck({ type: 'UNDO' });
+  }, [deckState.history.length, dispatchDeck]);
+
+  const handleRescuePending = useCallback(
+    (assetId: string) => {
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      dispatchDeck({ type: 'RESCUE_PENDING', assetId });
+    },
+    [dispatchDeck],
+  );
 
   useEffect(() => {
     (async () => {
@@ -196,7 +219,27 @@ export default function PhotoCullScreen() {
           getStoredSid('Foto'),
           getStoredPassword(),
         ]);
-        if (revRaw) setReviewedIds(JSON.parse(revRaw));
+        if (revRaw) {
+          const parsed = JSON.parse(revRaw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const parsedReviewed = parsed as Record<string, CullDecision>;
+            lastPersistedReviewedRef.current = JSON.stringify(parsedReviewed);
+            setReviewedIds(parsedReviewed);
+            setDeckState((prev) =>
+              prev.history.length === 0
+                ? createInitialDeckState(
+                    filterAssetsByScope(prev.assets, 'all', parsedReviewed),
+                    parsedReviewed,
+                    prev.pendingMutations,
+                  )
+                : prev,
+            );
+          } else {
+            lastPersistedReviewedRef.current = '{}';
+          }
+        } else {
+          lastPersistedReviewedRef.current = '{}';
+        }
         if (capRaw) setLocalCapsules(JSON.parse(capRaw));
         setNasCfg(cfg);
         setHostInput(cfg.host);
@@ -209,17 +252,36 @@ export default function PhotoCullScreen() {
         if (sid) setFotoSid(sid);
       } catch {
         // 忽略损坏缓存
+        lastPersistedReviewedRef.current = '{}';
+      } finally {
+        setStorageHydrated(true);
       }
     })();
   }, []);
 
   useEffect(() => {
+    if (deckMutationSeq === 0) return;
     setReviewedIds((prev) => {
-      const merged = { ...prev, ...deckState.reviewedIds };
-      AsyncStorage.setItem(REVIEWED_KEY, JSON.stringify(merged)).catch(() => {});
-      return merged;
+      const reconciled = reconcileReviewedIds(prev, deckState.assets, deckState.reviewedIds);
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(reconciled);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((key) => prev[key] === reconciled[key])
+      ) {
+        return prev;
+      }
+      return reconciled;
     });
-  }, [deckState.reviewedIds]);
+  }, [deckMutationSeq, deckState.assets, deckState.reviewedIds]);
+
+  useEffect(() => {
+    if (!storageHydrated) return;
+    const serialized = JSON.stringify(reviewedIds);
+    if (serialized === lastPersistedReviewedRef.current) return;
+    lastPersistedReviewedRef.current = serialized;
+    AsyncStorage.setItem(REVIEWED_KEY, serialized).catch(() => {});
+  }, [reviewedIds, storageHydrated]);
 
   const rebuildDeck = useCallback(
     (
@@ -408,6 +470,12 @@ export default function PhotoCullScreen() {
     [pendingItems],
   );
   const activeCapsules = source === 'synology' ? NAS_STAR_CAPSULES : localCapsules;
+  const undoCount = deckState.history.length;
+  const lastHistoryEntry = undoCount > 0 ? deckState.history[undoCount - 1] : null;
+  const lastActionSummary = useMemo(
+    () => (lastHistoryEntry ? formatLastActionLabel(lastHistoryEntry) : ''),
+    [lastHistoryEntry],
+  );
 
   // === 视图 2：全屏 Phoom 滑卡台 ===
   if (viewMode === 'deck') {
@@ -432,11 +500,21 @@ export default function PhotoCullScreen() {
             </View>
           </View>
           <Pressable
-            onPress={() => dispatchDeck({ type: 'UNDO' })}
-            disabled={deckState.history.length === 0}
-            style={[styles.iconBtn, deckState.history.length === 0 && { opacity: 0.35 }]}
+            onPress={handleUndo}
+            disabled={undoCount === 0}
+            accessibilityRole="button"
+            accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
+            style={[
+              styles.iconBtn,
+              undoCount > 0 && styles.iconBtnUndoReady,
+              undoCount === 0 && { opacity: 0.35 },
+            ]}
           >
-            <Ionicons name="arrow-undo" size={18} color={AppTheme.textPrimary} />
+            <Ionicons
+              name="arrow-undo"
+              size={18}
+              color={undoCount > 0 ? AppTheme.accentWarm : AppTheme.textPrimary}
+            />
           </Pressable>
           <Pressable
             onPress={() => dispatchDeck({ type: 'TOGGLE_ZOOM_LOCK', scale: 2.5 })}
@@ -482,7 +560,25 @@ export default function PhotoCullScreen() {
               <Ionicons name="checkmark-done-circle" size={52} color={AppTheme.success} />
               <Text style={styles.emptyTitle}>本切片已筛完</Text>
               <Text style={styles.emptyDesc}>共有 {pendingItems.length} 项待结算，点击下方统一确认执行。</Text>
+              {lastHistoryEntry && (
+                <Text style={styles.emptyLastAction} numberOfLines={1}>
+                  最近操作：{lastActionSummary}
+                </Text>
+              )}
               <PrimaryButton label={`前往待结算 (${pendingItems.length})`} onPress={() => setViewMode('review')} />
+              {undoCount > 0 && (
+                <Pressable
+                  onPress={handleUndo}
+                  accessibilityRole="button"
+                  accessibilityLabel={`撤销上一步：${lastActionSummary}`}
+                  style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
+                >
+                  <Ionicons name="arrow-undo" size={17} color={AppTheme.accentWarm} />
+                  <Text style={styles.emptyUndoBtnText}>
+                    {undoCount > 1 ? `撤销上一步 (共 ${undoCount} 步)` : '撤销上一步'}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           )}
         </View>
@@ -502,30 +598,114 @@ export default function PhotoCullScreen() {
               }
               onCreateAlbum={handleAddAlbumCapsule}
             />
+            {lastHistoryEntry && (
+              <Pressable
+                onPress={handleUndo}
+                accessibilityRole="button"
+                accessibilityLabel={`一键撤销：${lastActionSummary}`}
+                style={({ pressed }) => [styles.undoBanner, pressed && { opacity: 0.82 }]}
+              >
+                <View style={styles.undoBannerLeft}>
+                  <Ionicons name="arrow-undo-circle" size={18} color={AppTheme.accentWarm} />
+                  <Text style={styles.undoBannerSummary} numberOfLines={1} ellipsizeMode="tail">
+                    上一步：{lastActionSummary}
+                  </Text>
+                </View>
+                <View style={styles.undoBannerCta}>
+                  <Text style={styles.undoBannerCtaText}>
+                    {undoCount > 1 ? `一键撤销 (${undoCount})` : '一键撤销'}
+                  </Text>
+                </View>
+              </Pressable>
+            )}
             <View style={styles.actionRow}>
               <Pressable
                 onPress={() => topCardRef.current?.triggerSwipe('trash')}
-                style={[styles.circleBtn, { borderColor: AppTheme.danger }]}
+                accessibilityRole="button"
+                accessibilityLabel="待删"
+                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
               >
-                <Ionicons name="close" size={24} color={AppTheme.danger} />
+                <View style={[styles.circleBtn, { borderColor: AppTheme.danger }]}>
+                  <Ionicons name="close" size={24} color={AppTheme.danger} />
+                </View>
+                <Text style={[styles.actionCaption, { color: AppTheme.danger }]}>待删</Text>
               </Pressable>
+
               <Pressable
                 onPress={() => topCardRef.current?.triggerSwipe('skip')}
-                style={[styles.circleBtn, styles.circleSmall, { borderColor: AppTheme.accent }]}
+                accessibilityRole="button"
+                accessibilityLabel="跳过"
+                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
               >
-                <Ionicons name="arrow-down" size={18} color={AppTheme.accent} />
+                <View style={[styles.circleBtn, styles.circleSmall, { borderColor: AppTheme.accent }]}>
+                  <Ionicons name="arrow-down" size={18} color={AppTheme.accent} />
+                </View>
+                <Text style={[styles.actionCaption, { color: AppTheme.accent }]}>跳过</Text>
               </Pressable>
+
+              <Pressable
+                onPress={handleUndo}
+                disabled={undoCount === 0}
+                accessibilityRole="button"
+                accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
+                style={({ pressed }) => [
+                  styles.actionItem,
+                  undoCount === 0 && { opacity: 0.35 },
+                  pressed && undoCount > 0 && { opacity: 0.72 },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.circleBtn,
+                    styles.circleUndo,
+                    undoCount > 0 && styles.circleUndoActive,
+                  ]}
+                >
+                  <Ionicons
+                    name="arrow-undo"
+                    size={19}
+                    color={undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                  />
+                  {undoCount > 1 && (
+                    <View style={styles.undoStepBadge}>
+                      <Text style={styles.undoStepBadgeText}>
+                        {undoCount > 99 ? '99+' : undoCount}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                <Text
+                  style={[
+                    styles.actionCaption,
+                    { color: undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary },
+                  ]}
+                >
+                  撤销
+                </Text>
+              </Pressable>
+
               <Pressable
                 onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                style={[styles.circleBtn, styles.circleSmall, { borderColor: AppTheme.accentWarm }]}
+                accessibilityRole="button"
+                accessibilityLabel="精选"
+                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
               >
-                <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
+                <View style={[styles.circleBtn, styles.circleSmall, { borderColor: AppTheme.accentWarm }]}>
+                  <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
+                </View>
+                <Text style={[styles.actionCaption, { color: AppTheme.accentWarm }]}>精选</Text>
               </Pressable>
+
               <Pressable
                 onPress={() => topCardRef.current?.triggerSwipe('keep')}
-                style={[styles.circleBtn, { borderColor: AppTheme.success }]}
+                accessibilityRole="button"
+                accessibilityLabel="保留"
+                style={({ pressed }) => [styles.actionItem, pressed && { opacity: 0.72 }]}
               >
-                <Ionicons name="checkmark" size={24} color={AppTheme.success} />
+                <View style={[styles.circleBtn, { borderColor: AppTheme.success }]}>
+                  <Ionicons name="checkmark" size={24} color={AppTheme.success} />
+                </View>
+                <Text style={[styles.actionCaption, { color: AppTheme.success }]}>保留</Text>
               </Pressable>
             </View>
           </View>
@@ -539,7 +719,22 @@ export default function PhotoCullScreen() {
     return (
       <View style={[styles.root, { paddingBottom: insets.bottom }]}>
         <Stack.Screen options={{ headerShown: false }} />
-        <ScreenHeader title={`待结算队列 (${pendingItems.length})`} onBack={() => setViewMode('home')} />
+        <ScreenHeader
+          title={`待结算队列 (${pendingItems.length})`}
+          onBack={() => setViewMode('home')}
+          rightSlot={
+            undoCount > 0 ? (
+              <Pressable
+                onPress={handleUndo}
+                accessibilityRole="button"
+                accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
+                style={[styles.iconBtn, styles.iconBtnUndoReady]}
+              >
+                <Ionicons name="arrow-undo" size={17} color={AppTheme.accentWarm} />
+              </Pressable>
+            ) : undefined
+          }
+        />
         <Text style={styles.reviewSub}>
           预计清理 {formatBytes(trashBytes)} · 点击任意缩略图可立即「救回」
         </Text>
@@ -557,7 +752,7 @@ export default function PhotoCullScreen() {
           }
           renderItem={({ item }) => (
             <Pressable
-              onPress={() => dispatchDeck({ type: 'RESCUE_PENDING', assetId: item.assetId })}
+              onPress={() => handleRescuePending(item.assetId)}
               style={styles.reviewCell}
             >
               <Image source={{ uri: item.asset.uri }} style={styles.cellImg} contentFit="cover" />
@@ -586,13 +781,35 @@ export default function PhotoCullScreen() {
           )}
         />
 
-        {pendingItems.length > 0 && (
+        {(undoCount > 0 || pendingItems.length > 0) && (
           <View style={styles.reviewFooter}>
-            <PrimaryButton
-              label={submitting ? '正在提交...' : `一次性确认提交 (${pendingItems.length} 项)`}
-              onPress={() => void handleCommitBatch()}
-              disabled={submitting}
-            />
+            {lastHistoryEntry && (
+              <Pressable
+                onPress={handleUndo}
+                accessibilityRole="button"
+                accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
+                style={({ pressed }) => [styles.reviewUndoBanner, pressed && { opacity: 0.82 }]}
+              >
+                <View style={styles.undoBannerLeft}>
+                  <Ionicons name="arrow-undo-circle" size={18} color={AppTheme.accentWarm} />
+                  <Text style={styles.undoBannerSummary} numberOfLines={1} ellipsizeMode="tail">
+                    最近操作：{lastActionSummary}
+                  </Text>
+                </View>
+                <View style={styles.undoBannerCta}>
+                  <Text style={styles.undoBannerCtaText}>
+                    {undoCount > 1 ? `撤销最近操作 (${undoCount})` : '撤销最近操作'}
+                  </Text>
+                </View>
+              </Pressable>
+            )}
+            {pendingItems.length > 0 && (
+              <PrimaryButton
+                label={submitting ? '正在提交...' : `一次性确认提交 (${pendingItems.length} 项)`}
+                onPress={() => void handleCommitBatch()}
+                disabled={submitting}
+              />
+            )}
           </View>
         )}
       </View>
@@ -700,6 +917,7 @@ export default function PhotoCullScreen() {
 
         <Pressable
           onPress={() => {
+            lastPersistedReviewedRef.current = '{}';
             setReviewedIds({});
             AsyncStorage.removeItem(REVIEWED_KEY).catch(() => {});
             rebuildDeck(allAssets, scope, {}, deckState.pendingMutations);
@@ -836,6 +1054,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   iconBtnActive: { backgroundColor: AppTheme.accent, borderColor: AppTheme.accent },
+  iconBtnUndoReady: {
+    borderColor: 'rgba(255, 179, 71, 0.55)',
+    backgroundColor: 'rgba(255, 179, 71, 0.14)',
+  },
   sourceBar: {
     flexDirection: 'row',
     backgroundColor: AppTheme.surface,
@@ -922,18 +1144,136 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { color: AppTheme.textPrimary, fontSize: 18, fontWeight: '800' },
   emptyDesc: { color: AppTheme.textSecondary, fontSize: 13, textAlign: 'center', lineHeight: 19 },
+  emptyLastAction: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  emptyUndoBtn: {
+    alignSelf: 'stretch',
+    minHeight: AppLayout.buttonHeight,
+    borderRadius: AppLayout.buttonRadius,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 179, 71, 0.55)',
+    backgroundColor: 'rgba(255, 179, 71, 0.14)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 18,
+  },
+  emptyUndoBtnText: {
+    color: AppTheme.accentWarm,
+    fontSize: 15,
+    fontWeight: '700',
+  },
   bottomDeckBar: { paddingBottom: 6 },
-  actionRow: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 18, paddingVertical: 6 },
+  undoBanner: {
+    marginHorizontal: 14,
+    marginBottom: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 179, 71, 0.45)',
+    backgroundColor: 'rgba(255, 179, 71, 0.14)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  reviewUndoBanner: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 179, 71, 0.45)',
+    backgroundColor: 'rgba(255, 179, 71, 0.14)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  undoBannerLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  undoBannerSummary: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  undoBannerCta: {
+    backgroundColor: AppTheme.accentWarm,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  undoBannerCtaText: {
+    color: '#090D14',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  actionRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'flex-end',
+    gap: 14,
+    paddingHorizontal: 14,
+    paddingTop: 4,
+    paddingBottom: 6,
+  },
+  actionItem: {
+    alignItems: 'center',
+    gap: 4,
+  },
+  actionCaption: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
   circleBtn: {
-    width: 54,
-    height: 54,
-    borderRadius: 27,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     borderWidth: 2,
     backgroundColor: AppTheme.surfaceElevated,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  circleSmall: { width: 42, height: 42, borderRadius: 21 },
+  circleSmall: { width: 40, height: 40, borderRadius: 20 },
+  circleUndo: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderColor: AppTheme.border,
+    position: 'relative',
+  },
+  circleUndoActive: {
+    borderColor: AppTheme.accentWarm,
+    backgroundColor: 'rgba(255, 179, 71, 0.14)',
+  },
+  undoStepBadge: {
+    position: 'absolute',
+    top: -5,
+    right: -6,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 4,
+    backgroundColor: AppTheme.accentWarm,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  undoStepBadgeText: {
+    color: '#090D14',
+    fontSize: 10,
+    fontWeight: '800',
+  },
   reviewSub: { color: AppTheme.textSecondary, fontSize: 12, paddingHorizontal: 16, paddingBottom: 8 },
   reviewGrid: { padding: 12, gap: 8, flexGrow: 1 },
   reviewCell: {
@@ -948,7 +1288,13 @@ const styles = StyleSheet.create({
   cellImg: { width: '100%', height: '100%' },
   cellBadge: { position: 'absolute', top: 5, left: 5, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
   cellBadgeText: { color: '#090D14', fontSize: 10, fontWeight: '800' },
-  reviewFooter: { padding: 16, borderTopWidth: 1, borderTopColor: AppTheme.border, backgroundColor: AppTheme.surface },
+  reviewFooter: {
+    padding: 16,
+    gap: 10,
+    borderTopWidth: 1,
+    borderTopColor: AppTheme.border,
+    backgroundColor: AppTheme.surface,
+  },
   modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.72)', justifyContent: 'center', padding: 20 },
   modalCard: {
     backgroundColor: AppTheme.surface,
