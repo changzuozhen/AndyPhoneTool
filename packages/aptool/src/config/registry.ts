@@ -76,7 +76,7 @@ export const commandRegistry: CommandMeta[] = [
     group: 'build',
     action: 'ios release',
     description: '构建 iOS Release（需 Xcode 签名）',
-    examples: ['aptool build ios release'],
+    examples: ['aptool build ios release', 'aptool bir'],
     longTask: true,
   },
   {

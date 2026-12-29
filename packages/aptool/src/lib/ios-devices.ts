@@ -67,6 +67,7 @@ export function listPhysicalIosDevices(): IosDevice[] {
 export type IosTargetOptions = {
   simulator?: boolean;
   device?: string;
+  yes?: boolean;
 };
 
 export type IosTargetResolution = {

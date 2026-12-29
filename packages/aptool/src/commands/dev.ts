@@ -142,24 +142,34 @@ export async function buildIos(
 ): Promise<void> {
   const root = findProjectRoot();
   const configuration = variant === 'debug' ? 'Debug' : 'Release';
-  const target = resolveIosRunTarget(['run:ios', '--configuration', configuration], options);
+  const baseArgs =
+    variant === 'release'
+      ? ['run:ios', '--configuration', configuration, '--no-bundler']
+      : ['run:ios', '--configuration', configuration];
+  const target = resolveIosRunTarget(baseArgs, options);
 
-  const ok = await confirm({
-    message: `即将构建 iOS ${configuration} → ${target.label}。继续？`,
-  });
-  if (isCancel(ok) || !ok) {
-    cancel('已取消');
-    return;
+  if (!options?.yes && process.stdin.isTTY) {
+    const ok = await confirm({
+      message: `即将构建 iOS ${configuration} → ${target.label}。继续？`,
+    });
+    if (isCancel(ok) || !ok) {
+      cancel('已取消');
+      return;
+    }
   }
 
   const { terminal } = await import('../lib/terminal.js');
   terminal.clear();
   terminal.setTitle(`⏳ aptool: iOS ${configuration} → ${target.label}`);
-  printIosTargetHint(target);
+  if (variant === 'debug') {
+    printIosTargetHint(target);
+  } else {
+    console.log(`\n📱 安装目标: ${target.label}\n   构建类型: Release（内置离线 JS Bundle，无需连接 Metro）`);
+  }
   await recordIosRun(root, variant === 'debug' ? 'build ios debug' : 'build ios release', target, options);
 
   try {
-    const metroEnv = getMetroEnvForIosTarget(target.isSimulator);
+    const metroEnv = variant === 'debug' ? getMetroEnvForIosTarget(target.isSimulator) : {};
     await runWithSteps({
       cwd: root,
       longTask: false,
@@ -175,7 +185,11 @@ export async function buildIos(
       ],
     });
     terminal.setTitle(`✓ aptool: iOS ${configuration} 完成`);
-    console.log(`\n${IOS_METRO_HINT}`);
+    if (variant === 'release') {
+      console.log('\n📦 已安装独立 Release 包（内置离线 JS Bundle，无需连接 Metro）。');
+    } else {
+      console.log(`\n${IOS_METRO_HINT}`);
+    }
   } catch (error) {
     terminal.setTitle(`✗ aptool: iOS ${configuration} 失败`);
     printIosSigningHint(error);

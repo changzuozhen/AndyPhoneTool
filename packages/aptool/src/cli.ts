@@ -72,11 +72,12 @@ export function createCli(): Command {
     .argument('<variant>', 'debug | release')
     .option('--simulator', '强制使用模拟器')
     .option('-d, --device <name>', '指定设备安装')
-    .action(async (variant: string, opts: { simulator?: boolean; device?: string }) => {
+    .option('-y, --yes', '跳过确认提示')
+    .action(async (variant: string, opts: { simulator?: boolean; device?: string; yes?: boolean }) => {
       if (variant !== 'debug' && variant !== 'release') {
         throw new Error('variant 必须是 debug 或 release');
       }
-      await buildIos(variant, { simulator: opts.simulator, device: opts.device });
+      await buildIos(variant, { simulator: opts.simulator, device: opts.device, yes: opts.yes });
     });
 
   program
