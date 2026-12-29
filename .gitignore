@@ -64,3 +64,8 @@ packages/aptool/dist
 
 # npm binary mirror overrides (optional local copy)
 scripts/npm-binary-mirrors.env
+
+# local AI workflow artifacts
+.workbuddy/
+.codebuddy/
+/bin/validate_template_compliance.py

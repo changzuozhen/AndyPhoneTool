@@ -21,7 +21,8 @@
       "predictiveBackGestureEnabled": false,
       "permissions": [
         "android.permission.CAMERA"
-      ]
+      ],
+      "package": "com.changzuozhen.AndyPhoneTool"
     },
     "web": {
       "bundler": "metro",

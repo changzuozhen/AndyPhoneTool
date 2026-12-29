@@ -2174,7 +2174,7 @@ function buildChildren() {
                             "id": "WlUBD",
                             "name": "Value",
                             "fill": "$textPrimary",
-                            "content": "192.168.1.42",
+                            "content": "192.0.2.42",
                             "fontFamily": "Inter",
                             "fontSize": 14,
                             "fontWeight": "600"

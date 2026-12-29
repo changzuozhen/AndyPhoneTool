@@ -18,7 +18,7 @@ npm run ios                     # 启动 iOS 调试
 
 完整配置说明见 **[`docs/setup.md`](docs/setup.md)**。
 
-## 功能（v0.1）
+## 功能
 
 - **工具导航首页**：卡片式入口，便于扩展更多工具
 - **手电筒相机**：
@@ -27,14 +27,22 @@ npm run ios                     # 启动 iOS 调试
   - 前置化妆镜模式：屏幕白色边框补光并临时提升亮度，关灯后自动全屏预览
   - 系统连续自动对焦 + 中心对焦框指示
   - 双指捏合缩放，实时显示缩放比例
+- **设备信息中心**：
+  - 展示设备硬件参数、内存、运行时间、电量/充电状态与网络 IP 信息
+  - 实时读取加速度计、陀螺仪与磁力计传感器数据
+- **网速悬浮窗**：
+  - 基于本地 Expo 原生模块 `net-speed-overlay` 在其他应用上方显示实时上/下行网速
+  - iOS 端采用画中画（PiP）实时视频帧渲染；Android 端采用原生前台服务与悬浮窗权限引导
 
 ## 技术栈
 
-- Expo SDK 57 + Expo Router
+- Expo SDK 57 + Expo Router + React Native 0.86
 - TypeScript
-- expo-camera（相机 / 闪光灯 / 缩放）
-- react-native-gesture-handler（捏合缩放）
-- aptool CLI（开发/构建快捷入口）
+- `expo-camera` / `expo-brightness`（相机、闪光灯、屏幕补光与缩放）
+- `expo-battery` / `expo-device` / `expo-network` / `expo-sensors`（设备参数与传感器）
+- `react-native-gesture-handler`（捏合缩放）
+- `modules/net-speed-overlay`（Swift PiP / Kotlin 原生悬浮窗模块）
+- `aptool` CLI（开发/构建快捷入口）
 
 ## 设计
 
