@@ -41,8 +41,9 @@ aptool adr
 | `dev start` | Metro 开发服务 |
 | `dev android` / `dev ios` | Expo Go 预览 |
 | `dev run-android` / `dev run-ios` | Dev Build 真机调试 |
-| `build android debug\|release` | 本地 APK 构建 |
-| `build ios debug\|release` | iOS 构建（需 Xcode） |
+| `build android debug\|release` | 本地 APK 构建（自动注入调试图标） |
+| `build ios debug\|release` | iOS 构建（需 Xcode，自动注入调试图标） |
+| `icon preview\|apply\|restore\|status` | 调试 App Icon 预览图生成、原生工程注入与恢复 |
 | `package` | 交互选择平台及 debug/release 后构建 |
 | `env setup-cn` | 国内镜像配置 |
 | `shell install\|uninstall\|status` | zsh 集成 |
@@ -58,6 +59,8 @@ aptool adr
 | `ai` | `dev run-ios` |
 | `bbd` | `build android debug` |
 | `bar` | `build android release` |
+| `bir` | `build ios release` |
+| `ic` | `icon preview` |
 | `pkg` | `package` |
 | `rr` | `repeat` |
 
@@ -117,3 +120,43 @@ aptool dev run-ios --simulator        # 强制模拟器
 ### 长任务体验
 
 构建类命令会自动**清屏**并修改**终端标题**，步骤通过 listr2 展示。
+
+### 内置调试 App Icon（构建溯源）
+
+`aptool` 在 `dev run-android`、`dev run-ios`、`build android`、`build ios` 执行时会自动向 **gitignored** 的 `ios/` 与 `android/` 临时注入包含 7 行构建诊断信息的桌面图标（构建结束、失败或 `Ctrl+C` 时自动恢复原始图标，绝不改动 `src/assets/images/` 源资源），并通过 `.aptool/build-provenance.json` + `./plugins/withBuildProvenance.js` 同步给 App 首页胶囊与「设备信息中心 → 构建溯源」卡片：
+
+| 行 | 含义 | 示例 |
+|----|------|------|
+| H1 | 包名 Namespace（顶部色带） | `com.changzuozhen` |
+| H2 | 应用标识与后缀（区分 `.dev` 与正式包） | `AndyPhoneTool.dev` |
+| L1 | 构建模式 · 目标载体 · 版本号 | `调·真机·v1.0.0#1` / `离·APK·v1.0.0` |
+| L2 | Metro 地址 / 离线 JS / 自定义备注 | `M:192.168.31.42` / `离线JS·独立包` |
+| L3 | Git 分支（含 worktree 与 `↑ahead` / `↓behind`） | `main ↑1` / `photo-cull` |
+| L4 | 短 Commit SHA + 未提交文件数（右侧 `D`/`R` 角标） | `5b5c66a` / `5b5c66+2` |
+| L5 | 北京时间构建时间戳（`Asia/Shanghai`） | `12/30 00:45` |
+
+视觉编码：
+- **Debug**：深海蓝黑底 + 电光蓝顶部色带 + 右下鲜红圆形 `D` 角标。
+- **Release**：深墨绿黑底 + 翡翠绿顶部色带 + 右下翠绿圆角方标 `R`。
+- **Dirty（工作区有未提交改动）**：琥珀色警示顶栏/安全圆描边 + Commit 行琥珀高亮。
+- macOS 优先使用 `xcrun swiftc` 编译缓存 AppKit/CoreGraphics 渲染器，其他平台自动降级为内置纯 Node PNG 渲染器。
+
+常用命令与选项：
+
+```bash
+aptool icon preview                                    # 生成预览图至 .aptool/icon-preview/
+aptool ic                                              # 等价于 icon preview
+aptool icon preview --variant release --note "测相册"  # 预览 Release + 自定义第 2 行备注
+aptool icon apply --platform all --variant debug       # 注入给 Xcode / Android Studio 直接编译
+aptool icon status                                     # 查看当前溯源文案与 journal 状态
+aptool icon restore                                    # 恢复原生工程原始图标
+aptool dev run-ios --no-debug-icon                     # 单次跳过调试图标注入
+aptool dev run-ios --icon-note "修键盘"                # 构建时覆盖第 2 行备注
+```
+
+可选环境变量：
+- `APTOOL_NO_DEBUG_ICON=1`：关闭构建期调试图标注入
+- `APTOOL_ICON_NOTE`：覆盖第 2 行备注文案（最长 15 列）
+- `APTOOL_ICON_BRANCH_LABEL`：覆盖第 3 行分支标签
+- `APTOOL_ICON_MASK_IP=1`：图标上脱敏 Metro IPv4 后两段（如 `M:192.168.*.*`）
+- `APTOOL_ICON_RENDERER=fallback`：强制使用内置纯 Node PNG 渲染器

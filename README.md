@@ -55,7 +55,7 @@ npm run ios                     # 启动 iOS 调试
 - `react-native-gesture-handler` / `react-native-reanimated`（四向滑卡与捏合缩放）
 - `modules/net-speed-overlay`（Swift PiP / Kotlin 原生悬浮窗模块）
 - `modules/device-telemetry`（Swift Mach/Darwin / Kotlin 硬件、散热、电池与网卡遥测模块）
-- `aptool` CLI（开发/构建快捷入口）
+- `aptool` CLI（开发/构建快捷入口，内置 7 行调试 App Icon 溯源生成器）
 
 ## 设计
 

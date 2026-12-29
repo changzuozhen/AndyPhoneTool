@@ -20,6 +20,24 @@ import {
 } from '../lib/ios-devices.js';
 import { saveLastRun } from '../lib/history.js';
 
+import {
+  collectDebugIconMetadata,
+  type DebugIconTarget,
+  type DebugIconVariant,
+  restorePendingIconSessions,
+  withGuardedDebugIcon,
+  writeBuildProvenanceFile,
+} from '../lib/debug-icon/index.js';
+
+export type DebugIconBuildOptions = {
+  noDebugIcon?: boolean;
+  iconNote?: string;
+};
+
+function printIconBanner(label: string, lines: readonly string[]): void {
+  console.log(`\n🎨 调试图标 [${label}]: ${lines.join('  |  ')}`);
+}
+
 function printIosSigningHint(error: unknown): void {
   const msg = error instanceof Error ? error.message : String(error);
   if (!/code signing|signing certificates/i.test(msg)) return;
@@ -33,6 +51,16 @@ function printIosSigningHint(error: unknown): void {
 
 export async function devStart(): Promise<void> {
   const root = findProjectRoot();
+  const metroHost = getMetroEnvForIosTarget(false).REACT_NATIVE_PACKAGER_HOSTNAME ?? null;
+  const metadata = collectDebugIconMetadata({
+    root,
+    platform: 'ios',
+    variant: 'debug',
+    target: 'device',
+    metroHost,
+    metroPort: 8081,
+  });
+  writeBuildProvenanceFile(root, metadata);
   await runNpmScriptLongTask(root, 'start:cn', 'Metro 开发服务');
 }
 
@@ -46,17 +74,57 @@ export async function devIos(): Promise<void> {
   await runNpmScriptLongTask(root, 'ios', 'Expo Go · iOS');
 }
 
-export async function devRunAndroid(): Promise<void> {
+export async function devRunAndroid(options?: DebugIconBuildOptions): Promise<void> {
   const root = findProjectRoot();
+  restorePendingIconSessions(root, { platform: 'android' });
+
+  const metroHost = getMetroEnvForIosTarget(false).REACT_NATIVE_PACKAGER_HOSTNAME ?? null;
+  const metadata = collectDebugIconMetadata({
+    root,
+    platform: 'android',
+    variant: 'debug',
+    target: 'device',
+    metroHost,
+    metroPort: 8081,
+    note: options?.iconNote,
+  });
+  writeBuildProvenanceFile(root, metadata);
+  if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
+    printIconBanner('Android Debug', metadata.lines);
+  }
+
   await runWithSteps({
     cwd: root,
     longTask: true,
     taskTitle: 'Android Dev Build',
     steps: [
       { title: '检查/生成 android 原生工程', command: 'npx', args: ['expo', 'prebuild', '--platform', 'android'] },
-      { title: '构建并安装到设备', command: 'npx', args: ['expo', 'run:android'] },
     ],
   });
+
+  await withGuardedDebugIcon(
+    {
+      root,
+      platform: 'android',
+      metadata,
+      disabled: options?.noDebugIcon,
+    },
+    async () => {
+      await runWithSteps({
+        cwd: root,
+        longTask: false,
+        taskTitle: 'Android Dev Build',
+        steps: [
+          {
+            title: '构建并安装到设备',
+            command: 'npx',
+            args: ['expo', 'run:android'],
+            env: { EXPO_PUBLIC_APTOOL_BUILD_INFO: JSON.stringify(metadata) },
+          },
+        ],
+      });
+    },
+  );
 }
 
 async function recordIosRun(
@@ -78,9 +146,12 @@ async function recordIosRun(
   saveLastRun(root, argv, `aptool ${argv.join(' ')} → ${target.label}`);
 }
 
-export async function devRunIos(options?: IosTargetOptions): Promise<void> {
+export async function devRunIos(
+  options?: IosTargetOptions & DebugIconBuildOptions,
+): Promise<void> {
   const root = findProjectRoot();
   const target = resolveIosRunTarget(['run:ios'], options);
+  restorePendingIconSessions(root, { platform: 'ios' });
 
   const { terminal } = await import('../lib/terminal.js');
   terminal.clear();
@@ -88,22 +159,57 @@ export async function devRunIos(options?: IosTargetOptions): Promise<void> {
   printIosTargetHint(target);
   await recordIosRun(root, 'dev run-ios', target, options);
 
+  const metroEnv = getMetroEnvForIosTarget(target.isSimulator);
+  const iconTarget: DebugIconTarget = target.isSimulator ? 'simulator' : 'device';
+  const metadata = collectDebugIconMetadata({
+    root,
+    platform: 'ios',
+    variant: 'debug',
+    target: iconTarget,
+    metroHost: metroEnv.REACT_NATIVE_PACKAGER_HOSTNAME ?? null,
+    metroPort: Number(metroEnv.RCT_METRO_PORT || '8081'),
+    note: options?.iconNote,
+  });
+  writeBuildProvenanceFile(root, metadata);
+  if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
+    printIconBanner('iOS Debug', metadata.lines);
+  }
+
   try {
-    const metroEnv = getMetroEnvForIosTarget(target.isSimulator);
     await runWithSteps({
       cwd: root,
       longTask: false,
       taskTitle: 'iOS Dev Build',
       steps: [
         { title: '检查/生成 iOS 原生工程', command: 'npx', args: ['expo', 'prebuild', '--platform', 'ios'] },
-        {
-          title: `构建并安装 → ${target.label}`,
-          command: 'npx',
-          args: ['expo', ...target.expoArgs],
-          env: metroEnv,
-        },
       ],
     });
+    await withGuardedDebugIcon(
+      {
+        root,
+        platform: 'ios',
+        metadata,
+        disabled: options?.noDebugIcon,
+      },
+      async () => {
+        await runWithSteps({
+          cwd: root,
+          longTask: false,
+          taskTitle: 'iOS Dev Build',
+          steps: [
+            {
+              title: `构建并安装 → ${target.label}`,
+              command: 'npx',
+              args: ['expo', ...target.expoArgs],
+              env: {
+                ...metroEnv,
+                EXPO_PUBLIC_APTOOL_BUILD_INFO: JSON.stringify(metadata),
+              },
+            },
+          ],
+        });
+      },
+    );
     terminal.setTitle('✓ aptool: iOS Dev Build 完成');
     console.log(`\n${IOS_METRO_HINT}`);
   } catch (error) {
@@ -113,11 +219,34 @@ export async function devRunIos(options?: IosTargetOptions): Promise<void> {
   }
 }
 
-export async function buildAndroid(variant: 'debug' | 'release'): Promise<void> {
+export async function buildAndroid(
+  variant: DebugIconVariant,
+  options?: DebugIconBuildOptions,
+): Promise<void> {
   const root = findProjectRoot();
+  restorePendingIconSessions(root, { platform: 'android' });
+
   const gradleTask = variant === 'debug' ? 'assembleDebug' : 'assembleRelease';
   const apkSub = variant === 'debug' ? 'debug' : 'release';
   const apkName = variant === 'debug' ? 'app-debug.apk' : 'app-release.apk';
+  const metroHost =
+    variant === 'debug'
+      ? (getMetroEnvForIosTarget(false).REACT_NATIVE_PACKAGER_HOSTNAME ?? null)
+      : null;
+
+  const metadata = collectDebugIconMetadata({
+    root,
+    platform: 'android',
+    variant,
+    target: 'apk',
+    metroHost,
+    metroPort: 8081,
+    note: options?.iconNote,
+  });
+  writeBuildProvenanceFile(root, metadata);
+  if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
+    printIconBanner(`Android ${variant}`, metadata.lines);
+  }
 
   await runWithSteps({
     cwd: root,
@@ -125,9 +254,33 @@ export async function buildAndroid(variant: 'debug' | 'release'): Promise<void> 
     taskTitle: `Android ${variant} 构建`,
     steps: [
       { title: 'expo prebuild (android)', command: 'npx', args: ['expo', 'prebuild', '--platform', 'android'] },
-      { title: `gradlew ${gradleTask}`, command: './gradlew', args: [gradleTask], cwd: join(root, 'android') },
     ],
   });
+
+  await withGuardedDebugIcon(
+    {
+      root,
+      platform: 'android',
+      metadata,
+      disabled: options?.noDebugIcon,
+    },
+    async () => {
+      await runWithSteps({
+        cwd: root,
+        longTask: false,
+        taskTitle: `Android ${variant} 构建`,
+        steps: [
+          {
+            title: `gradlew ${gradleTask}`,
+            command: './gradlew',
+            args: [gradleTask],
+            cwd: join(root, 'android'),
+            env: { EXPO_PUBLIC_APTOOL_BUILD_INFO: JSON.stringify(metadata) },
+          },
+        ],
+      });
+    },
+  );
 
   const apkPath = `${root}/android/app/build/outputs/apk/${apkSub}/${apkName}`;
   console.log(`\n📦 产物: ${apkPath}`);
@@ -137,8 +290,8 @@ export async function buildAndroid(variant: 'debug' | 'release'): Promise<void> 
 }
 
 export async function buildIos(
-  variant: 'debug' | 'release',
-  options?: IosTargetOptions,
+  variant: DebugIconVariant,
+  options?: IosTargetOptions & DebugIconBuildOptions,
 ): Promise<void> {
   const root = findProjectRoot();
   const configuration = variant === 'debug' ? 'Debug' : 'Release';
@@ -158,6 +311,8 @@ export async function buildIos(
     }
   }
 
+  restorePendingIconSessions(root, { platform: 'ios' });
+
   const { terminal } = await import('../lib/terminal.js');
   terminal.clear();
   terminal.setTitle(`⏳ aptool: iOS ${configuration} → ${target.label}`);
@@ -168,22 +323,57 @@ export async function buildIos(
   }
   await recordIosRun(root, variant === 'debug' ? 'build ios debug' : 'build ios release', target, options);
 
+  const metroEnv = variant === 'debug' ? getMetroEnvForIosTarget(target.isSimulator) : {};
+  const iconTarget: DebugIconTarget = target.isSimulator ? 'simulator' : 'device';
+  const metadata = collectDebugIconMetadata({
+    root,
+    platform: 'ios',
+    variant,
+    target: iconTarget,
+    metroHost: variant === 'debug' ? (metroEnv.REACT_NATIVE_PACKAGER_HOSTNAME ?? null) : null,
+    metroPort: Number(metroEnv.RCT_METRO_PORT || '8081'),
+    note: options?.iconNote,
+  });
+  writeBuildProvenanceFile(root, metadata);
+  if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
+    printIconBanner(`iOS ${configuration}`, metadata.lines);
+  }
+
   try {
-    const metroEnv = variant === 'debug' ? getMetroEnvForIosTarget(target.isSimulator) : {};
     await runWithSteps({
       cwd: root,
       longTask: false,
       taskTitle: `iOS ${configuration}`,
       steps: [
         { title: '检查/生成 iOS 原生工程', command: 'npx', args: ['expo', 'prebuild', '--platform', 'ios'] },
-        {
-          title: `构建并安装 → ${target.label}`,
-          command: 'npx',
-          args: ['expo', ...target.expoArgs],
-          env: metroEnv,
-        },
       ],
     });
+    await withGuardedDebugIcon(
+      {
+        root,
+        platform: 'ios',
+        metadata,
+        disabled: options?.noDebugIcon,
+      },
+      async () => {
+        await runWithSteps({
+          cwd: root,
+          longTask: false,
+          taskTitle: `iOS ${configuration}`,
+          steps: [
+            {
+              title: `构建并安装 → ${target.label}`,
+              command: 'npx',
+              args: ['expo', ...target.expoArgs],
+              env: {
+                ...metroEnv,
+                EXPO_PUBLIC_APTOOL_BUILD_INFO: JSON.stringify(metadata),
+              },
+            },
+          ],
+        });
+      },
+    );
     terminal.setTitle(`✓ aptool: iOS ${configuration} 完成`);
     if (variant === 'release') {
       console.log('\n📦 已安装独立 Release 包（内置离线 JS Bundle，无需连接 Metro）。');

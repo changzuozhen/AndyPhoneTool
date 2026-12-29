@@ -64,6 +64,8 @@ export type TiltAndCompassResult = {
   cardinal: string;
 };
 
+import type { AppBuildProvenance } from '../build-provenance/buildProvenance';
+
 export type DiagnosticReportInput = {
   brand: string;
   modelName: string;
@@ -79,6 +81,7 @@ export type DiagnosticReportInput = {
   ipAddress: string | null;
   liveFps: number | null;
   telemetry: DeviceTelemetrySnapshot | null;
+  buildProvenance?: AppBuildProvenance | null;
 };
 
 const CARDINALS = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'];
@@ -273,6 +276,41 @@ export function buildDiagnosticMarkdownReport(
     `- 生成时间：${new Date().toISOString()}`,
     `- 隐私模式：${maskSensitive ? '已脱敏 IP 地址' : '明文地址'}`,
     ``,
+  ];
+
+  if (input.buildProvenance) {
+    const prov = input.buildProvenance;
+    const rawEndpoint = prov.metroEndpoint;
+    let metroText = '离线独立包（无 Metro 依赖）';
+    if (rawEndpoint) {
+      if (maskSensitive) {
+        const match = /^(https?:\/\/)(\[[^\]]+\]|[^:/]+)(:\d+)?(.*)$/.exec(rawEndpoint.trim());
+        metroText = match
+          ? `${match[1]}${maskIpAddress(match[2]!.replace(/^\[|\]$/g, ''))}${match[3] ?? ''}${match[4] ?? ''}`
+          : maskIpAddress(rawEndpoint);
+      } else {
+        metroText = rawEndpoint;
+      }
+    }
+    const syncText =
+      prov.ahead === 0 && prov.behind === 0
+        ? '与远端同步'
+        : `领先 ↑${prov.ahead} / 落后 ↓${prov.behind}`;
+    lines.push(
+      `## 构建与包体溯源`,
+      `- 构建类型：${prov.variant === 'release' ? 'Release（离线 JS Bundle）' : 'Debug（Metro 热更新）'} · ${prov.platform} (${prov.target})`,
+      `- 应用标识：${prov.platform === 'ios' ? prov.bundleId : prov.androidPackage}`,
+      `- 版本号：v${prov.version}${prov.buildNumber ? `#${prov.buildNumber}` : ''}`,
+      `- Git 分支：${prov.branch}（${syncText}${prov.worktreeTag ? `，worktree ${prov.worktreeTag}` : ''}）`,
+      `- Commit：${prov.commitShort}（${prov.dirty ? `有未提交改动 +${prov.dirtyCount}` : '干净工作区'}）`,
+      `- Metro 端点：${metroText}`,
+      `- 构建时间：${prov.builtAtShort}（${prov.builtAt || 'Asia/Shanghai'}）`,
+      ...(prov.note ? [`- 自定义备注：${prov.note}`] : []),
+      ``,
+    );
+  }
+
+  lines.push(
     `## 硬件与系统`,
     `- 品牌型号：${input.brand} ${input.modelName}`.trim(),
     `- 底层代号：${t?.deviceModelId ?? t?.board ?? '—'}`,
@@ -296,7 +334,7 @@ export function buildDiagnosticMarkdownReport(
     `- 主连接：${input.networkType}（已连接：${input.isConnected ? '是' : '否'}，公网可达：${input.isInternetReachable ? '是' : '否'}）`,
     `- VPN 隧道：${t?.vpnActive ? '检测到活跃隧道' : '未检测到'}`,
     `- IP 地址：${ipText}`,
-  ];
+  );
 
   if (t?.interfaces && t.interfaces.length > 0) {
     for (const iface of t.interfaces) {

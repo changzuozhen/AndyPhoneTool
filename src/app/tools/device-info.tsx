@@ -30,9 +30,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { DebugIconPreview } from '@/components/DebugIconPreview';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import { maskEndpointIp } from '@/lib/build-provenance/buildProvenance';
+import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import {
   buildDiagnosticMarkdownReport,
   computeTiltAndCompass,
@@ -47,6 +50,7 @@ import { formatTrafficTotal } from '@/lib/net-speed/speedMetrics';
 
 type CategoryKey =
   | 'all'
+  | 'build'
   | 'hardware'
   | 'memory'
   | 'battery'
@@ -56,6 +60,7 @@ type CategoryKey =
 
 const CATEGORIES: Array<{ key: CategoryKey; label: string }> = [
   { key: 'all', label: '全部' },
+  { key: 'build', label: '构建溯源' },
   { key: 'hardware', label: '硬件系统' },
   { key: 'memory', label: '内存存储' },
   { key: 'battery', label: '电池散热' },
@@ -273,6 +278,12 @@ export default function DeviceInfoScreen() {
   const tilt = useMemo(() => computeTiltAndCompass(accel, magnet), [accel, magnet]);
 
   const displayIp = maskSensitive ? maskIpAddress(ipAddress) : ipAddress ?? '—';
+  const buildProvenance = useMemo(() => getRuntimeBuildProvenance(), []);
+  const displayMetroEndpoint = buildProvenance?.metroEndpoint
+    ? maskSensitive
+      ? maskEndpointIp(buildProvenance.metroEndpoint, maskIpAddress)
+      : buildProvenance.metroEndpoint
+    : '离线独立包（无 Metro 依赖）';
 
   const handleCopyReport = async () => {
     const md = buildDiagnosticMarkdownReport(
@@ -291,6 +302,7 @@ export default function DeviceInfoScreen() {
         ipAddress,
         liveFps,
         telemetry,
+        buildProvenance,
       },
       maskSensitive,
     );
@@ -436,6 +448,89 @@ export default function DeviceInfoScreen() {
             );
           })}
         </ScrollView>
+
+        {shouldShow('build') && buildProvenance ? (
+          <Section title="构建溯源与调试图标">
+            <View style={styles.card}>
+              <View style={styles.provenanceHeader}>
+                <DebugIconPreview provenance={buildProvenance} size={104} />
+                <View style={styles.provenanceSummary}>
+                  <Text style={styles.provenanceBadgeTitle}>
+                    {buildProvenance.variant === 'release'
+                      ? 'Release 离线包'
+                      : 'Debug 开发包'}{' '}
+                    · {buildProvenance.platform.toUpperCase()}
+                  </Text>
+                  <Text style={styles.provenanceMeta}>
+                    桌面图标同步承载 7 行构建诊断信息，可在主屏直接核对当前包来源。
+                  </Text>
+                  <Text
+                    style={[
+                      styles.provenanceStateTag,
+                      {
+                        color: buildProvenance.dirty
+                          ? AppTheme.accentWarm
+                          : AppTheme.success,
+                      },
+                    ]}
+                  >
+                    {buildProvenance.dirty
+                      ? `工作区含未提交改动 (+${buildProvenance.dirtyCount})`
+                      : '工作区干净 · 与提交一致'}
+                  </Text>
+                </View>
+              </View>
+              <InfoRow
+                label="Bundle / Package ID"
+                value={
+                  buildProvenance.platform === 'ios'
+                    ? buildProvenance.bundleId
+                    : buildProvenance.androidPackage
+                }
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="构建类型与引擎"
+                value={`${buildProvenance.variant === 'release' ? 'Release 离线 JS' : 'Debug Metro'} · ${buildProvenance.target} · v${buildProvenance.version}${buildProvenance.buildNumber ? `#${buildProvenance.buildNumber}` : ''}`}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="Git 分支与远端同步"
+                value={`${buildProvenance.branch} (${
+                  buildProvenance.ahead === 0 && buildProvenance.behind === 0
+                    ? '已同步'
+                    : `↑${buildProvenance.ahead} ↓${buildProvenance.behind}`
+                }${buildProvenance.worktreeTag ? ` · ${buildProvenance.worktreeTag}` : ''})`}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="Commit 与未提交改动"
+                value={`${buildProvenance.commit.slice(0, 10)}${buildProvenance.dirty ? ` (+${buildProvenance.dirtyCount})` : ''}`}
+                valueColor={buildProvenance.dirty ? AppTheme.accentWarm : AppTheme.textPrimary}
+                onCopy={copyText}
+              />
+              <InfoRow
+                label="Metro 调试端点"
+                value={displayMetroEndpoint}
+                onCopy={copyText}
+              />
+              {buildProvenance.note ? (
+                <InfoRow
+                  label="自定义备注"
+                  value={buildProvenance.note}
+                  valueColor="#FDE68A"
+                  onCopy={copyText}
+                />
+              ) : null}
+              <InfoRow
+                label="构建时间（北京时间）"
+                value={`${buildProvenance.builtAtShort}${buildProvenance.builtAt ? ` (${buildProvenance.builtAt})` : ''}`}
+                onCopy={copyText}
+                last
+              />
+            </View>
+          </Section>
+        ) : null}
 
         {shouldShow('hardware') ? (
           <Section title="硬件与系统（轻点任意行复制）">
@@ -986,6 +1081,33 @@ const styles = StyleSheet.create({
   },
   section: {
     gap: 10,
+  },
+  provenanceHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    padding: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: AppTheme.border,
+  },
+  provenanceSummary: {
+    flex: 1,
+    gap: 5,
+  },
+  provenanceBadgeTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  provenanceMeta: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  provenanceStateTag: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginTop: 2,
   },
   card: {
     backgroundColor: AppTheme.surface,

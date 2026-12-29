@@ -1,12 +1,19 @@
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router';
+import { useMemo } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ToolCard } from '@/components/ToolCard';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { TOOLS } from '@/constants/tools';
+import { formatProvenanceHomeBadge } from '@/lib/build-provenance/buildProvenance';
+import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 
 export default function HomeScreen() {
+  const router = useRouter();
   const insets = useSafeAreaInsets();
+  const buildProvenance = useMemo(() => getRuntimeBuildProvenance(), []);
 
   return (
     <ScrollView
@@ -19,6 +26,35 @@ export default function HomeScreen() {
       <View style={styles.header}>
         <Text style={styles.appName}>AndyPhoneTool</Text>
         <Text style={styles.subtitle}>手机快捷工具箱 · 一触即达</Text>
+        {buildProvenance ? (
+          <Pressable
+            style={[
+              styles.provenancePill,
+              buildProvenance.dirty && styles.provenancePillDirty,
+            ]}
+            onPress={() => router.push('/tools/device-info')}
+          >
+            <View
+              style={[
+                styles.provenanceDot,
+                {
+                  backgroundColor:
+                    buildProvenance.variant === 'release'
+                      ? AppTheme.success
+                      : AppTheme.accent,
+                },
+              ]}
+            />
+            <Text style={styles.provenanceText} numberOfLines={1}>
+              {formatProvenanceHomeBadge(buildProvenance)}
+            </Text>
+            <Ionicons
+              name="chevron-forward"
+              size={12}
+              color={AppTheme.textSecondary}
+            />
+          </Pressable>
+        ) : null}
       </View>
 
       <View style={styles.section}>
@@ -54,6 +90,33 @@ const styles = StyleSheet.create({
   subtitle: {
     color: AppTheme.textSecondary,
     fontSize: 14,
+  },
+  provenancePill: {
+    alignSelf: 'flex-start',
+    marginTop: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  provenancePillDirty: {
+    borderColor: 'rgba(255, 179, 71, 0.55)',
+  },
+  provenanceDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  provenanceText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
   section: {
     gap: 14,
