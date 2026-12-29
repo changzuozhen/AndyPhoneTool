@@ -33,6 +33,14 @@ npm run ios                     # 启动 iOS 调试
 - **网速悬浮窗**：
   - 基于本地 Expo 原生模块 `net-speed-overlay` 在其他应用上方显示实时上/下行网速
   - iOS 端采用画中画（PiP）实时视频帧渲染；Android 端采用原生前台服务与悬浮窗权限引导
+- **相册滑卡整理（Phoom 风格）**：
+  - 四向滑卡筛片（左滑入待删暂存池免中途弹窗、右滑保留、上滑精选、下滑跳过）+ 多步 Undo 撤销
+  - 底部常驻快捷相册/星标胶囊栏（支持自定义新建胶囊）、3 秒连拍胶片条对比、双击 `2.4x` 对焦点放大与视口锁定
+  - 支持本机系统相册（一次性确认移入「最近删除」）、Synology Photos（`RAW+JPG` / `MP4+XML` 同词干成组审片标星）与离线演示沙盒
+- **NAS 下载管理（Synology Download Station）**：
+  - 实时总速率仪表盘、任务状态筛选、暂停/继续/移除
+  - 支持剪贴板 `magnet:`/URL、本地 `.torrent` 上传、NAS 共享目录浏览与 `magnet://` 深链直调
+  - 与相册模块共享原生钥匙串凭据存储与 2FA 动态码登录
 
 ## 技术栈
 
@@ -40,7 +48,9 @@ npm run ios                     # 启动 iOS 调试
 - TypeScript
 - `expo-camera` / `expo-brightness`（相机、闪光灯、屏幕补光与缩放）
 - `expo-battery` / `expo-device` / `expo-network` / `expo-sensors`（设备参数与传感器）
-- `react-native-gesture-handler`（捏合缩放）
+- `expo-media-library` / `expo-image` / `expo-haptics`（相册读取、批量管理与手势反馈）
+- `expo-secure-store` / `expo-document-picker` / `expo-clipboard`（钥匙串凭据与种子上传）
+- `react-native-gesture-handler` / `react-native-reanimated`（四向滑卡与捏合缩放）
 - `modules/net-speed-overlay`（Swift PiP / Kotlin 原生悬浮窗模块）
 - `aptool` CLI（开发/构建快捷入口）
 

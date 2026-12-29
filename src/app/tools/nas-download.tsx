@@ -1,0 +1,1093 @@
+/**
+ * NAS 下载管理（群晖 Download Station 客户端）：
+ * - 实时下载/上传总速率仪表盘 + 5 秒自动轮询；
+ * - 任务筛选、暂停/继续/删除；
+ * - 新建下载：支持剪贴板读取 magnet:// / URL、文件选择器上传 .torrent、NAS 共享目录点选；
+ * - 共享凭据存储在原生钥匙串（expo-secure-store），支持 6 位 2FA 动态码与离线演示预览。
+ */
+import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
+import * as DocumentPicker from 'expo-document-picker';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { PrimaryButton } from '@/components/PrimaryButton';
+import { ScreenHeader } from '@/components/ScreenHeader';
+import { SectionHeader } from '@/components/SectionHeader';
+import { AppLayout, AppTheme } from '@/constants/theme';
+import {
+  createTaskFromTorrentFile,
+  createTaskFromUri,
+  deleteDownloadTasks,
+  listDownloadTasks,
+  listNasShares,
+  listNasSubfolders,
+  loadDemoDownloadTasks,
+  pauseDownloadTasks,
+  resumeDownloadTasks,
+  type DownloadFilterKey,
+  type DownloadTaskItem,
+  type NasFolderNode,
+} from '@/lib/synology/downloadStationClient';
+import { formatBytes, formatEta, formatSpeedBps } from '@/lib/synology/formEncoding';
+import {
+  clearStoredSid,
+  DEFAULT_NAS_CONFIG,
+  getStoredPassword,
+  getStoredSid,
+  loadNasConfig,
+  loginSynologySession,
+  type NasServerConfig,
+} from '@/lib/synology/nasKeychain';
+
+const FILTERS: { key: DownloadFilterKey; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'downloading', label: '下载中' },
+  { key: 'seeding', label: '做种中' },
+  { key: 'paused', label: '已暂停' },
+  { key: 'finished', label: '已完成' },
+  { key: 'error', label: '异常' },
+];
+
+const STATUS_META: Record<string, { label: string; color: string }> = {
+  downloading: { label: '下载中', color: AppTheme.accent },
+  seeding: { label: '做种中', color: AppTheme.success },
+  paused: { label: '已暂停', color: AppTheme.accentWarm },
+  finished: { label: '已完成', color: AppTheme.textSecondary },
+  waiting: { label: '等待中', color: AppTheme.textSecondary },
+  hash_checking: { label: '校验中', color: AppTheme.accent },
+  error: { label: '异常', color: AppTheme.danger },
+};
+
+export default function NasDownloadScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const params = useLocalSearchParams<{ magnet?: string }>();
+
+  const [mode, setMode] = useState<'nas' | 'demo'>('demo');
+  const [config, setConfig] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
+  const [sid, setSid] = useState<string | null>(null);
+  const [tasks, setTasks] = useState<DownloadTaskItem[]>(() => loadDemoDownloadTasks());
+  const [filter, setFilter] = useState<DownloadFilterKey>('all');
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // 登录抽屉状态
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [hostInput, setHostInput] = useState('');
+  const [portInput, setPortInput] = useState('5001');
+  const [schemeInput, setSchemeInput] = useState<'https' | 'http'>('https');
+  const [accountInput, setAccountInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [otpInput, setOtpInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  // 新建下载弹窗状态
+  const [addOpen, setAddOpen] = useState(false);
+  const [uriInput, setUriInput] = useState('');
+  const [destInput, setDestInput] = useState('');
+  const [pickedFile, setPickedFile] = useState<DocumentPicker.DocumentPickerAsset | null>(null);
+  const [addBusy, setAddBusy] = useState(false);
+
+  // 目录浏览状态
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [folderStack, setFolderStack] = useState<string[]>([]);
+  const [folders, setFolders] = useState<NasFolderNode[]>([]);
+  const [folderLoading, setFolderLoading] = useState(false);
+
+  // 初始化读取 NAS 配置与钥匙串会话
+  useEffect(() => {
+    (async () => {
+      const [cfg, savedSid, savedPass] = await Promise.all([
+        loadNasConfig(),
+        getStoredSid('DownloadStation'),
+        getStoredPassword(),
+      ]);
+      setConfig(cfg);
+      setHostInput(cfg.host);
+      setPortInput(String(cfg.port));
+      setSchemeInput(cfg.scheme);
+      setAccountInput(cfg.account);
+      if (savedPass) setPasswordInput(savedPass);
+      if (savedSid && cfg.host) {
+        setSid(savedSid);
+        setMode('nas');
+      }
+    })();
+  }, []);
+
+  // 接收来自 Safari magnet:// 深链的参数
+  useEffect(() => {
+    if (typeof params.magnet === 'string' && params.magnet.startsWith('magnet:')) {
+      setUriInput(params.magnet);
+      setPickedFile(null);
+      setAddOpen(true);
+    }
+  }, [params.magnet]);
+
+  const refreshTasks = useCallback(
+    async (silent = false) => {
+      if (mode === 'demo') {
+        setTasks(loadDemoDownloadTasks());
+        setErrorMsg(null);
+        return;
+      }
+      if (!sid || !config.host) {
+        setErrorMsg('尚未登录群晖 NAS，请先点击右上角钥匙图标连接');
+        return;
+      }
+      if (!silent) setLoading(true);
+      try {
+        const list = await listDownloadTasks(config, sid);
+        setTasks(list);
+        setErrorMsg(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMsg(msg);
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [config, mode, sid],
+  );
+
+  useEffect(() => {
+    void refreshTasks(false);
+  }, [refreshTasks]);
+
+  useEffect(() => {
+    if (mode !== 'nas' || !sid) return;
+    const timer = setInterval(() => {
+      void refreshTasks(true);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [mode, refreshTasks, sid]);
+
+  const totalDown = useMemo(
+    () => tasks.reduce((acc, t) => acc + (t.speedDownload || 0), 0),
+    [tasks],
+  );
+  const totalUp = useMemo(
+    () => tasks.reduce((acc, t) => acc + (t.speedUpload || 0), 0),
+    [tasks],
+  );
+  const activeCount = useMemo(
+    () => tasks.filter((t) => t.status === 'downloading' || t.status === 'seeding').length,
+    [tasks],
+  );
+
+  const visibleTasks = useMemo(() => {
+    if (filter === 'all') return tasks;
+    return tasks.filter((t) => t.status === filter);
+  }, [filter, tasks]);
+
+  const handleLoginSubmit = async () => {
+    const cleanHost = hostInput.trim();
+    const cleanAcc = accountInput.trim();
+    if (!cleanHost || !cleanAcc || !passwordInput) {
+      setErrorMsg('请填写 NAS 地址、账号和密码');
+      return;
+    }
+    setAuthBusy(true);
+    setErrorMsg(null);
+    try {
+      const nextCfg: NasServerConfig = {
+        ...config,
+        scheme: schemeInput,
+        host: cleanHost,
+        port: Number(portInput) || (schemeInput === 'https' ? 5001 : 5000),
+        account: cleanAcc,
+      };
+      const res = await loginSynologySession(nextCfg, passwordInput, 'DownloadStation', otpInput);
+      setConfig(nextCfg);
+      setSid(res.sid);
+      setMode('nas');
+      setOtpInput('');
+      setLoginOpen(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await clearStoredSid('DownloadStation');
+    setSid(null);
+    setMode('demo');
+    setLoginOpen(false);
+  };
+
+  const handleTaskAction = async (
+    task: DownloadTaskItem,
+    action: 'pause' | 'resume' | 'delete',
+  ) => {
+    if (mode === 'demo') {
+      setTasks((prev) => {
+        if (action === 'delete') return prev.filter((t) => t.id !== task.id);
+        return prev.map((t) =>
+          t.id === task.id
+            ? {
+                ...t,
+                status: action === 'pause' ? 'paused' : 'downloading',
+                speedDownload: action === 'pause' ? 0 : 12_500_000,
+              }
+            : t,
+        );
+      });
+      return;
+    }
+    if (!sid) return;
+    try {
+      if (action === 'pause') await pauseDownloadTasks(config, sid, [task.id]);
+      else if (action === 'resume') await resumeDownloadTasks(config, sid, [task.id]);
+      else await deleteDownloadTasks(config, sid, [task.id], false);
+      await refreshTasks(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (Platform.OS !== 'web') Alert.alert('操作失败', msg);
+      setErrorMsg(msg);
+    }
+  };
+
+  const handlePasteClipboard = async () => {
+    const text = await Clipboard.getStringAsync();
+    if (text && text.trim()) {
+      setUriInput(text.trim());
+      setPickedFile(null);
+    }
+  };
+
+  const handlePickTorrent = async () => {
+    const res = await DocumentPicker.getDocumentAsync({
+      type: ['application/x-bittorrent', '*/*'],
+      copyToCacheDirectory: true,
+    });
+    if (!res.canceled && res.assets?.[0]) {
+      setPickedFile(res.assets[0]);
+      setUriInput('');
+    }
+  };
+
+  const openFolderPicker = async () => {
+    if (mode === 'demo' || !sid) {
+      setFolders([
+        { name: 'downloads', path: '/downloads', isShare: true },
+        { name: 'video', path: '/video', isShare: true },
+        { name: 'music', path: '/music', isShare: true },
+      ]);
+      setFolderStack([]);
+      setFolderModalOpen(true);
+      return;
+    }
+    setFolderModalOpen(true);
+    setFolderStack([]);
+    setFolderLoading(true);
+    try {
+      setFolders(await listNasShares(config, sid));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFolderLoading(false);
+    }
+  };
+
+  const enterFolder = async (folder: NasFolderNode) => {
+    if (mode === 'demo' || !sid) {
+      setDestInput(folder.path.replace(/^\/+/, ''));
+      setFolderModalOpen(false);
+      return;
+    }
+    setFolderStack((prev) => [...prev, folder.path]);
+    setFolderLoading(true);
+    try {
+      setFolders(await listNasSubfolders(config, sid, folder.path));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFolderLoading(false);
+    }
+  };
+
+  const handleCreateTask = async () => {
+    if (!uriInput.trim() && !pickedFile) {
+      setErrorMsg('请输入磁力/HTTP 链接或选择一个 .torrent 文件');
+      return;
+    }
+    if (mode === 'demo') {
+      const title = pickedFile?.name ?? uriInput.trim().slice(0, 48);
+      setTasks((prev) => [
+        {
+          id: `demo-${Date.now()}`,
+          title,
+          size: 1_500_000_000,
+          status: 'downloading',
+          type: 'bt',
+          destination: destInput || 'downloads',
+          speedDownload: 18_000_000,
+          speedUpload: 600_000,
+          sizeDownloaded: 120_000_000,
+          sizeUploaded: 0,
+          progress: 0.08,
+          etaSeconds: 76,
+        },
+        ...prev,
+      ]);
+      setAddOpen(false);
+      setUriInput('');
+      setPickedFile(null);
+      return;
+    }
+    if (!sid) {
+      setLoginOpen(true);
+      return;
+    }
+    setAddBusy(true);
+    setErrorMsg(null);
+    try {
+      if (pickedFile) {
+        await createTaskFromTorrentFile(
+          config,
+          sid,
+          {
+            uri: pickedFile.uri,
+            name: pickedFile.name,
+            mimeType: pickedFile.mimeType,
+            file: (pickedFile as unknown as { file?: File }).file,
+          },
+          destInput,
+        );
+      } else {
+        await createTaskFromUri(config, sid, uriInput.trim(), destInput);
+      }
+      setAddOpen(false);
+      setUriInput('');
+      setPickedFile(null);
+      await refreshTasks(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAddBusy(false);
+    }
+  };
+
+  return (
+    <View style={styles.root}>
+      <Stack.Screen options={{ headerShown: false }} />
+      <ScreenHeader
+        title="NAS 下载管理"
+        onBack={() => router.back()}
+        rightSlot={
+          <View style={styles.headerActions}>
+            <Pressable onPress={() => setLoginOpen(true)} style={styles.headerBtn}>
+              <Ionicons
+                name={sid ? 'key' : 'key-outline'}
+                size={18}
+                color={sid ? AppTheme.success : AppTheme.textSecondary}
+              />
+            </Pressable>
+            <Pressable onPress={() => setAddOpen(true)} style={styles.headerBtn}>
+              <Ionicons name="add" size={20} color={AppTheme.accent} />
+            </Pressable>
+          </View>
+        }
+      />
+
+      <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 24 }]}>
+        {/* 数据源模式切换 */}
+        <View style={styles.modeBar}>
+          {[
+            { id: 'nas' as const, label: '群晖 NAS 实连' },
+            { id: 'demo' as const, label: '演示预览' },
+          ].map((m) => (
+            <Pressable
+              key={m.id}
+              onPress={() => {
+                if (m.id === 'nas' && !sid) setLoginOpen(true);
+                setMode(m.id);
+              }}
+              style={[styles.modeBtn, mode === m.id && styles.modeBtnActive]}
+            >
+              <Text style={[styles.modeText, mode === m.id && styles.modeTextActive]}>{m.label}</Text>
+            </Pressable>
+          ))}
+        </View>
+
+        {errorMsg && (
+          <View style={styles.errorBanner}>
+            <Ionicons name="alert-circle" size={16} color={AppTheme.danger} />
+            <Text style={styles.errorText}>{errorMsg}</Text>
+          </View>
+        )}
+
+        {/* 速率总览 Hero 卡 */}
+        <View style={styles.heroCard}>
+          <View style={styles.heroTop}>
+            <Text style={styles.heroLabel}>
+              {mode === 'demo' ? '演示队列' : config.host || '未连接 NAS'}
+            </Text>
+            <Pressable onPress={() => void refreshTasks(false)}>
+              {loading ? (
+                <ActivityIndicator size="small" color={AppTheme.accent} />
+              ) : (
+                <Ionicons name="refresh" size={16} color={AppTheme.textSecondary} />
+              )}
+            </Pressable>
+          </View>
+          <View style={styles.speedRow}>
+            <View style={styles.speedCol}>
+              <Text style={styles.speedCaption}>总下行</Text>
+              <Text style={[styles.speedVal, { color: AppTheme.success }]}>
+                ↓ {formatSpeedBps(totalDown)}
+              </Text>
+            </View>
+            <View style={styles.speedCol}>
+              <Text style={styles.speedCaption}>总上行</Text>
+              <Text style={[styles.speedVal, { color: AppTheme.accent }]}>
+                ↑ {formatSpeedBps(totalUp)}
+              </Text>
+            </View>
+            <View style={styles.speedCol}>
+              <Text style={styles.speedCaption}>活跃 / 总数</Text>
+              <Text style={styles.speedVal}>
+                {activeCount} / {tasks.length}
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        {/* 状态筛选胶囊 */}
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
+          {FILTERS.map((f) => {
+            const active = filter === f.key;
+            return (
+              <Pressable
+                key={f.key}
+                onPress={() => setFilter(f.key)}
+                style={[styles.filterPill, active && styles.filterActive]}
+              >
+                <Text style={[styles.filterText, active && styles.filterTextActive]}>{f.label}</Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
+        <SectionHeader title={`任务列表 (${visibleTasks.length})`} />
+
+        {visibleTasks.map((task) => {
+          const meta = STATUS_META[task.status] ?? { label: task.status, color: AppTheme.textSecondary };
+          const isPaused = task.status === 'paused';
+          return (
+            <View key={task.id} style={styles.taskCard}>
+              <View style={styles.taskTop}>
+                <View style={[styles.statusDot, { backgroundColor: meta.color }]} />
+                <Text style={styles.taskTitle} numberOfLines={2}>
+                  {task.title}
+                </Text>
+              </View>
+
+              <View style={styles.progressTrack}>
+                <View
+                  style={[
+                    styles.progressFill,
+                    { width: `${task.progress * 100}%`, backgroundColor: meta.color },
+                  ]}
+                />
+              </View>
+
+              <View style={styles.taskMetaRow}>
+                <Text style={styles.taskMeta}>
+                  {meta.label} · {(task.progress * 100).toFixed(1)}% · {formatBytes(task.size)}
+                </Text>
+                <Text style={styles.taskMeta}>
+                  {task.speedDownload > 0
+                    ? `↓ ${formatSpeedBps(task.speedDownload)} · ${formatEta(task.etaSeconds)}`
+                    : task.speedUpload > 0
+                      ? `↑ ${formatSpeedBps(task.speedUpload)}`
+                      : task.destination || '默认目录'}
+                </Text>
+              </View>
+
+              <View style={styles.taskActions}>
+                <Pressable
+                  onPress={() => void handleTaskAction(task, isPaused ? 'resume' : 'pause')}
+                  style={styles.actionChip}
+                >
+                  <Ionicons
+                    name={isPaused ? 'play' : 'pause'}
+                    size={13}
+                    color={AppTheme.textPrimary}
+                  />
+                  <Text style={styles.actionChipText}>{isPaused ? '继续' : '暂停'}</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleTaskAction(task, 'delete')}
+                  style={[styles.actionChip, { borderColor: AppTheme.stop }]}
+                >
+                  <Ionicons name="trash-outline" size={13} color={AppTheme.danger} />
+                  <Text style={[styles.actionChipText, { color: AppTheme.danger }]}>移除</Text>
+                </Pressable>
+              </View>
+            </View>
+          );
+        })}
+
+        {visibleTasks.length === 0 && (
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyText}>当前筛选条件下暂无下载任务</Text>
+          </View>
+        )}
+      </ScrollView>
+
+      {/* NAS 登录弹窗 */}
+      <Modal visible={loginOpen} transparent animationType="slide" onRequestClose={() => setLoginOpen(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>连接群晖 NAS</Text>
+            <Text style={styles.modalHint}>
+              凭据仅加密存放在本机原生钥匙串，与相册审片模块共享连接配置。
+            </Text>
+            <View style={styles.segRow}>
+              {(['https', 'http'] as const).map((s) => (
+                <Pressable
+                  key={s}
+                  onPress={() => {
+                    setSchemeInput(s);
+                    if (portInput === '5001' || portInput === '5000') {
+                      setPortInput(s === 'https' ? '5001' : '5000');
+                    }
+                  }}
+                  style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                >
+                  <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
+                    {s.toUpperCase()}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <TextInput
+              value={hostInput}
+              onChangeText={setHostInput}
+              placeholder="NAS 主机名或局域网 IP（如 nas.local）"
+              placeholderTextColor={AppTheme.textSecondary}
+              autoCapitalize="none"
+              style={styles.input}
+            />
+            <TextInput
+              value={portInput}
+              onChangeText={setPortInput}
+              placeholder="端口 5001"
+              placeholderTextColor={AppTheme.textSecondary}
+              keyboardType="number-pad"
+              style={styles.input}
+            />
+            <TextInput
+              value={accountInput}
+              onChangeText={setAccountInput}
+              placeholder="DSM 账号（建议使用非管理员专用下载账号）"
+              placeholderTextColor={AppTheme.textSecondary}
+              autoCapitalize="none"
+              style={styles.input}
+            />
+            <TextInput
+              value={passwordInput}
+              onChangeText={setPasswordInput}
+              placeholder="DSM 密码"
+              placeholderTextColor={AppTheme.textSecondary}
+              secureTextEntry
+              style={styles.input}
+            />
+            <TextInput
+              value={otpInput}
+              onChangeText={setOtpInput}
+              placeholder="6 位动态验证码（开启 2FA 时填写）"
+              placeholderTextColor={AppTheme.textSecondary}
+              keyboardType="number-pad"
+              style={styles.input}
+            />
+            <PrimaryButton
+              label={authBusy ? '正在验证...' : '登录并同步'}
+              onPress={() => void handleLoginSubmit()}
+              disabled={authBusy}
+            />
+            <View style={styles.modalFooterRow}>
+              {sid && (
+                <Pressable onPress={() => void handleLogout()}>
+                  <Text style={{ color: AppTheme.danger, fontSize: 13, fontWeight: '600' }}>退出登录</Text>
+                </Pressable>
+              )}
+              <Pressable onPress={() => setLoginOpen(false)} style={{ marginLeft: 'auto' }}>
+                <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 新建下载弹窗 */}
+      <Modal visible={addOpen} transparent animationType="slide" onRequestClose={() => setAddOpen(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>新建下载任务</Text>
+            <View style={styles.quickBtnRow}>
+              <Pressable onPress={() => void handlePasteClipboard()} style={styles.secondaryBtn}>
+                <Ionicons name="clipboard-outline" size={14} color={AppTheme.accent} />
+                <Text style={styles.secondaryText}>粘贴剪贴板链接</Text>
+              </Pressable>
+              <Pressable onPress={() => void handlePickTorrent()} style={styles.secondaryBtn}>
+                <Ionicons name="document-attach-outline" size={14} color={AppTheme.accentWarm} />
+                <Text style={styles.secondaryText}>选择 .torrent 文件</Text>
+              </Pressable>
+            </View>
+
+            {pickedFile ? (
+              <View style={styles.pickedBox}>
+                <Text style={styles.pickedName} numberOfLines={1}>
+                  种子文件：{pickedFile.name}
+                </Text>
+                <Pressable onPress={() => setPickedFile(null)}>
+                  <Ionicons name="close-circle" size={18} color={AppTheme.textSecondary} />
+                </Pressable>
+              </View>
+            ) : (
+              <TextInput
+                value={uriInput}
+                onChangeText={setUriInput}
+                placeholder="magnet:?xt=urn:btih:... 或 https://..."
+                placeholderTextColor={AppTheme.textSecondary}
+                autoCapitalize="none"
+                multiline
+                style={[styles.input, { minHeight: 72 }]}
+              />
+            )}
+
+            <View style={styles.destRow}>
+              <TextInput
+                value={destInput}
+                onChangeText={setDestInput}
+                placeholder="保存目录（留空使用默认）"
+                placeholderTextColor={AppTheme.textSecondary}
+                autoCapitalize="none"
+                style={[styles.input, { flex: 1 }]}
+              />
+              <Pressable onPress={() => void openFolderPicker()} style={styles.browseBtn}>
+                <Ionicons name="folder-open-outline" size={18} color={AppTheme.textPrimary} />
+              </Pressable>
+            </View>
+
+            <PrimaryButton
+              label={addBusy ? '正在提交...' : '添加到 Download Station'}
+              onPress={() => void handleCreateTask()}
+              disabled={addBusy}
+            />
+            <Pressable onPress={() => setAddOpen(false)} style={{ alignSelf: 'flex-end', paddingTop: 4 }}>
+              <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>取消</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      {/* NAS 目录选择器弹窗 */}
+      <Modal
+        visible={folderModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setFolderModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: '72%' }]}>
+            <Text style={styles.modalTitle}>选择 NAS 目标目录</Text>
+            {folderStack.length > 0 && (
+              <Text style={styles.modalHint}>
+                当前路径：{folderStack[folderStack.length - 1]}
+              </Text>
+            )}
+            {folderLoading ? (
+              <ActivityIndicator color={AppTheme.accent} style={{ marginVertical: 20 }} />
+            ) : (
+              <ScrollView style={{ maxHeight: 280 }}>
+                {folders.map((f) => (
+                  <View key={f.path} style={styles.folderRow}>
+                    <Pressable onPress={() => void enterFolder(f)} style={styles.folderMain}>
+                      <Ionicons name="folder" size={16} color={AppTheme.accentWarm} />
+                      <Text style={styles.folderName}>{f.name}</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => {
+                        setDestInput(f.path.replace(/^\/+/, ''));
+                        setFolderModalOpen(false);
+                      }}
+                      style={styles.chooseBtn}
+                    >
+                      <Text style={styles.chooseText}>选此目录</Text>
+                    </Pressable>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+            <Pressable onPress={() => setFolderModalOpen(false)} style={{ alignSelf: 'flex-end' }}>
+              <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: AppTheme.background,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  headerBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 12,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scroll: {
+    paddingHorizontal: AppLayout.screenPaddingX,
+    paddingTop: 12,
+    gap: 14,
+  },
+  modeBar: {
+    flexDirection: 'row',
+    backgroundColor: AppTheme.surface,
+    borderRadius: 12,
+    padding: 4,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    gap: 4,
+  },
+  modeBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    alignItems: 'center',
+  },
+  modeBtnActive: {
+    backgroundColor: AppTheme.accent,
+  },
+  modeText: {
+    color: AppTheme.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  modeTextActive: {
+    color: '#fff',
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.danger,
+  },
+  errorText: {
+    flex: 1,
+    color: AppTheme.danger,
+    fontSize: 12,
+  },
+  heroCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: AppLayout.cardRadius,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 16,
+    gap: 12,
+  },
+  heroTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  heroLabel: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  speedRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  speedCol: {
+    flex: 1,
+    gap: 4,
+  },
+  speedCaption: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+  },
+  speedVal: {
+    color: AppTheme.textPrimary,
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  filterRow: {
+    gap: 8,
+  },
+  filterPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surface,
+  },
+  filterActive: {
+    borderColor: AppTheme.accent,
+    backgroundColor: AppTheme.surfaceElevated,
+  },
+  filterText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  filterTextActive: {
+    color: AppTheme.accent,
+  },
+  taskCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: AppLayout.cardRadius,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 14,
+    gap: 8,
+  },
+  taskTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  taskTitle: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  progressTrack: {
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: AppTheme.surfaceElevated,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+  },
+  taskMetaRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  taskMeta: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+  },
+  taskActions: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 2,
+  },
+  actionChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surfaceElevated,
+  },
+  actionChipText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  emptyCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: AppLayout.cardRadius,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 28,
+    alignItems: 'center',
+  },
+  emptyText: {
+    color: AppTheme.textSecondary,
+    fontSize: 13,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.7)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 18,
+    gap: 10,
+  },
+  modalTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  modalHint: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+  },
+  segRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  segBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+    alignItems: 'center',
+  },
+  segActive: {
+    backgroundColor: AppTheme.accent,
+    borderColor: AppTheme.accent,
+  },
+  segText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  segTextActive: {
+    color: '#fff',
+  },
+  input: {
+    backgroundColor: AppTheme.background,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    color: AppTheme.textPrimary,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+  },
+  modalFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingTop: 4,
+  },
+  quickBtnRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  secondaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surfaceElevated,
+  },
+  secondaryText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  pickedBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    padding: 12,
+    borderRadius: 10,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: AppTheme.accentWarm,
+  },
+  pickedName: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  destRow: {
+    flexDirection: 'row',
+    gap: 8,
+    alignItems: 'center',
+  },
+  browseBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surfaceElevated,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  folderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: AppTheme.border,
+  },
+  folderMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  folderName: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+  },
+  chooseBtn: {
+    backgroundColor: AppTheme.accent,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  chooseText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+});

@@ -1,0 +1,96 @@
+/**
+ * 相册滑卡整理（Phoom 风格）领域类型定义：
+ * 统一抽象本机相册（MediaLibrary / PhotoKit）与群晖 NAS 相册（Synology Photos）。
+ */
+
+export type PhotoSourceKind = 'local' | 'synology' | 'demo';
+
+export type CullScopeId =
+  | 'all'
+  | 'blindbox30'
+  | 'screenshots'
+  | 'videos'
+  | 'bursts'
+  | 'nas_folder';
+
+export type CullDecision = 'keep' | 'trash' | 'favorite' | 'skip';
+
+export interface FocusPoint {
+  x: number;
+  y: number;
+  label?: string;
+}
+
+export interface CullAsset {
+  id: string;
+  source: PhotoSourceKind;
+  mediaType: 'photo' | 'video';
+  filename: string;
+  uri: string;
+  width: number;
+  height: number;
+  createdAt: number;
+  fileSize: number;
+  isScreenshot?: boolean;
+  groupStem?: string;
+  sidecarBadges?: string[];
+  synologyItemIds?: number[];
+  rating?: number;
+  burstGroupId?: string;
+  burstIndex?: number;
+  burstTotal?: number;
+  focusPoint?: FocusPoint;
+  subtitle?: string;
+}
+
+export interface QuickCapsule {
+  id: string;
+  label: string;
+  icon: string;
+  actionKind: 'album' | 'synology_star';
+  targetAlbumName?: string;
+  starRating?: number;
+  decision: CullDecision;
+  accentColor: string;
+}
+
+export interface PendingMutation {
+  assetId: string;
+  asset: CullAsset;
+  decision: CullDecision;
+  targetAlbumName?: string;
+  starRating?: number;
+  createdAt: number;
+}
+
+export interface HistoryEntry {
+  assetId: string;
+  prevIndex: number;
+  prevReviewed: boolean;
+  prevPending: PendingMutation | null;
+  newPending: PendingMutation | null;
+}
+
+export interface CullDeckState {
+  assets: CullAsset[];
+  currentIndex: number;
+  reviewedIds: Record<string, CullDecision>;
+  pendingMutations: Record<string, PendingMutation>;
+  history: HistoryEntry[];
+  zoomLocked: boolean;
+  zoomScale: number;
+}
+
+export interface SynologyRawItem {
+  id: number;
+  filename: string;
+  filesize: number;
+  time: number;
+  type: 'photo' | 'video' | 'live' | string;
+  thumbnailUri: string;
+  width?: number;
+  height?: number;
+  rating?: number;
+  focusPoint?: FocusPoint;
+  folderPath?: string;
+}

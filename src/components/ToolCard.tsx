@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
+import { type Href, useRouter } from 'expo-router';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { AppLayout, AppTheme } from '@/constants/theme';
@@ -13,6 +13,8 @@ const ICON_MAP = {
   flashlight: 'flashlight',
   'hardware-chip': 'hardware-chip-outline',
   speedometer: 'speedometer-outline',
+  images: 'images-outline',
+  'cloud-download': 'cloud-download-outline',
   construct: 'construct-outline',
 } as const;
 
@@ -38,7 +40,7 @@ export function ToolCard({ tool }: ToolCardProps) {
   return (
     <Pressable
       style={({ pressed }) => [styles.card, pressed && styles.cardPressed]}
-      onPress={() => router.push(tool.route)}>
+      onPress={() => router.push(tool.route as Href)}>
       <View style={styles.iconWrap}>
         <Ionicons name={iconName} size={28} color={AppTheme.accentWarm} />
       </View>

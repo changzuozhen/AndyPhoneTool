@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ToolCard } from '@/components/ToolCard';
@@ -9,7 +9,13 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets();
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top + 16 }]}>
+    <ScrollView
+      style={styles.root}
+      contentContainerStyle={[
+        styles.container,
+        { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 28 },
+      ]}
+    >
       <View style={styles.header}>
         <Text style={styles.appName}>AndyPhoneTool</Text>
         <Text style={styles.subtitle}>手机快捷工具箱 · 一触即达</Text>
@@ -23,16 +29,17 @@ export default function HomeScreen() {
           ))}
         </View>
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  root: {
     flex: 1,
     backgroundColor: AppTheme.background,
+  },
+  container: {
     paddingHorizontal: AppLayout.screenPaddingX,
-    paddingBottom: 24,
   },
   header: {
     marginBottom: 28,

@@ -20,6 +20,8 @@
   ],
   "exclude": [
     "node_modules",
-    "packages"
+    "packages",
+    "tests",
+    "dist"
   ]
 }

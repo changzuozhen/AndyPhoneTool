@@ -2,8 +2,19 @@ export type ToolDefinition = {
   id: string;
   title: string;
   description: string;
-  icon: 'flashlight' | 'hardware-chip' | 'speedometer' | 'construct';
-  route: '/tools/camera-flash' | '/tools/device-info' | '/tools/net-speed';
+  icon:
+    | 'flashlight'
+    | 'hardware-chip'
+    | 'speedometer'
+    | 'images'
+    | 'cloud-download'
+    | 'construct';
+  route:
+    | '/tools/camera-flash'
+    | '/tools/device-info'
+    | '/tools/net-speed'
+    | '/tools/photo-cull'
+    | '/tools/nas-download';
   available: boolean;
 };
 
@@ -30,6 +41,22 @@ export const TOOLS: ToolDefinition[] = [
     description: '在其他 App 上方显示实时上/下行网速',
     icon: 'speedometer',
     route: '/tools/net-speed',
+    available: true,
+  },
+  {
+    id: 'photo-cull',
+    title: '相册滑卡整理',
+    description: 'Phoom 风格单手滑卡筛片、快捷归档与 NAS 成组标星',
+    icon: 'images',
+    route: '/tools/photo-cull',
+    available: true,
+  },
+  {
+    id: 'nas-download',
+    title: 'NAS 下载管理',
+    description: '群晖 Download Station 磁力链、种子上传与速率监控',
+    icon: 'cloud-download',
+    route: '/tools/nas-download',
     available: true,
   },
   {
