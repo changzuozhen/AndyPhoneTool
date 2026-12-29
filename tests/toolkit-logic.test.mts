@@ -23,6 +23,14 @@ import {
   groupSynologyStemAssets,
   normalizePhotoStem,
 } from '../src/lib/photo-cull/cullEngine.ts';
+import {
+  clampZoomPan,
+  computeDoubleTapTransform,
+  computeFittedImageSize,
+  computeFocusPointTransform,
+  computeMaxPanBounds,
+  computePinchTransform,
+} from '../src/lib/photo-cull/zoomMath.ts';
 import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
   encodeSynologyForm,
@@ -224,4 +232,83 @@ test('DeviceInfo: 水平仪倾角/罗盘方位角、电源功率估算、IP 脱�
   );
   assert.match(maskedReport, /203\.0\.\*\.\*/);
   assert.doesNotMatch(maskedReport, /203\.0\.113\.7/);
+});
+
+test('PhotoCull: 图片双指捏合焦点不漂移、双击坐标放大与边界平移钳制', () => {
+  // 16:9 横图放入 360x480 竖向视口：fitW=360, fitH=202.5
+  const landscapeFit = computeFittedImageSize(360, 480, 1600, 900);
+  assert.equal(landscapeFit.fitW, 360);
+  assert.equal(Math.round(landscapeFit.fitH * 10) / 10, 202.5);
+
+  // 1.5x 时水平可拖动 (360*1.5-360)/2=90，垂直 fitH*1.5=303.75 < 480 => maxPanY=0
+  const bounds15 = computeMaxPanBounds(1.5, 360, 480, 1600, 900);
+  assert.equal(bounds15.maxPanX, 90);
+  assert.equal(bounds15.maxPanY, 0);
+
+  // 3:4 竖图完全撑满 360x480；1x 时不可拖出黑边，4x 时边界钳制
+  const portraitBounds1 = computeMaxPanBounds(1, 360, 480, 1200, 1600);
+  assert.deepEqual(portraitBounds1, { maxPanX: 0, maxPanY: 0 });
+  const clamped = clampZoomPan(999, -999, 3, 360, 480, 1200, 1600);
+  assert.deepEqual(clamped, { panX: 360, panY: -480 });
+
+  // 双指捏合以 (90, 120) 为焦点从 1x 放大到 2.5x，并带 slight finger shift -> (105, 130)
+  // 原图片点相对中心 (-90, -120) 放大后在当前屏幕应精准落在新焦点 (105-180=-75, 130-240=-110) 处
+  const pinch = computePinchTransform({
+    startScale: 1,
+    startPanX: 0,
+    startPanY: 0,
+    startFocalX: 90,
+    startFocalY: 120,
+    currentFocalX: 105,
+    currentFocalY: 130,
+    gestureScale: 2.5,
+    viewportW: 360,
+    viewportH: 480,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.equal(pinch.scale, 2.5);
+  assert.equal(pinch.panX, -75 - 2.5 * (90 - 180)); // 150
+  assert.equal(pinch.panY, -110 - 2.5 * (120 - 240)); // 190
+
+  // 双击左上方区域应把放大中心拉向点击处并受边界钳制；已放大时再次双击复位为 1x
+  const zoomedIn = computeDoubleTapTransform({
+    currentScale: 1,
+    targetZoomScale: 2.5,
+    tapX: 90,
+    tapY: 120,
+    viewportW: 360,
+    viewportH: 480,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.equal(zoomedIn.scale, 2.5);
+  assert.equal(zoomedIn.panX, 135);
+  assert.equal(zoomedIn.panY, 180);
+
+  const resetOut = computeDoubleTapTransform({
+    currentScale: zoomedIn.scale,
+    targetZoomScale: 2.5,
+    tapX: 90,
+    tapY: 120,
+    viewportW: 360,
+    viewportH: 480,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.deepEqual(resetOut, { scale: 1, panX: 0, panY: 0 });
+
+  // 对焦点锁定变换也应受可见图片边界钳制
+  const focusLocked = computeFocusPointTransform({
+    targetZoomScale: 2.5,
+    focusX: 0.1,
+    focusY: 0.1,
+    viewportW: 360,
+    viewportH: 480,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.equal(focusLocked.scale, 2.5);
+  assert.ok(Math.abs(focusLocked.panX) <= 270);
+  assert.ok(Math.abs(focusLocked.panY) <= 360);
 });

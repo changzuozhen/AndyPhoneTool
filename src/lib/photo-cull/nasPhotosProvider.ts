@@ -99,7 +99,7 @@ export async function fetchNasPhotoAssets(
       mode: 'download',
       id: String(it.id),
       type: 'unit',
-      size: 'm',
+      size: 'xl',
       cache_key: cacheKey,
       _sid: sid,
     })}`;
