@@ -44,6 +44,7 @@
       "expo-router",
       "./plugins/withChinaMirrors.js",
       "./plugins/withAppleSigning.js",
+      "./plugins/withIosDeploymentTarget.js",
       "./plugins/withNetSpeedOverlay.js",
       [
         "expo-media-library",
