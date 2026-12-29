@@ -1,10 +1,19 @@
 /**
- * Expo Config Plugin：仅当环境变量 `EXPO_APPLE_DEVELOPMENT_TEAM` 存在时注入 Automatic 签名与团队 ID。
- * 源码中不硬编码任何开发团队 ID，便于多人多机克隆构建。
+ * Expo Config Plugin：
+ * - 当环境变量 `EXPO_IOS_BUNDLE_IDENTIFIER` 存在时覆盖本地 iOS Bundle Identifier（不改动开源 app.json）；
+ * - 当环境变量 `EXPO_APPLE_DEVELOPMENT_TEAM` 存在时注入 Automatic 签名与团队 ID。
  */
 const { withXcodeProject } = require('expo/config-plugins');
 
 module.exports = function withAppleSigning(config) {
+  const customBundleId = (process.env.EXPO_IOS_BUNDLE_IDENTIFIER || '').trim();
+  if (customBundleId) {
+    config.ios = {
+      ...config.ios,
+      bundleIdentifier: customBundleId,
+    };
+  }
+
   const teamId = (process.env.EXPO_APPLE_DEVELOPMENT_TEAM || '').trim();
   if (!teamId) {
     return config;
