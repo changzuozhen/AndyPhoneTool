@@ -5,6 +5,7 @@
  * - .torrent 文件上传创建任务（SYNO.DownloadStation2.Task v2 entry.cgi multipart）
  * - 暂停 / 恢复 / 删除任务 & 共享文件夹选择器
  */
+import NasTlsClient from 'nas-tls-client';
 import {
   encodeSynologyForm,
   mapSynologyError,
@@ -13,6 +14,7 @@ import {
 import {
   buildNasBaseUrl,
   postSynologyForm,
+  uploadSynologyMultipart,
   type NasServerConfig,
 } from './nasKeychain';
 
@@ -162,36 +164,30 @@ export async function createTaskFromTorrentFile(
   const cleanDest = (destination ?? '').trim().replace(/^\/+/, '');
   const safeName = sanitizeTorrentFilename(file.name);
 
-  const form = new FormData();
-  form.append('api', 'SYNO.DownloadStation2.Task');
-  form.append('method', 'create');
-  form.append('version', '2');
-  form.append('type', '"file"');
-  form.append('destination', JSON.stringify(cleanDest));
-  form.append('create_list', 'false');
-  form.append('mtime', String(Date.now()));
-  form.append('file', '["torrent"]');
-
-  // DS2 entry.cgi 规范要求文件字段置于表单末尾
-  if (file.file) {
-    form.append('torrent', file.file, safeName);
-  } else {
-    form.append('torrent', {
-      uri: file.uri,
-      name: safeName,
-      type: file.mimeType || 'application/x-bittorrent',
-    } as unknown as Blob);
-  }
+  const fields: [string, string][] = [
+    ['api', 'SYNO.DownloadStation2.Task'],
+    ['method', 'create'],
+    ['version', '2'],
+    ['type', '"file"'],
+    ['destination', JSON.stringify(cleanDest)],
+    ['create_list', 'false'],
+    ['mtime', String(Date.now())],
+    ['file', '["torrent"]'],
+  ];
 
   const query = encodeSynologyForm({ _sid: sid });
-  const response = await fetch(`${baseUrl}/webapi/entry.cgi?${query}`, {
-    method: 'POST',
-    body: form,
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-  const decoded = (await response.json()) as { success: boolean; error?: { code?: number } };
+  const decoded = await uploadSynologyMultipart(
+    baseUrl,
+    `/webapi/entry.cgi?${query}`,
+    fields,
+    {
+      fieldName: 'torrent',
+      uri: file.uri,
+      name: safeName,
+      mimeType: file.mimeType || 'application/x-bittorrent',
+      file: file.file,
+    },
+  );
   if (!decoded.success) {
     throw new Error(mapSynologyError(decoded.error?.code ?? -1, 'ds'));
   }

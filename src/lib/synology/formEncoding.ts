@@ -60,6 +60,160 @@ export interface NormalizedNasEndpoint {
   port: number;
 }
 
+export function normalizeCertFingerprint(fp?: string | null): string {
+  if (!fp) return '';
+  const compact = fp.replace(/[^a-fA-F0-9]/g, '').toUpperCase();
+  if (!compact) return fp.trim().toUpperCase();
+  if (compact.length % 2 === 0 && compact.length >= 2) {
+    return compact.match(/.{2}/g)?.join(':') ?? compact;
+  }
+  return fp.trim().toUpperCase();
+}
+
+export function buildNasTrustKey(host: string, port: number): string {
+  return `${host.trim().toLowerCase()}:${port}`;
+}
+
+/**
+ * 识别明显误填为 DSM 账号或 QuickConnect ID 的地址，给出非阻断提示。
+ */
+export function detectSuspiciousNasHost(host: string, account?: string): string | null {
+  const normalized = normalizeNasServerEndpoint(host, 'https', 5001).host.trim();
+  if (!normalized) return null;
+  if (
+    normalized.includes('.') ||
+    normalized.includes(':') ||
+    normalized.toLowerCase() === 'localhost'
+  ) {
+    return null;
+  }
+  const cleanAccount = (account ?? '').trim();
+  if (cleanAccount && normalized.toLowerCase() === cleanAccount.toLowerCase()) {
+    return '当前 NAS 地址与账号相同，请确认填写的是局域网 IP（如 192.168.1.10）或域名（如 nas.local），而非 DSM 账号或 QuickConnect ID';
+  }
+  return '该地址不含 IP 或域名后缀，暂不支持 QuickConnect ID，请填写局域网 IP（如 192.168.1.10）或域名（如 nas.local）';
+}
+
+export type NasNetworkErrorKind =
+  | 'tls_untrusted'
+  | 'tls_error'
+  | 'dns_failed'
+  | 'connection_failed'
+  | 'timeout'
+  | 'ats_blocked'
+  | 'network_error';
+
+export interface NasNetworkErrorClassification {
+  kind: NasNetworkErrorKind;
+  message: string;
+  canTrustCert: boolean;
+  canSwitchToHttp: boolean;
+}
+
+export interface NasNetworkErrorInput {
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  scheme?: 'https' | 'http';
+}
+
+export function classifyNasNetworkError(
+  input: NasNetworkErrorInput,
+): NasNetworkErrorClassification {
+  const code = (input.errorCode ?? '').trim().toUpperCase();
+  const raw = (input.errorMessage ?? '').trim();
+  const lower = raw.toLowerCase();
+  const isHttps = input.scheme !== 'http';
+
+  if (code === 'TLS_UNTRUSTED') {
+    return {
+      kind: 'tls_untrusted',
+      message: '检测到群晖自签名或域名不匹配的 HTTPS 证书，请核对 SHA-256 指纹后选择信任或改用 HTTP（5000）',
+      canTrustCert: true,
+      canSwitchToHttp: isHttps,
+    };
+  }
+
+  if (
+    code === 'TLS_ERROR' ||
+    lower.includes('tls error') ||
+    lower.includes('secure connection to fail') ||
+    lower.includes('ssl') ||
+    lower.includes('certificate')
+  ) {
+    return {
+      kind: 'tls_error',
+      message: isHttps
+        ? 'HTTPS 安全连接失败（常见于群晖自签名证书或端口未启用 HTTPS），可核对证书或切换 HTTP（5000）重试'
+        : '安全连接失败，请检查 NAS 地址、协议与端口配置',
+      canTrustCert: false,
+      canSwitchToHttp: isHttps,
+    };
+  }
+
+  if (
+    code === 'DNS_FAILED' ||
+    lower.includes('could not be found') ||
+    lower.includes('cannot find host') ||
+    lower.includes('unknown host') ||
+    lower.includes('dns')
+  ) {
+    return {
+      kind: 'dns_failed',
+      message: '无法解析 NAS 地址，请填写局域网 IP（如 192.168.1.10）或可解析域名（如 nas.local），并确认已连接同一 Wi-Fi',
+      canTrustCert: false,
+      canSwitchToHttp: false,
+    };
+  }
+
+  if (
+    code === 'TIMEOUT' ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      kind: 'timeout',
+      message: '连接群晖 NAS 超时，请确认设备与 NAS 处于同一局域网且端口正确',
+      canTrustCert: false,
+      canSwitchToHttp: isHttps,
+    };
+  }
+
+  if (
+    code === 'ATS_BLOCKED' ||
+    lower.includes('app transport security')
+  ) {
+    return {
+      kind: 'ats_blocked',
+      message: '系统安全策略阻止了当前明文 HTTP 连接，请使用局域网 IP 或切换为 HTTPS',
+      canTrustCert: false,
+      canSwitchToHttp: false,
+    };
+  }
+
+  if (
+    code === 'CONNECTION_FAILED' ||
+    lower.includes('could not connect') ||
+    lower.includes('connection lost') ||
+    lower.includes('network request failed') ||
+    lower.includes('not connected to the internet') ||
+    lower.includes('econnrefused')
+  ) {
+    return {
+      kind: 'connection_failed',
+      message: '无法连接到群晖 NAS，请检查 IP、端口（HTTPS 默认 5001 / HTTP 默认 5000）及局域网权限',
+      canTrustCert: false,
+      canSwitchToHttp: isHttps,
+    };
+  }
+
+  return {
+    kind: 'network_error',
+    message: raw ? `网络请求失败：${raw}` : '网络请求失败，请检查 NAS 地址、协议与端口',
+    canTrustCert: false,
+    canSwitchToHttp: isHttps,
+  };
+}
+
 /**
  * 清洗用户输入的 NAS 地址：容忍粘贴完整 URL（如 `http://192.168.1.10:5000/` 或 `nas.local:5001/photo`），
  * 自动提取协议、主机名（含方括号 IPv6）与有效端口，避免拼出双重协议或重复端口。

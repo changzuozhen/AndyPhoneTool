@@ -11,6 +11,9 @@
       ],
       "device-telemetry": [
         "./modules/device-telemetry/index.ts"
+      ],
+      "nas-tls-client": [
+        "./modules/nas-tls-client/index.ts"
       ]
     }
   },

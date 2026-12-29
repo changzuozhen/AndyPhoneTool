@@ -1,0 +1,88 @@
+import { NativeModule, requireOptionalNativeModule } from 'expo';
+
+import type {
+  NasTlsClientModuleEvents,
+  NativeTlsDownloadOptions,
+  NativeTlsDownloadResponse,
+  NativeTlsHttpResponse,
+  NativeTlsMultipartOptions,
+  NativeTlsPostFormOptions,
+} from './NasTlsClient.types';
+
+declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
+  isSupported(): boolean;
+  postFormAsync(options: NativeTlsPostFormOptions): Promise<NativeTlsHttpResponse>;
+  uploadMultipartAsync(options: NativeTlsMultipartOptions): Promise<NativeTlsHttpResponse>;
+  downloadToCacheAsync(options: NativeTlsDownloadOptions): Promise<NativeTlsDownloadResponse>;
+}
+
+const nativeModule = requireOptionalNativeModule<NativeNasTlsClientModule>('NasTlsClient');
+
+const safeNasTlsClient = {
+  isSupported(): boolean {
+    if (!nativeModule || typeof nativeModule.isSupported !== 'function') {
+      return false;
+    }
+    try {
+      return nativeModule.isSupported();
+    } catch {
+      return false;
+    }
+  },
+
+  async postFormAsync(options: NativeTlsPostFormOptions): Promise<NativeTlsHttpResponse | null> {
+    if (!nativeModule || typeof nativeModule.postFormAsync !== 'function') {
+      return null;
+    }
+    try {
+      return await nativeModule.postFormAsync(options);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText: '',
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+
+  async uploadMultipartAsync(
+    options: NativeTlsMultipartOptions,
+  ): Promise<NativeTlsHttpResponse | null> {
+    if (!nativeModule || typeof nativeModule.uploadMultipartAsync !== 'function') {
+      return null;
+    }
+    try {
+      return await nativeModule.uploadMultipartAsync(options);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        bodyText: '',
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+
+  async downloadToCacheAsync(
+    options: NativeTlsDownloadOptions,
+  ): Promise<NativeTlsDownloadResponse | null> {
+    if (!nativeModule || typeof nativeModule.downloadToCacheAsync !== 'function') {
+      return null;
+    }
+    try {
+      return await nativeModule.downloadToCacheAsync(options);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+};
+
+export default safeNasTlsClient;

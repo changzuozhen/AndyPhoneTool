@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "apple"],
+  "apple": {
+    "modules": ["NasTlsClientModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.nastlsclient.NasTlsClientModule"]
+  }
+}

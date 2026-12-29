@@ -46,8 +46,12 @@ import {
 } from '../src/lib/photo-cull/zoomMath.ts';
 import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
+  buildNasTrustKey,
+  classifyNasNetworkError,
+  detectSuspiciousNasHost,
   encodeSynologyForm,
   mapSynologyError,
+  normalizeCertFingerprint,
   normalizeNasServerEndpoint,
   sanitizeTorrentFilename,
 } from '../src/lib/synology/formEncoding.ts';
@@ -397,6 +401,60 @@ test('Synology: RFC 3986 magnet 编码、文件名 ASCII 清洗与错误码映�
   assert.deepEqual(
     normalizeNasServerEndpoint('https://[fd00::1]:5001/webapi', 'http', 5000),
     { scheme: 'https', host: '[fd00::1]', port: 5001 },
+  );
+});
+
+test('Synology: 证书指纹标准化、疑似误填地址检测与网络错误分类', () => {
+  assert.equal(normalizeCertFingerprint('ab:cd:ef 01'), 'AB:CD:EF:01');
+  assert.equal(normalizeCertFingerprint('abcdef01'), 'AB:CD:EF:01');
+  assert.equal(normalizeCertFingerprint(''), '');
+  assert.equal(buildNasTrustKey('NAS.Local ', 5001), 'nas.local:5001');
+
+  // 疑似误填为账号名或 QuickConnect ID
+  assert.match(detectSuspiciousNasHost('alice', 'Alice') ?? '', /与账号相同/);
+  assert.match(detectSuspiciousNasHost('myquickconnect', 'alice') ?? '', /QuickConnect/);
+  // 合法主机或空串不警告
+  assert.equal(detectSuspiciousNasHost('', 'alice'), null);
+  assert.equal(detectSuspiciousNasHost('192.168.1.10', 'alice'), null);
+  assert.equal(detectSuspiciousNasHost('nas.local', 'alice'), null);
+  assert.equal(detectSuspiciousNasHost('[fd00::1]', 'alice'), null);
+  assert.equal(detectSuspiciousNasHost('localhost', 'alice'), null);
+
+  // 原生错误码与 Expo fetch 异常文本分类
+  const untrusted = classifyNasNetworkError({ errorCode: 'TLS_UNTRUSTED', scheme: 'https' });
+  assert.equal(untrusted.kind, 'tls_untrusted');
+  assert.equal(untrusted.canTrustCert, true);
+  assert.equal(untrusted.canSwitchToHttp, true);
+
+  const rawTls = classifyNasNetworkError({
+    errorMessage:
+      'fetch failed: UnexpectedException: A TLS error caused the secure connection to fail. (at ExpoModulesCore/Promise.swift:56)',
+    scheme: 'https',
+  });
+  assert.equal(rawTls.kind, 'tls_error');
+  assert.equal(rawTls.canSwitchToHttp, true);
+
+  assert.equal(
+    classifyNasNetworkError({
+      errorMessage: 'A server with the specified hostname could not be found.',
+      scheme: 'https',
+    }).kind,
+    'dns_failed',
+  );
+  assert.equal(
+    classifyNasNetworkError({ errorCode: 'CONNECTION_FAILED', scheme: 'http' }).kind,
+    'connection_failed',
+  );
+  assert.equal(
+    classifyNasNetworkError({ errorMessage: 'The request timed out.', scheme: 'https' }).kind,
+    'timeout',
+  );
+  assert.equal(
+    classifyNasNetworkError({
+      errorMessage: 'The resource could not be loaded because the App Transport Security policy requires the use of a secure connection.',
+      scheme: 'http',
+    }).kind,
+    'ats_blocked',
   );
 });
 

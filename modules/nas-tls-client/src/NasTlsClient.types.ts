@@ -1,0 +1,49 @@
+export type NasTlsClientModuleEvents = Record<string, never>;
+
+export type NativeTlsPostFormOptions = {
+  url: string;
+  body: string;
+  headers?: Record<string, string>;
+  pinnedSha256?: string;
+  timeoutMs?: number;
+};
+
+export type NativeTlsMultipartOptions = {
+  url: string;
+  fields: [string, string][];
+  fileFieldName: string;
+  fileUri: string;
+  fileName: string;
+  mimeType: string;
+  pinnedSha256?: string;
+  timeoutMs?: number;
+};
+
+export type NativeTlsDownloadOptions = {
+  url: string;
+  cacheKey: string;
+  pinnedSha256?: string;
+  timeoutMs?: number;
+};
+
+export type NativeTlsHttpResponse = {
+  ok: boolean;
+  status: number;
+  bodyText: string;
+  tlsUntrusted?: boolean;
+  certFingerprint?: string;
+  certSubject?: string;
+  errorCode?: string;
+  errorMessage?: string;
+};
+
+export type NativeTlsDownloadResponse = {
+  ok: boolean;
+  status: number;
+  fileUri?: string;
+  tlsUntrusted?: boolean;
+  certFingerprint?: string;
+  certSubject?: string;
+  errorCode?: string;
+  errorMessage?: string;
+};

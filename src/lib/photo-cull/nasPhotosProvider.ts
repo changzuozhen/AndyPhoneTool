@@ -5,6 +5,7 @@
 import { encodeSynologyForm, mapSynologyError } from '@/lib/synology/formEncoding';
 import {
   buildNasBaseUrl,
+  downloadSynologyThumbToCache,
   postSynologyForm,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
@@ -118,6 +119,14 @@ export async function fetchNasPhotoAssets(
   });
 
   return groupSynologyStemAssets(rawItems);
+}
+
+export async function resolveNasThumbnailUriIfPinned(
+  cfg: NasServerConfig,
+  uri: string,
+  cacheKey: string,
+): Promise<string | null> {
+  return downloadSynologyThumbToCache(cfg, uri, cacheKey);
 }
 
 export async function updateNasPhotoRatings(
