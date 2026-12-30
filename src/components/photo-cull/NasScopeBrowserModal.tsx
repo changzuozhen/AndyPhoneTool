@@ -310,20 +310,50 @@ export function NasScopeBrowserModal({
                   </Text>
                 </View>
               ) : (
-                folders.map((folder) => (
-                  <Pressable
-                    key={folder.id}
-                    onPress={() => handleDrillInto(folder)}
-                    style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
-                  >
-                    <Ionicons name="folder" size={20} color={AppTheme.accentWarm} />
-                    <Text style={styles.rowTitle} numberOfLines={1}>
-                      {folder.name}
-                    </Text>
-                    <Text style={styles.drillHint}>下钻</Text>
-                    <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
-                  </Pressable>
-                ))
+                folders.map((folder) => {
+                  const folderPath =
+                    currentCrumb.path === '/'
+                      ? `/${folder.name}`
+                      : `${currentCrumb.path}/${folder.name}`;
+                  const nextBreadcrumbs: NasBreadcrumbNode[] = [
+                    ...breadcrumbs,
+                    { id: folder.id, name: folder.name, path: folderPath },
+                  ];
+                  return (
+                    <Pressable
+                      key={folder.id}
+                      onPress={() => handleDrillInto(folder)}
+                      style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
+                    >
+                      <Ionicons name="folder" size={20} color={AppTheme.accentWarm} />
+                      <Text style={styles.rowTitle} numberOfLines={1}>
+                        {folder.name}
+                      </Text>
+                      <Pressable
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          onSelectFolder({
+                            space: browseSpace,
+                            folderId: folder.id,
+                            folderPath,
+                            breadcrumbs: nextBreadcrumbs,
+                          });
+                        }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`直接选择目录 ${folder.name}`}
+                        style={({ pressed }) => [
+                          styles.inlinePickBtn,
+                          pressed && { opacity: 0.72 },
+                        ]}
+                      >
+                        <Text style={styles.inlinePickText}>选择</Text>
+                      </Pressable>
+                      <Text style={styles.drillHint}>下钻</Text>
+                      <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
+                    </Pressable>
+                  );
+                })
               )
             ) : albums.length === 0 ? (
               <View style={styles.emptyBox}>
@@ -493,6 +523,15 @@ const styles = StyleSheet.create({
   rowPressed: { backgroundColor: 'rgba(255,255,255,0.06)' },
   rowTitle: { flex: 1, color: AppTheme.textPrimary, fontSize: 14, fontWeight: '700' },
   rowSub: { color: AppTheme.textSecondary, fontSize: 11, marginTop: 2 },
+  inlinePickBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.55)',
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  inlinePickText: { color: AppTheme.accentWarm, fontSize: 11, fontWeight: '800' },
   drillHint: { color: AppTheme.textSecondary, fontSize: 11 },
   emptyBox: { alignItems: 'center', justifyContent: 'center', paddingVertical: 36, gap: 8 },
   emptyText: {

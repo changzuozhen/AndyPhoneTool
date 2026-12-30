@@ -18,6 +18,7 @@ import {
 import {
   buildEffectiveReviewedMap,
   buildNasCleanupManifest,
+  buildSynologyAlbumBrowseKeyParams,
   buildSynologyThumbnailUrl,
   canConfirmNasCleanup,
   clusterBurstAssets,
@@ -54,6 +55,7 @@ import {
   runWithConcurrencyLimit,
   selectNasGridThumbSize,
   shouldOfferPostCommitCleanup,
+  shouldRetrySynologyBrowseWithoutSort,
 } from '../src/lib/photo-cull/cullEngine.ts';
 import {
   buildNasPendingServerKey,
@@ -2588,4 +2590,136 @@ test('PhotoCull P5b-①..④: 悬浮验脸胶囊三态与闭眼警示、多人�
   // 连拍跨帧追脸：上一张锁定中间人物 (x≈0.51, y≈0.32)，下一张合照中匹配到最接近人物 #2
   const trackedNext = matchFaceAcrossFrames({ x: 0.5, y: 0.33, boxWidth: 0.17 }, groupFaces);
   assert.equal(trackedNext?.index, 2);
+});
+
+test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、混合空间缩略图路由与评分筛选', () => {
+  // 1. album_id 与 passphrase 互斥：同时传入时默认仅发 passphrase，回退时仅发 album_id
+  assert.deepEqual(
+    buildSynologyAlbumBrowseKeyParams({ albumId: 18, albumPassphrase: 'shared_token' }),
+    { passphrase: 'shared_token' },
+  );
+  assert.deepEqual(
+    buildSynologyAlbumBrowseKeyParams({
+      albumId: 18,
+      albumPassphrase: 'shared_token',
+      preferAlbumIdOnly: true,
+    }),
+    { album_id: '18' },
+  );
+  assert.deepEqual(
+    buildSynologyAlbumBrowseKeyParams({ albumId: 18 }),
+    { album_id: '18' },
+  );
+
+  // 2. sort_by 降级重试判定：普通 120（如条件/共享相册拒绝 sort_by）允许降级，而 id_folder required / both set are not allowed 不重复无效降级
+  assert.equal(
+    shouldRetrySynologyBrowseWithoutSort({
+      hasSortBy: true,
+      errorCode: 120,
+      errorName: 'sort_by',
+      errorReason: 'unsupported',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldRetrySynologyBrowseWithoutSort({
+      hasSortBy: true,
+      errorCode: 120,
+      errorName: 'additional',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRetrySynologyBrowseWithoutSort({
+      hasSortBy: true,
+      errorCode: 120,
+      errorReason: 'id_folder required for non management user',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRetrySynologyBrowseWithoutSort({
+      hasSortBy: true,
+      errorCode: 120,
+      errorReason: 'album id and passphrase both set are not allowed.',
+    }),
+    false,
+  );
+
+  // 3. 个人空间相册混入共享空间照片（owner_user_id === 0）与自有照片（owner_user_id === 1026）
+  const sharedThumb = buildSynologyThumbnailUrl({
+    baseUrl: 'https://nas.example:5001',
+    space: 'personal',
+    itemId: 9001,
+    cacheKey: '9001_1700000000',
+    sid: 'SID_X',
+    size: 'm',
+    ownerUserId: 0,
+    passphrase: 'shared_token',
+  });
+  assert.ok(sharedThumb.includes('api=SYNO.FotoTeam.Thumbnail'));
+  assert.equal(sharedThumb.includes('passphrase='), false);
+
+  const personalThumb = buildSynologyThumbnailUrl({
+    baseUrl: 'https://nas.example:5001',
+    space: 'personal',
+    itemId: 9002,
+    cacheKey: '9002_1700000001',
+    sid: 'SID_X',
+    size: 'm',
+    ownerUserId: 1026,
+    passphrase: 'shared_token',
+  });
+  assert.ok(personalThumb.includes('api=SYNO.Foto.Thumbnail'));
+  assert.ok(personalThumb.includes('passphrase=shared_token'));
+
+  const grouped = groupSynologyStemAssets(
+    [
+      {
+        id: 9001,
+        filename: 'IMG_0001.JPG',
+        filesize: 1000,
+        time: 1700000000,
+        type: 'photo',
+        thumbnailUri: sharedThumb,
+        ownerUserId: 0,
+        folderPath: '相册 · 小满',
+      },
+      {
+        id: 9002,
+        filename: 'IMG_0001.JPG',
+        filesize: 2000,
+        time: 1700000001,
+        type: 'photo',
+        thumbnailUri: personalThumb,
+        ownerUserId: 1026,
+        folderPath: '相册 · 小满',
+      },
+    ],
+    { space: 'personal', enableStemGrouping: true },
+  );
+  assert.equal(grouped.length, 2);
+  assert.ok(grouped.some((a) => a.id.startsWith('syno:shared:')));
+  assert.ok(grouped.some((a) => a.id.startsWith('syno:personal:')));
+
+  // 4. NAS filterNasAssetsByRating 对 screenshots / blindbox30 / nas_folder 主池计数一致性
+  const pool: CullAsset[] = [
+    ...grouped,
+    {
+      id: 'syno:personal:1:shot:9003',
+      source: 'synology',
+      mediaType: 'photo',
+      filename: 'SCREENSHOT_1.PNG',
+      uri: 'https://nas/9003',
+      width: 1170,
+      height: 2532,
+      createdAt: 1700000002000,
+      fileSize: 500,
+      isScreenshot: true,
+      rating: 0,
+    },
+  ];
+  assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'screenshots' }).length, 1);
+  assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'blindbox30', blindboxLimit: 2 }).length, 2);
+  assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'nas_folder' }).length, 3);
 });

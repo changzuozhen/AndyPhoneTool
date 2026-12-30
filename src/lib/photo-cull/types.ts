@@ -203,6 +203,7 @@ export interface SynologyRawItem {
   focusPoint?: FocusPoint;
   folderId?: number;
   folderPath?: string;
+  ownerUserId?: number;
 }
 
 export interface NormalizedRect {

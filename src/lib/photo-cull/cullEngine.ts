@@ -110,9 +110,12 @@ export function groupSynologyStemAssets(
   for (const item of items) {
     const parsed = normalizePhotoStem(item.filename);
     const stemPart = enableStemGrouping ? parsed.stem || String(item.id) : String(item.id);
+    const itemSpace: SynologyPhotosSpace = item.ownerUserId === 0 ? 'shared' : space;
     const dirPrefix =
       item.folderId !== undefined ? String(item.folderId) : (item.folderPath ?? '').trim();
-    const groupKey = enableStemGrouping ? `${dirPrefix}:${stemPart}` : `item:${item.id}`;
+    const groupKey = enableStemGrouping
+      ? `${itemSpace}:${dirPrefix}:${stemPart}`
+      : `item:${itemSpace}:${item.id}`;
 
     let bucket = groups.get(groupKey);
     if (!bucket) {
@@ -165,10 +168,11 @@ export function groupSynologyStemAssets(
       primary.folderId !== undefined
         ? String(primary.folderId)
         : (primary.folderPath ?? '').trim() || 'path';
+    const primarySpace: SynologyPhotosSpace = primary.ownerUserId === 0 ? 'shared' : space;
     const previewUri = primary.previewUri || primary.thumbnailUri;
 
     assets.push({
-      id: `syno:${space}:${folderToken}:${bucket.stemPart}:${primary.id}`,
+      id: `syno:${primarySpace}:${folderToken}:${bucket.stemPart}:${primary.id}`,
       source: 'synology',
       mediaType: bucket.videos.length > 0 && bucket.photos.length === 0 ? 'video' : 'photo',
       filename: primary.filename,
@@ -191,7 +195,7 @@ export function groupSynologyStemAssets(
       })),
       rating: maxRating,
       focusPoint,
-      subtitle: primary.folderPath || (space === 'personal' ? '个人空间' : '共享空间'),
+      subtitle: primary.folderPath || (primarySpace === 'personal' ? '个人空间' : '共享空间'),
     });
   }
 
@@ -415,6 +419,8 @@ export function filterNasAssetsByRating(
     sortOrder?: CullSortOrder;
     monthKey?: string | null;
     scope?: CullScopeId;
+    blindboxLimit?: number;
+    randomFn?: () => number;
   } = {},
 ): CullAsset[] {
   let pool = assets.filter((asset) => {
@@ -433,10 +439,21 @@ export function filterNasAssetsByRating(
   if (options.monthKey) {
     pool = pool.filter((a) => formatMonthKey(a.createdAt) === options.monthKey);
   }
-  if (options.scope === 'videos') {
+  if (options.scope === 'screenshots') {
+    pool = pool.filter((a) => Boolean(a.isScreenshot));
+  } else if (options.scope === 'videos') {
     pool = pool.filter((a) => a.mediaType === 'video');
   } else if (options.scope === 'bursts') {
     pool = pool.filter((a) => Boolean(a.burstGroupId));
+  } else if (options.scope === 'blindbox30') {
+    const limit = options.blindboxLimit ?? 30;
+    const rnd = options.randomFn ?? Math.random;
+    const shuffled = [...pool];
+    for (let i = shuffled.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rnd() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    return shuffled.slice(0, limit);
   }
 
   if (options.sortOrder) {
@@ -511,6 +528,44 @@ export function negotiateSynologyApiVersion(
   return String(clamped);
 }
 
+/**
+ * DSM 7 `SYNO.Foto.Browse.Item` 规定 `album_id` 与 `passphrase` 严格互斥（同传会触发 120）；
+ * 当相册已开启分享并携带 `passphrase` 时默认仅传 `passphrase`，支持回退时切换仅传 `album_id`。
+ */
+export function buildSynologyAlbumBrowseKeyParams(options: {
+  albumId?: number;
+  albumPassphrase?: string;
+  preferAlbumIdOnly?: boolean;
+}): Record<string, string> {
+  const cleanPassphrase = (options.albumPassphrase ?? '').trim();
+  if (cleanPassphrase && !options.preferAlbumIdOnly) {
+    return { passphrase: cleanPassphrase };
+  }
+  if (options.albumId !== undefined) {
+    return { album_id: String(options.albumId) };
+  }
+  if (cleanPassphrase) {
+    return { passphrase: cleanPassphrase };
+  }
+  return {};
+}
+
+export function shouldRetrySynologyBrowseWithoutSort(params: {
+  hasSortBy: boolean;
+  errorCode?: number;
+  errorName?: string;
+  errorReason?: string;
+}): boolean {
+  if (!params.hasSortBy) return false;
+  if (params.errorCode !== 120) return true;
+  const lowerName = (params.errorName ?? '').toLowerCase();
+  const lowerReason = (params.errorReason ?? '').toLowerCase();
+  if (lowerName === 'additional') return false;
+  if (lowerReason.includes('id_folder required')) return false;
+  if (lowerReason.includes('both set are not allowed')) return false;
+  return true;
+}
+
 export function buildSynologyThumbnailUrl(params: {
   baseUrl: string;
   space: SynologyPhotosSpace;
@@ -518,9 +573,13 @@ export function buildSynologyThumbnailUrl(params: {
   cacheKey: string;
   sid: string;
   size: 'sm' | 'm' | 'xl';
+  ownerUserId?: number;
+  passphrase?: string;
 }): string {
+  const effectiveSpace: SynologyPhotosSpace =
+    params.space === 'shared' || params.ownerUserId === 0 ? 'shared' : 'personal';
   const thumbApi =
-    params.space === 'shared' ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail';
+    effectiveSpace === 'shared' ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail';
   const entries: [string, string][] = [
     ['api', thumbApi],
     ['version', '2'],
@@ -530,8 +589,12 @@ export function buildSynologyThumbnailUrl(params: {
     ['type', 'unit'],
     ['size', params.size],
     ['cache_key', params.cacheKey],
-    ['_sid', params.sid],
   ];
+  const cleanPassphrase = (params.passphrase ?? '').trim();
+  if (thumbApi === 'SYNO.Foto.Thumbnail' && cleanPassphrase) {
+    entries.push(['passphrase', cleanPassphrase]);
+  }
+  entries.push(['_sid', params.sid]);
   const query = entries
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
     .join('&');

@@ -18,10 +18,12 @@ import {
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
 import {
+  buildSynologyAlbumBrowseKeyParams,
   buildSynologyThumbnailUrl,
   groupSynologyStemAssets,
   negotiateSynologyApiVersion,
   selectNasGridThumbSize,
+  shouldRetrySynologyBrowseWithoutSort,
   type SynologyApiVersionEntry,
 } from './cullEngine';
 import type {
@@ -119,6 +121,7 @@ interface SynoBrowseItemRaw {
   time: number;
   type: string;
   folder_id?: number;
+  owner_user_id?: number;
   additional?: {
     resolution?: { width?: number; height?: number };
     rating?: number;
@@ -165,8 +168,6 @@ export async function listNasPhotoFolders(
   };
   if (parentId > 0) {
     params.id = String(parentId);
-  } else {
-    params.id = '0';
   }
 
   let resp = await postSynologyForm<{ list?: SynoFolderNodeRaw[] }>(
@@ -174,16 +175,21 @@ export async function listNasPhotoFolders(
     '/webapi/entry.cgi',
     params,
   );
-  // 部分 DSM 7 子版本根目录不传 id=0 而需缺省 id（自动获取 root 下第一层目录）
-  if (!resp.success && parentId === 0) {
-    const fallbackParams = { ...params };
-    delete fallbackParams.id;
+  // DSM 7 根目录优先缺省 id；若部分机型返回失败或空列表，再回退传 id='0' 重试一次
+  if (
+    parentId <= 0 &&
+    (!resp.success || (resp.data?.list?.length ?? 0) === 0) &&
+    !isSynologySessionExpiredCode(resp.error?.code ?? -1)
+  ) {
     const retryResp = await postSynologyForm<{ list?: SynoFolderNodeRaw[] }>(
       baseUrl,
       '/webapi/entry.cgi',
-      fallbackParams,
+      {
+        ...params,
+        id: '0',
+      },
     );
-    if (retryResp.success) {
+    if (retryResp.success && ((retryResp.data?.list?.length ?? 0) > 0 || !resp.success)) {
       resp = retryResp;
     }
   }
@@ -324,7 +330,10 @@ export async function fetchNasPhotoAssetsPage(
   const apiInfo = await getFotoApiInfoMap(baseUrl);
   const version = negotiateSynologyApiVersion(apiInfo, itemApi, 4, 4);
 
-  const buildBrowseParams = (folderOverride?: number): Record<string, string> => {
+  const buildBrowseParams = (opts?: {
+    folderOverride?: number;
+    preferAlbumIdOnly?: boolean;
+  }): Record<string, string> => {
     const p: Record<string, string> = {
       api: itemApi,
       version,
@@ -336,12 +345,19 @@ export async function fetchNasPhotoAssetsPage(
       additional: '["resolution","rating","thumbnail"]',
       _sid: sid,
     };
-    const effectiveFolder = folderOverride ?? resolvedFolderId;
-    if (options.browseMode === 'album' && options.albumId !== undefined) {
-      p.album_id = String(options.albumId);
-      if (options.albumPassphrase) {
-        p.passphrase = options.albumPassphrase;
-      }
+    const effectiveFolder = opts?.folderOverride ?? resolvedFolderId;
+    if (
+      options.browseMode === 'album' &&
+      (options.albumId !== undefined || Boolean(options.albumPassphrase?.trim()))
+    ) {
+      Object.assign(
+        p,
+        buildSynologyAlbumBrowseKeyParams({
+          albumId: options.albumId,
+          albumPassphrase: options.albumPassphrase,
+          preferAlbumIdOnly: opts?.preferAlbumIdOnly,
+        }),
+      );
     } else if (effectiveFolder !== undefined && effectiveFolder > 0) {
       p.folder_id = String(effectiveFolder);
     }
@@ -354,8 +370,17 @@ export async function fetchNasPhotoAssetsPage(
       '/webapi/entry.cgi',
       params,
     );
-    // 兼容部分 DSM 7 版本全库或条件相册不支持显式 sort_by 参数的情况
-    if (!r.success && params.sort_by && r.error?.code !== 120) {
+    const initialErrDetail = !r.success ? extractSynologyErrorReason(r.error?.errors) : null;
+    // 兼容部分 DSM 7 版本全库或条件相册不支持显式 sort_by=takentime（含返回 120）
+    if (
+      !r.success &&
+      shouldRetrySynologyBrowseWithoutSort({
+        hasSortBy: Boolean(params.sort_by),
+        errorCode: r.error?.code,
+        errorName: initialErrDetail?.name,
+        errorReason: initialErrDetail?.reason,
+      })
+    ) {
       const noSortParams = { ...params };
       delete noSortParams.sort_by;
       delete noSortParams.sort_direction;
@@ -391,6 +416,22 @@ export async function fetchNasPhotoAssetsPage(
   };
 
   let resp = await executeItemList(buildBrowseParams());
+  let usedAlbumIdFallback = false;
+
+  // 若开启分享的个人相册以 passphrase 请求失败（非会话过期），回退以纯 album_id 请求一次
+  if (
+    options.browseMode === 'album' &&
+    !resp.success &&
+    !isSynologySessionExpiredCode(resp.error?.code ?? -1) &&
+    Boolean(options.albumPassphrase?.trim()) &&
+    options.albumId !== undefined
+  ) {
+    const albumIdResp = await executeItemList(buildBrowseParams({ preferAlbumIdOnly: true }));
+    if (albumIdResp.success) {
+      resp = albumIdResp;
+      usedAlbumIdFallback = true;
+    }
+  }
 
   // 共享空间无 folder_id 报 120 (id_folder required for non management user) 时，区分「会话过期伪装 Guest」与「仅子目录授权」
   if (
@@ -425,7 +466,7 @@ export async function fetchNasPhotoAssetsPage(
       const first = topFolders[0];
       resolvedFolderId = first.id;
       autoSelectedFolder = { id: first.id, path: `/${first.name}` };
-      resp = await executeItemList(buildBrowseParams(first.id));
+      resp = await executeItemList(buildBrowseParams({ folderOverride: first.id }));
     } else {
       throw new NasSharedSpaceRestrictedError();
     }
@@ -442,6 +483,8 @@ export async function fetchNasPhotoAssetsPage(
 
   const rawList = resp.data?.list ?? [];
   const gridThumbSize = selectNasGridThumbSize(cfg.resolvedRoute);
+  const effectiveThumbPassphrase =
+    options.browseMode === 'album' && !usedAlbumIdFallback ? options.albumPassphrase : undefined;
   const subtitleLabel =
     options.browseMode === 'album' && options.albumName
       ? `相册 · ${options.albumName}`
@@ -456,6 +499,8 @@ export async function fetchNasPhotoAssetsPage(
       cacheKey,
       sid,
       size: gridThumbSize,
+      ownerUserId: it.owner_user_id,
+      passphrase: effectiveThumbPassphrase,
     });
     const xlPreviewUrl = buildSynologyThumbnailUrl({
       baseUrl,
@@ -464,6 +509,8 @@ export async function fetchNasPhotoAssetsPage(
       cacheKey,
       sid,
       size: 'xl',
+      ownerUserId: it.owner_user_id,
+      passphrase: effectiveThumbPassphrase,
     });
     return {
       id: it.id,
@@ -478,6 +525,7 @@ export async function fetchNasPhotoAssetsPage(
       rating: it.additional?.rating ?? 0,
       folderId: it.folder_id ?? resolvedFolderId,
       folderPath: subtitleLabel,
+      ownerUserId: it.owner_user_id,
     };
   });
 

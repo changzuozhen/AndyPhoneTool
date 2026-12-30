@@ -354,6 +354,7 @@ export default function PhotoCullScreen() {
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadingMoreRef = useRef(false);
+  const sourceEpochRef = useRef(0);
   const inFlightThumbKeysRef = useRef<Set<string>>(new Set());
   const [nasCommitFailedCount, setNasCommitFailedCount] = useState(0);
   // Layer 6 阶段二专门清理状态
@@ -1002,8 +1003,13 @@ export default function PhotoCullScreen() {
         enableStemGrouping?: boolean;
         presetForError?: CameraReviewPreset | null;
         enterDeckIfNonEmpty?: boolean;
+        resetPoolBeforeFetch?: boolean;
+        resetScopeToRoot?: boolean;
       },
     ) => {
+      sourceEpochRef.current += 1;
+      const reqEpoch = sourceEpochRef.current;
+
       const active = targetSource ?? source;
       const effectiveCfg = nasOverrides?.cfg ?? nasCfg;
       const effectiveSid = nasOverrides?.sid ?? fotoSid;
@@ -1034,8 +1040,14 @@ export default function PhotoCullScreen() {
         nasOverrides?.enableStemGrouping ?? effectivePreset?.enableStemGrouping ?? true;
       const targetServerKey =
         active === 'synology' ? buildNasPendingServerKey(effectiveCfg) : active;
-      const targetScope: CullScopeId =
-        targetSource !== undefined ? (active === 'synology' ? 'nas_folder' : 'all') : scope;
+      const rootScope: CullScopeId = active === 'synology' ? 'nas_folder' : 'all';
+      const shouldResetScope = targetSource !== undefined || Boolean(nasOverrides?.resetScopeToRoot);
+      const targetScope: CullScopeId = shouldResetScope ? rootScope : scope;
+
+      if (shouldResetScope) {
+        setScope(targetScope);
+        setActiveMonthKey(null);
+      }
 
       setLoading(true);
       setErrorMsg(null);
@@ -1045,6 +1057,22 @@ export default function PhotoCullScreen() {
       setPostCommitOneStarAssets([]);
       loadingMoreRef.current = false;
       setLoadingMore(false);
+
+      if (nasOverrides?.resetPoolBeforeFetch || targetSource !== undefined) {
+        setAllAssets([]);
+        setNextPageOffset(0);
+        setHasMoreAssets(false);
+        setFaceDetectionMap({});
+        rebuildDeckForSource(
+          active,
+          targetServerKey,
+          [],
+          targetScope,
+          sortOrder,
+          shouldResetScope ? null : activeMonthKey,
+          effectiveRatingFilter,
+        );
+      }
 
       try {
         let loaded: CullAsset[] = [];
@@ -1058,6 +1086,7 @@ export default function PhotoCullScreen() {
           more = false;
         } else if (active === 'local') {
           const perm = await requestLocalPhotoPermission();
+          if (reqEpoch !== sourceEpochRef.current) return;
           setLocalPerm(
             perm.granted ? (perm.accessPrivileges === 'limited' ? 'limited' : 'all') : 'denied',
           );
@@ -1067,6 +1096,7 @@ export default function PhotoCullScreen() {
             limit: LOCAL_PAGE_SIZE,
             ascending: sortOrder === 'oldest',
           });
+          if (reqEpoch !== sourceEpochRef.current) return;
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
@@ -1101,6 +1131,7 @@ export default function PhotoCullScreen() {
             limit: NAS_PAGE_SIZE,
             enableStemGrouping: effectiveStemGrouping,
           });
+          if (reqEpoch !== sourceEpochRef.current) return;
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
@@ -1111,6 +1142,7 @@ export default function PhotoCullScreen() {
           }
         }
 
+        if (reqEpoch !== sourceEpochRef.current) return;
         setAllAssets(loaded);
         setNextPageOffset(nextOffset);
         setHasMoreAssets(more);
@@ -1131,6 +1163,7 @@ export default function PhotoCullScreen() {
           setViewMode('deck');
         }
       } catch (err) {
+        if (reqEpoch !== sourceEpochRef.current) return;
         if (
           err instanceof NasSharedSpaceRestrictedError &&
           effectiveSpace === 'shared' &&
@@ -1152,6 +1185,7 @@ export default function PhotoCullScreen() {
                 enableStemGrouping: effectiveStemGrouping,
               },
             );
+            if (reqEpoch !== sourceEpochRef.current) return;
             setAllAssets(personalPage.assets);
             setNextPageOffset(personalPage.nextOffset);
             setHasMoreAssets(personalPage.hasMore);
@@ -1168,6 +1202,7 @@ export default function PhotoCullScreen() {
             setCommitNotice('当前账号未分配共享空间目录，已自动切换至「个人空间」');
             return;
           } catch (fallbackErr) {
+            if (reqEpoch !== sourceEpochRef.current) return;
             setErrorMsg(
               fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
             );
@@ -1195,10 +1230,13 @@ export default function PhotoCullScreen() {
           setErrorMsg(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        setLoading(false);
+        if (reqEpoch === sourceEpochRef.current) {
+          setLoading(false);
+        }
       }
     },
     [
+      activeMonthKey,
       activePreset,
       executeNasPageFetchWithRecovery,
       fotoSid,
@@ -1221,6 +1259,7 @@ export default function PhotoCullScreen() {
     if (!hasMoreAssets || loading || loadingMoreRef.current) return;
     if (source === 'demo') return;
 
+    const loadEpoch = sourceEpochRef.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setErrorMsg(null);
@@ -1235,6 +1274,7 @@ export default function PhotoCullScreen() {
           limit: LOCAL_PAGE_SIZE,
           ascending: sortOrder === 'oldest',
         });
+        if (loadEpoch !== sourceEpochRef.current) return;
         incoming = page.assets;
         updatedOffset = page.nextOffset;
         updatedHasMore = page.hasMore;
@@ -1262,11 +1302,13 @@ export default function PhotoCullScreen() {
           limit: NAS_PAGE_SIZE,
           enableStemGrouping: activePreset?.enableStemGrouping ?? true,
         });
+        if (loadEpoch !== sourceEpochRef.current) return;
         incoming = page.assets;
         updatedOffset = page.nextOffset;
         updatedHasMore = page.hasMore;
       }
 
+      if (loadEpoch !== sourceEpochRef.current) return;
       setNextPageOffset(updatedOffset);
       setHasMoreAssets(updatedHasMore);
 
@@ -1295,10 +1337,13 @@ export default function PhotoCullScreen() {
         }
       }
     } catch (err) {
+      if (loadEpoch !== sourceEpochRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
+      if (loadEpoch === sourceEpochRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
   }, [
     activeMonthKey,
@@ -1352,7 +1397,10 @@ export default function PhotoCullScreen() {
     setMultiSelectMode(false);
     setActiveMonthKey(null);
     setMissingPresetInfo(null);
-    void refreshSource(next);
+    void refreshSource(next, {
+      resetPoolBeforeFetch: true,
+      resetScopeToRoot: true,
+    });
   };
 
   const handleNasSpaceSwitch = (nextSpace: SynologyPhotosSpace) => {
@@ -1370,7 +1418,11 @@ export default function PhotoCullScreen() {
       space: nextSpace,
       browseMode: 'timeline',
       folderPath: '',
+      folderId: undefined,
+      album: null,
       presetForError: null,
+      resetPoolBeforeFetch: true,
+      resetScopeToRoot: true,
     });
   };
 
@@ -1404,7 +1456,11 @@ export default function PhotoCullScreen() {
         space: nasSpace,
         browseMode: 'timeline',
         folderPath: '',
+        folderId: undefined,
+        album: null,
         presetForError: null,
+        resetPoolBeforeFetch: true,
+        resetScopeToRoot: true,
       });
       return;
     }
@@ -1418,10 +1474,14 @@ export default function PhotoCullScreen() {
       space: preset.space,
       browseMode: 'folder',
       folderPath: preset.folderPath,
+      folderId: undefined,
+      album: null,
       ratingFilter: preset.defaultFilter,
       enableStemGrouping: preset.enableStemGrouping,
       presetForError: preset,
       enterDeckIfNonEmpty: true,
+      resetPoolBeforeFetch: true,
+      resetScopeToRoot: true,
     });
   };
 
@@ -1930,6 +1990,9 @@ export default function PhotoCullScreen() {
         sid: res.sid,
         space: nasSpace,
         folderPath: '',
+        album: null,
+        resetPoolBeforeFetch: true,
+        resetScopeToRoot: true,
       });
     } catch (err) {
       if (err instanceof SynologyTlsUntrustedError) {
@@ -2381,6 +2444,17 @@ export default function PhotoCullScreen() {
   const nasRatedCount = useMemo(
     () => allAssets.filter((a) => a.source === 'synology' && (a.rating ?? 0) > 0).length,
     [allAssets],
+  );
+  const nasPrimaryDeckCount = useMemo(
+    () =>
+      source === 'synology'
+        ? filterNasAssetsByRating(allAssets, nasRatingFilter, activeSourcePending, {
+            sortOrder,
+            monthKey: null,
+            scope: 'nas_folder',
+          }).length
+        : 0,
+    [activeSourcePending, allAssets, nasRatingFilter, sortOrder, source],
   );
   const scopeCounts = useMemo(
     () => computeScopeCounts(allAssets, reviewedIds),
@@ -3497,6 +3571,25 @@ export default function PhotoCullScreen() {
                   </Pressable>
                 );
               })}
+              <Pressable
+                onPress={() =>
+                  void refreshSource('synology', {
+                    resetPoolBeforeFetch: true,
+                    resetScopeToRoot: true,
+                  })
+                }
+                disabled={loading}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="强制刷新当前 NAS 评审范围"
+                style={[styles.nasInlineRefreshBtn, loading && { opacity: 0.6 }]}
+              >
+                {loading ? (
+                  <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                ) : (
+                  <Ionicons name="refresh" size={15} color={AppTheme.accentWarm} />
+                )}
+              </Pressable>
             </View>
 
             <View style={styles.segRow}>
@@ -3862,6 +3955,23 @@ export default function PhotoCullScreen() {
           <View style={styles.dangerBanner}>
             <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
             <Text style={styles.dangerBannerText}>{errorMsg}</Text>
+            <Pressable
+              onPress={() =>
+                void refreshSource(undefined, {
+                  resetPoolBeforeFetch: true,
+                  resetScopeToRoot: true,
+                })
+              }
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="重试加载当前评审范围"
+              style={({ pressed }) => [
+                styles.dangerRetryBtn,
+                pressed && { opacity: 0.75 },
+              ]}
+            >
+              <Text style={styles.dangerRetryBtnText}>重试</Text>
+            </Pressable>
           </View>
         )}
 
@@ -3889,14 +3999,22 @@ export default function PhotoCullScreen() {
                   : '未整理 (Unsorted)'}
               </Text>
               <Text style={styles.heroSubtitle}>
-                {isNasMode
-                  ? `已载入 ${allAssets.length} 组${hasMoreAssets ? '+' : ''} · 服务端已标星 ${nasRatedCount} 组`
-                  : `已载入 ${allAssets.length} 项${hasMoreAssets ? '+' : ''} · 已审 ${Object.keys(reviewedIds).length} 项`}
+                {loading
+                  ? isNasMode
+                    ? '正在从群晖加载当前评审范围…'
+                    : '正在加载媒体库…'
+                  : isNasMode
+                    ? `已载入 ${allAssets.length} 组${hasMoreAssets ? '+' : ''} · 服务端已标星 ${nasRatedCount} 组`
+                    : `已载入 ${allAssets.length} 项${hasMoreAssets ? '+' : ''} · 已审 ${Object.keys(reviewedIds).length} 项`}
               </Text>
             </View>
-            <Text style={styles.heroCount}>
-              {isNasMode ? deckState.assets.length : scopeCounts.all}
-            </Text>
+            {loading ? (
+              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+            ) : (
+              <Text style={styles.heroCount}>
+                {isNasMode ? nasPrimaryDeckCount : scopeCounts.all}
+              </Text>
+            )}
             <Ionicons name="chevron-forward" size={18} color={AppTheme.textSecondary} />
           </Pressable>
 
@@ -4504,7 +4622,11 @@ export default function PhotoCullScreen() {
               space: sel.space,
               browseMode: 'timeline',
               folderPath: '',
+              folderId: undefined,
+              album: null,
               presetForError: null,
+              resetPoolBeforeFetch: true,
+              resetScopeToRoot: true,
             });
           } else {
             setNasBrowseMode('folder');
@@ -4515,7 +4637,10 @@ export default function PhotoCullScreen() {
               browseMode: 'folder',
               folderId: sel.folderId,
               folderPath: sel.folderPath,
+              album: null,
               presetForError: null,
+              resetPoolBeforeFetch: true,
+              resetScopeToRoot: true,
             });
           }
         }}
@@ -4543,7 +4668,11 @@ export default function PhotoCullScreen() {
             space: 'personal',
             browseMode: 'album',
             album,
+            folderId: undefined,
+            folderPath: '',
             presetForError: null,
+            resetPoolBeforeFetch: true,
+            resetScopeToRoot: true,
           });
         }}
         onClose={() => setScopeBrowserState((prev) => ({ ...prev, open: false }))}
@@ -4803,6 +4932,28 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   dangerBannerText: { color: AppTheme.danger, fontSize: 12, fontWeight: '600', flex: 1 },
+  dangerRetryBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,107,107,0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.55)',
+  },
+  dangerRetryBtnText: {
+    color: AppTheme.danger,
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  nasInlineRefreshBtn: {
+    width: 34,
+    borderRadius: 10,
+    backgroundColor: '#141720',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 
   // Hero / Unsorted Card
   heroCard: {
