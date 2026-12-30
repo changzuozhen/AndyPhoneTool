@@ -40,6 +40,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { FloatingDebugOverlay } from '@/components/diagnostics/FloatingDebugOverlay';
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import {
   NasCertTrustCard,
@@ -70,6 +71,7 @@ import {
   logErrorEvent,
 } from '@/lib/diagnostics/appLogger';
 import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
+import { useFloatingDebugPreferences } from '@/lib/diagnostics/debugPreferences';
 import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
@@ -334,6 +336,7 @@ export default function PhotoCullScreen() {
   const lockedViewportRef = useRef<LockedViewportSnapshot | null>(null);
 
   const [viewMode, setViewMode] = useState<'home' | 'deck' | 'review'>('home');
+  const { enabled: floatingDebugEnabled } = useFloatingDebugPreferences();
   const [source, setSource] = useState<PhotoSourceKind>('demo');
   const [scope, setScope] = useState<CullScopeId>('all');
   const [activeMonthKey, setActiveMonthKey] = useState<string | null>(null);
@@ -4347,20 +4350,24 @@ export default function PhotoCullScreen() {
               <View style={styles.dangerBanner}>
                 <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
                 <Text style={styles.dangerBannerText}>{errorMsg}</Text>
-                <Pressable
-                  onPress={handleCopyInlineDiagnostics}
-                  hitSlop={6}
-                  style={styles.dangerGhostBtn}
-                >
-                  <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
-                </Pressable>
-                <Pressable
-                  onPress={handleExportInlineDiagnostics}
-                  hitSlop={6}
-                  style={styles.dangerRetryBtn}
-                >
-                  <Text style={styles.dangerRetryBtnText}>导出日志</Text>
-                </Pressable>
+                {!floatingDebugEnabled && (
+                  <>
+                    <Pressable
+                      onPress={handleCopyInlineDiagnostics}
+                      hitSlop={6}
+                      style={styles.dangerGhostBtn}
+                    >
+                      <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={handleExportInlineDiagnostics}
+                      hitSlop={6}
+                      style={styles.dangerRetryBtn}
+                    >
+                      <Text style={styles.dangerRetryBtnText}>导出日志</Text>
+                    </Pressable>
+                  </>
+                )}
               </View>
             )}
           </View>
@@ -5154,30 +5161,34 @@ export default function PhotoCullScreen() {
           <View style={styles.dangerBanner}>
             <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
             <Text style={styles.dangerBannerText}>{errorMsg}</Text>
-            <Pressable
-              onPress={handleCopyInlineDiagnostics}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="复制运行诊断报告"
-              style={({ pressed }) => [
-                styles.dangerGhostBtn,
-                pressed && { opacity: 0.75 },
-              ]}
-            >
-              <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
-            </Pressable>
-            <Pressable
-              onPress={handleExportInlineDiagnostics}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="导出运行诊断日志"
-              style={({ pressed }) => [
-                styles.dangerGhostBtn,
-                pressed && { opacity: 0.75 },
-              ]}
-            >
-              <Text style={styles.dangerGhostBtnText}>导出日志</Text>
-            </Pressable>
+            {!floatingDebugEnabled && (
+              <>
+                <Pressable
+                  onPress={handleCopyInlineDiagnostics}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="复制运行诊断报告"
+                  style={({ pressed }) => [
+                    styles.dangerGhostBtn,
+                    pressed && { opacity: 0.75 },
+                  ]}
+                >
+                  <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleExportInlineDiagnostics}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="导出运行诊断日志"
+                  style={({ pressed }) => [
+                    styles.dangerGhostBtn,
+                    pressed && { opacity: 0.75 },
+                  ]}
+                >
+                  <Text style={styles.dangerGhostBtnText}>导出日志</Text>
+                </Pressable>
+              </>
+            )}
             <Pressable
               onPress={() =>
                 void refreshSource(undefined, {
@@ -6030,6 +6041,7 @@ export default function PhotoCullScreen() {
         onConfirm={() => void handleConfirmNasLogout()}
       />
       {cleanupModalElement}
+      <FloatingDebugOverlay hostScope="modal-screen" />
     </View>
   );
 }

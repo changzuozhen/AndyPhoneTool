@@ -10,6 +10,11 @@ import {
   resetSynologyFaultState,
   setSynologyFaultState,
 } from '../src/lib/diagnostics/debugRegistryLogic.ts';
+import {
+  clampPillPosition,
+  resolvePillPointFromRatio,
+  snapPillToHorizontalEdge,
+} from '../src/lib/diagnostics/floatingPillMath.ts';
 import { redactLogMeta } from '../src/lib/diagnostics/logFormat.ts';
 
 test('DebugRegistry: 支持快照/动作注册注销、异常隔离与敏感字段统一脱敏', async () => {
@@ -114,4 +119,38 @@ test('Debug Control URL: 精确识别与安全解析 debug-ctl 深链', () => {
     serverUrl: 'http://192.168.1.2:9876',
     token: 'tok1',
   });
+});
+
+test('FloatingPillMath: 位置钳制、左右贴边吸附与光筛滑卡底部安全区避让', () => {
+  const bounds = {
+    width: 390,
+    height: 844,
+    topInset: 47,
+    bottomInset: 34,
+    pillWidth: 78,
+    pillHeight: 32,
+    edgeMargin: 10,
+  };
+
+  // 超界拖放应被钳制到安全区
+  const clamped = clampPillPosition(-40, 999, bounds);
+  assert.deepEqual(clamped, { x: 10, y: 844 - 34 - 32 - 28 });
+
+  // 偏左侧释放吸附左边
+  const leftSnap = snapPillToHorizontalEdge(120, 300, bounds);
+  assert.equal(leftSnap.edge, 'left');
+  assert.equal(leftSnap.x, 10);
+  assert.equal(leftSnap.y, 300);
+
+  // 偏右侧且在 /tools/photo-cull 时避让底部 190px 滑卡动作栏
+  const cullSnap = snapPillToHorizontalEdge(320, 760, bounds, '/tools/photo-cull');
+  assert.equal(cullSnap.edge, 'right');
+  assert.equal(cullSnap.x, 390 - 10 - 78);
+  assert.equal(cullSnap.y, 844 - 34 - 32 - 190);
+
+  // 比例还原一致
+  const restored = resolvePillPointFromRatio('right', 0.25, bounds);
+  assert.equal(restored.edge, 'right');
+  assert.equal(restored.x, 390 - 10 - 78);
+  assert.ok(restored.y >= 47 + 56);
 });

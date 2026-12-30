@@ -25,6 +25,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
@@ -51,6 +52,11 @@ import {
   getMemoryLogEntries,
   subscribeAppLogs,
 } from '@/lib/diagnostics/appLogger';
+import {
+  requestOpenFloatingDebugDrawer,
+  updateFloatingDebugPreferences,
+  useFloatingDebugPreferences,
+} from '@/lib/diagnostics/debugPreferences';
 import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
@@ -196,6 +202,8 @@ export default function DeviceInfoScreen() {
       setLogEntries(getMemoryLogEntries());
     });
   }, []);
+
+  const floatingDebugPrefs = useFloatingDebugPreferences();
 
   // 实时渲染 FPS 计数器
   useEffect(() => {
@@ -577,6 +585,34 @@ export default function DeviceInfoScreen() {
                     涵盖脱敏后的 NAS 网络请求、关键操作、页面路由与前后台状态；密码、OTP、_sid、passphrase 绝不落盘。
                   </Text>
                 </View>
+              </View>
+
+              <View style={styles.floatingToggleRow}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={styles.floatingToggleTitle}>全局悬浮调试胶囊</Text>
+                  <Text style={styles.logSummaryDesc}>
+                    开启后全局常驻贴边悬浮，并隐藏各页面报错条冗余导出按钮
+                  </Text>
+                </View>
+                <Pressable
+                  style={styles.openDrawerBtn}
+                  onPress={() => {
+                    if (!floatingDebugPrefs.enabled) {
+                      void updateFloatingDebugPreferences({ enabled: true }).then(() =>
+                        requestOpenFloatingDebugDrawer(),
+                      );
+                    } else {
+                      requestOpenFloatingDebugDrawer();
+                    }
+                  }}
+                >
+                  <Text style={styles.openDrawerBtnText}>打开调试台</Text>
+                </Pressable>
+                <Switch
+                  value={floatingDebugPrefs.enabled}
+                  onValueChange={(next) => void updateFloatingDebugPreferences({ enabled: next })}
+                  trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+                />
               </View>
 
               <View style={styles.logActionBar}>
@@ -1511,6 +1547,33 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     lineHeight: 16,
+  },
+  floatingToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: AppTheme.border,
+  },
+  floatingToggleTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  openDrawerBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surfaceElevated,
+  },
+  openDrawerBtnText: {
+    color: AppTheme.accent,
+    fontSize: 11,
+    fontWeight: '700',
   },
   logActionBar: {
     flexDirection: 'row',

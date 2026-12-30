@@ -13,6 +13,7 @@ import {
 
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme } from '@/constants/theme';
+import { useFloatingDebugPreferences } from '@/lib/diagnostics/debugPreferences';
 import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
@@ -110,6 +111,7 @@ export function NasLoginErrorBox({
   busy = false,
   onSwitchHttp,
 }: NasLoginErrorBoxProps) {
+  const { enabled: floatingDebugEnabled } = useFloatingDebugPreferences();
   const [diagStatus, setDiagStatus] = React.useState<'idle' | 'copied' | 'exported'>('idle');
   const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -148,26 +150,30 @@ export function NasLoginErrorBox({
             </Text>
           </Pressable>
         ) : null}
-        <Pressable
-          onPress={() => {
-            void copyDiagnosticReportToClipboard().then(() => flashStatus('copied'));
-          }}
-          style={styles.inlineActionBtn}
-        >
-          <Text style={[styles.inlineActionBtnText, { color: AppTheme.textSecondary }]}>
-            {diagStatus === 'copied' ? '已复制诊断' : '复制诊断'}
-          </Text>
-        </Pressable>
-        <Pressable
-          onPress={() => {
-            void exportDiagnosticLogFile().then(() => flashStatus('exported'));
-          }}
-          style={styles.inlineActionBtn}
-        >
-          <Text style={[styles.inlineActionBtnText, { color: accentColor }]}>
-            {diagStatus === 'exported' ? '已调起分享' : '导出日志'}
-          </Text>
-        </Pressable>
+        {!floatingDebugEnabled && (
+          <>
+            <Pressable
+              onPress={() => {
+                void copyDiagnosticReportToClipboard().then(() => flashStatus('copied'));
+              }}
+              style={styles.inlineActionBtn}
+            >
+              <Text style={[styles.inlineActionBtnText, { color: AppTheme.textSecondary }]}>
+                {diagStatus === 'copied' ? '已复制诊断' : '复制诊断'}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                void exportDiagnosticLogFile().then(() => flashStatus('exported'));
+              }}
+              style={styles.inlineActionBtn}
+            >
+              <Text style={[styles.inlineActionBtnText, { color: accentColor }]}>
+                {diagStatus === 'exported' ? '已调起分享' : '导出日志'}
+              </Text>
+            </Pressable>
+          </>
+        )}
       </View>
     </View>
   );

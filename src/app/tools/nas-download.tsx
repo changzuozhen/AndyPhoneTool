@@ -42,6 +42,7 @@ import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { logActionEvent } from '@/lib/diagnostics/appLogger';
 import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
+import { useFloatingDebugPreferences } from '@/lib/diagnostics/debugPreferences';
 import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
@@ -140,6 +141,7 @@ export default function NasDownloadScreen() {
   const params = useLocalSearchParams<{ magnet?: string }>();
 
   const [mode, setMode] = useState<'nas' | 'demo'>('demo');
+  const { enabled: floatingDebugEnabled } = useFloatingDebugPreferences();
   const [config, setConfig] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
   const [sid, setSid] = useState<string | null>(null);
   const [tasks, setTasks] = useState<DownloadTaskItem[]>(() => loadDemoDownloadTasks());
@@ -1176,20 +1178,24 @@ export default function NasDownloadScreen() {
           <View style={styles.errorBanner}>
             <Ionicons name="alert-circle" size={16} color={AppTheme.danger} />
             <Text style={styles.errorText}>{errorMsg}</Text>
-            <Pressable
-              onPress={() => void copyDiagnosticReportToClipboard()}
-              hitSlop={6}
-              style={styles.diagGhostBtn}
-            >
-              <Text style={styles.diagGhostText}>复制诊断</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => void exportDiagnosticLogFile()}
-              hitSlop={6}
-              style={styles.diagExportBtn}
-            >
-              <Text style={styles.diagExportText}>导出日志</Text>
-            </Pressable>
+            {!floatingDebugEnabled && (
+              <>
+                <Pressable
+                  onPress={() => void copyDiagnosticReportToClipboard()}
+                  hitSlop={6}
+                  style={styles.diagGhostBtn}
+                >
+                  <Text style={styles.diagGhostText}>复制诊断</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void exportDiagnosticLogFile()}
+                  hitSlop={6}
+                  style={styles.diagExportBtn}
+                >
+                  <Text style={styles.diagExportText}>导出日志</Text>
+                </Pressable>
+              </>
+            )}
           </View>
         )}
 
@@ -1814,20 +1820,22 @@ export default function NasDownloadScreen() {
                         <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
                         <Text style={styles.modalErrorText}>{addError}</Text>
                       </View>
-                      <View style={{ flexDirection: 'row', gap: 6 }}>
-                        <Pressable
-                          onPress={() => void copyDiagnosticReportToClipboard()}
-                          style={styles.diagGhostBtn}
-                        >
-                          <Text style={styles.diagGhostText}>复制诊断</Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => void exportDiagnosticLogFile()}
-                          style={styles.diagExportBtn}
-                        >
-                          <Text style={styles.diagExportText}>导出日志</Text>
-                        </Pressable>
-                      </View>
+                      {!floatingDebugEnabled && (
+                        <View style={{ flexDirection: 'row', gap: 6 }}>
+                          <Pressable
+                            onPress={() => void copyDiagnosticReportToClipboard()}
+                            style={styles.diagGhostBtn}
+                          >
+                            <Text style={styles.diagGhostText}>复制诊断</Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={() => void exportDiagnosticLogFile()}
+                            style={styles.diagExportBtn}
+                          >
+                            <Text style={styles.diagExportText}>导出日志</Text>
+                          </Pressable>
+                        </View>
+                      )}
                     </View>
                   )}
 

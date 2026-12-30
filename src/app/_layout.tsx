@@ -8,6 +8,7 @@ import { AppState } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import 'react-native-reanimated';
 
+import { FloatingDebugOverlay } from '@/components/diagnostics/FloatingDebugOverlay';
 import { AppTheme } from '@/constants/theme';
 import {
   flushAppLogsSync,
@@ -201,6 +202,7 @@ export default function RootLayout() {
           />
           <Stack.Screen name="tools/nas-download" options={{ headerShown: false }} />
         </Stack>
+        <FloatingDebugOverlay />
       </ThemeProvider>
     </GestureHandlerRootView>
   );
