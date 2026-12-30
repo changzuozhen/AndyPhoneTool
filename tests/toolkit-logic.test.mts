@@ -85,7 +85,24 @@ import {
   SINGLE_EDGE_TAP_MAX_DISTANCE_PT,
   SINGLE_EDGE_TAP_MAX_DURATION_MS,
 } from '../src/lib/photo-cull/zoomMath.ts';
-import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
+import { loadDemoAssets, getDemoFaceDetectionResult } from '../src/lib/photo-cull/demoProvider.ts';
+import { FaceDetectionLruQueue } from '../src/lib/photo-cull/faceDetectionQueue.ts';
+import {
+  ANDROID_OPEN_PROB_BLINK_THRESHOLD,
+  computeDeRotatedEyeAspectRatio,
+  computeFaceFocusTransform,
+  cycleFaceIndex,
+  evaluateFaceBlinkSuspected,
+  FACE_ZOOM_MAX_SCALE,
+  FACE_ZOOM_MIN_SCALE,
+  findMagneticFaceAtTap,
+  flipVisionBottomLeftPointToTopLeft,
+  flipVisionBottomLeftRectToTopLeft,
+  IOS_EAR_BLINK_THRESHOLD,
+  matchFaceAcrossFrames,
+  normalizeAndSortDetectedFaces,
+} from '../src/lib/photo-cull/faceZoomMath.ts';
+import type { CullAsset, DetectedFace, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
   buildNasDeviceTrustKey,
   buildNasTrustKey,
@@ -2168,4 +2185,266 @@ test('PhotoCull P4-①..④: 贴边 26% 0ms 快翻空间分治双击仲裁、拇
     }),
     '已救回',
   );
+});
+
+test('PhotoCull P5a-①..④: Vision 坐标翻转、从左到右排序、自适应眼部聚焦、EAR 闭眼防误报与预检 LRU 队列', async () => {
+  // ① 左下角 -> 左上角归一化翻转
+  const flippedRect = flipVisionBottomLeftRectToTopLeft({
+    x: 0.25,
+    y: 0.6,
+    width: 0.2,
+    height: 0.25,
+  });
+  assert.ok(Math.abs(flippedRect.x - 0.25) < 1e-6);
+  assert.ok(Math.abs(flippedRect.y - 0.15) < 1e-6);
+  assert.ok(Math.abs(flippedRect.width - 0.2) < 1e-6);
+  assert.ok(Math.abs(flippedRect.height - 0.25) < 1e-6);
+
+  const flippedEye = flipVisionBottomLeftPointToTopLeft({ x: 0.42, y: 0.72 });
+  assert.ok(Math.abs(flippedEye.x - 0.42) < 1e-6);
+  assert.ok(Math.abs(flippedEye.y - 0.28) < 1e-6);
+
+  // ② 噪点过滤（<0.15% 面积或短边 <28px）与严格从左到右排序（|Δx|<0.04 按 centerY 破平局）
+  const sortedFaces = normalizeAndSortDetectedFaces(
+    [
+      // 远景路人噪点（面积 < 0.0015）
+      {
+        box: { x: 0.1, y: 0.1, width: 0.03, height: 0.03 },
+        center: { x: 0.115, y: 0.115 },
+        blinkSuspected: false,
+        confidence: 0.9,
+      },
+      // 右侧人脸
+      {
+        box: { x: 0.72, y: 0.2, width: 0.16, height: 0.22 },
+        center: { x: 0.8, y: 0.31 },
+        blinkSuspected: false,
+        confidence: 0.98,
+      },
+      // 中列下方人脸（ΔcenterX = 0.01 < 0.04，应排在同列上方人脸之后）
+      {
+        box: { x: 0.37, y: 0.52, width: 0.16, height: 0.22 },
+        center: { x: 0.45, y: 0.63 },
+        blinkSuspected: false,
+        confidence: 0.98,
+      },
+      // 中列上方人脸
+      {
+        box: { x: 0.36, y: 0.15, width: 0.16, height: 0.22 },
+        center: { x: 0.44, y: 0.26 },
+        blinkSuspected: false,
+        confidence: 0.99,
+      },
+      // 最左侧人脸
+      {
+        box: { x: 0.1, y: 0.22, width: 0.16, height: 0.22 },
+        center: { x: 0.18, y: 0.33 },
+        blinkSuspected: false,
+        confidence: 0.99,
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(sortedFaces.length, 4);
+  assert.deepEqual(
+    sortedFaces.map((f) => `${f.index}:${f.center.x}:${f.center.y}`),
+    ['1:0.18:0.33', '2:0.44:0.26', '3:0.45:0.63', '4:0.8:0.31'],
+  );
+
+  // ③ 自适应眼部聚焦变换（[2.0x, 4.8x] 且经贴边钳制绝不露黑底）
+  const edgeFace: DetectedFace = {
+    index: 1,
+    box: { x: 0.02, y: 0.03, width: 0.12, height: 0.16 },
+    center: { x: 0.08, y: 0.11 },
+    eyeCenter: { x: 0.08, y: 0.09 },
+    blinkSuspected: false,
+    confidence: 0.99,
+  };
+  const focusEdge = computeFaceFocusTransform({
+    face: edgeFace,
+    viewportW: 390,
+    viewportH: 520,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.ok(focusEdge.scale >= FACE_ZOOM_MIN_SCALE && focusEdge.scale <= FACE_ZOOM_MAX_SCALE);
+  const clampedEdge = clampZoomPan(
+    focusEdge.panX,
+    focusEdge.panY,
+    focusEdge.scale,
+    390,
+    520,
+    1200,
+    1600,
+  );
+  assert.deepEqual({ panX: focusEdge.panX, panY: focusEdge.panY }, clampedEdge);
+
+  // 居中人脸应精准对齐约 46% 视口高
+  const centerFace: DetectedFace = {
+    index: 1,
+    box: { x: 0.4, y: 0.35, width: 0.2, height: 0.26 },
+    center: { x: 0.5, y: 0.48 },
+    eyeCenter: { x: 0.5, y: 0.5 },
+    blinkSuspected: false,
+    confidence: 0.99,
+  };
+  const focusCenter = computeFaceFocusTransform({
+    face: centerFace,
+    viewportW: 390,
+    viewportH: 520,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.ok(Math.abs(focusCenter.panX) < 1e-6);
+  assert.ok(Math.abs(focusCenter.panY - (0.46 - 0.5) * 520) < 1e-6);
+
+  // ④ EAR 抗歪头旋转计算与闭眼防误报护栏
+  // 歪头 30° 的睁眼多边形（宽 32px，高 9px -> EAR ≈ 0.28）
+  const angle = Math.PI / 6;
+  const rotPt = (x: number, y: number) => ({
+    x: 100 + x * Math.cos(angle) - y * Math.sin(angle),
+    y: 100 + x * Math.sin(angle) + y * Math.cos(angle),
+  });
+  const openEyePts = [
+    rotPt(-16, 0),
+    rotPt(-6, -4.5),
+    rotPt(6, -4.5),
+    rotPt(16, 0),
+    rotPt(6, 4.5),
+    rotPt(-6, 4.5),
+  ];
+  const openEar = computeDeRotatedEyeAspectRatio(openEyePts, angle);
+  assert.ok(openEar && openEar.ear > 0.24 && Math.abs(openEar.widthPx - 32) < 0.5);
+
+  const closedEyePts = [
+    rotPt(-16, 0),
+    rotPt(-6, -1.2),
+    rotPt(6, -1.2),
+    rotPt(16, 0),
+    rotPt(6, 1.2),
+    rotPt(-6, 1.2),
+  ];
+  const closedEar = computeDeRotatedEyeAspectRatio(closedEyePts, angle);
+  assert.ok(closedEar && closedEar.ear < IOS_EAR_BLINK_THRESHOLD);
+
+  assert.equal(
+    evaluateFaceBlinkSuspected({
+      faceShortSidePx: 90,
+      yawDeg: 5,
+      leftEyeOpenScore: closedEar!.ear,
+      rightEyeOpenScore: openEar!.ear,
+      threshold: IOS_EAR_BLINK_THRESHOLD,
+    }),
+    true,
+  );
+  // 过小人脸 (<42px) 与大角度侧脸 (>45°) 严格不报闭眼
+  assert.equal(
+    evaluateFaceBlinkSuspected({
+      faceShortSidePx: 38,
+      yawDeg: 0,
+      leftEyeOpenScore: 0.05,
+      rightEyeOpenScore: 0.05,
+      threshold: IOS_EAR_BLINK_THRESHOLD,
+    }),
+    false,
+  );
+  assert.equal(
+    evaluateFaceBlinkSuspected({
+      faceShortSidePx: 120,
+      yawDeg: 52,
+      leftEyeOpenScore: 0.05,
+      rightEyeOpenScore: 0.05,
+      threshold: IOS_EAR_BLINK_THRESHOLD,
+    }),
+    false,
+  );
+  // 25° < |yaw| <= 45° 仅评估近端眼（近端左眼睁开，远端右眼被遮挡得分低 -> 不误报）
+  assert.equal(
+    evaluateFaceBlinkSuspected({
+      faceShortSidePx: 120,
+      yawDeg: 32,
+      leftEyeOpenScore: 0.85,
+      rightEyeOpenScore: 0.1,
+      nearEye: 'left',
+      threshold: ANDROID_OPEN_PROB_BLINK_THRESHOLD,
+    }),
+    false,
+  );
+
+  // ⑤ 1x 中间双击人脸磁吸 & 跨帧追脸匹配 & 循环切脸索引
+  const demoAssets = loadDemoAssets();
+  const groupAsset = demoAssets.find((a) => a.id === 'demo-group-1')!;
+  const groupDetection = getDemoFaceDetectionResult(groupAsset);
+  assert.equal(groupDetection.faces.length, 3);
+  assert.deepEqual(
+    groupDetection.faces.map((f) => f.index),
+    [1, 2, 3],
+  );
+  assert.equal(groupDetection.faces[1].blinkSuspected, true);
+
+  // 400x300 视口中点击中间偏上脸（center=(0.515, 0.335) -> tap~(206, 100)）应磁吸到 #2 人脸
+  const magnetized = findMagneticFaceAtTap({
+    faces: groupDetection.faces,
+    tapX: 206,
+    tapY: 100,
+    viewportW: 400,
+    viewportH: 300,
+    imageW: 1600,
+    imageH: 1200,
+  });
+  assert.equal(magnetized?.index, 2);
+  // 点下方空白处 (206, 260) 未落入任何 1.6x 外扩框 -> null
+  assert.equal(
+    findMagneticFaceAtTap({
+      faces: groupDetection.faces,
+      tapX: 206,
+      tapY: 260,
+      viewportW: 400,
+      viewportH: 300,
+      imageW: 1600,
+      imageH: 1200,
+    }),
+    null,
+  );
+
+  const matched = matchFaceAcrossFrames({ x: 0.77, y: 0.36, boxWidth: 0.16 }, groupDetection.faces);
+  assert.equal(matched?.index, 3);
+  assert.equal(cycleFaceIndex(0, 3, -1), 2);
+  assert.equal(cycleFaceIndex(2, 3, 1), 0);
+
+  // ⑥ 预检测后台队列：并发严格 <= 2、切卡取消未启动旧任务、LRU 命中 0ms
+  const queue = new FaceDetectionLruQueue({ maxConcurrency: 2, maxCacheEntries: 4 });
+  let running = 0;
+  let peakRunning = 0;
+  const startedIds: string[] = [];
+  const mkJob = (assetId: string, priority: number, delayMs = 20) => ({
+    assetId,
+    priority,
+    run: async () => {
+      startedIds.push(assetId);
+      running += 1;
+      peakRunning = Math.max(peakRunning, running);
+      await new Promise((r) => setTimeout(r, delayMs));
+      running -= 1;
+      return {
+        assetId,
+        imageWidth: 100,
+        imageHeight: 100,
+        faces: [],
+        durationMs: delayMs,
+      };
+    },
+  });
+
+  // 窗口 1 排入 4 个任务（并发=2，前 2 个立即在飞，后 2 个在队列等待）
+  queue.scheduleWindow([mkJob('a1', 0, 25), mkJob('a2', 1, 25), mkJob('stale-3', 2), mkJob('stale-4', 3)]);
+  // 立即切卡，窗口 2 仅关心 b1（stale-3/stale-4 未启动应被取消）
+  queue.scheduleWindow([mkJob('b1', 0, 10)]);
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(peakRunning <= 2, true);
+  assert.equal(startedIds.includes('stale-3'), false);
+  assert.equal(startedIds.includes('stale-4'), false);
+  assert.equal(queue.getCached('b1')?.assetId, 'b1');
 });

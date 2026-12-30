@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "apple"],
+  "apple": {
+    "modules": ["VisionFaceDetectorModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.visionfacedetector.VisionFaceDetectorModule"]
+  }
+}

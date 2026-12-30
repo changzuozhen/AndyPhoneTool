@@ -204,3 +204,33 @@ export interface SynologyRawItem {
   folderId?: number;
   folderPath?: string;
 }
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DetectedFace {
+  index: number;
+  box: NormalizedRect;
+  center: { x: number; y: number };
+  eyeCenter?: { x: number; y: number };
+  leftEyeOpenScore?: number;
+  rightEyeOpenScore?: number;
+  yawDeg?: number;
+  rollDeg?: number;
+  blinkSuspected: boolean;
+  confidence: number;
+}
+
+export interface FaceDetectionResult {
+  assetId: string;
+  imageWidth: number;
+  imageHeight: number;
+  faces: DetectedFace[];
+  durationMs: number;
+}
+
+export type ZoomLockMode = 'off' | 'face_track' | 'fixed_2_4' | 'fixed_3_6';
