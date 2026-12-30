@@ -20,9 +20,11 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  type ScrollViewInstance,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -201,17 +203,17 @@ export default function NasDownloadScreen() {
   const [addBusy, setAddBusy] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
 
-  const loginScrollRef = useRef<ScrollView>(null);
-  const qcIdInputRef = useRef<TextInput>(null);
-  const hostInputRef = useRef<TextInput>(null);
-  const portInputRef = useRef<TextInput>(null);
-  const accountInputRef = useRef<TextInput>(null);
-  const passwordInputRef = useRef<TextInput>(null);
-  const otpInputRef = useRef<TextInput>(null);
+  const loginScrollRef = useRef<ScrollViewInstance>(null);
+  const qcIdInputRef = useRef<TextInputInstance>(null);
+  const hostInputRef = useRef<TextInputInstance>(null);
+  const portInputRef = useRef<TextInputInstance>(null);
+  const accountInputRef = useRef<TextInputInstance>(null);
+  const passwordInputRef = useRef<TextInputInstance>(null);
+  const otpInputRef = useRef<TextInputInstance>(null);
 
-  const addScrollRef = useRef<ScrollView>(null);
-  const uriInputRef = useRef<TextInput>(null);
-  const destInputRef = useRef<TextInput>(null);
+  const addScrollRef = useRef<ScrollViewInstance>(null);
+  const uriInputRef = useRef<TextInputInstance>(null);
+  const destInputRef = useRef<TextInputInstance>(null);
 
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 

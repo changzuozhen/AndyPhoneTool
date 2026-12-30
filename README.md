@@ -7,7 +7,7 @@
 ```bash
 git clone https://github.com/changzuozhen/AndyPhoneTool.git
 cd AndyPhoneTool
-nvm install && nvm use          # 可选，推荐 Node 20
+nvm install && nvm use          # 可选，推荐 Node 22
 npm run setup                   # 一键配置：镜像 + 依赖 + aptool
 npm run setup -- --zsh          # 可选：全局 aptool 命令
 source ~/.zshrc                 # 注入 zsh 后执行
@@ -57,7 +57,7 @@ npm run web                     # Web / 桌面浏览器预览
 
 ## 技术栈
 
-- Expo SDK 57 + Expo Router + React Native 0.86
+- Expo SDK 58 + Expo Router + React Native 0.88
 - TypeScript
 - `expo-camera` / `expo-brightness`（相机、闪光灯、屏幕补光与缩放）
 - `expo-battery` / `expo-device` / `expo-network` / `expo-sensors`（设备参数与传感器）

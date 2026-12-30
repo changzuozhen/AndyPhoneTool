@@ -49,7 +49,6 @@
       "./plugins/withChinaMirrors.js",
       "./plugins/withAppleSigning.js",
       "./plugins/withIosDeploymentTarget.js",
-      "./plugins/withIosSceneDelegate.js",
       "./plugins/withBuildProvenance.js",
       "./plugins/withNetSpeedOverlay.js",
       [

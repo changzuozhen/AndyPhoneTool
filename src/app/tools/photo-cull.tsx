@@ -24,9 +24,11 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  type ScrollViewInstance,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   useWindowDimensions,
   View,
 } from 'react-native';
@@ -480,13 +482,13 @@ export default function PhotoCullScreen() {
     ((override?: { scheme?: 'https' | 'http'; port?: number; otpCode?: string; skipResolve?: boolean }) => Promise<void>) | null
   >(null);
 
-  const nasScrollRef = useRef<ScrollView>(null);
-  const qcIdInputRef = useRef<TextInput>(null);
-  const hostInputRef = useRef<TextInput>(null);
-  const portInputRef = useRef<TextInput>(null);
-  const accountInputRef = useRef<TextInput>(null);
-  const passwordInputRef = useRef<TextInput>(null);
-  const otpInputRef = useRef<TextInput>(null);
+  const nasScrollRef = useRef<ScrollViewInstance>(null);
+  const qcIdInputRef = useRef<TextInputInstance>(null);
+  const hostInputRef = useRef<TextInputInstance>(null);
+  const portInputRef = useRef<TextInputInstance>(null);
+  const accountInputRef = useRef<TextInputInstance>(null);
+  const passwordInputRef = useRef<TextInputInstance>(null);
+  const otpInputRef = useRef<TextInputInstance>(null);
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
   // 拖拽进度共享值、左右边缘轻点 ~220ms 微闪浮标共享值、边界提示与撤回胶囊微动（UI 线程）

@@ -15,18 +15,27 @@ const ALIYUN_PLUGIN_REPOS = `
         maven { url 'https://maven.aliyun.com/repository/public' }
         maven { url 'https://maven.aliyun.com/repository/google' }`;
 
-function injectRepos(block, marker, repos) {
-  if (block.includes('maven.aliyun.com')) {
-    return block;
+const SUBPROJECT_BUILDSCRIPT_MARKER = '// [withChinaMirrors:subproject-buildscript]';
+
+const SUBPROJECT_BUILDSCRIPT_BLOCK = `
+${SUBPROJECT_BUILDSCRIPT_MARKER}
+gradle.beforeProject { project ->
+  project.buildscript.repositories {${ALIYUN_MAVEN_REPOS}
   }
-  return block.replace(/repositories\s*\{/, `repositories {${repos}`);
+}
+`;
+
+function injectRepos(contents, repos) {
+  return contents.replace(
+    /repositories\s*\{(?!\s*maven\s*\{\s*url\s*['"]https:\/\/maven\.aliyun\.com)/g,
+    `repositories {${repos}`,
+  );
 }
 
 function withChinaProjectBuildGradle(config) {
   return withProjectBuildGradle(config, (gradle) => {
     gradle.modResults.contents = injectRepos(
       gradle.modResults.contents,
-      'allprojects',
       ALIYUN_MAVEN_REPOS,
     );
     return gradle;
@@ -45,6 +54,9 @@ function withChinaSettingsGradle(config) {
         /dependencyResolutionManagement\s*\{[\s\S]*?repositories\s*\{/,
         (match) => `${match}${ALIYUN_MAVEN_REPOS}`,
       );
+    }
+    if (!contents.includes(SUBPROJECT_BUILDSCRIPT_MARKER)) {
+      contents = `${contents.trimEnd()}\n${SUBPROJECT_BUILDSCRIPT_BLOCK}`;
     }
     gradle.modResults.contents = contents;
     return gradle;

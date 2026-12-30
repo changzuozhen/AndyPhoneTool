@@ -16,6 +16,7 @@ import {
   Switch,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -68,8 +69,8 @@ export function CameraPresetModal({
   const [pinned, setPinned] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  const nameRef = useRef<TextInput>(null);
-  const folderRef = useRef<TextInput>(null);
+  const nameRef = useRef<TextInputInstance>(null);
+  const folderRef = useRef<TextInputInstance>(null);
   const iosAccessory = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
   useEffect(() => {

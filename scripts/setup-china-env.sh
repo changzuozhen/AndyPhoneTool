@@ -26,11 +26,10 @@ if command -v npm >/dev/null 2>&1; then
   echo "[ok] npm 用户级 registry -> $REGISTRY"
 fi
 
-# 3. 写入 Expo 专用 .env.local（仅 EXPO_* 变量，避免 SDK 57 安全拦截）
+# 3. 写入 Expo 专用 .env.local（仅 EXPO_* 变量，避免 SDK 58 安全拦截）
 ENV_LOCAL="$ROOT/.env.local"
 cat > "$ENV_LOCAL" <<'EOF'
 EXPO_NO_TELEMETRY=1
-EXPO_USE_METRO_WORKSPACE_ROOT=1
 EOF
 echo "[ok] 已更新 .env.local（仅 Expo 安全变量）"
 echo "[ok] npm 镜像由 .npmrc 提供；二进制包镜像: source scripts/npm-binary-mirrors.env && npm install"
@@ -38,8 +37,8 @@ echo "[ok] npm 镜像由 .npmrc 提供；二进制包镜像: source scripts/npm-
 # 4. 检查 Node 版本
 if command -v node >/dev/null 2>&1; then
   NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
-  if [[ "$NODE_MAJOR" -lt 20 ]]; then
-    echo "[!!] 建议 Node >= 20（当前: $(node -v)）。可用 nvm: nvm install && nvm use"
+  if [[ "$NODE_MAJOR" -lt 22 ]]; then
+    echo "[!!] 建议 Node >= 22.13（当前: $(node -v)）。可用 nvm: nvm install && nvm use"
   else
     echo "[ok] Node 版本: $(node -v)"
   fi

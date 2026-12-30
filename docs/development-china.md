@@ -7,7 +7,7 @@
 | 文件 | 作用 |
 |------|------|
 | `.npmrc` | 项目级 npm 镜像（npmmirror）+ 二进制包镜像 + 重试策略 |
-| `.nvmrc` | 推荐 Node 20 LTS |
+| `.nvmrc` | 推荐 Node 22 LTS |
 | `.env.example` | 可选环境变量模板 |
 | `plugins/withChinaMirrors.js` | `expo prebuild` 时自动注入 Android Maven 国内源 |
 | `scripts/setup.sh` | **新机器一键配置**（镜像 + 依赖 + aptool + 验证） |
@@ -39,7 +39,7 @@ npm run setup:cn
 registry=https://registry.npmmirror.com
 ```
 
-`npm run setup:cn` 会更新 `.env.local`，**仅写入 Expo 安全变量**（`EXPO_*`）。npm 镜像由 [`.npmrc`](../.npmrc) 提供；`NPM_CONFIG_*` 等变量不能放入 `.env.local`，否则 Expo SDK 57+ 会拒绝启动。
+`npm run setup:cn` 会更新 `.env.local`，**仅写入 Expo 安全变量**（`EXPO_*`）。npm 镜像由 [`.npmrc`](../.npmrc) 提供；`NPM_CONFIG_*` 等变量不能放入 `.env.local`，否则 Expo SDK 58+ 会拒绝启动。
 
 npm 安装时的二进制包镜像请使用：
 

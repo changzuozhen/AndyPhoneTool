@@ -31,7 +31,7 @@ export const SlingshotWebSurface = forwardRef<
   SlingshotWebSurfaceHandle,
   SlingshotWebSurfaceProps
 >(function SlingshotWebSurface({ html, theme, onBridgeEvent, onLoadEnd }, ref) {
-  const webViewRef = useRef<WebView>(null);
+  const webViewRef = useRef<WebView<object>>(null);
   const bgColor = theme === 'light' ? '#F2F5F2' : '#0F1117';
 
   useImperativeHandle(
@@ -74,7 +74,7 @@ export const SlingshotWebSurface = forwardRef<
 
   return (
     <View style={[styles.container, { backgroundColor: bgColor }]}>
-      <WebView
+      <WebView<object>
         ref={webViewRef}
         source={{ html }}
         originWhitelist={['*']}

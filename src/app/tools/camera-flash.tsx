@@ -123,7 +123,7 @@ async function triggerNotificationHaptic(
 }
 
 /**
- * 使用 Expo SDK 57 `expo-media-library` 新版 OOP API (`Asset.create`) 保存拍照或录像到系统相册。
+ * 使用 Expo SDK 58 `expo-media-library` 新版 OOP API (`Asset.create`) 保存拍照或录像到系统相册。
  */
 async function saveCaptureToLibrary(uri: string): Promise<SaveToLibraryResult> {
   if (Platform.OS === 'web') {

@@ -35,7 +35,7 @@ aptool adr                # 快捷码 → 展开为 dev run-android
 |------|-----|
 | 子命令路由 | commander |
 | 交互引导 | @clack/prompts |
-| 长任务步骤 | listr2 |
+| 长任务步骤 | 自封装顺序步骤执行器（直通 stdio） |
 | 终端控制 | 自封装 `lib/terminal.ts` |
 | 构建 | tsup |
 | 开发运行 | tsx |
@@ -61,7 +61,7 @@ packages/aptool/
     lib/
       terminal.ts         # clear / setTitle / withLongTask
       project.ts          # 根目录检测、android/ios、registry
-      executor.ts         # 子进程执行 + listr2
+      executor.ts         # 子进程顺序执行（直通 stdio）
 docs/
   aptool-design.md        # 本文件
   aptool-cli.md           # 使用与扩展
@@ -136,7 +136,7 @@ aptool() { node "/abs/path/AndyPhoneTool/packages/aptool/dist/index.js" "$@"; }
 `lib/terminal.withLongTask()`：
 
 1. 任务开始：`clear()` + `setTitle('⏳ aptool: ...')`
-2. 执行中：listr2 展示步骤
+2. 执行中：直通 stdio 顺序展示步骤日志
 3. 成功：`setTitle('✓ aptool: ...')` + 打印产物路径
 4. 失败：`setTitle('✗ aptool: ...')` + 保留错误输出
 

@@ -51,7 +51,7 @@ step() { echo ""; echo "==> $1"; }
 step "检查运行环境"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "[!!] 未找到 Node.js，请先安装 Node >= 20"
+  echo "[!!] 未找到 Node.js，请先安装 Node >= 22.13"
   echo "     推荐: nvm install && nvm use（项目含 .nvmrc）"
   exit 1
 fi
@@ -62,8 +62,8 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
-if [[ "$NODE_MAJOR" -lt 20 ]]; then
-  echo "[!!] Node 版本过低: $(node -v)，需要 >= 20"
+if [[ "$NODE_MAJOR" -lt 22 ]]; then
+  echo "[!!] Node 版本过低: $(node -v)，需要 >= 22.13"
   echo "     若已安装 nvm: nvm install && nvm use"
   exit 1
 fi

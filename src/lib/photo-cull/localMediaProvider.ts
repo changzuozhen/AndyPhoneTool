@@ -1,5 +1,5 @@
 /**
- * 本机相册数据源（Expo SDK 57 `expo-media-library` 新版 OOP API）。
+ * 本机相册数据源（Expo SDK 58 `expo-media-library` 新版 OOP API）。
  * 支持增量游标/偏移分页（默认每页 100 条，移除旧版 180 条硬截断上限），并在结算页一次性调用 Asset.delete 仅弹一次系统确认框。
  */
 import type * as MediaLibraryTypes from 'expo-media-library';
@@ -80,11 +80,15 @@ export async function fetchLocalAssetsPage(
       const filename = meta.filename ?? `${meta.id}.jpg`;
 
       if (Platform.OS === 'ios') {
-        try {
-          const subtypes = await assetObj.getMediaSubtypes();
-          isScreenshot = subtypes.includes(lib.MediaSubtype.SCREENSHOT);
-        } catch {
-          isScreenshot = false;
+        if (Array.isArray(meta.mediaSubtypes)) {
+          isScreenshot = meta.mediaSubtypes.includes(lib.MediaSubtype.SCREENSHOT);
+        } else {
+          try {
+            const subtypes = await assetObj.getMediaSubtypes();
+            isScreenshot = subtypes.includes(lib.MediaSubtype.SCREENSHOT);
+          } catch {
+            isScreenshot = false;
+          }
         }
       }
       if (!isScreenshot) {

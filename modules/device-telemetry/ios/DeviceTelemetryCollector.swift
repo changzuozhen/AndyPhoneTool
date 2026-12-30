@@ -182,9 +182,11 @@ enum DeviceTelemetryCollector {
     maxFps: Int?
   ) {
     let block: () -> (Int?, Int?, Double?, Int?) = {
-      let screen = UIApplication.shared.connectedScenes
-        .compactMap { $0 as? UIWindowScene }
-        .first?.screen ?? UIScreen.main
+      guard let screen = UIApplication.shared.connectedScenes
+        .compactMap({ $0 as? UIWindowScene })
+        .first?.screen else {
+        return (nil, nil, nil, nil)
+      }
       let nativeBounds = screen.nativeBounds
       let widthPx = nativeBounds.width.isFinite && nativeBounds.width > 0
         ? Int(nativeBounds.width)

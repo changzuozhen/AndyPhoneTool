@@ -6,6 +6,7 @@ import {
   TextInput,
   View,
   type StyleProp,
+  type TextInputInstance,
   type TextInputProps,
   type ViewStyle,
 } from 'react-native';
@@ -28,7 +29,7 @@ export interface NasPasswordInputProps
  * - 受控显隐状态（由父弹窗控制开关与关闭时自动重置为隐藏）；
  * - 关闭自动首字母大写、自动纠正与拼写检查，防止明文态误改密码字符。
  */
-export const NasPasswordInput = React.forwardRef<TextInput, NasPasswordInputProps>(
+export const NasPasswordInput = React.forwardRef<TextInputInstance, NasPasswordInputProps>(
   function NasPasswordInput(
     {
       visible,

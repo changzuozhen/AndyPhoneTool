@@ -15,6 +15,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -44,7 +45,7 @@ export function QuickTagDock({
   const [draftName, setDraftName] = useState('');
   const [activeId, setActiveId] = useState<string | null>(null);
   const activeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   const iosAccessoryId = Platform.OS === 'ios' ? QUICK_TAG_ACCESSORY_ID : undefined;
 
   useEffect(() => {

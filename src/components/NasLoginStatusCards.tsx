@@ -8,6 +8,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from 'react-native';
 
@@ -409,7 +410,7 @@ export interface NasOtpStepSectionProps {
   noticeText?: string | null;
   otpValue: string;
   onChangeOtp: (text: string) => void;
-  otpInputRef: React.RefObject<TextInput | null>;
+  otpInputRef: React.RefObject<TextInputInstance | null>;
   inputAccessoryViewID?: string;
   onFocusOtp: () => void;
   onSubmitOtp: () => void;

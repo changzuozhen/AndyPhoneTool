@@ -6,7 +6,7 @@
 
 | 工具 | 版本 | 说明 |
 |------|------|------|
-| Node.js | >= 20 | 项目含 `.nvmrc`，推荐用 [nvm](https://github.com/nvm-sh/nvm) |
+| Node.js | >= 22.13 | 项目含 `.nvmrc`，推荐用 [nvm](https://github.com/nvm-sh/nvm) |
 | npm | 随 Node 附带 | |
 | zsh | 可选 | 仅 `--zsh` 全局 `aptool` 时需要 |
 | Git | 可选 | 克隆仓库用 |
