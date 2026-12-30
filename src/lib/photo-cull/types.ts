@@ -63,6 +63,12 @@ export interface FocusPoint {
   label?: string;
 }
 
+export interface SynologyGroupFileMember {
+  id: number;
+  filename: string;
+  filesize: number;
+}
+
 export interface CullAsset {
   id: string;
   source: PhotoSourceKind;
@@ -82,12 +88,31 @@ export interface CullAsset {
   groupStem?: string;
   sidecarBadges?: string[];
   synologyItemIds?: number[];
+  synologyFiles?: SynologyGroupFileMember[];
   rating?: number;
   burstGroupId?: string;
   burstIndex?: number;
   burstTotal?: number;
   focusPoint?: FocusPoint;
   subtitle?: string;
+}
+
+export interface NasCleanupGroupItem {
+  assetId: string;
+  asset: CullAsset;
+  space: SynologyPhotosSpace;
+  title: string;
+  subtitle: string;
+  itemIds: number[];
+  files: SynologyGroupFileMember[];
+  totalBytes: number;
+}
+
+export interface NasCleanupManifest {
+  groups: NasCleanupGroupItem[];
+  groupCount: number;
+  totalFileCount: number;
+  totalBytes: number;
 }
 
 export interface CameraReviewPreset {

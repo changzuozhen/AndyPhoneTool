@@ -1,8 +1,8 @@
 # 相册滑卡整理（光筛 / Photo Cull）· 交互与架构设计规格
 
-> **状态**：设计定稿（待按 P0–P3 分阶段重构落地）· **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
+> **状态**：P0–P3 已分阶段重构落地 · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
 >
-> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`、`src/components/photo-cull/*`、`src/lib/synology/nasKeychain.ts`。
+> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`）、`src/lib/synology/nasKeychain.ts`。
 
 ## 1. 文档定位与核心设计原则
 

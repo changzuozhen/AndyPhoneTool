@@ -17,7 +17,9 @@ import {
 } from '../src/lib/net-speed/speedMetrics.ts';
 import {
   buildEffectiveReviewedMap,
+  buildNasCleanupManifest,
   buildSynologyThumbnailUrl,
+  canConfirmNasCleanup,
   clusterBurstAssets,
   computeLocalCommitMutations,
   computeMonthSlices,
@@ -27,6 +29,7 @@ import {
   createInitialDeckState,
   cullDeckReducer,
   DEFAULT_FAVORITE_ALBUM,
+  extractCommittedOneStarNasAssets,
   filterAssetsByScope,
   filterNasAssetsByRating,
   filterPendingByTab,
@@ -40,10 +43,12 @@ import {
   mergePaginatedAssets,
   normalizePhotoStem,
   reconcileLocalPersistedReviewedIds,
+  reconcileNasCleanupCandidates,
   reconcileReviewedIds,
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   selectNasGridThumbSize,
+  shouldOfferPostCommitCleanup,
 } from '../src/lib/photo-cull/cullEngine.ts';
 import {
   buildNasPendingServerKey,
@@ -1670,5 +1675,170 @@ test('PhotoCull P2-①..④: 相机预设增删改置顶、NAS 状态筛选、>2
   assert.deepEqual(
     outputs,
     tasks.map((x) => x * 2),
+  );
+});
+
+test('PhotoCull P3-①..④: 阶段二 1★ 专门清理（starOnlyGuard 护栏、RAW/JPG/XML 副文件清单展开、回收站勾选门禁与失败保留重试）', () => {
+  const rawItems: SynologyRawItem[] = [
+    {
+      id: 701,
+      filename: 'DSC09001.JPG',
+      filesize: 9_200_000,
+      time: 1767100100,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/701',
+      rating: 1,
+      folderId: 55,
+      folderPath: '/camera-inbox',
+    },
+    {
+      id: 702,
+      filename: 'DSC09001.ARW',
+      filesize: 44_800_000,
+      time: 1767100100,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/702',
+      rating: 1,
+      folderId: 55,
+      folderPath: '/camera-inbox',
+    },
+    {
+      id: 801,
+      filename: 'C0088.MP4',
+      filesize: 120_000_000,
+      time: 1767100200,
+      type: 'video',
+      thumbnailUri: 'https://nas.local/m/801',
+      rating: 1,
+      folderId: 55,
+      folderPath: '/camera-inbox',
+    },
+    {
+      id: 802,
+      filename: 'C0088M01.XML',
+      filesize: 14_500,
+      time: 1767100200,
+      type: 'other',
+      thumbnailUri: '',
+      rating: 1,
+      folderId: 55,
+      folderPath: '/camera-inbox',
+    },
+    {
+      id: 901,
+      filename: 'DSC09005.JPG',
+      filesize: 8_000_000,
+      time: 1767100300,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/901',
+      rating: 3, // 3★ 入库照片不得进入 1★ 清理池
+      folderId: 55,
+      folderPath: '/camera-inbox',
+    },
+  ];
+
+  const grouped = groupSynologyStemAssets(rawItems, { space: 'shared' });
+  assert.equal(grouped.length, 3);
+
+  // 仅已提交 1★ 且无未同步草稿覆盖的条目才进入阶段二清理候选集
+  const candidates = extractCommittedOneStarNasAssets(grouped, {});
+  assert.equal(candidates.length, 2);
+
+  // ① starOnlyGuard 护栏：相机预设默认隐藏直接删除入口，且禁止执行清理
+  assert.equal(
+    shouldOfferPostCommitCleanup({ committedOneStarCount: 2, starOnlyGuard: true }),
+    false,
+  );
+  assert.equal(
+    shouldOfferPostCommitCleanup({ committedOneStarCount: 2, starOnlyGuard: false }),
+    true,
+  );
+  assert.equal(
+    shouldOfferPostCommitCleanup({ committedOneStarCount: 0, starOnlyGuard: false }),
+    false,
+  );
+
+  // ② 清理清单完整展开每组 RAW / JPG / MP4 / M01.XML 全部副文件、文件总数与精确总字节
+  const manifest = buildNasCleanupManifest(candidates);
+  assert.equal(manifest.groupCount, 2);
+  assert.equal(manifest.totalFileCount, 4);
+  assert.equal(manifest.totalBytes, 9_200_000 + 44_800_000 + 120_000_000 + 14_500);
+  assert.deepEqual(
+    manifest.groups.map((g) => g.files.map((f) => f.filename)),
+    [
+      ['C0088.MP4', 'C0088M01.XML'],
+      ['DSC09001.JPG', 'DSC09001.ARW'],
+    ],
+  );
+  assert.deepEqual(
+    manifest.groups.map((g) => g.itemIds),
+    [
+      [801, 802],
+      [701, 702],
+    ],
+  );
+
+  // 支持部分勾选重算清单
+  const partialManifest = buildNasCleanupManifest(candidates, {
+    [candidates[1].id]: true,
+  });
+  assert.equal(partialManifest.groupCount, 1);
+  assert.equal(partialManifest.totalFileCount, 2);
+  assert.equal(partialManifest.totalBytes, 54_000_000);
+
+  // ③ 未显式勾选 DSM 回收站风险确认、开启 starOnlyGuard、提交中或未选任何条目时，严格禁用确认按钮
+  assert.equal(
+    canConfirmNasCleanup({
+      manifest,
+      recycleBinAcknowledged: false,
+      starOnlyGuard: false,
+      busy: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canConfirmNasCleanup({
+      manifest,
+      recycleBinAcknowledged: true,
+      starOnlyGuard: true,
+      busy: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canConfirmNasCleanup({
+      manifest,
+      recycleBinAcknowledged: true,
+      starOnlyGuard: false,
+      busy: true,
+    }),
+    false,
+  );
+  assert.equal(
+    canConfirmNasCleanup({
+      manifest: buildNasCleanupManifest(candidates, {}),
+      recycleBinAcknowledged: true,
+      starOnlyGuard: false,
+      busy: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canConfirmNasCleanup({
+      manifest,
+      recycleBinAcknowledged: true,
+      starOnlyGuard: false,
+      busy: false,
+    }),
+    true,
+  );
+
+  // ④ 部分删除成功 / 部分失败对账：移除已删组，保留失败组以便一键重试
+  const reconciled = reconcileNasCleanupCandidates(candidates, [candidates[0].id]);
+  assert.equal(reconciled.remainingCandidates.length, 1);
+  assert.equal(reconciled.remainingCandidates[0].id, candidates[1].id);
+  assert.deepEqual(
+    reconciled.remainingCandidates[0].synologyFiles?.map((f) => f.filename),
+    ['DSC09001.JPG', 'DSC09001.ARW'],
   );
 });

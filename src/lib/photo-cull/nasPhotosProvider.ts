@@ -22,6 +22,7 @@ import type {
   CullSortOrder,
   NasAlbumEntry,
   NasBrowseMode,
+  NasCleanupGroupItem,
   NasFolderEntry,
   SynologyPhotosSpace,
   SynologyRawItem,
@@ -433,4 +434,139 @@ export async function updateNasPhotoRatings(
     }
   }
   return { succeededCount, failedCount, succeededAssetIds, failedAssetIds, refreshedSid };
+}
+
+export interface NasDeleteFailureItem {
+  assetId: string;
+  title: string;
+  reason: string;
+}
+
+export interface DeleteNasPhotoGroupsResult {
+  succeededCount: number;
+  succeededFileCount: number;
+  freedBytes: number;
+  failedCount: number;
+  succeededAssetIds: string[];
+  failedGroups: NasDeleteFailureItem[];
+  refreshedSid?: string;
+}
+
+/**
+ * Layer 6 阶段二高危二次确认后执行群晖原文件删除：
+ * - 按同词干整组 itemIds 调用 SYNO.Foto(Team).Browse.Item method=delete；
+ * - 若特定 DSM 版本返回 102/103（方法由后台文件任务提供），平滑回退至 BackgroundTask.File method=delete；
+ * - 支持会话过期（105/106/107/119）单次静默重登续传，单组失败不中断其余组并保留失败组供一键重试。
+ */
+export async function deleteNasPhotoGroups(
+  cfg: NasServerConfig,
+  sid: string,
+  groups: readonly NasCleanupGroupItem[],
+  options?: {
+    onSessionExpiredRelogin?: () => Promise<string | null>;
+  },
+): Promise<DeleteNasPhotoGroupsResult> {
+  const baseUrl = buildNasBaseUrl(cfg);
+  let activeSid = sid;
+  let refreshedSid: string | undefined;
+  let reloginAttempted = false;
+
+  let succeededCount = 0;
+  let succeededFileCount = 0;
+  let freedBytes = 0;
+  let failedCount = 0;
+  const succeededAssetIds: string[] = [];
+  const failedGroups: NasDeleteFailureItem[] = [];
+
+  for (const g of groups) {
+    if (g.itemIds.length === 0) {
+      failedCount += 1;
+      failedGroups.push({
+        assetId: g.assetId,
+        title: g.title,
+        reason: '缺少群晖条目 ID',
+      });
+      continue;
+    }
+
+    const browseApi =
+      g.space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+    const bgTaskApi =
+      g.space === 'shared'
+        ? 'SYNO.FotoTeam.BackgroundTask.File'
+        : 'SYNO.Foto.BackgroundTask.File';
+
+    const executeDelete = async (token: string) => {
+      const primaryResp = await postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
+        api: browseApi,
+        version: '1',
+        method: 'delete',
+        id: JSON.stringify(g.itemIds),
+        _sid: token,
+      });
+      if (
+        !primaryResp.success &&
+        (primaryResp.error?.code === 102 || primaryResp.error?.code === 103)
+      ) {
+        return postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
+          api: bgTaskApi,
+          version: '1',
+          method: 'delete',
+          id: JSON.stringify(g.itemIds),
+          _sid: token,
+        });
+      }
+      return primaryResp;
+    };
+
+    try {
+      let resp = await executeDelete(activeSid);
+      if (
+        !resp.success &&
+        isSynologySessionExpiredCode(resp.error?.code ?? -1) &&
+        !reloginAttempted &&
+        options?.onSessionExpiredRelogin
+      ) {
+        reloginAttempted = true;
+        const newSid = await options.onSessionExpiredRelogin();
+        if (newSid) {
+          activeSid = newSid;
+          refreshedSid = newSid;
+          resp = await executeDelete(activeSid);
+        }
+      }
+
+      if (resp.success) {
+        succeededCount += 1;
+        succeededFileCount += g.files.length;
+        freedBytes += g.totalBytes;
+        succeededAssetIds.push(g.assetId);
+      } else {
+        const code = resp.error?.code ?? -1;
+        failedCount += 1;
+        failedGroups.push({
+          assetId: g.assetId,
+          title: g.title,
+          reason: mapSynologyError(code, 'foto'),
+        });
+      }
+    } catch (err) {
+      failedCount += 1;
+      failedGroups.push({
+        assetId: g.assetId,
+        title: g.title,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    succeededCount,
+    succeededFileCount,
+    freedBytes,
+    failedCount,
+    succeededAssetIds,
+    failedGroups,
+    refreshedSid,
+  };
 }

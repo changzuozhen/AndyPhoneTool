@@ -9,10 +9,13 @@ import type {
   CullSortOrder,
   HistoryEntry,
   MonthSliceSummary,
+  NasCleanupGroupItem,
+  NasCleanupManifest,
   NasRatingFilter,
   PendingMutation,
   QuickCapsule,
   ReviewFilterId,
+  SynologyGroupFileMember,
   SynologyPhotosSpace,
   SynologyRawItem,
 } from './types';
@@ -179,6 +182,11 @@ export function groupSynologyStemAssets(
       groupStem: enableStemGrouping ? bucket.displayStem : undefined,
       sidecarBadges: badges,
       synologyItemIds: bucket.all.map((it) => it.id),
+      synologyFiles: bucket.all.map((it) => ({
+        id: it.id,
+        filename: it.filename,
+        filesize: Math.max(0, it.filesize || 0),
+      })),
       rating: maxRating,
       focusPoint,
       subtitle: primary.folderPath || (space === 'personal' ? '个人空间' : '共享空间'),
@@ -1088,4 +1096,132 @@ export function computeNearbyAssets(
     if (asset) result.push({ asset, index: i });
   }
   return result;
+}
+
+/**
+ * Layer 6 阶段二「1★ 待清理」专门清理纯函数契约：
+ * - 展开每组连带的 RAW / JPG / HIF / MP4 / M01.XML 全部成员文件明细、实际总文件数与精确总字节；
+ * - 校验 starOnlyGuard 护栏与 DSM 回收站高危二次确认门禁；
+ * - 对账部分成功 / 部分失败结果，保留失败组以便一键重试。
+ */
+export function expandSynologyGroupFiles(asset: CullAsset): SynologyGroupFileMember[] {
+  if (asset.synologyFiles && asset.synologyFiles.length > 0) {
+    return asset.synologyFiles.map((f) => ({
+      id: f.id,
+      filename: f.filename,
+      filesize: Math.max(0, f.filesize || 0),
+    }));
+  }
+  const ids = asset.synologyItemIds ?? [];
+  if (ids.length <= 1) {
+    return [
+      {
+        id: ids[0] ?? 0,
+        filename: asset.filename,
+        filesize: Math.max(0, asset.fileSize || 0),
+      },
+    ];
+  }
+  const stem = asset.groupStem || asset.filename.replace(/\.[^.]+$/, '');
+  return ids.map((id, idx) => ({
+    id,
+    filename: idx === 0 ? asset.filename : `${stem} · 关联副文件 #${id}`,
+    filesize: idx === 0 ? Math.max(0, asset.fileSize || 0) : 0,
+  }));
+}
+
+export function extractCommittedOneStarNasAssets(
+  assets: readonly CullAsset[],
+  pendingMutations: Record<string, PendingMutation> = {},
+): CullAsset[] {
+  return assets.filter((a) => {
+    if (a.source !== 'synology') return false;
+    // 阶段二仅清理已同步写回服务端 1★ 且未在草稿中改标其他星级的条目
+    if (a.id in pendingMutations) return false;
+    return (a.rating ?? 0) === 1;
+  });
+}
+
+export function buildNasCleanupManifest(
+  candidates: readonly CullAsset[],
+  selectedIds?: ReadonlySet<string> | Record<string, boolean>,
+): NasCleanupManifest {
+  const isSelected = (id: string): boolean => {
+    if (!selectedIds) return true;
+    if ('has' in selectedIds && typeof selectedIds.has === 'function') {
+      return selectedIds.has(id);
+    }
+    return Boolean((selectedIds as Record<string, boolean>)[id]);
+  };
+
+  const groups: NasCleanupGroupItem[] = [];
+  let totalFileCount = 0;
+  let totalBytes = 0;
+
+  for (const asset of candidates) {
+    if (asset.source !== 'synology' || !isSelected(asset.id)) continue;
+    const files = expandSynologyGroupFiles(asset);
+    const itemIds =
+      asset.synologyItemIds && asset.synologyItemIds.length > 0
+        ? asset.synologyItemIds
+        : files.map((f) => f.id).filter((id) => id > 0);
+    const filesSum = files.reduce((acc, f) => acc + Math.max(0, f.filesize || 0), 0);
+    const groupBytes = filesSum > 0 ? filesSum : Math.max(0, asset.fileSize || 0);
+    const space: SynologyPhotosSpace = asset.id.startsWith('syno:personal:')
+      ? 'personal'
+      : 'shared';
+
+    groups.push({
+      assetId: asset.id,
+      asset,
+      space,
+      title: asset.groupStem ? `${asset.groupStem}（${files.length} 个文件）` : asset.filename,
+      subtitle: asset.subtitle || (space === 'personal' ? '个人空间' : '共享空间'),
+      itemIds,
+      files,
+      totalBytes: groupBytes,
+    });
+    totalFileCount += files.length;
+    totalBytes += groupBytes;
+  }
+
+  return {
+    groups,
+    groupCount: groups.length,
+    totalFileCount,
+    totalBytes,
+  };
+}
+
+export function shouldOfferPostCommitCleanup(params: {
+  committedOneStarCount: number;
+  starOnlyGuard: boolean;
+}): boolean {
+  return !params.starOnlyGuard && params.committedOneStarCount > 0;
+}
+
+export function canConfirmNasCleanup(params: {
+  manifest: NasCleanupManifest;
+  recycleBinAcknowledged: boolean;
+  starOnlyGuard: boolean;
+  busy: boolean;
+}): boolean {
+  if (params.starOnlyGuard || params.busy || !params.recycleBinAcknowledged) {
+    return false;
+  }
+  return params.manifest.groupCount > 0 && params.manifest.totalFileCount > 0;
+}
+
+export function reconcileNasCleanupCandidates(
+  candidates: readonly CullAsset[],
+  succeededAssetIds: readonly string[],
+): {
+  remainingCandidates: CullAsset[];
+  removedSet: Set<string>;
+} {
+  const removedSet = new Set(succeededAssetIds);
+  return {
+    remainingCandidates: candidates.filter((a) => !removedSet.has(a.id)),
+    removedSet,
+  };
 }

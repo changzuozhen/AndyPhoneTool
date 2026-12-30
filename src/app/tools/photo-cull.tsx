@@ -51,6 +51,7 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
+import { NasOneStarCleanupModal } from '@/components/photo-cull/NasOneStarCleanupModal';
 import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
 import {
@@ -68,6 +69,7 @@ import {
   createInitialDeckState,
   cullDeckReducer,
   DEFAULT_FAVORITE_ALBUM,
+  extractCommittedOneStarNasAssets,
   filterAssetsByScope,
   filterNasAssetsByRating,
   filterPendingByTab,
@@ -79,9 +81,11 @@ import {
   getCapsuleMonogram,
   mergePaginatedAssets,
   reconcileLocalPersistedReviewedIds,
+  reconcileNasCleanupCandidates,
   reconcileReviewedIds,
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
+  shouldOfferPostCommitCleanup,
 } from '@/lib/photo-cull/cullEngine';
 import {
   buildNasPendingServerKey,
@@ -108,6 +112,8 @@ import {
   requestLocalPhotoPermission,
 } from '@/lib/photo-cull/localMediaProvider';
 import {
+  deleteNasPhotoGroups,
+  type DeleteNasPhotoGroupsResult,
   fetchNasPhotoAssetsPage,
   NAS_PAGE_SIZE,
   NasFolderNotFoundError,
@@ -124,6 +130,7 @@ import type {
   CullSortOrder,
   NasAlbumEntry,
   NasBrowseMode,
+  NasCleanupGroupItem,
   NasRatingFilter,
   PendingMutation,
   PhotoSourceKind,
@@ -337,6 +344,14 @@ export default function PhotoCullScreen() {
   const loadingMoreRef = useRef(false);
   const inFlightThumbKeysRef = useRef<Set<string>>(new Set());
   const [nasCommitFailedCount, setNasCommitFailedCount] = useState(0);
+  // Layer 6 阶段二专门清理状态
+  const [postCommitStarBatchDone, setPostCommitStarBatchDone] = useState(false);
+  const [postCommitOneStarAssets, setPostCommitOneStarAssets] = useState<CullAsset[]>([]);
+  const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
+  const [cleanupCandidates, setCleanupCandidates] = useState<CullAsset[]>([]);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [lastCleanupResult, setLastCleanupResult] =
+    useState<DeleteNasPhotoGroupsResult | null>(null);
 
   const [localCapsules, setLocalCapsules] = useState<QuickCapsule[]>(DEFAULT_LOCAL_CAPSULES);
   const [localPerm, setLocalPerm] = useState<'unknown' | 'all' | 'limited' | 'denied'>('unknown');
@@ -848,6 +863,8 @@ export default function PhotoCullScreen() {
       setErrorMsg(null);
       setCommitNotice(null);
       setMissingPresetInfo(null);
+      setPostCommitStarBatchDone(false);
+      setPostCommitOneStarAssets([]);
       loadingMoreRef.current = false;
       setLoadingMore(false);
 
@@ -1769,10 +1786,13 @@ export default function PhotoCullScreen() {
     setErrorMsg(null);
     setCommitNotice(null);
     setNasCommitFailedCount(0);
+    setPostCommitStarBatchDone(false);
+    setPostCommitOneStarAssets([]);
     try {
       const committedIds: string[] = [];
       const removedLocalTrashIds = new Set<string>();
       const committedNasRatings = new Map<string, number>();
+      const justCommittedOneStar: CullAsset[] = [];
       const successNotes: string[] = [];
       const failureNotes: string[] = [];
 
@@ -1847,12 +1867,23 @@ export default function PhotoCullScreen() {
           }
           if (res.succeededAssetIds.length > 0) {
             committedIds.push(...res.succeededAssetIds);
+            const synoItemById = new Map(synoItems.map((m) => [m.assetId, m.asset] as const));
             for (const id of res.succeededAssetIds) {
               const r = ratingByAssetId.get(id);
-              if (typeof r === 'number') committedNasRatings.set(id, r);
+              if (typeof r === 'number') {
+                committedNasRatings.set(id, r);
+                if (r === 1) {
+                  const baseAsset = synoItemById.get(id);
+                  if (baseAsset) {
+                    justCommittedOneStar.push({ ...baseAsset, rating: 1 });
+                  }
+                }
+              }
             }
           }
           if (res.succeededCount > 0) {
+            setPostCommitStarBatchDone(true);
+            setPostCommitOneStarAssets(justCommittedOneStar);
             successNotes.push(`同步群晖星标 ${res.succeededCount} 组（未删除原文件）`);
           }
           if (res.failedCount > 0) {
@@ -1907,10 +1938,125 @@ export default function PhotoCullScreen() {
 
   // === 衍生状态（单次 Memo 汇总，避免重复遍历/随机洗牌） ===
   const isNasMode = source === 'synology';
+  const isStarOnlyGuardActive = Boolean(isNasMode && activePreset?.starOnlyGuard);
   const activeReviewTabs = isNasMode ? NAS_REVIEW_TABS : LOCAL_REVIEW_TABS;
   const pendingItems = useMemo(
     () => Object.values(deckState.pendingMutations).sort((a, b) => b.createdAt - a.createdAt),
     [deckState.pendingMutations],
+  );
+  const committedOneStarAssets = useMemo(
+    () => extractCommittedOneStarNasAssets(allAssets, activeSourcePending),
+    [activeSourcePending, allAssets],
+  );
+
+  const openOneStarCleanup = useCallback(
+    (targets: CullAsset[]) => {
+      if (isStarOnlyGuardActive || targets.length === 0) return;
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+      setCleanupCandidates(targets);
+      setLastCleanupResult(null);
+      setCleanupModalOpen(true);
+      void resolveThumbBatch(targets.slice(0, 36), 'thumb');
+    },
+    [isStarOnlyGuardActive, resolveThumbBatch],
+  );
+
+  const handleExecuteNasCleanup = useCallback(
+    async (groups: NasCleanupGroupItem[]) => {
+      if (groups.length === 0 || isStarOnlyGuardActive) return;
+      if (!fotoSid || !nasCfg.host) {
+        setErrorMsg('NAS 会话未就绪，请先连接群晖 NAS');
+        openNasModal();
+        return;
+      }
+      setCleanupBusy(true);
+      setErrorMsg(null);
+      try {
+        const res = await deleteNasPhotoGroups(nasCfg, fotoSid, groups, {
+          onSessionExpiredRelogin: async () => {
+            const relogin = await trySilentRelogin(nasCfg, 'Foto');
+            if (relogin.ok) {
+              setFotoSid(relogin.sid);
+              return relogin.sid;
+            }
+            if (relogin.reason === 'two_factor_required') {
+              enterNasOtpStep(
+                relogin.deviceTokenExpired
+                  ? '此设备的可信状态已失效，请输入 6 位验证码后重试清理'
+                  : '相册会话已过期，请输入 6 位验证码后重试清理',
+              );
+            }
+            return null;
+          },
+        });
+        if (res.refreshedSid) {
+          setFotoSid(res.refreshedSid);
+        }
+        setLastCleanupResult(res);
+
+        if (res.succeededAssetIds.length > 0) {
+          const { remainingCandidates, removedSet } = reconcileNasCleanupCandidates(
+            cleanupCandidates,
+            res.succeededAssetIds,
+          );
+          setCleanupCandidates(remainingCandidates);
+          setPostCommitOneStarAssets((prev) => prev.filter((a) => !removedSet.has(a.id)));
+          setAllAssets((prev) => prev.filter((a) => !removedSet.has(a.id)));
+          setOwnedDeck((prev) => {
+            if (prev.source !== 'synology') return prev;
+            const nextAssets = prev.deck.assets.filter((a) => !removedSet.has(a.id));
+            return {
+              ...prev,
+              deck: {
+                ...prev.deck,
+                assets: nextAssets,
+                currentIndex: Math.min(prev.deck.currentIndex, nextAssets.length),
+              },
+            };
+          });
+          setCommitNotice(
+            `已清理 ${res.succeededCount} 组（${res.succeededFileCount} 个文件），释放 ${formatBytes(res.freedBytes)}`,
+          );
+        }
+
+        if (Platform.OS !== 'web') {
+          void Haptics.notificationAsync(
+            res.failedCount > 0
+              ? Haptics.NotificationFeedbackType.Warning
+              : Haptics.NotificationFeedbackType.Success,
+          );
+        }
+      } finally {
+        setCleanupBusy(false);
+      }
+    },
+    [
+      cleanupCandidates,
+      enterNasOtpStep,
+      fotoSid,
+      isStarOnlyGuardActive,
+      nasCfg,
+      openNasModal,
+    ],
+  );
+
+  const cleanupModalElement = (
+    <NasOneStarCleanupModal
+      visible={cleanupModalOpen}
+      candidates={cleanupCandidates}
+      starOnlyGuard={isStarOnlyGuardActive}
+      busy={cleanupBusy}
+      lastResult={lastCleanupResult}
+      mapAssetUri={mapAssetUri}
+      onExecuteCleanup={handleExecuteNasCleanup}
+      onClose={() => {
+        if (!cleanupBusy) {
+          setCleanupModalOpen(false);
+        }
+      }}
+    />
   );
   const trashBytes = useMemo(
     () =>
@@ -2621,7 +2767,7 @@ export default function PhotoCullScreen() {
           })}
         </ScrollView>
 
-        {(commitNotice || errorMsg) && (
+        {(commitNotice || errorMsg || (isNasMode && postCommitStarBatchDone)) && (
           <View style={{ paddingHorizontal: 14, paddingBottom: 6, gap: 6 }}>
             {commitNotice && (
               <View style={styles.successBanner}>
@@ -2629,6 +2775,34 @@ export default function PhotoCullScreen() {
                 <Text style={styles.successBannerText}>{commitNotice}</Text>
               </View>
             )}
+            {isNasMode && postCommitStarBatchDone && isStarOnlyGuardActive && (
+              <View style={styles.guardSafeBanner}>
+                <Ionicons name="shield-checkmark" size={16} color={AppTheme.success} />
+                <Text style={styles.guardSafeText}>
+                  已完成星标标记，等待下游归档流程处理
+                </Text>
+              </View>
+            )}
+            {isNasMode &&
+              postCommitStarBatchDone &&
+              shouldOfferPostCommitCleanup({
+                committedOneStarCount: postCommitOneStarAssets.length,
+                starOnlyGuard: isStarOnlyGuardActive,
+              }) && (
+                <Pressable
+                  onPress={() => openOneStarCleanup(postCommitOneStarAssets)}
+                  style={({ pressed }) => [
+                    styles.stageTwoEntryCard,
+                    pressed && { opacity: 0.82 },
+                  ]}
+                >
+                  <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
+                  <Text style={styles.stageTwoEntryText}>
+                    前往清理 1★ 淘汰照片（{postCommitOneStarAssets.length} 组）
+                  </Text>
+                  <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
+                </Pressable>
+              )}
             {errorMsg && (
               <View style={styles.dangerBanner}>
                 <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
@@ -2846,6 +3020,7 @@ export default function PhotoCullScreen() {
           }}
           onClose={() => setPreviewState(null)}
         />
+        {cleanupModalElement}
       </View>
     );
   }
@@ -3192,6 +3367,38 @@ export default function PhotoCullScreen() {
                   相机预设 · 仅标星安全模式（不会直接删除原文件）
                 </Text>
               </View>
+            )}
+
+            {nasRatingFilter === 'one_star' && !isStarOnlyGuardActive && (
+              committedOneStarAssets.length > 0 ? (
+                <Pressable
+                  onPress={() => openOneStarCleanup(committedOneStarAssets)}
+                  style={({ pressed }) => [
+                    styles.stageTwoEntryCard,
+                    pressed && { opacity: 0.82 },
+                  ]}
+                >
+                  <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.stageTwoEntryText}>
+                      前往清理 1★ 淘汰照片（{committedOneStarAssets.length} 组）
+                    </Text>
+                    <Text style={styles.stageTwoEntrySub}>
+                      展开成组 RAW/JPG/XML 文件清单并经二次确认后清理
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
+                </Pressable>
+              ) : (
+                reviewTabCounts.star_1 > 0 && (
+                  <View style={styles.warnNoticeBox}>
+                    <Ionicons name="information-circle-outline" size={16} color={AppTheme.accentWarm} />
+                    <Text style={styles.noticeText}>
+                      当前有 {reviewTabCounts.star_1} 组 1★ 草稿尚未写回群晖，请先进入待同步星标提交后再执行清理。
+                    </Text>
+                  </View>
+                )
+              )
             )}
 
             {missingPresetInfo && (
@@ -3952,6 +4159,7 @@ export default function PhotoCullScreen() {
         }}
         onClose={() => setScopeBrowserState((prev) => ({ ...prev, open: false }))}
       />
+      {cleanupModalElement}
     </View>
   );
 }
@@ -4111,6 +4319,28 @@ const styles = StyleSheet.create({
     color: AppTheme.success,
     fontSize: 12,
     fontWeight: '600',
+  },
+  stageTwoEntryCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255,107,107,0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.48)',
+  },
+  stageTwoEntryText: {
+    flex: 1,
+    color: AppTheme.danger,
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  stageTwoEntrySub: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    marginTop: 2,
   },
   missingFolderCard: {
     gap: 8,
