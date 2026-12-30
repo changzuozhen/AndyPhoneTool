@@ -5,6 +5,10 @@
 
 export type PhotoSourceKind = 'local' | 'synology' | 'demo';
 
+export type SynologyPhotosSpace = 'shared' | 'personal';
+
+export type NasRatingFilter = 'unrated' | 'all' | 'one_star';
+
 export type CullScopeId =
   | 'all'
   | 'blindbox30'
@@ -17,7 +21,16 @@ export type CullSortOrder = 'newest' | 'oldest';
 
 export type CullGestureMode = 'four_way' | 'phoom_up';
 
-export type ReviewFilterId = 'all' | 'trash' | 'favorite' | 'album' | 'star';
+export type ReviewFilterId =
+  | 'all'
+  | 'trash'
+  | 'favorite'
+  | 'album'
+  | 'star'
+  | 'star_1'
+  | 'star_3'
+  | 'star_4'
+  | 'star_5';
 
 export type CullDecision = 'keep' | 'trash' | 'favorite' | 'skip';
 
@@ -33,6 +46,9 @@ export interface CullAsset {
   mediaType: 'photo' | 'video';
   filename: string;
   uri: string;
+  thumbUri?: string;
+  previewUri?: string;
+  folderId?: number;
   width: number;
   height: number;
   createdAt: number;
@@ -49,6 +65,24 @@ export interface CullAsset {
   burstTotal?: number;
   focusPoint?: FocusPoint;
   subtitle?: string;
+}
+
+export interface CameraReviewPreset {
+  id: string;
+  name: string;
+  space: SynologyPhotosSpace;
+  folderPath: string;
+  enableStemGrouping: boolean;
+  defaultFilter: NasRatingFilter;
+  starOnlyGuard: boolean;
+  pinned?: boolean;
+}
+
+export interface PhotoCullPrefs {
+  gestureMode: CullGestureMode;
+  sortOrder: CullSortOrder;
+  activePresetId?: string | null;
+  nasSpace?: SynologyPhotosSpace;
 }
 
 export interface QuickCapsule {
@@ -75,10 +109,12 @@ export type HistoryActionKind = 'decide' | 'rescue';
 
 export interface HistoryEntry {
   kind: HistoryActionKind;
+  source?: PhotoSourceKind;
   assetId: string;
   assetFilename: string;
   prevIndex: number;
   prevDecision?: CullDecision;
+  prevSessionSkipped?: boolean;
   decision?: CullDecision;
   capsuleLabel?: string;
   targetAlbumName?: string;
@@ -92,6 +128,7 @@ export interface CullDeckState {
   currentIndex: number;
   reviewedIds: Record<string, CullDecision>;
   pendingMutations: Record<string, PendingMutation>;
+  sessionSkippedIds: string[];
   history: HistoryEntry[];
   zoomLocked: boolean;
   zoomScale: number;
@@ -111,9 +148,11 @@ export interface SynologyRawItem {
   time: number;
   type: 'photo' | 'video' | 'live' | string;
   thumbnailUri: string;
+  previewUri?: string;
   width?: number;
   height?: number;
   rating?: number;
   focusPoint?: FocusPoint;
+  folderId?: number;
   folderPath?: string;
 }

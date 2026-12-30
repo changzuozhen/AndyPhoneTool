@@ -12,10 +12,35 @@ import type {
   PendingMutation,
   QuickCapsule,
   ReviewFilterId,
+  SynologyPhotosSpace,
   SynologyRawItem,
 } from './types';
 
 export const DEFAULT_FAVORITE_ALBUM = '光筛精选';
+
+export const NAS_SCHEME_A_STARS: Record<
+  Exclude<CullDecision, 'skip'>,
+  { starRating: 1 | 3 | 5; label: string }
+> = {
+  trash: { starRating: 1, label: '1★ 淘汰' },
+  keep: { starRating: 3, label: '3★ 入库' },
+  favorite: { starRating: 5, label: '5★ 精选' },
+};
+
+export function formatNasStarLabel(starRating?: number): string {
+  switch (starRating) {
+    case 1:
+      return '1★ 淘汰';
+    case 3:
+      return '3★ 入库';
+    case 4:
+      return '4★ 优选';
+    case 5:
+      return '5★ 精选';
+    default:
+      return typeof starRating === 'number' && starRating > 0 ? `${starRating}★` : '未标星';
+  }
+}
 
 const RAW_EXTS = new Set(['.arw', '.cr2', '.cr3', '.dng', '.raf', '.nef']);
 const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.hif', '.heic', '.heif', '.png', '.tif', '.tiff']);
@@ -51,10 +76,22 @@ export function normalizePhotoStem(filename: string): {
   return { stem: stem.toLowerCase(), ext, kind };
 }
 
-export function groupSynologyStemAssets(items: SynologyRawItem[]): CullAsset[] {
+export interface GroupSynologyOptions {
+  space?: SynologyPhotosSpace;
+  enableStemGrouping?: boolean;
+}
+
+export function groupSynologyStemAssets(
+  items: SynologyRawItem[],
+  options: GroupSynologyOptions = {},
+): CullAsset[] {
+  const space: SynologyPhotosSpace = options.space ?? 'shared';
+  const enableStemGrouping = options.enableStemGrouping ?? true;
+
   const groups = new Map<
     string,
     {
+      stemPart: string;
       displayStem: string;
       raws: SynologyRawItem[];
       photos: SynologyRawItem[];
@@ -66,12 +103,17 @@ export function groupSynologyStemAssets(items: SynologyRawItem[]): CullAsset[] {
 
   for (const item of items) {
     const parsed = normalizePhotoStem(item.filename);
-    const key = parsed.stem || String(item.id);
-    let bucket = groups.get(key);
+    const stemPart = enableStemGrouping ? parsed.stem || String(item.id) : String(item.id);
+    const dirPrefix =
+      item.folderId !== undefined ? String(item.folderId) : (item.folderPath ?? '').trim();
+    const groupKey = enableStemGrouping ? `${dirPrefix}:${stemPart}` : `item:${item.id}`;
+
+    let bucket = groups.get(groupKey);
     if (!bucket) {
       const dotIdx = item.filename.lastIndexOf('.');
       const baseStem = dotIdx > 0 ? item.filename.slice(0, dotIdx) : item.filename;
       bucket = {
+        stemPart,
         displayStem: parsed.kind === 'sidecar' ? baseStem.replace(/M01$/i, '') : baseStem,
         raws: [],
         photos: [],
@@ -79,7 +121,7 @@ export function groupSynologyStemAssets(items: SynologyRawItem[]): CullAsset[] {
         sidecars: [],
         all: [],
       };
-      groups.set(key, bucket);
+      groups.set(groupKey, bucket);
     }
     bucket.all.push(item);
     if (parsed.kind === 'raw') bucket.raws.push(item);
@@ -89,40 +131,56 @@ export function groupSynologyStemAssets(items: SynologyRawItem[]): CullAsset[] {
   }
 
   const assets: CullAsset[] = [];
-  for (const [stemKey, bucket] of groups.entries()) {
+  for (const bucket of groups.values()) {
     const primary =
-      bucket.photos[0] ?? bucket.videos[0] ?? bucket.raws[0] ?? bucket.sidecars[0] ?? bucket.all[0];
+      bucket.photos[0] ??
+      bucket.videos[0] ??
+      bucket.raws[0] ??
+      bucket.sidecars[0] ??
+      bucket.all[0];
     if (!primary) continue;
 
     const badges: string[] = [];
     if (bucket.raws.length > 0 && bucket.photos.length > 0) badges.push('RAW+JPG');
     else if (bucket.raws.length > 0) badges.push('单RAW');
     if (bucket.videos.length > 0 && bucket.sidecars.length > 0) badges.push('MP4+XML');
-    else if (bucket.sidecars.length > 0 && bucket.videos.length === 0 && bucket.photos.length === 0) {
+    else if (
+      bucket.sidecars.length > 0 &&
+      bucket.videos.length === 0 &&
+      bucket.photos.length === 0
+    ) {
       badges.push('孤立侧车');
     }
 
     const totalSize = bucket.all.reduce((acc, it) => acc + Math.max(0, it.filesize || 0), 0);
     const maxRating = bucket.all.reduce((acc, it) => Math.max(acc, it.rating ?? 0), 0);
     const focusPoint = bucket.all.find((it) => it.focusPoint)?.focusPoint;
+    const folderToken =
+      primary.folderId !== undefined
+        ? String(primary.folderId)
+        : (primary.folderPath ?? '').trim() || 'path';
+    const previewUri = primary.previewUri || primary.thumbnailUri;
 
     assets.push({
-      id: `syno:${stemKey}:${primary.id}`,
+      id: `syno:${space}:${folderToken}:${bucket.stemPart}:${primary.id}`,
       source: 'synology',
       mediaType: bucket.videos.length > 0 && bucket.photos.length === 0 ? 'video' : 'photo',
       filename: primary.filename,
-      uri: primary.thumbnailUri,
+      uri: previewUri,
+      thumbUri: primary.thumbnailUri,
+      previewUri,
+      folderId: primary.folderId,
       width: primary.width ?? 1600,
       height: primary.height ?? 1067,
       createdAt: (primary.time || 0) * 1000,
       fileSize: totalSize,
       fileSizeEstimated: false,
-      groupStem: bucket.displayStem,
+      groupStem: enableStemGrouping ? bucket.displayStem : undefined,
       sidecarBadges: badges,
       synologyItemIds: bucket.all.map((it) => it.id),
       rating: maxRating,
       focusPoint,
-      subtitle: primary.folderPath ?? '/camera',
+      subtitle: primary.folderPath || (space === 'personal' ? '个人空间' : '共享空间'),
     });
   }
 
@@ -190,6 +248,53 @@ export function sortCullAssets(
     return copy.sort((a, b) => a.createdAt - b.createdAt);
   }
   return copy.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export function mapNasRatingToDecision(rating: number): Exclude<CullDecision, 'skip'> {
+  if (rating === 1) return 'trash';
+  if (rating >= 4) return 'favorite';
+  return 'keep';
+}
+
+/**
+ * 构建当前数据源的有效已审状态表：
+ * - NAS 模式以服务端 `asset.rating > 0` 为已审事实源，叠加当前 serverKey 下尚未提交的 `pendingMutations`；
+ * - 本机 / 演示模式以 `persistedReviewedIds`（显式 keep 或已提交项）叠加 `pendingMutations`；
+ * - 任何本轮内存跳过的 `sessionSkippedIds` 不计入已审表，重进范围时自然复现。
+ */
+export function buildEffectiveReviewedMap(
+  assets: readonly CullAsset[],
+  persistedReviewedIds: Record<string, CullDecision> = {},
+  pendingMutations: Record<string, PendingMutation> = {},
+): Record<string, CullDecision> {
+  const effective: Record<string, CullDecision> = {};
+
+  for (const [id, decision] of Object.entries(persistedReviewedIds)) {
+    if (decision !== 'skip' && !id.startsWith('syno:')) {
+      effective[id] = decision;
+    }
+  }
+
+  for (const asset of assets) {
+    if (asset.source === 'synology') {
+      const pending = pendingMutations[asset.id];
+      if (pending) {
+        effective[asset.id] = pending.decision;
+      } else if ((asset.rating ?? 0) > 0) {
+        effective[asset.id] = mapNasRatingToDecision(asset.rating ?? 0);
+      }
+    } else if (asset.id in pendingMutations) {
+      effective[asset.id] = pendingMutations[asset.id].decision;
+    }
+  }
+
+  for (const [id, pending] of Object.entries(pendingMutations)) {
+    if (!(id in effective)) {
+      effective[id] = pending.decision;
+    }
+  }
+
+  return effective;
 }
 
 export function computeMonthSlices(
@@ -289,12 +394,14 @@ export function createInitialDeckState(
   assets: CullAsset[],
   reviewedIds: Record<string, CullDecision> = {},
   pendingMutations: Record<string, PendingMutation> = {},
+  sessionSkippedIds: string[] = [],
 ): CullDeckState {
   return {
     assets,
     currentIndex: 0,
     reviewedIds: { ...reviewedIds },
     pendingMutations: { ...pendingMutations },
+    sessionSkippedIds: [...sessionSkippedIds],
     history: [],
     zoomLocked: false,
     zoomScale: 1,
@@ -325,28 +432,88 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
 
       const prevPending = state.pendingMutations[current.id] ?? null;
       const prevDecision = state.reviewedIds[current.id];
-      const nextReviewed = { ...state.reviewedIds, [current.id]: action.decision };
+      const prevSessionSkipped = state.sessionSkippedIds.includes(current.id);
+      const nextReviewed = { ...state.reviewedIds };
       const nextPending = { ...state.pendingMutations };
 
-      let createdPending: PendingMutation | null = null;
-      const needsCommit =
-        action.decision === 'trash' ||
-        action.decision === 'favorite' ||
-        Boolean(action.capsule?.targetAlbumName) ||
-        typeof action.capsule?.starRating === 'number';
+      // D4：下滑「仅本轮跳过」仅写入内存 sessionSkippedIds，绝不进入持久化 reviewedIds 或 pendingMutations
+      if (action.decision === 'skip') {
+        delete nextReviewed[current.id];
+        delete nextPending[current.id];
+        const nextSessionSkipped = prevSessionSkipped
+          ? state.sessionSkippedIds
+          : [...state.sessionSkippedIds, current.id];
 
-      if (needsCommit) {
+        return {
+          ...state,
+          currentIndex: Math.min(state.currentIndex + 1, state.assets.length),
+          reviewedIds: nextReviewed,
+          pendingMutations: nextPending,
+          sessionSkippedIds: nextSessionSkipped,
+          history: [
+            ...state.history,
+            {
+              kind: 'decide',
+              source: current.source,
+              assetId: current.id,
+              assetFilename: current.filename,
+              prevIndex: state.currentIndex,
+              prevDecision,
+              prevSessionSkipped,
+              decision: 'skip',
+              prevPending,
+              newPending: null,
+            },
+          ],
+        };
+      }
+
+      const nextSessionSkipped = prevSessionSkipped
+        ? state.sessionSkippedIds.filter((id) => id !== current.id)
+        : state.sessionSkippedIds;
+      nextReviewed[current.id] = action.decision;
+
+      let createdPending: PendingMutation | null = null;
+      let resolvedStarRating = action.capsule?.starRating;
+      let resolvedCapsuleLabel = action.capsule?.label;
+
+      if (current.source === 'synology') {
+        // D2 NAS 方案 A：左滑=1★淘汰，右滑=3★入库，上滑=5★精选，快捷胶囊=对应星标
+        if (typeof resolvedStarRating !== 'number') {
+          const mapped = NAS_SCHEME_A_STARS[action.decision];
+          resolvedStarRating = mapped.starRating;
+          resolvedCapsuleLabel = resolvedCapsuleLabel ?? mapped.label;
+        } else if (!resolvedCapsuleLabel) {
+          resolvedCapsuleLabel = formatNasStarLabel(resolvedStarRating);
+        }
         createdPending = {
           assetId: current.id,
           asset: current,
           decision: action.decision,
-          targetAlbumName: action.capsule?.targetAlbumName,
-          starRating: action.capsule?.starRating,
+          starRating: resolvedStarRating,
           createdAt: action.now ?? Date.now(),
         };
         nextPending[current.id] = createdPending;
       } else {
-        delete nextPending[current.id];
+        const needsCommit =
+          action.decision === 'trash' ||
+          action.decision === 'favorite' ||
+          Boolean(action.capsule?.targetAlbumName) ||
+          typeof action.capsule?.starRating === 'number';
+
+        if (needsCommit) {
+          createdPending = {
+            assetId: current.id,
+            asset: current,
+            decision: action.decision,
+            targetAlbumName: action.capsule?.targetAlbumName,
+            starRating: action.capsule?.starRating,
+            createdAt: action.now ?? Date.now(),
+          };
+          nextPending[current.id] = createdPending;
+        } else {
+          delete nextPending[current.id];
+        }
       }
 
       return {
@@ -354,18 +521,21 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         currentIndex: Math.min(state.currentIndex + 1, state.assets.length),
         reviewedIds: nextReviewed,
         pendingMutations: nextPending,
+        sessionSkippedIds: nextSessionSkipped,
         history: [
           ...state.history,
           {
             kind: 'decide',
+            source: current.source,
             assetId: current.id,
             assetFilename: current.filename,
             prevIndex: state.currentIndex,
             prevDecision,
+            prevSessionSkipped,
             decision: action.decision,
-            capsuleLabel: action.capsule?.label,
+            capsuleLabel: resolvedCapsuleLabel,
             targetAlbumName: action.capsule?.targetAlbumName,
-            starRating: action.capsule?.starRating,
+            starRating: resolvedStarRating,
             prevPending,
             newPending: createdPending,
           },
@@ -388,11 +558,20 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       } else {
         delete nextPending[last.assetId];
       }
+      let nextSessionSkipped = state.sessionSkippedIds;
+      if (last.prevSessionSkipped) {
+        if (!nextSessionSkipped.includes(last.assetId)) {
+          nextSessionSkipped = [...nextSessionSkipped, last.assetId];
+        }
+      } else if (nextSessionSkipped.includes(last.assetId)) {
+        nextSessionSkipped = nextSessionSkipped.filter((id) => id !== last.assetId);
+      }
       return {
         ...state,
         currentIndex: last.prevIndex,
         reviewedIds: nextReviewed,
         pendingMutations: nextPending,
+        sessionSkippedIds: nextSessionSkipped,
         history: state.history.slice(0, -1),
       };
     }
@@ -417,19 +596,32 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       const prevDecision = state.reviewedIds[action.assetId];
       const nextPending = { ...state.pendingMutations };
       delete nextPending[action.assetId];
+      const nextReviewed = { ...state.reviewedIds };
+      const isSynology = prevPending.asset.source === 'synology';
+      if (isSynology) {
+        // NAS 撤回草稿回到 Unreviewed（由服务端 rating 决定）
+        if ((prevPending.asset.rating ?? 0) > 0) {
+          nextReviewed[action.assetId] = mapNasRatingToDecision(prevPending.asset.rating ?? 0);
+        } else {
+          delete nextReviewed[action.assetId];
+        }
+      } else {
+        nextReviewed[action.assetId] = 'keep';
+      }
       return {
         ...state,
-        reviewedIds: { ...state.reviewedIds, [action.assetId]: 'keep' },
+        reviewedIds: nextReviewed,
         pendingMutations: nextPending,
         history: [
           ...state.history,
           {
             kind: 'rescue',
+            source: prevPending.asset.source,
             assetId: action.assetId,
             assetFilename: prevPending.asset.filename,
             prevIndex: state.currentIndex,
             prevDecision,
-            decision: 'keep',
+            decision: isSynology ? undefined : 'keep',
             prevPending,
             newPending: null,
           },
@@ -448,14 +640,24 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         if (!prevPending) continue;
         const prevDecision = nextReviewed[id];
         delete nextPending[id];
-        nextReviewed[id] = 'keep';
+        const isSynology = prevPending.asset.source === 'synology';
+        if (isSynology) {
+          if ((prevPending.asset.rating ?? 0) > 0) {
+            nextReviewed[id] = mapNasRatingToDecision(prevPending.asset.rating ?? 0);
+          } else {
+            delete nextReviewed[id];
+          }
+        } else {
+          nextReviewed[id] = 'keep';
+        }
         addedHistory.push({
           kind: 'rescue',
+          source: prevPending.asset.source,
           assetId: id,
           assetFilename: prevPending.asset.filename,
           prevIndex: state.currentIndex,
           prevDecision,
-          decision: 'keep',
+          decision: isSynology ? undefined : 'keep',
           prevPending,
           newPending: null,
         });
@@ -520,6 +722,42 @@ export function reconcileReviewedIds(
   return next;
 }
 
+/**
+ * 计算应落盘到 `local_reviewed_v2` 的本机已审表：
+ * - 仅保存本机相册已显式 `keep` 或已提交完成（不再位于 `deckPending`）的记录；
+ * - 未提交的 `trash` / `favorite` / 相册归档草稿只保存在 `local_pending_v2`，彻底杜绝杀后台后的幽灵照片；
+ * - 过滤任何 `skip`、`syno:` 与 `demo-` 条目。
+ */
+export function reconcileLocalPersistedReviewedIds(
+  outerLocalReviewed: Record<string, CullDecision>,
+  deckAssets: readonly CullAsset[],
+  deckReviewed: Record<string, CullDecision>,
+  deckPending: Record<string, PendingMutation>,
+): Record<string, CullDecision> {
+  const next: Record<string, CullDecision> = { ...outerLocalReviewed };
+  for (const asset of deckAssets) {
+    if (asset.source !== 'local') continue;
+    const dec = deckReviewed[asset.id];
+    if (dec && dec !== 'skip' && !(asset.id in deckPending)) {
+      next[asset.id] = dec;
+    } else {
+      delete next[asset.id];
+    }
+  }
+  for (const [assetId, decision] of Object.entries(deckReviewed)) {
+    if (assetId.startsWith('syno:') || assetId.startsWith('demo-')) continue;
+    if (decision !== 'skip' && !(assetId in deckPending)) {
+      next[assetId] = decision;
+    } else {
+      delete next[assetId];
+    }
+  }
+  for (const pendingId of Object.keys(deckPending)) {
+    delete next[pendingId];
+  }
+  return next;
+}
+
 const DECISION_LABELS: Record<CullDecision, string> = {
   trash: '待删',
   keep: '保留',
@@ -530,13 +768,15 @@ const DECISION_LABELS: Record<CullDecision, string> = {
 export function formatLastActionLabel(entry: HistoryEntry): string {
   const suffix = entry.assetFilename ? ` · ${entry.assetFilename}` : '';
   if (entry.kind === 'rescue') {
-    return `已救回${suffix}`;
+    const isNas =
+      entry.source === 'synology' || typeof entry.prevPending?.starRating === 'number';
+    return `${isNas ? '已撤回星标' : '已救回'}${suffix}`;
   }
   if (entry.targetAlbumName) {
     return `归入「${entry.targetAlbumName}」${suffix}`;
   }
   if (typeof entry.starRating === 'number') {
-    const label = entry.capsuleLabel || `${entry.starRating}★`;
+    const label = entry.capsuleLabel || formatNasStarLabel(entry.starRating);
     return `${label}${suffix}`;
   }
   if (entry.capsuleLabel) {
@@ -560,7 +800,11 @@ export function getCapsuleMonogram(label: string): string {
 
 export function matchesReviewFilter(item: PendingMutation, filter: ReviewFilterId): boolean {
   if (filter === 'all') return true;
-  if (filter === 'trash') return item.decision === 'trash';
+  if (filter === 'star_1') return item.starRating === 1;
+  if (filter === 'star_3') return item.starRating === 3;
+  if (filter === 'star_4') return item.starRating === 4;
+  if (filter === 'star_5') return item.starRating === 5;
+  if (filter === 'trash') return item.decision === 'trash' && typeof item.starRating !== 'number';
   if (filter === 'star') return typeof item.starRating === 'number';
   if (filter === 'album') {
     return (
@@ -592,12 +836,20 @@ export function computePendingTabCounts(
     favorite: 0,
     album: 0,
     star: 0,
+    star_1: 0,
+    star_3: 0,
+    star_4: 0,
+    star_5: 0,
   };
   for (const item of items) {
     if (matchesReviewFilter(item, 'trash')) counts.trash += 1;
     if (matchesReviewFilter(item, 'favorite')) counts.favorite += 1;
     if (matchesReviewFilter(item, 'album')) counts.album += 1;
     if (matchesReviewFilter(item, 'star')) counts.star += 1;
+    if (matchesReviewFilter(item, 'star_1')) counts.star_1 += 1;
+    if (matchesReviewFilter(item, 'star_3')) counts.star_3 += 1;
+    if (matchesReviewFilter(item, 'star_4')) counts.star_4 += 1;
+    if (matchesReviewFilter(item, 'star_5')) counts.star_5 += 1;
   }
   return counts;
 }

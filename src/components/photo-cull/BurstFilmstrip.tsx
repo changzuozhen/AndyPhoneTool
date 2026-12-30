@@ -18,6 +18,7 @@ interface Props {
   deckAssets: CullAsset[];
   currentIndex: number;
   reviewedIds: Record<string, CullDecision>;
+  sessionSkippedIds?: string[];
   showNearbyFallback?: boolean;
   onSelectAsset: (assetId: string, inDeck: boolean) => void;
 }
@@ -38,10 +39,12 @@ export function BurstFilmstrip({
   deckAssets,
   currentIndex,
   reviewedIds,
+  sessionSkippedIds = [],
   showNearbyFallback = true,
   onSelectAsset,
 }: Props) {
   const deckIdSet = useMemo(() => new Set(deckAssets.map((a) => a.id)), [deckAssets]);
+  const skippedIdSet = useMemo(() => new Set(sessionSkippedIds), [sessionSkippedIds]);
 
   const burstPeers = useMemo(() => {
     if (!currentAsset.burstGroupId) return [];
@@ -76,7 +79,8 @@ export function BurstFilmstrip({
       >
         {displayList.map(({ asset: peer, label, inDeck }) => {
           const active = peer.id === currentAsset.id;
-          const decision = reviewedIds[peer.id];
+          const decision: CullDecision | undefined =
+            reviewedIds[peer.id] ?? (skippedIdSet.has(peer.id) ? 'skip' : undefined);
           const decMeta = decision ? DECISION_META[decision] : null;
           return (
             <Pressable
@@ -92,7 +96,11 @@ export function BurstFilmstrip({
                 pressed && { opacity: 0.72 },
               ]}
             >
-              <Image source={{ uri: peer.uri }} style={styles.thumb} contentFit="cover" />
+              <Image
+                source={{ uri: peer.thumbUri || peer.uri }}
+                style={styles.thumb}
+                contentFit="cover"
+              />
               {peer.mediaType === 'video' && (
                 <View style={styles.videoCorner}>
                   <Ionicons name="videocam" size={9} color="#fff" />

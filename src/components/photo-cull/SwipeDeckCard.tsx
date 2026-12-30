@@ -728,10 +728,16 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             </View>
           </View>
 
-          {/* 拖拽实时浮标（Phoom 风格黑底高对比胶囊） */}
+          {/* 拖拽实时浮标（Phoom 风格黑底高对比胶囊；NAS 模式严格遵循方案 A 星标语义，禁止误导性删除字样） */}
           <Animated.View style={[styles.stampPill, styles.stampKeep, keepStampStyle]} pointerEvents="none">
-            <Ionicons name="checkmark-circle" size={18} color={AppTheme.success} />
-            <Text style={[styles.stampText, { color: AppTheme.success }]}>保留</Text>
+            <Ionicons
+              name={asset.source === 'synology' ? 'star' : 'checkmark-circle'}
+              size={18}
+              color={AppTheme.success}
+            />
+            <Text style={[styles.stampText, { color: AppTheme.success }]}>
+              {asset.source === 'synology' ? '3★ 入库' : '保留'}
+            </Text>
           </Animated.View>
 
           <Animated.View
@@ -743,7 +749,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             pointerEvents="none"
           >
             <Ionicons
-              name="trash"
+              name={asset.source === 'synology' ? 'star-outline' : 'trash'}
               size={18}
               color={isPhoomUp ? AppTheme.accentWarm : AppTheme.danger}
             />
@@ -753,18 +759,20 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 { color: isPhoomUp ? AppTheme.accentWarm : AppTheme.danger },
               ]}
             >
-              {isPhoomUp ? '移入待删' : '待删'}
+              {asset.source === 'synology' ? '1★ 淘汰' : isPhoomUp ? '移入待删' : '待删'}
             </Text>
           </Animated.View>
 
           <Animated.View style={[styles.stampPill, styles.stampFav, favStampStyle]} pointerEvents="none">
             <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
-            <Text style={[styles.stampText, { color: AppTheme.accentWarm }]}>精选</Text>
+            <Text style={[styles.stampText, { color: AppTheme.accentWarm }]}>
+              {asset.source === 'synology' ? '5★ 精选' : '精选'}
+            </Text>
           </Animated.View>
 
           <Animated.View style={[styles.stampPill, styles.stampSkip, skipStampStyle]} pointerEvents="none">
             <Ionicons name="arrow-down-circle" size={18} color={AppTheme.accent} />
-            <Text style={[styles.stampText, { color: AppTheme.accent }]}>跳过</Text>
+            <Text style={[styles.stampText, { color: AppTheme.accent }]}>本轮跳过</Text>
           </Animated.View>
 
           <Animated.View style={[styles.stampPill, styles.stampBrowseLeft, browsePrevStyle]} pointerEvents="none">

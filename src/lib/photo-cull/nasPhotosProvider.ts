@@ -1,8 +1,12 @@
 /**
  * 群晖 Synology Photos 数据源：
- * 复用共享 nasKeychain 的 Foto 会话，读取指定目录、合并 RAW+JPG / MP4+XML 并回写 1★–5★ 星标。
+ * 复用共享 nasKeychain 的 Foto 会话，支持全空间时间线与指定目录读取、同目录同词干合并（RAW+JPG / MP4+XML）与 1★–5★ 星标回写。
  */
-import { encodeSynologyForm, mapSynologyError } from '@/lib/synology/formEncoding';
+import {
+  encodeSynologyForm,
+  isSynologySessionExpiredCode,
+  mapSynologyError,
+} from '@/lib/synology/formEncoding';
 import {
   buildNasBaseUrl,
   downloadSynologyThumbToCache,
@@ -11,7 +15,7 @@ import {
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
 import { groupSynologyStemAssets } from './cullEngine';
-import type { CullAsset, SynologyRawItem } from './types';
+import type { CullAsset, SynologyPhotosSpace, SynologyRawItem } from './types';
 
 interface SynoFolderNode {
   id: number;
@@ -24,6 +28,7 @@ interface SynoBrowseItemRaw {
   filesize: number;
   time: number;
   type: string;
+  folder_id?: number;
   additional?: {
     resolution?: { width?: number; height?: number };
     rating?: number;
@@ -31,10 +36,10 @@ interface SynoBrowseItemRaw {
   };
 }
 
-async function resolvePhotosFolderId(
+export async function resolvePhotosFolderId(
   baseUrl: string,
   sid: string,
-  space: 'shared' | 'personal',
+  space: SynologyPhotosSpace,
   folderPath: string,
 ): Promise<number> {
   const api = space === 'shared' ? 'SYNO.FotoTeam.Browse.Folder' : 'SYNO.Foto.Browse.Folder';
@@ -69,59 +74,96 @@ async function resolvePhotosFolderId(
   return parentId;
 }
 
+export interface FetchNasPhotoOptions {
+  space?: SynologyPhotosSpace;
+  folderPath?: string;
+  folderId?: number;
+  offset?: number;
+  limit?: number;
+  enableStemGrouping?: boolean;
+}
+
 export async function fetchNasPhotoAssets(
   cfg: NasServerConfig,
   sid: string,
-  limit = 160,
+  optionsOrLimit: FetchNasPhotoOptions | number = {},
 ): Promise<CullAsset[]> {
-  const baseUrl = buildNasBaseUrl(cfg);
-  const folderId = await resolvePhotosFolderId(baseUrl, sid, cfg.photosSpace, cfg.photosFolder);
-  const itemApi = cfg.photosSpace === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
-  const thumbApi = cfg.photosSpace === 'shared' ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail';
+  const opts: FetchNasPhotoOptions =
+    typeof optionsOrLimit === 'number' ? { limit: optionsOrLimit } : optionsOrLimit;
+  const space: SynologyPhotosSpace = opts.space ?? 'shared';
+  const limit = opts.limit ?? 160;
+  const offset = opts.offset ?? 0;
+  const cleanFolderPath = (opts.folderPath ?? '').trim();
 
-  const resp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(baseUrl, '/webapi/entry.cgi', {
+  const baseUrl = buildNasBaseUrl(cfg);
+  let resolvedFolderId: number | undefined = opts.folderId;
+  if (resolvedFolderId === undefined && cleanFolderPath && cleanFolderPath !== '/') {
+    resolvedFolderId = await resolvePhotosFolderId(baseUrl, sid, space, cleanFolderPath);
+  }
+
+  const itemApi = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+  const thumbApi = space === 'shared' ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail';
+
+  const params: Record<string, string> = {
     api: itemApi,
     version: '1',
     method: 'list',
-    folder_id: String(folderId),
-    offset: '0',
+    offset: String(offset),
     limit: String(limit),
     additional: '["resolution","rating","thumbnail"]',
     _sid: sid,
-  });
+  };
+  if (resolvedFolderId !== undefined) {
+    params.folder_id = String(resolvedFolderId);
+  }
+
+  const resp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+    baseUrl,
+    '/webapi/entry.cgi',
+    params,
+  );
   if (!resp.success) {
     const code = resp.error?.code ?? -1;
     throw new SynologyApiError(code, mapSynologyError(code, 'foto'));
   }
 
-  const rawItems: SynologyRawItem[] = (resp.data?.list ?? []).map((it) => {
-    const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
-    const thumbUrl = `${baseUrl}/webapi/entry.cgi?${encodeSynologyForm({
+  const buildThumbUrl = (itemId: number, cacheKey: string, size: 'sm' | 'm' | 'xl') =>
+    `${baseUrl}/webapi/entry.cgi?${encodeSynologyForm({
       api: thumbApi,
       version: '2',
       method: 'get',
       mode: 'download',
-      id: String(it.id),
+      id: String(itemId),
       type: 'unit',
-      size: 'xl',
+      size,
       cache_key: cacheKey,
       _sid: sid,
     })}`;
+
+  const rawItems: SynologyRawItem[] = (resp.data?.list ?? []).map((it) => {
+    const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+    const previewUrl = buildThumbUrl(it.id, cacheKey, 'xl');
+    const smallThumbUrl = buildThumbUrl(it.id, cacheKey, 'm');
     return {
       id: it.id,
       filename: it.filename,
       filesize: it.filesize,
       time: it.time,
       type: it.type,
-      thumbnailUri: thumbUrl,
+      thumbnailUri: smallThumbUrl,
+      previewUri: previewUrl,
       width: it.additional?.resolution?.width,
       height: it.additional?.resolution?.height,
       rating: it.additional?.rating ?? 0,
-      folderPath: cfg.photosFolder,
+      folderId: it.folder_id ?? resolvedFolderId,
+      folderPath: cleanFolderPath || undefined,
     };
   });
 
-  return groupSynologyStemAssets(rawItems);
+  return groupSynologyStemAssets(rawItems, {
+    space,
+    enableStemGrouping: opts.enableStemGrouping ?? true,
+  });
 }
 
 export async function resolveNasThumbnailUriIfPinned(
@@ -135,15 +177,24 @@ export async function resolveNasThumbnailUriIfPinned(
 export async function updateNasPhotoRatings(
   cfg: NasServerConfig,
   sid: string,
-  updates: { assetId?: string; itemIds: number[]; rating: number }[],
+  updates: { assetId?: string; space?: SynologyPhotosSpace; itemIds: number[]; rating: number }[],
+  options?: {
+    defaultSpace?: SynologyPhotosSpace;
+    onSessionExpiredRelogin?: () => Promise<string | null>;
+  },
 ): Promise<{
   succeededCount: number;
   failedCount: number;
   succeededAssetIds: string[];
   failedAssetIds: string[];
+  refreshedSid?: string;
 }> {
   const baseUrl = buildNasBaseUrl(cfg);
-  const api = cfg.photosSpace === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+  const fallbackSpace: SynologyPhotosSpace = options?.defaultSpace ?? 'shared';
+  let activeSid = sid;
+  let refreshedSid: string | undefined;
+  let reloginAttempted = false;
+
   let succeededCount = 0;
   let failedCount = 0;
   const succeededAssetIds: string[] = [];
@@ -155,15 +206,36 @@ export async function updateNasPhotoRatings(
       if (u.assetId) failedAssetIds.push(u.assetId);
       continue;
     }
-    try {
-      const resp = await postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
+    const itemSpace = u.space ?? fallbackSpace;
+    const api = itemSpace === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+
+    const executeSet = async (token: string) =>
+      postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
         api,
         version: '1',
         method: 'set',
         id: JSON.stringify(u.itemIds),
         rating: String(u.rating),
-        _sid: sid,
+        _sid: token,
       });
+
+    try {
+      let resp = await executeSet(activeSid);
+      if (
+        !resp.success &&
+        isSynologySessionExpiredCode(resp.error?.code ?? -1) &&
+        !reloginAttempted &&
+        options?.onSessionExpiredRelogin
+      ) {
+        reloginAttempted = true;
+        const newSid = await options.onSessionExpiredRelogin();
+        if (newSid) {
+          activeSid = newSid;
+          refreshedSid = newSid;
+          resp = await executeSet(activeSid);
+        }
+      }
+
       if (resp.success) {
         succeededCount += 1;
         if (u.assetId) succeededAssetIds.push(u.assetId);
@@ -176,5 +248,5 @@ export async function updateNasPhotoRatings(
       if (u.assetId) failedAssetIds.push(u.assetId);
     }
   }
-  return { succeededCount, failedCount, succeededAssetIds, failedAssetIds };
+  return { succeededCount, failedCount, succeededAssetIds, failedAssetIds, refreshedSid };
 }

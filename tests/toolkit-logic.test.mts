@@ -16,6 +16,7 @@ import {
   formatTrafficTotal,
 } from '../src/lib/net-speed/speedMetrics.ts';
 import {
+  buildEffectiveReviewedMap,
   clusterBurstAssets,
   computeLocalCommitMutations,
   computeMonthSlices,
@@ -31,11 +32,26 @@ import {
   formatCompactSize,
   formatDurationSec,
   formatLastActionLabel,
+  formatNasStarLabel,
   getCapsuleMonogram,
   groupSynologyStemAssets,
   normalizePhotoStem,
+  reconcileLocalPersistedReviewedIds,
   reconcileReviewedIds,
 } from '../src/lib/photo-cull/cullEngine.ts';
+import {
+  buildNasPendingServerKey,
+  CAMERA_PRESETS_V1_KEY,
+  hydratePhotoCullStorage,
+  LEGACY_REVIEWED_V1_KEY,
+  LOCAL_PENDING_V2_KEY,
+  LOCAL_REVIEWED_V2_KEY,
+  saveLocalPendingV2,
+  saveLocalReviewedV2,
+  saveSynoPendingV2,
+  SYNO_PENDING_V2_KEY,
+  type StorageLike,
+} from '../src/lib/photo-cull/cullPersistence.ts';
 import {
   clampZoomPan,
   computeDoubleTapTransform,
@@ -223,6 +239,9 @@ test('PhotoCull: 单步/多步一键撤销、重选恢复原决策、末张撤�
 
   s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'skip', now: 4 });
   assert.equal(formatLastActionLabel(s.history.at(-1)!), '跳过 · IMG_004.HEIC');
+  // 下滑跳过仅写入内存 sessionSkippedIds，绝不进入 reviewedIds
+  assert.equal(s.reviewedIds.a4, undefined);
+  assert.deepEqual(s.sessionSkippedIds, ['a4']);
 
   s = cullDeckReducer(s, {
     type: 'DECIDE_CURRENT',
@@ -261,6 +280,7 @@ test('PhotoCull: 单步/多步一键撤销、重选恢复原决策、末张撤�
   s = cullDeckReducer(s, { type: 'UNDO' });
   assert.equal(s.currentIndex, 3);
   assert.equal(s.reviewedIds.a4, undefined);
+  assert.deepEqual(s.sessionSkippedIds, []);
 
   s = cullDeckReducer(s, { type: 'UNDO' });
   assert.equal(s.currentIndex, 2);
@@ -297,7 +317,7 @@ test('PhotoCull: 单步/多步一键撤销、重选恢复原决策、末张撤�
   assert.equal(s.pendingMutations.a1, undefined);
 
   // 对初始已审卡片（pre-reviewed）重选后撤销，应恢复原 decision 而非删除
-  let preReviewedState = createInitialDeckState([assets[0]], { a1: 'skip' });
+  let preReviewedState = createInitialDeckState([assets[0]], { a1: 'keep' });
   preReviewedState = cullDeckReducer(preReviewedState, {
     type: 'DECIDE_CURRENT',
     decision: 'favorite',
@@ -306,7 +326,7 @@ test('PhotoCull: 单步/多步一键撤销、重选恢复原决策、末张撤�
   assert.equal(preReviewedState.reviewedIds.a1, 'favorite');
   assert.equal(preReviewedState.pendingMutations.a1?.decision, 'favorite');
   preReviewedState = cullDeckReducer(preReviewedState, { type: 'UNDO' });
-  assert.equal(preReviewedState.reviewedIds.a1, 'skip');
+  assert.equal(preReviewedState.reviewedIds.a1, 'keep');
   assert.equal(preReviewedState.pendingMutations.a1, undefined);
 
   // RESCUE_PENDING 记入 history 并支持一键撤销恢复 pendingMutations 与原 decision
@@ -893,6 +913,10 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
     favorite: 1,
     album: 1,
     star: 1,
+    star_1: 0,
+    star_3: 0,
+    star_4: 0,
+    star_5: 1,
   });
   // 确保默认精选胶囊（favorite + 光筛精选）仅计入「精选」而不与「相册」重复统计
   const favCapsulePending = {
@@ -908,6 +932,10 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
     favorite: 2,
     album: 1,
     star: 1,
+    star_1: 0,
+    star_3: 0,
+    star_4: 0,
+    star_5: 1,
   });
   assert.equal(filterPendingByTab(pendingList, 'favorite')[0]?.assetId, 'p2');
   assert.equal(filterPendingByTab(pendingList, 'star')[0]?.assetId, 'n1');
@@ -930,4 +958,337 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
   assert.equal(s.pendingMutations.p2?.decision, 'favorite');
   assert.equal(s.reviewedIds.p2, 'favorite');
   assert.equal(s.pendingMutations.p1, undefined);
+});
+
+test('PhotoCull P0-①: 跨目录同词干 DSC00001.JPG/ARW 按 folderId 或 folderPath 严格隔离不误合并', () => {
+  const rawByFolderId: SynologyRawItem[] = [
+    {
+      id: 101,
+      filename: 'DSC00001.JPG',
+      filesize: 8_000_000,
+      time: 1767000100,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/101',
+      previewUri: 'https://nas.local/xl/101',
+      folderId: 10,
+      folderPath: '/2026-01',
+    },
+    {
+      id: 102,
+      filename: 'DSC00001.ARW',
+      filesize: 42_000_000,
+      time: 1767000100,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/102',
+      folderId: 10,
+      folderPath: '/2026-01',
+    },
+    {
+      id: 201,
+      filename: 'DSC00001.JPG',
+      filesize: 7_800_000,
+      time: 1767000200,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/201',
+      previewUri: 'https://nas.local/xl/201',
+      folderId: 20,
+      folderPath: '/2026-06',
+    },
+    {
+      id: 202,
+      filename: 'DSC00001.ARW',
+      filesize: 41_200_000,
+      time: 1767000200,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/202',
+      folderId: 20,
+      folderPath: '/2026-06',
+    },
+  ];
+
+  const grouped = groupSynologyStemAssets(rawByFolderId, { space: 'personal' });
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].id, 'syno:personal:20:dsc00001:201');
+  assert.deepEqual(grouped[0].synologyItemIds, [201, 202]);
+  assert.equal(grouped[0].folderId, 20);
+  assert.equal(grouped[0].thumbUri, 'https://nas.local/m/201');
+  assert.equal(grouped[0].previewUri, 'https://nas.local/xl/201');
+
+  assert.equal(grouped[1].id, 'syno:personal:10:dsc00001:101');
+  assert.deepEqual(grouped[1].synologyItemIds, [101, 102]);
+  assert.equal(grouped[1].folderId, 10);
+
+  // 无 folderId 时退化使用 folderPath 隔离，仍不得跨目录合并
+  const rawByPathOnly: SynologyRawItem[] = [
+    {
+      id: 301,
+      filename: 'DSC00001.JPG',
+      filesize: 5_000_000,
+      time: 1767000300,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/301',
+      folderPath: '/trip-a',
+    },
+    {
+      id: 302,
+      filename: 'DSC00001.JPG',
+      filesize: 5_000_000,
+      time: 1767000400,
+      type: 'photo',
+      thumbnailUri: 'https://nas.local/m/302',
+      folderPath: '/trip-b',
+    },
+  ];
+  const groupedByPath = groupSynologyStemAssets(rawByPathOnly, { space: 'shared' });
+  assert.equal(groupedByPath.length, 2);
+  assert.notEqual(groupedByPath[0].id, groupedByPath[1].id);
+});
+
+test('PhotoCull P0-②: 下滑仅本轮跳过（不进 reviewedIds，重进范围自然复现，复杂 Undo 链完整还原）', () => {
+  const assets: CullAsset[] = [
+    { id: 's1', source: 'local', mediaType: 'photo', filename: 's1.jpg', uri: '1', width: 100, height: 100, createdAt: 200, fileSize: 1000 },
+    { id: 's2', source: 'local', mediaType: 'photo', filename: 's2.jpg', uri: '2', width: 100, height: 100, createdAt: 100, fileSize: 1000 },
+  ];
+
+  let deck = createInitialDeckState(assets);
+  // 第 1 张下滑跳过
+  deck = cullDeckReducer(deck, { type: 'DECIDE_CURRENT', decision: 'skip', now: 1 });
+  assert.equal(deck.currentIndex, 1);
+  assert.equal(deck.reviewedIds.s1, undefined);
+  assert.equal(deck.pendingMutations.s1, undefined);
+  assert.deepEqual(deck.sessionSkippedIds, ['s1']);
+
+  // 回退到第 1 张改标 keep -> sessionSkippedIds 移除 s1；再 Undo 应恢复 sessionSkippedIds=['s1']
+  deck = cullDeckReducer(deck, { type: 'STEP_RELATIVE', delta: -1 });
+  assert.equal(deck.currentIndex, 0);
+  deck = cullDeckReducer(deck, { type: 'DECIDE_CURRENT', decision: 'keep', now: 2 });
+  assert.equal(deck.reviewedIds.s1, 'keep');
+  assert.deepEqual(deck.sessionSkippedIds, []);
+
+  deck = cullDeckReducer(deck, { type: 'UNDO' });
+  assert.equal(deck.currentIndex, 0);
+  assert.equal(deck.reviewedIds.s1, undefined);
+  assert.deepEqual(deck.sessionSkippedIds, ['s1']);
+
+  // 模拟用户离开当前范围并重新进入：reconcileLocalPersistedReviewedIds 不持久化跳过项，s1 重新出现
+  const persisted = reconcileLocalPersistedReviewedIds({}, assets, deck.reviewedIds, deck.pendingMutations);
+  assert.deepEqual(persisted, {});
+  const reenteredPool = filterAssetsByScope(
+    assets,
+    'all',
+    buildEffectiveReviewedMap(assets, persisted, deck.pendingMutations),
+  );
+  assert.deepEqual(reenteredPool.map((a) => a.id), ['s1', 's2']);
+});
+
+test('PhotoCull P0-③: 分源持久化 v2 迁移、serverKey 隔离与模拟杀后台重启零幽灵照片', async () => {
+  const store = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    async getItem(k) {
+      return store.has(k) ? store.get(k)! : null;
+    },
+    async setItem(k, v) {
+      store.set(k, v);
+    },
+    async removeItem(k) {
+      store.delete(k);
+    },
+  };
+
+  // 预置旧版混池 v1 数据（含本机 keep、历史误落盘 skip、混入的 syno: 伪进度与 demo- 条目）
+  store.set(
+    LEGACY_REVIEWED_V1_KEY,
+    JSON.stringify({
+      'local-kept-1': 'keep',
+      'local-skipped-old': 'skip',
+      'syno:dsc0001:1': 'trash',
+      'demo-cam-1': 'favorite',
+    }),
+  );
+
+  // 首次启动水合 + 历史 NasServerConfig 目录配置迁移为相机预设
+  const boot1 = await hydratePhotoCullStorage(mockStorage, {
+    scheme: 'https',
+    host: '192.168.1.10',
+    port: 5001,
+    account: 'andy',
+    photosSpace: 'shared',
+    photosFolder: '/camera-inbox',
+  });
+  assert.equal(boot1.migratedFromV1, true);
+  assert.equal(boot1.migratedLegacyPreset, true);
+  assert.equal(store.has(LEGACY_REVIEWED_V1_KEY), false);
+  // 仅保留合法本机记录，丢弃 syno:、demo- 与 skip
+  assert.deepEqual(boot1.localReviewed, { 'local-kept-1': 'keep' });
+  assert.equal(boot1.cameraPresets.length, 1);
+  assert.equal(boot1.cameraPresets[0].folderPath, '/camera-inbox');
+  assert.equal(boot1.cameraPresets[0].starOnlyGuard, true);
+  assert.ok(store.has(CAMERA_PRESETS_V1_KEY));
+
+  // 在本机与两台不同 NAS 账号下分别产生未提交草稿，模拟杀后台前即时落盘
+  const localPool: CullAsset[] = [
+    { id: 'local-kept-1', source: 'local', mediaType: 'photo', filename: '1.jpg', uri: '1', width: 10, height: 10, createdAt: 3, fileSize: 100 },
+    { id: 'local-draft-trash', source: 'local', mediaType: 'photo', filename: '2.jpg', uri: '2', width: 10, height: 10, createdAt: 2, fileSize: 200 },
+    { id: 'local-new-keep', source: 'local', mediaType: 'photo', filename: '3.jpg', uri: '3', width: 10, height: 10, createdAt: 1, fileSize: 300 },
+  ];
+  let localDeck = createInitialDeckState(
+    filterAssetsByScope(localPool, 'all', boot1.localReviewed),
+    boot1.localReviewed,
+    boot1.localPending,
+  );
+  // local-draft-trash 左滑待删（未提交），local-new-keep 右滑保留
+  localDeck = cullDeckReducer(localDeck, { type: 'DECIDE_CURRENT', decision: 'trash', now: 100 });
+  localDeck = cullDeckReducer(localDeck, { type: 'DECIDE_CURRENT', decision: 'keep', now: 101 });
+
+  const persistedLocalRev = reconcileLocalPersistedReviewedIds(
+    boot1.localReviewed,
+    localDeck.assets,
+    localDeck.reviewedIds,
+    localDeck.pendingMutations,
+  );
+  // 核心断言：未提交的 local-draft-trash 绝不写入 local_reviewed_v2，仅写入 local_pending_v2
+  assert.deepEqual(persistedLocalRev, {
+    'local-kept-1': 'keep',
+    'local-new-keep': 'keep',
+  });
+  await saveLocalReviewedV2(mockStorage, persistedLocalRev);
+  await saveLocalPendingV2(mockStorage, localDeck.pendingMutations);
+
+  const serverA = buildNasPendingServerKey({
+    scheme: 'https',
+    host: '192.168.1.10',
+    port: 5001,
+    account: 'Andy',
+    connectionMode: 'quickconnect',
+    quickConnectId: 'My-NAS',
+  });
+  const serverB = buildNasPendingServerKey({
+    scheme: 'https',
+    host: '10.0.0.8',
+    port: 5001,
+    account: 'Other',
+    connectionMode: 'direct',
+  });
+  assert.equal(serverA, 'qc:my-nas:andy');
+  assert.equal(serverB, 'direct:10.0.0.8:5001:other');
+
+  const synoAssetA: CullAsset = {
+    id: 'syno:shared:10:dsc0001:501',
+    source: 'synology',
+    mediaType: 'photo',
+    filename: 'DSC0001.JPG',
+    uri: 'https://nas/501',
+    width: 1600,
+    height: 1067,
+    createdAt: 500,
+    fileSize: 50_000_000,
+    synologyItemIds: [501, 502],
+    rating: 0,
+  };
+  let nasDeck = createInitialDeckState([synoAssetA]);
+  nasDeck = cullDeckReducer(nasDeck, { type: 'DECIDE_CURRENT', decision: 'keep', now: 200 });
+  await saveSynoPendingV2(mockStorage, { [serverA]: nasDeck.pendingMutations });
+
+  assert.ok(store.has(LOCAL_REVIEWED_V2_KEY));
+  assert.ok(store.has(LOCAL_PENDING_V2_KEY));
+  assert.ok(store.has(SYNO_PENDING_V2_KEY));
+
+  // 模拟进程被杀后冷启动（Session 2）
+  const boot2 = await hydratePhotoCullStorage(mockStorage);
+  assert.equal(boot2.migratedFromV1, false);
+  assert.equal(Object.keys(boot2.localPending).length, 1);
+  assert.equal(boot2.localPending['local-draft-trash']?.decision, 'trash');
+  assert.equal(boot2.synoPendingByServer[serverA]?.[synoAssetA.id]?.starRating, 3);
+  assert.equal(boot2.synoPendingByServer[serverB], undefined);
+
+  // 若用户在 Session 2 撤回 NAS 草稿，照片立即回到 Unreviewed（零幽灵照片）
+  let restoredNasDeck = createInitialDeckState([synoAssetA], {}, boot2.synoPendingByServer[serverA]);
+  restoredNasDeck = cullDeckReducer(restoredNasDeck, {
+    type: 'RESCUE_PENDING',
+    assetId: synoAssetA.id,
+  });
+  assert.equal(restoredNasDeck.pendingMutations[synoAssetA.id], undefined);
+  assert.equal(restoredNasDeck.reviewedIds[synoAssetA.id], undefined);
+  const effectiveAfterRescue = buildEffectiveReviewedMap(
+    [synoAssetA],
+    {},
+    restoredNasDeck.pendingMutations,
+  );
+  assert.equal(effectiveAfterRescue[synoAssetA.id], undefined);
+});
+
+test('PhotoCull P0-④: NAS 方案 A 手势（左1★淘汰/右3★入库/上5★精选/胶囊4★优选）与非误导标签', () => {
+  const mkNas = (idNum: number, rating = 0): CullAsset => ({
+    id: `syno:shared:88:dsc000${idNum}:${idNum}`,
+    source: 'synology',
+    mediaType: 'photo',
+    filename: `DSC000${idNum}.JPG`,
+    uri: `https://nas/${idNum}`,
+    width: 1600,
+    height: 1067,
+    createdAt: 1000 - idNum,
+    fileSize: 45_000_000,
+    synologyItemIds: [idNum, idNum + 100],
+    rating,
+  });
+
+  const assets = [mkNas(1), mkNas(2), mkNas(3), mkNas(4), mkNas(5)];
+  const cap4Star: QuickCapsule = {
+    id: 'nas-4',
+    label: '4★ 优选',
+    icon: 'sparkles',
+    actionKind: 'synology_star',
+    starRating: 4,
+    decision: 'favorite',
+    accentColor: '#4DA3FF',
+  };
+
+  let s = createInitialDeckState(assets);
+  // 左滑 -> 1★ 淘汰（非「待删」）
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'trash', now: 1 });
+  assert.equal(s.pendingMutations[assets[0].id]?.starRating, 1);
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '1★ 淘汰 · DSC0001.JPG');
+
+  // 右滑 -> 3★ 入库（必须生成 PendingMutation 而非静默丢弃！）
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'keep', now: 2 });
+  assert.equal(s.pendingMutations[assets[1].id]?.starRating, 3);
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '3★ 入库 · DSC0002.JPG');
+
+  // 上滑 -> 5★ 精选
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'favorite', now: 3 });
+  assert.equal(s.pendingMutations[assets[2].id]?.starRating, 5);
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '5★ 精选 · DSC0003.JPG');
+
+  // 底栏快捷胶囊 -> 4★ 优选
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'favorite', capsule: cap4Star, now: 4 });
+  assert.equal(s.pendingMutations[assets[3].id]?.starRating, 4);
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '4★ 优选 · DSC0004.JPG');
+
+  // 下滑 -> 仅本轮跳过（不生成星标变更）
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'skip', now: 5 });
+  assert.equal(s.pendingMutations[assets[4].id], undefined);
+  assert.deepEqual(s.sessionSkippedIds, [assets[4].id]);
+
+  // Review 分类统计：1★/3★/4★/5★ 各 1 组，且 trash(本地待删) 为 0
+  const counts = computePendingTabCounts(Object.values(s.pendingMutations));
+  assert.equal(counts.all, 4);
+  assert.equal(counts.trash, 0);
+  assert.equal(counts.star, 4);
+  assert.equal(counts.star_1, 1);
+  assert.equal(counts.star_3, 1);
+  assert.equal(counts.star_4, 1);
+  assert.equal(counts.star_5, 1);
+  assert.equal(formatNasStarLabel(1), '1★ 淘汰');
+  assert.equal(formatNasStarLabel(3), '3★ 入库');
+  assert.equal(formatNasStarLabel(4), '4★ 优选');
+  assert.equal(formatNasStarLabel(5), '5★ 精选');
+
+  // 撤回星标文案与服务端已标星资产识别
+  s = cullDeckReducer(s, { type: 'RESCUE_PENDING', assetId: assets[0].id });
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '已撤回星标 · DSC0001.JPG');
+
+  const serverRatedAsset = mkNas(9, 3);
+  const effectiveMap = buildEffectiveReviewedMap([mkNas(8, 0), serverRatedAsset], {}, {});
+  assert.equal(effectiveMap[mkNas(8, 0).id], undefined);
+  assert.equal(effectiveMap[serverRatedAsset.id], 'keep');
 });

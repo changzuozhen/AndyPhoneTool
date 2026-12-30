@@ -9,7 +9,11 @@ import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppTheme } from '@/constants/theme';
-import { formatAssetMetaLine, formatDurationSec } from '@/lib/photo-cull/cullEngine';
+import {
+  formatAssetMetaLine,
+  formatDurationSec,
+  formatNasStarLabel,
+} from '@/lib/photo-cull/cullEngine';
 import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
 
 interface Props {
@@ -51,19 +55,41 @@ export function AssetPreviewModal({
   if (!asset) return null;
 
   const badge = pendingItem
-    ? pendingItem.starRating
-      ? { label: `NAS ${pendingItem.starRating}★`, color: AppTheme.accentWarm }
+    ? typeof pendingItem.starRating === 'number'
+      ? {
+          label: `待同步星标：${formatNasStarLabel(pendingItem.starRating)}`,
+          color:
+            pendingItem.starRating === 1
+              ? AppTheme.danger
+              : pendingItem.starRating === 3
+                ? AppTheme.success
+                : pendingItem.starRating === 4
+                  ? AppTheme.accent
+                  : AppTheme.accentWarm,
+        }
       : pendingItem.decision === 'trash'
         ? { label: '待移入最近删除', color: AppTheme.danger }
         : pendingItem.targetAlbumName
           ? { label: `归入「${pendingItem.targetAlbumName}」`, color: AppTheme.accent }
           : { label: '精选保留', color: AppTheme.accentWarm }
-    : reviewedDecision
+    : asset.source === 'synology' && (asset.rating ?? 0) > 0
       ? {
-          label: `已审：${DECISION_TEXT[reviewedDecision].label}`,
-          color: DECISION_TEXT[reviewedDecision].color,
+          label: `已标星：${formatNasStarLabel(asset.rating)}`,
+          color:
+            asset.rating === 1
+              ? AppTheme.danger
+              : asset.rating === 3
+                ? AppTheme.success
+                : asset.rating === 4
+                  ? AppTheme.accent
+                  : AppTheme.accentWarm,
         }
-      : null;
+      : reviewedDecision
+        ? {
+            label: `已审：${DECISION_TEXT[reviewedDecision].label}`,
+            color: DECISION_TEXT[reviewedDecision].color,
+          }
+        : null;
 
   const aspectText =
     asset.width > 0 && asset.height > 0 ? `${(asset.width / asset.height).toFixed(2)}:1` : '';
@@ -166,7 +192,12 @@ export function AssetPreviewModal({
               >
                 <Ionicons name="arrow-undo" size={16} color="#090D14" />
                 <Text style={styles.btnRescueText}>
-                  {pendingItem.decision === 'trash' ? '救回保留' : '撤回此项变更'}
+                  {pendingItem.asset.source === 'synology' ||
+                  typeof pendingItem.starRating === 'number'
+                    ? '撤回此项星标'
+                    : pendingItem.decision === 'trash'
+                      ? '救回保留'
+                      : '撤回此项变更'}
                 </Text>
               </Pressable>
             )}

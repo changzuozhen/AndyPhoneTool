@@ -31,8 +31,10 @@ export interface NasServerConfig {
   host: string;
   port: number;
   account: string;
-  photosSpace: 'shared' | 'personal';
-  photosFolder: string;
+  /** @deprecated 仅用于旧版配置一次性迁移至相机评审预设，登录链路不再读写 */
+  photosSpace?: 'shared' | 'personal';
+  /** @deprecated 仅用于旧版配置一次性迁移至相机评审预设，登录链路不再读写 */
+  photosFolder?: string;
   connectionMode: 'direct' | 'quickconnect';
   quickConnectId: string;
   resolvedRoute?: QuickConnectRouteKind;
@@ -143,8 +145,6 @@ export const DEFAULT_NAS_CONFIG: NasServerConfig = {
   host: '',
   port: 5001,
   account: '',
-  photosSpace: 'shared',
-  photosFolder: '/camera',
   connectionMode: 'direct',
   quickConnectId: '',
 };
@@ -198,7 +198,8 @@ export async function loadNasConfig(): Promise<NasServerConfig> {
 }
 
 export async function saveNasConfig(cfg: NasServerConfig): Promise<void> {
-  await AsyncStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  const { photosSpace: _legacySpace, photosFolder: _legacyFolder, ...cleanCfg } = cfg;
+  await AsyncStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cleanCfg));
 }
 
 export async function getStoredPassword(): Promise<string | null> {
