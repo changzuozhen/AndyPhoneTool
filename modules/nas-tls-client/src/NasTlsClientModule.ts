@@ -16,6 +16,7 @@ declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEv
   postFormAsync(options: NativeTlsPostFormOptions): Promise<NativeTlsHttpResponse>;
   uploadMultipartAsync(options: NativeTlsMultipartOptions): Promise<NativeTlsHttpResponse>;
   downloadToCacheAsync(options: NativeTlsDownloadOptions): Promise<NativeTlsDownloadResponse>;
+  launchAppPackageAsync(packageName: string): Promise<boolean>;
 }
 
 const nativeModule = requireOptionalNativeModule<NativeNasTlsClientModule>('NasTlsClient');
@@ -100,6 +101,17 @@ const safeNasTlsClient = {
         errorCode: 'NETWORK_ERROR',
         errorMessage: err instanceof Error ? err.message : String(err),
       };
+    }
+  },
+
+  async launchAppPackageAsync(packageName: string): Promise<boolean> {
+    if (!nativeModule || typeof nativeModule.launchAppPackageAsync !== 'function') {
+      return false;
+    }
+    try {
+      return await nativeModule.launchAppPackageAsync(packageName);
+    } catch {
+      return false;
     }
   },
 };

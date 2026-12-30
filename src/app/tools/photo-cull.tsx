@@ -43,7 +43,9 @@ import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import {
   NasCertTrustCard,
   NasLoginErrorBox,
+  NasLogoutConfirmModal,
   NasOtpStepSection,
+  NasSessionStatusBar,
 } from '@/components/NasLoginStatusCards';
 import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
@@ -118,6 +120,7 @@ import {
   requestLocalPhotoPermission,
 } from '@/lib/photo-cull/localMediaProvider';
 import {
+  clearFotoApiInfoCache,
   deleteNasPhotoGroups,
   type DeleteNasPhotoGroupsResult,
   fetchNasPhotoAssetsPage,
@@ -153,15 +156,16 @@ import VisionFaceDetector from 'vision-face-detector';
 import {
   classifyNasNetworkError,
   detectSuspiciousNasHost,
+  evaluateAutoClipboardOtp,
   extractOtpFromClipboard,
   formatBytes,
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
+  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
   clearStoredDeviceIdForConfig,
-  clearStoredSid,
   DEFAULT_NAS_CONFIG,
   getPinnedCertFingerprint,
   getStoredDeviceIdForConfig,
@@ -169,6 +173,7 @@ import {
   getStoredSid,
   loadNasConfig,
   loginSynologySession,
+  logoutSynologySession,
   pinCertFingerprint,
   resolveQuickConnectConfig,
   saveNasConfig,
@@ -186,6 +191,7 @@ import {
   looksLikeQuickConnectInput,
   normalizeQuickConnectId,
 } from '@/lib/synology/quickConnectLogic';
+import { launchSynologySecureSignIn } from '@/lib/synology/secureSignInLauncher';
 
 const PHOTO_CULL_NAS_ACCESSORY_IDS = {
   qcId: 'photo-cull-nas-qcid-kb',
@@ -402,6 +408,11 @@ export default function PhotoCullScreen() {
   const [otpRequiredNotice, setOtpRequiredNotice] = useState<string | null>(null);
   const [clipboardHasContent, setClipboardHasContent] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
+  const [secureSignInNotice, setSecureSignInNotice] = useState<string | null>(null);
+  const [shortcutGuideExpanded, setShortcutGuideExpanded] = useState(false);
+  const [logoutModalOpen, setLogoutModalOpen] = useState(false);
+  const [logoutClearDeviceTrust, setLogoutClearDeviceTrust] = useState(true);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [nasModalError, setNasModalError] = useState<string | null>(null);
   const [nasErrorDetail, setNasErrorDetail] = useState<string | null>(null);
@@ -412,6 +423,14 @@ export default function PhotoCullScreen() {
   const silentReloginInFlightRef = useRef(false);
   const qcReresolveInFlightRef = useRef(false);
   const resolvedQcCfgRef = useRef<NasServerConfig | null>(null);
+  const preJumpClipboardRef = useRef<string | null>(null);
+  const lastAutoSubmittedOtpRef = useRef<string | null>(null);
+  const prevAppStateRef = useRef(AppState.currentState);
+  const authBusyRef = useRef(authBusy);
+  authBusyRef.current = authBusy;
+  const handleNasLoginRef = useRef<
+    ((override?: { scheme?: 'https' | 'http'; port?: number; otpCode?: string; skipResolve?: boolean }) => Promise<void>) | null
+  >(null);
 
   const nasScrollRef = useRef<ScrollView>(null);
   const qcIdInputRef = useRef<TextInput>(null);
@@ -503,19 +522,33 @@ export default function PhotoCullScreen() {
     }
   }, []);
 
+  const snapshotClipboardBaseline = useCallback(async () => {
+    try {
+      const has = await Clipboard.hasStringAsync();
+      setClipboardHasContent(has);
+      preJumpClipboardRef.current = has ? await Clipboard.getStringAsync() : '';
+    } catch {
+      preJumpClipboardRef.current = '';
+      setClipboardHasContent(false);
+    }
+  }, []);
+
   const enterNasOtpStep = useCallback(
     (notice?: string) => {
       setNasLoginStep('otp');
       setOtpInput('');
       setOtpRequiredNotice(notice ?? null);
       setClipboardNotice(null);
+      setSecureSignInNotice(null);
+      setShortcutGuideExpanded(false);
+      lastAutoSubmittedOtpRef.current = null;
       clearNasModalErrors();
       setPendingCertTrust(null);
       setNasModalOpen(true);
-      void checkClipboardForOtp();
+      void snapshotClipboardBaseline();
       setTimeout(() => otpInputRef.current?.focus(), 180);
     },
-    [checkClipboardForOtp, clearNasModalErrors],
+    [clearNasModalErrors, snapshotClipboardBaseline],
   );
 
   const openNasModal = useCallback(() => {
@@ -527,6 +560,8 @@ export default function PhotoCullScreen() {
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
+    setSecureSignInNotice(null);
+    setShortcutGuideExpanded(false);
     setNasModalOpen(true);
   }, [clearNasModalErrors]);
 
@@ -539,19 +574,57 @@ export default function PhotoCullScreen() {
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
+    setSecureSignInNotice(null);
+    setShortcutGuideExpanded(false);
+    preJumpClipboardRef.current = null;
+    lastAutoSubmittedOtpRef.current = null;
     setNasModalOpen(false);
   }, []);
 
   useEffect(() => {
     if (!nasModalOpen || nasLoginStep !== 'otp') return;
+    prevAppStateRef.current = AppState.currentState;
     void checkClipboardForOtp();
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        void checkClipboardForOtp();
+      const prevState = prevAppStateRef.current;
+      prevAppStateRef.current = nextState;
+      if (prevState === 'active' && nextState !== 'active') {
+        if (preJumpClipboardRef.current === null) {
+          void snapshotClipboardBaseline();
+        }
+        return;
+      }
+      if (prevState !== 'active' && nextState === 'active') {
+        void (async () => {
+          try {
+            const has = await Clipboard.hasStringAsync();
+            setClipboardHasContent(has);
+            if (!has) return;
+            const currentRaw = await Clipboard.getStringAsync();
+            const evaluated = evaluateAutoClipboardOtp({
+              baselineRaw: preJumpClipboardRef.current,
+              currentRaw,
+              lastAutoSubmittedOtp: lastAutoSubmittedOtpRef.current,
+              authBusy: authBusyRef.current,
+            });
+            if (evaluated.shouldAutoSubmit && evaluated.otpCode) {
+              preJumpClipboardRef.current = currentRaw;
+              lastAutoSubmittedOtpRef.current = evaluated.otpCode;
+              setOtpInput(evaluated.otpCode);
+              clearNasModalErrors();
+              setClipboardNotice('已自动读取新增的 6 位验证码，正在自动登录…');
+              if (handleNasLoginRef.current) {
+                void handleNasLoginRef.current({ otpCode: evaluated.otpCode, skipResolve: true });
+              }
+            }
+          } catch {
+            // 剪贴板读取失败时静默保持手动输入能力
+          }
+        })();
       }
     });
     return () => sub.remove();
-  }, [checkClipboardForOtp, nasLoginStep, nasModalOpen]);
+  }, [checkClipboardForOtp, clearNasModalErrors, nasLoginStep, nasModalOpen, snapshotClipboardBaseline]);
 
   const activeNasServerKey = useMemo(() => buildNasPendingServerKey(nasCfg), [nasCfg]);
   const activePreset = useMemo(
@@ -836,6 +909,8 @@ export default function PhotoCullScreen() {
         setAccountInput(cfg.account);
         if (pass) setPasswordInput(pass);
         if (sid) setFotoSid(sid);
+        const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
+        setHasTrustedDevice(Boolean(trustedDid));
       } catch {
         // 保持内存安全默认态
       } finally {
@@ -1773,6 +1848,24 @@ export default function PhotoCullScreen() {
     return `${normalized.scheme}://${normalized.host}:${normalized.port} · ${accountInput.trim()}`;
   }, [accountInput, connectionMode, hostInput, portInput, schemeInput]);
 
+  const handleOpenSecureSignIn = async () => {
+    setSecureSignInNotice(null);
+    await snapshotClipboardBaseline();
+    const res = await launchSynologySecureSignIn();
+    if (!res.ok) {
+      setSecureSignInNotice(res.message ?? '未能自动拉起 Secure SignIn，请手动打开并复制 6 位动态码');
+      if (Platform.OS === 'ios') {
+        setShortcutGuideExpanded(true);
+      }
+    }
+  };
+
+  const handleCopyShortcutName = async () => {
+    await Clipboard.setStringAsync(SECURE_SIGNIN_IOS_SHORTCUT_NAME);
+    preJumpClipboardRef.current = SECURE_SIGNIN_IOS_SHORTCUT_NAME;
+    setSecureSignInNotice(`已复制快捷指令名称「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」`);
+  };
+
   const handlePasteOtpFromClipboard = async () => {
     try {
       const text = await Clipboard.getStringAsync();
@@ -2126,6 +2219,71 @@ export default function PhotoCullScreen() {
       void handleNasLogin();
     }
   };
+
+  handleNasLoginRef.current = handleNasLogin;
+
+  const canQuickNasLogin = useMemo(() => {
+    const hasEndpoint =
+      connectionMode === 'quickconnect' ? Boolean(qcIdInput.trim()) : Boolean(hostInput.trim());
+    return Boolean(hasEndpoint && accountInput.trim() && passwordInput);
+  }, [accountInput, connectionMode, hostInput, qcIdInput, passwordInput]);
+
+  const handleQuickNasLogin = useCallback(() => {
+    if (authBusy) return;
+    openNasModal();
+    void handleNasLoginRef.current?.({ otpCode: '' });
+  }, [authBusy, openNasModal]);
+
+  const handleConfirmNasLogout = useCallback(async () => {
+    if (logoutBusy) return;
+    Keyboard.dismiss();
+    setLogoutBusy(true);
+    try {
+      requestEpochRef.current += 1;
+      setLoading(false);
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+      clearFotoApiInfoCache();
+      await logoutSynologySession(nasCfg, 'Foto', {
+        sid: fotoSid,
+        clearDeviceTrust: logoutClearDeviceTrust,
+        clearImageCache: true,
+      });
+      setFotoSid(null);
+      if (logoutClearDeviceTrust) {
+        setHasTrustedDevice(false);
+      }
+      setResolvedNasUris({});
+      setPostCommitStarBatchDone(false);
+      setPostCommitOneStarAssets([]);
+      setCleanupCandidates([]);
+      setCleanupModalOpen(false);
+      setPreviewState(null);
+      setMissingPresetInfo(null);
+      setErrorMsg(null);
+      clearCandidatePool(
+        'synology',
+        activeNasServerKey,
+        'nas_folder',
+        null,
+        nasRatingFilter,
+      );
+      setLogoutModalOpen(false);
+      setNasModalOpen(false);
+      setViewMode((prev) => (prev === 'home' ? prev : 'home'));
+      setCommitNotice('已安全退出 NAS 会话并清理本地图片缓存（账号密码已保留）');
+    } finally {
+      setLogoutBusy(false);
+    }
+  }, [
+    activeNasServerKey,
+    clearCandidatePool,
+    fotoSid,
+    logoutBusy,
+    logoutClearDeviceTrust,
+    nasCfg,
+    nasRatingFilter,
+  ]);
 
   const handleAddAlbumCapsule = async (albumName: string) => {
     const clean = albumName.trim();
@@ -2604,6 +2762,39 @@ export default function PhotoCullScreen() {
       setPreviewState({ mode: 'asset', asset: found });
     }
   };
+
+  const nasSessionConnectionLabel = useMemo(() => {
+    if (nasCfg.connectionMode === 'quickconnect' && nasCfg.quickConnectId) {
+      return `QC: ${nasCfg.quickConnectId} · ${formatQuickConnectRouteLabel(nasCfg.resolvedRoute)}`;
+    }
+    if (nasCfg.host) {
+      return `${nasCfg.scheme.toUpperCase()} · ${nasCfg.host}:${nasCfg.port}`;
+    }
+    if (connectionMode === 'quickconnect' && qcIdInput.trim()) {
+      return `QC: ${normalizeQuickConnectId(qcIdInput) || qcIdInput.trim()}`;
+    }
+    return hostInput.trim() ? `${schemeInput.toUpperCase()} · ${hostInput.trim()}:${portInput || '5001'}` : '未配置连接';
+  }, [
+    connectionMode,
+    hostInput,
+    nasCfg.connectionMode,
+    nasCfg.host,
+    nasCfg.port,
+    nasCfg.quickConnectId,
+    nasCfg.resolvedRoute,
+    nasCfg.scheme,
+    portInput,
+    qcIdInput,
+    schemeInput,
+  ]);
+
+  const nasSessionScopeLabel = useMemo(() => {
+    if (activePreset) return `预设「${activePreset.name}」`;
+    const spaceLabel = nasSpace === 'shared' ? '共享空间' : '个人空间';
+    if (nasBrowseMode === 'album' && nasSelectedAlbum) return `个人空间 · ${nasSelectedAlbum.name}`;
+    if (nasBrowseMode === 'folder' && nasSelectedFolder) return `${spaceLabel} · ${nasSelectedFolder.path}`;
+    return `${spaceLabel} · 全库时间线`;
+  }, [activePreset, nasBrowseMode, nasSelectedAlbum, nasSelectedFolder, nasSpace]);
 
   // === 视图 2：全屏 Phoom 沉浸滑卡台 ===
   if (viewMode === 'deck') {
@@ -3506,7 +3697,19 @@ export default function PhotoCullScreen() {
           }}
           onClose={() => setPreviewState(null)}
         />
-        {cleanupModalElement}
+        <NasLogoutConfirmModal
+        visible={logoutModalOpen}
+        account={nasCfg.account || accountInput}
+        sessionLabel="NAS 相册会话"
+        clearDeviceTrust={logoutClearDeviceTrust}
+        onToggleClearDeviceTrust={() => setLogoutClearDeviceTrust((v) => !v)}
+        busy={logoutBusy}
+        onCancel={() => {
+          if (!logoutBusy) setLogoutModalOpen(false);
+        }}
+        onConfirm={() => void handleConfirmNasLogout()}
+      />
+      {cleanupModalElement}
       </View>
     );
   }
@@ -3575,6 +3778,26 @@ export default function PhotoCullScreen() {
             </Pressable>
           ))}
         </View>
+
+        {source === 'synology' && (
+          <NasSessionStatusBar
+            connected={Boolean(fotoSid && nasCfg.host)}
+            account={nasCfg.account || accountInput}
+            connectionLabel={nasSessionConnectionLabel}
+            scopeOrStatusLabel={nasSessionScopeLabel}
+            deviceTrusted={hasTrustedDevice}
+            canQuickLogin={canQuickNasLogin}
+            busy={authBusy}
+            accentColor={AppTheme.accentWarm}
+            accentTextColor="#090D14"
+            onPressQuickLogin={handleQuickNasLogin}
+            onPressSettings={openNasModal}
+            onPressLogout={() => {
+              setLogoutClearDeviceTrust(true);
+              setLogoutModalOpen(true);
+            }}
+          />
+        )}
 
         {source === 'synology' && (
           <View style={styles.nasSpacePanel}>
@@ -3950,15 +4173,6 @@ export default function PhotoCullScreen() {
           </View>
         )}
 
-        {source === 'synology' && nasCfg.connectionMode === 'quickconnect' && nasCfg.quickConnectId && (
-          <View style={styles.qcRouteBanner}>
-            <Ionicons name="globe-outline" size={14} color={AppTheme.accentWarm} />
-            <Text style={styles.qcRouteText} numberOfLines={1}>
-              {nasCfg.quickConnectId} · {formatQuickConnectRouteLabel(nasCfg.resolvedRoute)}
-            </Text>
-          </View>
-        )}
-
         {source === 'local' && localPerm === 'limited' && (
           <Pressable
             onPress={() => {
@@ -4295,6 +4509,11 @@ export default function PhotoCullScreen() {
                       clipboardHasContent={clipboardHasContent}
                       clipboardNotice={clipboardNotice}
                       onPasteFromClipboard={() => void handlePasteOtpFromClipboard()}
+                      onOpenSecureSignIn={() => void handleOpenSecureSignIn()}
+                      onCopyShortcutName={() => void handleCopyShortcutName()}
+                      shortcutGuideExpanded={shortcutGuideExpanded}
+                      onToggleShortcutGuide={() => setShortcutGuideExpanded((v) => !v)}
+                      secureSignInNotice={secureSignInNotice}
                       rememberDevice={rememberDevice}
                       onToggleRememberDevice={() => setRememberDevice((v) => !v)}
                       errorMessage={nasModalError}
@@ -4558,10 +4777,8 @@ export default function PhotoCullScreen() {
                       <Pressable
                         onPress={() => {
                           Keyboard.dismiss();
-                          void clearStoredSid('Foto').then(() => {
-                            setFotoSid(null);
-                            setNasModalOpen(false);
-                          });
+                          setLogoutClearDeviceTrust(true);
+                          setLogoutModalOpen(true);
                         }}
                       >
                         <Text style={{ color: AppTheme.danger, fontSize: 13 }}>退出相册会话</Text>
@@ -4703,6 +4920,18 @@ export default function PhotoCullScreen() {
           });
         }}
         onClose={() => setScopeBrowserState((prev) => ({ ...prev, open: false }))}
+      />
+      <NasLogoutConfirmModal
+        visible={logoutModalOpen}
+        account={nasCfg.account || accountInput}
+        sessionLabel="NAS 相册会话"
+        clearDeviceTrust={logoutClearDeviceTrust}
+        onToggleClearDeviceTrust={() => setLogoutClearDeviceTrust((v) => !v)}
+        busy={logoutBusy}
+        onCancel={() => {
+          if (!logoutBusy) setLogoutModalOpen(false);
+        }}
+        onConfirm={() => void handleConfirmNasLogout()}
       />
       {cleanupModalElement}
     </View>

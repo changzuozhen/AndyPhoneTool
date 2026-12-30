@@ -117,6 +117,53 @@ export function sanitizeOtpCode(raw: string): string {
   return raw.replace(/\D/g, '').slice(0, 6);
 }
 
+export const SECURE_SIGNIN_ANDROID_PACKAGE = 'com.synology.securesignin';
+export const SECURE_SIGNIN_IOS_SHORTCUT_NAME = '打开SecureSignIn';
+
+export function buildSecureSignInShortcutUrl(
+  shortcutName = SECURE_SIGNIN_IOS_SHORTCUT_NAME,
+): string {
+  const cleanName = shortcutName.trim() || SECURE_SIGNIN_IOS_SHORTCUT_NAME;
+  return `shortcuts://run-shortcut?name=${encodeURIComponent(cleanName)}`;
+}
+
+/**
+ * 剪贴板快照比对：仅识别跳出验证器后新增的 6 位 OTP 验证码，
+ * 避免跳出前剪贴板残留的旧 6 位数字在切回前台时误触发自动登录。
+ */
+export function evaluateAutoClipboardOtp(params: {
+  baselineRaw: string | null;
+  currentRaw: string | null;
+  lastAutoSubmittedOtp?: string | null;
+  authBusy?: boolean;
+}): {
+  otpCode: string | null;
+  isNewOtp: boolean;
+  shouldAutoSubmit: boolean;
+} {
+  const currentText = (params.currentRaw ?? '').trim();
+  const baselineText = (params.baselineRaw ?? '').trim();
+  if (!currentText || currentText === baselineText) {
+    return { otpCode: null, isNewOtp: false, shouldAutoSubmit: false };
+  }
+  const otpCode = extractOtpFromClipboard(currentText);
+  if (!otpCode) {
+    return { otpCode: null, isNewOtp: false, shouldAutoSubmit: false };
+  }
+  const baselineOtp = extractOtpFromClipboard(baselineText);
+  if (baselineOtp && baselineOtp === otpCode) {
+    return { otpCode, isNewOtp: false, shouldAutoSubmit: false };
+  }
+  if (params.lastAutoSubmittedOtp && params.lastAutoSubmittedOtp === otpCode) {
+    return { otpCode, isNewOtp: false, shouldAutoSubmit: false };
+  }
+  return {
+    otpCode,
+    isNewOtp: true,
+    shouldAutoSubmit: !params.authBusy,
+  };
+}
+
 /**
  * 从剪贴板文本中智能提取 6 位动态验证码（兼容 `648 841`、`648-841`、`验证码：648841`），
  * 自动过滤磁力链、URL、超长文本以及 7 位以上连续数字串。

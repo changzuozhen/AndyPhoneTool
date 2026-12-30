@@ -56,6 +56,11 @@ const apiInfoInFlightByBaseUrl = new Map<
   Promise<Record<string, SynologyApiVersionEntry> | null>
 >();
 
+export function clearFotoApiInfoCache(): void {
+  apiInfoCacheByBaseUrl.clear();
+  apiInfoInFlightByBaseUrl.clear();
+}
+
 async function getFotoApiInfoMap(
   baseUrl: string,
 ): Promise<Record<string, SynologyApiVersionEntry> | null> {

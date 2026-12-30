@@ -503,5 +503,9 @@ public final class NasTlsClientModule: Module {
       }
       task.resume()
     }
+
+    AsyncFunction("launchAppPackageAsync") { (_: String) -> Bool in
+      false
+    }
   }
 }

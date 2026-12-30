@@ -4,6 +4,8 @@
  * - 密码与独立会话 SID（DownloadStation / Foto）存系统原生钥匙串 expo-secure-store（Web 端不落盘）。
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Directory, Paths } from 'expo-file-system';
+import { Image } from 'expo-image';
 import * as SecureStore from 'expo-secure-store';
 import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
@@ -761,6 +763,63 @@ export async function loginSynologySession(
     account: cleanAccount,
   });
   return { sid: resp.data.sid, deviceTrusted: Boolean(returnedDeviceId || usedDeviceId) };
+}
+
+export async function clearLocalNasImageCaches(): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    const tlsCacheDir = new Directory(Paths.cache, 'nas-tls-cache');
+    if (tlsCacheDir.exists) {
+      tlsCacheDir.delete();
+    }
+  } catch {
+    // 缓存目录清理失败不阻塞退出主流程
+  }
+  await Promise.allSettled([Image.clearMemoryCache(), Image.clearDiskCache()]);
+}
+
+export async function logoutSynologySession(
+  cfg: NasServerConfig,
+  sessionName: SynologySessionName,
+  options?: {
+    sid?: string | null;
+    clearDeviceTrust?: boolean;
+    clearImageCache?: boolean;
+  },
+): Promise<{ remoteLoggedOut: boolean }> {
+  const activeSid = options?.sid || (await getStoredSid(sessionName));
+  let remoteLoggedOut = false;
+
+  if (activeSid && cfg.host.trim()) {
+    const baseUrl = buildNasBaseUrl(cfg);
+    try {
+      const resp = await Promise.race([
+        postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
+          api: 'SYNO.API.Auth',
+          version: '7',
+          method: 'logout',
+          session: sessionName,
+          _sid: activeSid,
+        }),
+        new Promise<{ success: boolean }>((_, reject) => {
+          setTimeout(() => reject(new Error('LOGOUT_TIMEOUT')), 5_000);
+        }),
+      ]);
+      remoteLoggedOut = Boolean(resp?.success);
+    } catch {
+      remoteLoggedOut = false;
+    }
+  }
+
+  await clearStoredSid(sessionName);
+  if (options?.clearDeviceTrust) {
+    await clearStoredDeviceIdForConfig(cfg);
+  }
+  // 保留服务器配置与已保存的账号密码（PASSWORD_KEY），仅在明确退出时清理会话令牌与缓存
+  if (options?.clearImageCache !== false) {
+    await clearLocalNasImageCaches();
+  }
+  return { remoteLoggedOut };
 }
 
 export type SilentReloginResult =

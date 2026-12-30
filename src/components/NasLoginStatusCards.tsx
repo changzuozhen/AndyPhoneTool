@@ -1,6 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import {
+  ActivityIndicator,
+  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -11,6 +13,10 @@ import {
 
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme } from '@/constants/theme';
+import {
+  SECURE_SIGNIN_ANDROID_PACKAGE,
+  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
+} from '@/lib/synology/formEncoding';
 import type { SynologyTlsUntrustedError } from '@/lib/synology/nasKeychain';
 
 export interface NasCertTrustCardProps {
@@ -126,6 +132,231 @@ export function NasLoginErrorBox({
   );
 }
 
+export interface NasSessionStatusBarProps {
+  connected: boolean;
+  account: string;
+  connectionLabel: string;
+  scopeOrStatusLabel: string;
+  deviceTrusted?: boolean;
+  canQuickLogin?: boolean;
+  busy?: boolean;
+  accentColor?: string;
+  accentTextColor?: string;
+  onPressQuickLogin: () => void;
+  onPressSettings: () => void;
+  onPressLogout: () => void;
+}
+
+export function NasSessionStatusBar({
+  connected,
+  account,
+  connectionLabel,
+  scopeOrStatusLabel,
+  deviceTrusted = false,
+  canQuickLogin = false,
+  busy = false,
+  accentColor = AppTheme.accentWarm,
+  accentTextColor = '#090D14',
+  onPressQuickLogin,
+  onPressSettings,
+  onPressLogout,
+}: NasSessionStatusBarProps) {
+  const cleanAccount = account.trim();
+
+  return (
+    <View style={[styles.sessionBar, connected && styles.sessionBarConnected]}>
+      <View style={styles.sessionMainCol}>
+        <View style={styles.sessionTopRow}>
+          <View
+            style={[
+              styles.sessionDot,
+              { backgroundColor: connected ? AppTheme.success : accentColor },
+            ]}
+          />
+          <Text style={styles.sessionAccountText} numberOfLines={1}>
+            {connected
+              ? `已连接 · ${cleanAccount || 'NAS 账号'}`
+              : canQuickLogin
+                ? `未登录 · ${cleanAccount}`
+                : '未连接群晖 NAS'}
+          </Text>
+          {connected && deviceTrusted ? (
+            <View style={styles.trustedMiniPill}>
+              <Text style={styles.trustedMiniText}>免验设备</Text>
+            </View>
+          ) : null}
+        </View>
+        <Text style={styles.sessionSubText} numberOfLines={1}>
+          {connected
+            ? `${connectionLabel} · ${scopeOrStatusLabel}`
+            : canQuickLogin
+              ? `${connectionLabel} · 已保存账号密码，点右侧一键登录直达 2FA`
+              : '请先配置 NAS 地址/QuickConnect 与 DSM 凭据'}
+        </Text>
+      </View>
+
+      <View style={styles.sessionActionsRow}>
+        {connected ? (
+          <>
+            <Pressable
+              onPress={onPressSettings}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="NAS 连接设置"
+              style={({ pressed }) => [styles.sessionIconBtn, pressed && { opacity: 0.72 }]}
+            >
+              <Ionicons name="settings-outline" size={15} color={AppTheme.textSecondary} />
+            </Pressable>
+            <Pressable
+              onPress={onPressLogout}
+              disabled={busy}
+              hitSlop={4}
+              accessibilityRole="button"
+              accessibilityLabel="退出 NAS 会话"
+              style={({ pressed }) => [
+                styles.sessionLogoutBtn,
+                busy && { opacity: 0.55 },
+                pressed && { opacity: 0.78 },
+              ]}
+            >
+              <Ionicons name="log-out-outline" size={14} color={AppTheme.danger} />
+              <Text style={styles.sessionLogoutText}>退出</Text>
+            </Pressable>
+          </>
+        ) : canQuickLogin ? (
+          <>
+            <Pressable
+              onPress={onPressSettings}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="修改 NAS 账号设置"
+              style={({ pressed }) => [styles.sessionIconBtn, pressed && { opacity: 0.72 }]}
+            >
+              <Ionicons name="create-outline" size={15} color={AppTheme.textSecondary} />
+            </Pressable>
+            <Pressable
+              onPress={onPressQuickLogin}
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel="一键登录 NAS"
+              style={({ pressed }) => [
+                styles.sessionQuickBtn,
+                { backgroundColor: accentColor },
+                busy && { opacity: 0.6 },
+                pressed && { opacity: 0.8 },
+              ]}
+            >
+              {busy ? (
+                <ActivityIndicator size="small" color={accentTextColor} />
+              ) : (
+                <Ionicons name="flash" size={13} color={accentTextColor} />
+              )}
+              <Text style={[styles.sessionQuickBtnText, { color: accentTextColor }]}>
+                {busy ? '登录中' : '一键登录'}
+              </Text>
+            </Pressable>
+          </>
+        ) : (
+          <Pressable
+            onPress={onPressSettings}
+            accessibilityRole="button"
+            accessibilityLabel="连接 NAS"
+            style={({ pressed }) => [
+              styles.sessionQuickBtn,
+              { backgroundColor: accentColor },
+              pressed && { opacity: 0.8 },
+            ]}
+          >
+            <Ionicons name="key-outline" size={13} color={accentTextColor} />
+            <Text style={[styles.sessionQuickBtnText, { color: accentTextColor }]}>连接 NAS</Text>
+          </Pressable>
+        )}
+      </View>
+    </View>
+  );
+}
+
+export interface NasLogoutConfirmModalProps {
+  visible: boolean;
+  account: string;
+  sessionLabel: string;
+  clearDeviceTrust: boolean;
+  onToggleClearDeviceTrust: () => void;
+  busy?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function NasLogoutConfirmModal({
+  visible,
+  account,
+  sessionLabel,
+  clearDeviceTrust,
+  onToggleClearDeviceTrust,
+  busy = false,
+  onCancel,
+  onConfirm,
+}: NasLogoutConfirmModalProps) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
+      <View style={styles.logoutBackdrop}>
+        <View style={styles.logoutCard}>
+          <View style={styles.logoutHeader}>
+            <Ionicons name="log-out-outline" size={20} color={AppTheme.danger} />
+            <Text style={styles.logoutTitle}>退出 {sessionLabel}</Text>
+          </View>
+
+          <Text style={styles.logoutDesc}>
+            将为账号「{account || '当前账号'}」执行 DSM 注销并清理 Keychain 会话令牌（_sid）、立即清空当前列表与本地临时图片缓存；已保存的服务器地址、账号和密码仍会保留，方便下次一键登录。
+          </Text>
+
+          <Pressable
+            onPress={onToggleClearDeviceTrust}
+            disabled={busy}
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: clearDeviceTrust }}
+            style={({ pressed }) => [styles.logoutCheckRow, pressed && { opacity: 0.78 }]}
+          >
+            <Ionicons
+              name={clearDeviceTrust ? 'checkbox' : 'square-outline'}
+              size={19}
+              color={clearDeviceTrust ? AppTheme.accentWarm : AppTheme.textSecondary}
+            />
+            <Text style={styles.logoutCheckText}>
+              同时清除本机 2FA 免验状态（下次登录需验证 6 位动态码）
+            </Text>
+          </Pressable>
+
+          <View style={styles.logoutActionsRow}>
+            <Pressable
+              onPress={onCancel}
+              disabled={busy}
+              style={({ pressed }) => [styles.logoutCancelBtn, pressed && { opacity: 0.75 }]}
+            >
+              <Text style={styles.logoutCancelText}>取消</Text>
+            </Pressable>
+            <Pressable
+              onPress={onConfirm}
+              disabled={busy}
+              style={({ pressed }) => [
+                styles.logoutConfirmBtn,
+                busy && { opacity: 0.6 },
+                pressed && { opacity: 0.8 },
+              ]}
+            >
+              {busy ? (
+                <ActivityIndicator size="small" color="#090D14" />
+              ) : (
+                <Text style={styles.logoutConfirmText}>确认退出</Text>
+              )}
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 export interface NasOtpStepSectionProps {
   endpointSummary: string;
   noticeText?: string | null;
@@ -138,6 +369,11 @@ export interface NasOtpStepSectionProps {
   clipboardHasContent: boolean;
   clipboardNotice?: string | null;
   onPasteFromClipboard: () => void;
+  onOpenSecureSignIn?: () => void;
+  onCopyShortcutName?: () => void;
+  shortcutGuideExpanded?: boolean;
+  onToggleShortcutGuide?: () => void;
+  secureSignInNotice?: string | null;
   rememberDevice: boolean;
   onToggleRememberDevice: () => void;
   errorMessage?: string | null;
@@ -160,6 +396,11 @@ export function NasOtpStepSection({
   clipboardHasContent,
   clipboardNotice,
   onPasteFromClipboard,
+  onOpenSecureSignIn,
+  onCopyShortcutName,
+  shortcutGuideExpanded = false,
+  onToggleShortcutGuide,
+  secureSignInNotice,
   rememberDevice,
   onToggleRememberDevice,
   errorMessage,
@@ -169,6 +410,9 @@ export function NasOtpStepSection({
   accentColor = AppTheme.accent,
   onBack,
 }: NasOtpStepSectionProps) {
+  const isIos = Platform.OS === 'ios';
+  const isAndroid = Platform.OS === 'android';
+
   return (
     <View style={styles.otpContainer}>
       <View style={styles.otpHeaderBox}>
@@ -181,9 +425,91 @@ export function NasOtpStepSection({
         </Text>
         <Text style={styles.otpDesc}>
           {noticeText ||
-            '请打开 Synology Secure SignIn 的「验证码」页或身份验证器，复制 6 位动态码完成验证。'}
+            '点击下方按钮打开 Synology Secure SignIn 复制 6 位动态码，切回本应用后将自动填入并完成登录。'}
         </Text>
       </View>
+
+      {onOpenSecureSignIn ? (
+        <View style={styles.secureSignInBox}>
+          <Pressable
+            onPress={onOpenSecureSignIn}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel="一键打开 Synology Secure SignIn"
+            style={({ pressed }) => [
+              styles.secureSignInBtn,
+              { borderColor: `${accentColor}88`, backgroundColor: `${accentColor}1C` },
+              busy && { opacity: 0.6 },
+              pressed && { opacity: 0.8 },
+            ]}
+          >
+            <Ionicons name="open-outline" size={16} color={accentColor} />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.secureSignInBtnTitle, { color: accentColor }]}>
+                一键打开 Synology Secure SignIn
+              </Text>
+              <Text style={styles.secureSignInBtnSub}>
+                {isAndroid
+                  ? `按包名 ${SECURE_SIGNIN_ANDROID_PACKAGE} 拉起 · 复制后切回自动登录`
+                  : isIos
+                    ? `运行快捷指令「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」· 复制后切回自动登录`
+                    : '请在手机端打开 Secure SignIn 复制 6 位验证码'}
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={15} color={accentColor} />
+          </Pressable>
+
+          {secureSignInNotice ? (
+            <Text style={styles.secureSignInNoticeText}>{secureSignInNotice}</Text>
+          ) : null}
+
+          {isIos && onToggleShortcutGuide ? (
+            <View style={styles.shortcutGuideWrap}>
+              <Pressable
+                onPress={onToggleShortcutGuide}
+                style={styles.shortcutGuideToggle}
+              >
+                <Ionicons name="help-circle-outline" size={14} color={AppTheme.textSecondary} />
+                <Text style={styles.shortcutGuideToggleText}>
+                  {shortcutGuideExpanded
+                    ? '收起 iOS 快捷指令配置说明'
+                    : `首次使用需配置 iOS 快捷指令「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」`}
+                </Text>
+                <Ionicons
+                  name={shortcutGuideExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={14}
+                  color={AppTheme.textSecondary}
+                />
+              </Pressable>
+
+              {shortcutGuideExpanded ? (
+                <View style={styles.shortcutGuideBody}>
+                  <Text style={styles.shortcutGuideStep}>
+                    1. 打开系统「快捷指令」App，点右上角「+」新建快捷指令。
+                  </Text>
+                  <Text style={styles.shortcutGuideStep}>
+                    2. 添加操作「打开 App」，选择「Secure SignIn」。
+                  </Text>
+                  <Text style={styles.shortcutGuideStep}>
+                    3. 将快捷指令精确命名为「{SECURE_SIGNIN_IOS_SHORTCUT_NAME}」，保存后即可在此一键拉起；在 Secure SignIn 复制 6 位验证码切回即自动登录。
+                  </Text>
+                  {onCopyShortcutName ? (
+                    <Pressable
+                      onPress={onCopyShortcutName}
+                      style={styles.copyShortcutNameBtn}
+                    >
+                      <Ionicons name="copy-outline" size={13} color={accentColor} />
+                      <Text style={[styles.copyShortcutNameText, { color: accentColor }]}>
+                        复制名称：{SECURE_SIGNIN_IOS_SHORTCUT_NAME}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
 
       {clipboardHasContent && otpValue.length < 6 && (
         <Pressable
@@ -500,5 +826,259 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 12,
     fontWeight: '600',
+  },
+  sessionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#141720',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+  },
+  sessionBarConnected: {
+    borderColor: 'rgba(74,222,128,0.38)',
+    backgroundColor: 'rgba(74,222,128,0.06)',
+  },
+  sessionMainCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  sessionTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  sessionDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  sessionAccountText: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '800',
+    flexShrink: 1,
+  },
+  trustedMiniPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    backgroundColor: 'rgba(74,222,128,0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(74,222,128,0.5)',
+  },
+  trustedMiniText: {
+    color: AppTheme.success,
+    fontSize: 9,
+    fontWeight: '800',
+  },
+  sessionSubText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+  },
+  sessionActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  sessionIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sessionLogoutBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    height: 30,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.55)',
+    backgroundColor: 'rgba(255,107,107,0.14)',
+  },
+  sessionLogoutText: {
+    color: AppTheme.danger,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  sessionQuickBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    height: 30,
+    borderRadius: 9,
+  },
+  sessionQuickBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  logoutBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.72)',
+    justifyContent: 'center',
+    paddingHorizontal: 22,
+  },
+  logoutCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 18,
+    gap: 12,
+    width: '100%',
+    maxWidth: 420,
+    alignSelf: 'center',
+  },
+  logoutHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  logoutTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  logoutDesc: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  logoutCheckRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: AppTheme.background,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  logoutCheckText: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  logoutActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingTop: 2,
+  },
+  logoutCancelBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 11,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  logoutCancelText: {
+    color: AppTheme.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  logoutConfirmBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 11,
+    backgroundColor: AppTheme.danger,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  logoutConfirmText: {
+    color: '#090D14',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  secureSignInBox: {
+    gap: 6,
+  },
+  secureSignInBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 11,
+    borderWidth: 1,
+  },
+  secureSignInBtnTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  secureSignInBtnSub: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    marginTop: 2,
+  },
+  secureSignInNoticeText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    lineHeight: 16,
+    paddingLeft: 2,
+  },
+  shortcutGuideWrap: {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+    overflow: 'hidden',
+  },
+  shortcutGuideToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  shortcutGuideToggleText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  shortcutGuideBody: {
+    paddingHorizontal: 10,
+    paddingBottom: 10,
+    gap: 5,
+  },
+  shortcutGuideStep: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  copyShortcutNameBtn: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 3,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surfaceElevated,
+  },
+  copyShortcutNameText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
 });

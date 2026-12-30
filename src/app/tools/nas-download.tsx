@@ -31,7 +31,9 @@ import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import {
   NasCertTrustCard,
   NasLoginErrorBox,
+  NasLogoutConfirmModal,
   NasOtpStepSection,
+  NasSessionStatusBar,
 } from '@/components/NasLoginStatusCards';
 import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
@@ -55,17 +57,18 @@ import {
 import {
   classifyNasNetworkError,
   detectSuspiciousNasHost,
+  evaluateAutoClipboardOtp,
   extractOtpFromClipboard,
   formatBytes,
   formatEta,
   formatSpeedBps,
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
+  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
   clearStoredDeviceIdForConfig,
-  clearStoredSid,
   DEFAULT_NAS_CONFIG,
   getPinnedCertFingerprint,
   getStoredDeviceIdForConfig,
@@ -73,6 +76,7 @@ import {
   getStoredSid,
   loadNasConfig,
   loginSynologySession,
+  logoutSynologySession,
   pinCertFingerprint,
   resolveQuickConnectConfig,
   SynologyApiError,
@@ -89,6 +93,7 @@ import {
   looksLikeQuickConnectInput,
   normalizeQuickConnectId,
 } from '@/lib/synology/quickConnectLogic';
+import { launchSynologySecureSignIn } from '@/lib/synology/secureSignInLauncher';
 
 const NAS_LOGIN_ACCESSORY_IDS = {
   qcId: 'nas-download-login-qcid-kb',
@@ -154,6 +159,11 @@ export default function NasDownloadScreen() {
   const [otpRequiredNotice, setOtpRequiredNotice] = useState<string | null>(null);
   const [clipboardHasContent, setClipboardHasContent] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
+  const [secureSignInNotice, setSecureSignInNotice] = useState<string | null>(null);
+  const [shortcutGuideExpanded, setShortcutGuideExpanded] = useState(false);
+  const [logoutModalOpen, setLogoutModalOpen] = useState(false);
+  const [logoutClearDeviceTrust, setLogoutClearDeviceTrust] = useState(true);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginErrorDetail, setLoginErrorDetail] = useState<string | null>(null);
@@ -163,6 +173,14 @@ export default function NasDownloadScreen() {
   const silentReloginInFlightRef = useRef(false);
   const qcReresolveInFlightRef = useRef(false);
   const resolvedQcCfgRef = useRef<NasServerConfig | null>(null);
+  const preJumpClipboardRef = useRef<string | null>(null);
+  const lastAutoSubmittedOtpRef = useRef<string | null>(null);
+  const prevAppStateRef = useRef(AppState.currentState);
+  const authBusyRef = useRef(authBusy);
+  authBusyRef.current = authBusy;
+  const handleLoginSubmitRef = useRef<
+    ((override?: { scheme?: 'https' | 'http'; port?: number; otpCode?: string; skipResolve?: boolean }) => Promise<void>) | null
+  >(null);
 
   // 新建下载弹窗状态
   const [addOpen, setAddOpen] = useState(false);
@@ -201,19 +219,33 @@ export default function NasDownloadScreen() {
     }
   }, []);
 
+  const snapshotClipboardBaseline = useCallback(async () => {
+    try {
+      const has = await Clipboard.hasStringAsync();
+      setClipboardHasContent(has);
+      preJumpClipboardRef.current = has ? await Clipboard.getStringAsync() : '';
+    } catch {
+      preJumpClipboardRef.current = '';
+      setClipboardHasContent(false);
+    }
+  }, []);
+
   const enterOtpStep = useCallback(
     (notice?: string) => {
       setLoginStep('otp');
       setOtpInput('');
       setOtpRequiredNotice(notice ?? null);
       setClipboardNotice(null);
+      setSecureSignInNotice(null);
+      setShortcutGuideExpanded(false);
+      lastAutoSubmittedOtpRef.current = null;
       clearLoginErrors();
       setPendingCertTrust(null);
       setLoginOpen(true);
-      void checkClipboardForOtp();
+      void snapshotClipboardBaseline();
       setTimeout(() => otpInputRef.current?.focus(), 180);
     },
-    [checkClipboardForOtp, clearLoginErrors],
+    [clearLoginErrors, snapshotClipboardBaseline],
   );
 
   const openLoginModal = useCallback(() => {
@@ -225,6 +257,8 @@ export default function NasDownloadScreen() {
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
+    setSecureSignInNotice(null);
+    setShortcutGuideExpanded(false);
     setLoginOpen(true);
   }, [clearLoginErrors]);
 
@@ -237,19 +271,57 @@ export default function NasDownloadScreen() {
     setOtpInput('');
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
+    setSecureSignInNotice(null);
+    setShortcutGuideExpanded(false);
+    preJumpClipboardRef.current = null;
+    lastAutoSubmittedOtpRef.current = null;
     setLoginOpen(false);
   }, []);
 
   useEffect(() => {
     if (!loginOpen || loginStep !== 'otp') return;
+    prevAppStateRef.current = AppState.currentState;
     void checkClipboardForOtp();
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        void checkClipboardForOtp();
+      const prevState = prevAppStateRef.current;
+      prevAppStateRef.current = nextState;
+      if (prevState === 'active' && nextState !== 'active') {
+        if (preJumpClipboardRef.current === null) {
+          void snapshotClipboardBaseline();
+        }
+        return;
+      }
+      if (prevState !== 'active' && nextState === 'active') {
+        void (async () => {
+          try {
+            const has = await Clipboard.hasStringAsync();
+            setClipboardHasContent(has);
+            if (!has) return;
+            const currentRaw = await Clipboard.getStringAsync();
+            const evaluated = evaluateAutoClipboardOtp({
+              baselineRaw: preJumpClipboardRef.current,
+              currentRaw,
+              lastAutoSubmittedOtp: lastAutoSubmittedOtpRef.current,
+              authBusy: authBusyRef.current,
+            });
+            if (evaluated.shouldAutoSubmit && evaluated.otpCode) {
+              preJumpClipboardRef.current = currentRaw;
+              lastAutoSubmittedOtpRef.current = evaluated.otpCode;
+              setOtpInput(evaluated.otpCode);
+              clearLoginErrors();
+              setClipboardNotice('已自动读取新增的 6 位验证码，正在自动登录…');
+              if (handleLoginSubmitRef.current) {
+                void handleLoginSubmitRef.current({ otpCode: evaluated.otpCode, skipResolve: true });
+              }
+            }
+          } catch {
+            // 剪贴板读取失败时静默保持手动输入能力
+          }
+        })();
       }
     });
     return () => sub.remove();
-  }, [checkClipboardForOtp, loginOpen, loginStep]);
+  }, [checkClipboardForOtp, clearLoginErrors, loginOpen, loginStep, snapshotClipboardBaseline]);
 
   const openAddModal = useCallback(() => {
     setAddError(null);
@@ -287,6 +359,8 @@ export default function NasDownloadScreen() {
         setSid(savedSid);
         setMode('nas');
       }
+      const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
+      setHasTrustedDevice(Boolean(trustedDid));
     })();
   }, []);
 
@@ -482,6 +556,24 @@ export default function NasDownloadScreen() {
     const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
     return `${normalized.scheme}://${normalized.host}:${normalized.port} · ${accountInput.trim()}`;
   }, [accountInput, connectionMode, hostInput, portInput, schemeInput]);
+
+  const handleOpenSecureSignIn = async () => {
+    setSecureSignInNotice(null);
+    await snapshotClipboardBaseline();
+    const res = await launchSynologySecureSignIn();
+    if (!res.ok) {
+      setSecureSignInNotice(res.message ?? '未能自动拉起 Secure SignIn，请手动打开并复制 6 位动态码');
+      if (Platform.OS === 'ios') {
+        setShortcutGuideExpanded(true);
+      }
+    }
+  };
+
+  const handleCopyShortcutName = async () => {
+    await Clipboard.setStringAsync(SECURE_SIGNIN_IOS_SHORTCUT_NAME);
+    preJumpClipboardRef.current = SECURE_SIGNIN_IOS_SHORTCUT_NAME;
+    setSecureSignInNotice(`已复制快捷指令名称「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」`);
+  };
 
   const handlePasteOtpFromClipboard = async () => {
     try {
@@ -726,18 +818,74 @@ export default function NasDownloadScreen() {
 
   const handleOtpSubmit = () => {
     Keyboard.dismiss();
-    if (!authBusy && hostInput.trim() && accountInput.trim() && passwordInput) {
+    const hasEndpoint =
+      connectionMode === 'quickconnect' ? Boolean(qcIdInput.trim()) : Boolean(hostInput.trim());
+    if (!authBusy && hasEndpoint && accountInput.trim() && passwordInput) {
       void handleLoginSubmit();
     }
   };
 
-  const handleLogout = async () => {
+  handleLoginSubmitRef.current = handleLoginSubmit;
+
+  const canQuickNasLogin = useMemo(() => {
+    const hasEndpoint =
+      connectionMode === 'quickconnect' ? Boolean(qcIdInput.trim()) : Boolean(hostInput.trim());
+    return Boolean(hasEndpoint && accountInput.trim() && passwordInput);
+  }, [accountInput, connectionMode, hostInput, qcIdInput, passwordInput]);
+
+  const handleQuickNasLogin = useCallback(() => {
+    if (authBusy) return;
+    openLoginModal();
+    void handleLoginSubmitRef.current?.({ otpCode: '' });
+  }, [authBusy, openLoginModal]);
+
+  const handleConfirmLogout = useCallback(async () => {
+    if (logoutBusy) return;
     Keyboard.dismiss();
-    await clearStoredSid('DownloadStation');
-    setSid(null);
-    setMode('demo');
-    setLoginOpen(false);
-  };
+    setLogoutBusy(true);
+    try {
+      await logoutSynologySession(config, 'DownloadStation', {
+        sid,
+        clearDeviceTrust: logoutClearDeviceTrust,
+        clearImageCache: true,
+      });
+      setSid(null);
+      if (logoutClearDeviceTrust) {
+        setHasTrustedDevice(false);
+      }
+      setTasks([]);
+      setErrorMsg(null);
+      setLogoutModalOpen(false);
+      setLoginOpen(false);
+    } finally {
+      setLogoutBusy(false);
+    }
+  }, [config, logoutBusy, logoutClearDeviceTrust, sid]);
+
+  const nasSessionConnectionLabel = useMemo(() => {
+    if (config.connectionMode === 'quickconnect' && config.quickConnectId) {
+      return `QC: ${config.quickConnectId} · ${formatQuickConnectRouteLabel(config.resolvedRoute)}`;
+    }
+    if (config.host) {
+      return `${config.scheme.toUpperCase()} · ${config.host}:${config.port}`;
+    }
+    if (connectionMode === 'quickconnect' && qcIdInput.trim()) {
+      return `QC: ${normalizeQuickConnectId(qcIdInput) || qcIdInput.trim()}`;
+    }
+    return hostInput.trim() ? `${schemeInput.toUpperCase()} · ${hostInput.trim()}:${portInput || '5001'}` : '未配置连接';
+  }, [
+    config.connectionMode,
+    config.host,
+    config.port,
+    config.quickConnectId,
+    config.resolvedRoute,
+    config.scheme,
+    connectionMode,
+    hostInput,
+    portInput,
+    qcIdInput,
+    schemeInput,
+  ]);
 
   const handleTaskAction = async (
     task: DownloadTaskItem,
@@ -941,7 +1089,6 @@ export default function NasDownloadScreen() {
             <Pressable
               key={m.id}
               onPress={() => {
-                if (m.id === 'nas' && !sid) openLoginModal();
                 setMode(m.id);
               }}
               style={[styles.modeBtn, mode === m.id && styles.modeBtnActive]}
@@ -950,6 +1097,30 @@ export default function NasDownloadScreen() {
             </Pressable>
           ))}
         </View>
+
+        {mode === 'nas' && (
+          <NasSessionStatusBar
+            connected={Boolean(sid && config.host)}
+            account={config.account || accountInput}
+            connectionLabel={nasSessionConnectionLabel}
+            scopeOrStatusLabel={
+              sid
+                ? `Download Station 在线 · 活跃 ${activeCount} / 共 ${tasks.length} 项`
+                : '尚未建立会话'
+            }
+            deviceTrusted={hasTrustedDevice}
+            canQuickLogin={canQuickNasLogin}
+            busy={authBusy}
+            accentColor={AppTheme.accent}
+            accentTextColor="#fff"
+            onPressQuickLogin={handleQuickNasLogin}
+            onPressSettings={openLoginModal}
+            onPressLogout={() => {
+              setLogoutClearDeviceTrust(true);
+              setLogoutModalOpen(true);
+            }}
+          />
+        )}
 
         {errorMsg && (
           <View style={styles.errorBanner}>
@@ -1160,6 +1331,11 @@ export default function NasDownloadScreen() {
                       clipboardHasContent={clipboardHasContent}
                       clipboardNotice={clipboardNotice}
                       onPasteFromClipboard={() => void handlePasteOtpFromClipboard()}
+                      onOpenSecureSignIn={() => void handleOpenSecureSignIn()}
+                      onCopyShortcutName={() => void handleCopyShortcutName()}
+                      shortcutGuideExpanded={shortcutGuideExpanded}
+                      onToggleShortcutGuide={() => setShortcutGuideExpanded((v) => !v)}
+                      secureSignInNotice={secureSignInNotice}
                       rememberDevice={rememberDevice}
                       onToggleRememberDevice={() => setRememberDevice((v) => !v)}
                       errorMessage={loginError}
@@ -1413,7 +1589,13 @@ export default function NasDownloadScreen() {
                   )}
                   <View style={styles.modalFooterRow}>
                     {sid && (
-                      <Pressable onPress={() => void handleLogout()}>
+                      <Pressable
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          setLogoutClearDeviceTrust(true);
+                          setLogoutModalOpen(true);
+                        }}
+                      >
                         <Text style={{ color: AppTheme.danger, fontSize: 13, fontWeight: '600' }}>退出登录</Text>
                       </Pressable>
                     )}
@@ -1630,6 +1812,19 @@ export default function NasDownloadScreen() {
           </View>
         </View>
       </Modal>
+
+      <NasLogoutConfirmModal
+        visible={logoutModalOpen}
+        account={config.account || accountInput}
+        sessionLabel="NAS 下载器会话"
+        clearDeviceTrust={logoutClearDeviceTrust}
+        onToggleClearDeviceTrust={() => setLogoutClearDeviceTrust((v) => !v)}
+        busy={logoutBusy}
+        onCancel={() => {
+          if (!logoutBusy) setLogoutModalOpen(false);
+        }}
+        onConfirm={() => void handleConfirmLogout()}
+      />
     </View>
   );
 }

@@ -1,5 +1,6 @@
 package expo.modules.nastlsclient
 
+import android.content.Intent
 import android.net.Uri
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -140,6 +141,20 @@ class NasTlsClientModule : Module() {
 
     AsyncFunction("downloadToCacheAsync") { options: Map<String, Any?> ->
       handleDownloadToCache(options)
+    }
+
+    AsyncFunction("launchAppPackageAsync") { packageName: String ->
+      val cleanPkg = packageName.trim()
+      if (cleanPkg.isEmpty()) {
+        return@AsyncFunction false
+      }
+      val ctx = appContext.reactContext ?: return@AsyncFunction false
+      val launchIntent = ctx.packageManager?.getLaunchIntentForPackage(cleanPkg) ?: return@AsyncFunction false
+      launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      runCatching {
+        ctx.startActivity(launchIntent)
+        true
+      }.getOrDefault(false)
     }
   }
 

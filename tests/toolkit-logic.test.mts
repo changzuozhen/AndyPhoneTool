@@ -112,9 +112,11 @@ import type { CullAsset, DetectedFace, QuickCapsule, SynologyRawItem } from '../
 import {
   buildNasDeviceTrustKey,
   buildNasTrustKey,
+  buildSecureSignInShortcutUrl,
   classifyNasNetworkError,
   detectSuspiciousNasHost,
   encodeSynologyForm,
+  evaluateAutoClipboardOtp,
   extractOtpFromClipboard,
   extractSynologyErrorReason,
   formatNasDiagnosticDetail,
@@ -124,6 +126,7 @@ import {
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
   sanitizeTorrentFilename,
+  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
 } from '../src/lib/synology/formEncoding.ts';
 import {
   buildQuickConnectCandidates,
@@ -2769,4 +2772,82 @@ test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、根目录 
   assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'screenshots' }).length, 1);
   assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'blindbox30', blindboxLimit: 2 }).length, 2);
   assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'nas_folder' }).length, 3);
+});
+
+test('NAS 2FA Secure SignIn 快捷指令 URL 构造与跳出剪贴板快照自动 OTP 提交门禁', () => {
+  // 1. iOS 快捷指令 URL 合法编码中文快捷指令名
+  assert.equal(
+    buildSecureSignInShortcutUrl(),
+    `shortcuts://run-shortcut?name=${encodeURIComponent(SECURE_SIGNIN_IOS_SHORTCUT_NAME)}`,
+  );
+  assert.equal(
+    buildSecureSignInShortcutUrl(),
+    'shortcuts://run-shortcut?name=%E6%89%93%E5%BC%80SecureSignIn',
+  );
+
+  // 2. 跳出前剪贴板已有旧 6 位码，切回时内容未变或数字相同 -> 绝不误触发自动提交
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '123456',
+      currentRaw: '123456',
+    }),
+    { otpCode: null, isNewOtp: false, shouldAutoSubmit: false },
+  );
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '123456',
+      currentRaw: '验证码 123 456',
+    }),
+    { otpCode: '123456', isNewOtp: false, shouldAutoSubmit: false },
+  );
+
+  // 3. 跳出前是普通文本/空，切回后变成新复制的 6 位验证码（含空格/前缀）-> 自动识别并提交
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '打开SecureSignIn',
+      currentRaw: '648 841',
+    }),
+    { otpCode: '648841', isNewOtp: true, shouldAutoSubmit: true },
+  );
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: null,
+      currentRaw: '验证码：839201',
+    }),
+    { otpCode: '839201', isNewOtp: true, shouldAutoSubmit: true },
+  );
+
+  // 4. 已自动提交过的同一验证码或 authBusy 期间防重复重入
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '',
+      currentRaw: '839201',
+      lastAutoSubmittedOtp: '839201',
+    }),
+    { otpCode: '839201', isNewOtp: false, shouldAutoSubmit: false },
+  );
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '',
+      currentRaw: '839201',
+      authBusy: true,
+    }),
+    { otpCode: '839201', isNewOtp: true, shouldAutoSubmit: false },
+  );
+
+  // 5. 剪贴板为 URL / magnet / 7 位数字不误触发
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '',
+      currentRaw: 'https://example.com/123456',
+    }),
+    { otpCode: null, isNewOtp: false, shouldAutoSubmit: false },
+  );
+  assert.deepEqual(
+    evaluateAutoClipboardOtp({
+      baselineRaw: '',
+      currentRaw: '1234567',
+    }),
+    { otpCode: null, isNewOtp: false, shouldAutoSubmit: false },
+  );
 });

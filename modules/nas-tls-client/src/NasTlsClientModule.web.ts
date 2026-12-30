@@ -34,6 +34,10 @@ class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
   ): Promise<NativeTlsDownloadResponse | null> {
     return null;
   }
+
+  async launchAppPackageAsync(_packageName: string): Promise<boolean> {
+    return false;
+  }
 }
 
 export default registerWebModule(NasTlsClientModule, 'NasTlsClient');
