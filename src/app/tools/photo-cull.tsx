@@ -69,6 +69,7 @@ import {
   logActionEvent,
   logErrorEvent,
 } from '@/lib/diagnostics/appLogger';
+import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
 import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
@@ -730,6 +731,36 @@ export default function PhotoCullScreen() {
     () => buildEffectiveReviewedMap(allAssets, activePersistedReviewed, activeSourcePending),
     [activePersistedReviewed, activeSourcePending, allAssets],
   );
+
+  const photoCullDebugSnapRef = useRef<Record<string, unknown>>({});
+  photoCullDebugSnapRef.current = {
+    viewMode,
+    source,
+    scope,
+    nasSpace,
+    nasBrowseMode,
+    nasRatingFilter,
+    hasFotoSid: Boolean(fotoSid),
+    selectedFolderPath: nasSelectedFolder?.path ?? null,
+    selectedAlbumId: nasSelectedAlbum?.id ?? null,
+    loading,
+    loadingMore,
+    errorMsg,
+    allAssetsCount: allAssets.length,
+    deckAssetsCount: deckState.assets.length,
+    deckCurrentIndex: deckState.currentIndex,
+    pendingMutationsCount: Object.keys(deckState.pendingMutations).length,
+    hasMoreAssets,
+    requestEpoch: requestEpochRef.current,
+  };
+
+  useEffect(() => {
+    return appDebugRegistry.registerSnapshotProvider(
+      'photoCull',
+      () => photoCullDebugSnapRef.current,
+      '光筛相册整理'
+    );
+  }, []);
 
   const dispatchDeck = useCallback((action: Parameters<typeof cullDeckReducer>[1]) => {
     setOwnedDeck((prev) => {

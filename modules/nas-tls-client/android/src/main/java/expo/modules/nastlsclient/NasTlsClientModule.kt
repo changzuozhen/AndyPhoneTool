@@ -143,6 +143,14 @@ class NasTlsClientModule : Module() {
       handleDownloadToCache(options)
     }
 
+    Function("getExternalCacheDirUri") {
+      val extDir = appContext.reactContext?.externalCacheDir ?: return@Function null
+      if (!extDir.exists()) {
+        extDir.mkdirs()
+      }
+      Uri.fromFile(extDir).toString()
+    }
+
     AsyncFunction("launchAppPackageAsync") { packageName: String ->
       val cleanPkg = packageName.trim()
       if (cleanPkg.isEmpty()) {

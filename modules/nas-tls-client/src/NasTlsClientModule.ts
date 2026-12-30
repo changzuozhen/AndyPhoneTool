@@ -16,6 +16,7 @@ declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEv
   postFormAsync(options: NativeTlsPostFormOptions): Promise<NativeTlsHttpResponse>;
   uploadMultipartAsync(options: NativeTlsMultipartOptions): Promise<NativeTlsHttpResponse>;
   downloadToCacheAsync(options: NativeTlsDownloadOptions): Promise<NativeTlsDownloadResponse>;
+  getExternalCacheDirUri(): string | null;
   launchAppPackageAsync(packageName: string): Promise<boolean>;
 }
 
@@ -101,6 +102,17 @@ const safeNasTlsClient = {
         errorCode: 'NETWORK_ERROR',
         errorMessage: err instanceof Error ? err.message : String(err),
       };
+    }
+  },
+
+  getExternalCacheDirUri(): string | null {
+    if (!nativeModule || typeof nativeModule.getExternalCacheDirUri !== 'function') {
+      return null;
+    }
+    try {
+      return nativeModule.getExternalCacheDirUri();
+    } catch {
+      return null;
     }
   },
 

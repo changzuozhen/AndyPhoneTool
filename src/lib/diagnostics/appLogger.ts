@@ -1,4 +1,5 @@
 import { Directory, File, Paths } from 'expo-file-system';
+import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
 
 import {
@@ -17,6 +18,7 @@ const THUMB_BATCH_FLUSH_COUNT = 30;
 
 const ringBuffer = new LogRingBuffer(600, 3_000);
 const listeners = new Set<() => void>();
+const newEntryListeners = new Set<(entry: AppLogEntry) => void>();
 let pendingDiskLines: string[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -31,7 +33,7 @@ const thumbStats: Record<'thumb' | 'vision', ThumbStatsBucket> = {
   vision: { okCount: 0, failCount: 0, totalDurationMs: 0 },
 };
 
-function notifyListeners(): void {
+function notifyListeners(newEntry?: AppLogEntry): void {
   for (const fn of listeners) {
     try {
       fn();
@@ -39,14 +41,42 @@ function notifyListeners(): void {
       // 忽略订阅者异常
     }
   }
+  if (newEntry) {
+    for (const fn of newEntryListeners) {
+      try {
+        fn(newEntry);
+      } catch {
+        // 忽略新日志订阅者异常
+      }
+    }
+  }
 }
 
-function getLogDirectory(): Directory {
-  const dir = new Directory(Paths.cache, 'app-logs');
+export function getAppLogsDirectory(): Directory {
+  let baseDir: Directory = Paths.cache;
+  if (Platform.OS === 'android') {
+    const extUri = NasTlsClient.getExternalCacheDirUri();
+    if (extUri) {
+      try {
+        const extDir = new Directory(extUri);
+        if (!extDir.exists) {
+          extDir.create({ idempotent: true, intermediates: true });
+        }
+        baseDir = extDir;
+      } catch {
+        baseDir = Paths.cache;
+      }
+    }
+  }
+  const dir = new Directory(baseDir, 'app-logs');
   if (!dir.exists) {
     dir.create({ idempotent: true, intermediates: true });
   }
   return dir;
+}
+
+function getLogDirectory(): Directory {
+  return getAppLogsDirectory();
 }
 
 function writeBatchToDiskSync(lines: string[]): void {
@@ -106,7 +136,7 @@ export function logAppEvent(input: LogEntryInput): AppLogEntry {
     pendingDiskLines.push(JSON.stringify(entry));
     scheduleDiskFlush(entry.level === 'error');
   }
-  notifyListeners();
+  notifyListeners(folded ? undefined : entry);
   return entry;
 }
 
@@ -260,6 +290,13 @@ export function subscribeAppLogs(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
+  };
+}
+
+export function subscribeNewLogEntry(listener: (entry: AppLogEntry) => void): () => void {
+  newEntryListeners.add(listener);
+  return () => {
+    newEntryListeners.delete(listener);
   };
 }
 

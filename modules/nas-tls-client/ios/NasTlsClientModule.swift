@@ -504,6 +504,10 @@ public final class NasTlsClientModule: Module {
       task.resume()
     }
 
+    Function("getExternalCacheDirUri") { () -> String? in
+      nil
+    }
+
     AsyncFunction("launchAppPackageAsync") { (_: String) -> Bool in
       false
     }

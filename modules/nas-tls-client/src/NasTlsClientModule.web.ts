@@ -35,6 +35,10 @@ class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
     return null;
   }
 
+  getExternalCacheDirUri(): string | null {
+    return null;
+  }
+
   async launchAppPackageAsync(_packageName: string): Promise<boolean> {
     return false;
   }

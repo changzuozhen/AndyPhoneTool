@@ -41,6 +41,7 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { logActionEvent } from '@/lib/diagnostics/appLogger';
+import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
 import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
@@ -477,6 +478,30 @@ export default function NasDownloadScreen() {
     if (filter === 'all') return tasks;
     return tasks.filter((t) => t.status === filter);
   }, [filter, tasks]);
+
+  const debugSnapRef = useRef<Record<string, unknown>>({});
+  debugSnapRef.current = {
+    mode,
+    filter,
+    hasSid: Boolean(sid),
+    loading,
+    errorMsg,
+    taskCount: tasks.length,
+    activeCount,
+    totalDownBps: totalDown,
+    totalUpBps: totalUp,
+    connectionMode: config.connectionMode ?? 'direct',
+    scheme: config.scheme,
+    port: config.port,
+  };
+
+  useEffect(() => {
+    return appDebugRegistry.registerSnapshotProvider(
+      'nasDownload',
+      () => debugSnapRef.current,
+      'NAS 下载管理'
+    );
+  }, []);
 
   const refreshTrustStatus = useCallback(
     async (

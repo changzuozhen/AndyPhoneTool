@@ -14,6 +14,7 @@ import {
   logNetEvent,
   recordNasThumbTransfer,
 } from '@/lib/diagnostics/appLogger';
+import { consumeSynologyFaultBeforeRequest } from '@/lib/diagnostics/debugRegistryLogic';
 import {
   maskAccountOrIdentifier,
   sanitizeSynologyParamsForLog,
@@ -529,6 +530,26 @@ export async function postSynologyForm<T>(
       },
     });
   };
+
+  const fault = consumeSynologyFaultBeforeRequest(apiName);
+  if (fault) {
+    if (fault.extraLatencyMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, fault.extraLatencyMs));
+    }
+    if (typeof fault.injectedErrorCode === 'number') {
+      recordOutcome({
+        transport: 'native',
+        status: 200,
+        success: false,
+        errorCode: fault.injectedErrorCode,
+        errorMessage: `故障注入 (${fault.injectedErrorCode})`,
+      });
+      return {
+        success: false,
+        error: { code: fault.injectedErrorCode },
+      };
+    }
+  }
 
   if (NasTlsClient.isSupported()) {
     const pinnedSha256 =

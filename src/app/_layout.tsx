@@ -15,6 +15,14 @@ import {
   logLifecycleEvent,
   logNavEvent,
 } from '@/lib/diagnostics/appLogger';
+import {
+  appDebugRegistry,
+  handleIncomingDebugControlUrl,
+  initDebugBridge,
+  persistLatestDebugSnapshot,
+  updateDebugAppContext,
+} from '@/lib/diagnostics/debugBridgeRuntime';
+import { isDebugControlUrl } from '@/lib/diagnostics/debugRegistryLogic';
 
 export { ErrorBoundary } from 'expo-router';
 
@@ -43,6 +51,11 @@ function AppDiagnosticsObserver() {
   const prevAppStateRef = useRef(AppState.currentState);
 
   useEffect(() => {
+    initDebugBridge();
+  }, []);
+
+  useEffect(() => {
+    updateDebugAppContext({ pathname });
     const now = Date.now();
     const prev = prevPathRef.current;
     if (prev !== pathname) {
@@ -64,11 +77,13 @@ function AppDiagnosticsObserver() {
     const sub = AppState.addEventListener('change', (nextState) => {
       const prevState = prevAppStateRef.current;
       prevAppStateRef.current = nextState;
+      updateDebugAppContext({ appState: String(nextState) });
       logLifecycleEvent('lifecycle.app_state', `应用状态变更：${prevState} -> ${nextState}`, {
         meta: { from: prevState, to: nextState, path: prevPathRef.current },
       });
       if (nextState === 'background' || nextState === 'inactive') {
         flushAppLogsSync();
+        void persistLatestDebugSnapshot();
       }
     });
     return () => sub.remove();
@@ -127,8 +142,30 @@ export default function RootLayout() {
   const router = useRouter();
 
   useEffect(() => {
+    return appDebugRegistry.registerAction({
+      name: 'nav.goto',
+      label: '跳转页面路由',
+      description: '跳转到指定 Expo Router 路径（如 /tools/photo-cull）',
+      group: 'nav',
+      run: (args) => {
+        const rawPath =
+          typeof args?.path === 'string' && args.path.trim() ? args.path.trim() : '/';
+        logNavEvent('debug.nav.goto', `调试台触发路由跳转 -> ${rawPath}`, {
+          meta: { path: rawPath },
+        });
+        router.push(rawPath as Href);
+        return { navigatedTo: rawPath };
+      },
+    });
+  }, [router]);
+
+  useEffect(() => {
     const handleIncomingUrl = (rawUrl: string | null) => {
       if (!rawUrl) return;
+      if (isDebugControlUrl(rawUrl)) {
+        void handleIncomingDebugControlUrl(rawUrl);
+        return;
+      }
       if (rawUrl.toLowerCase().startsWith('magnet:')) {
         logNavEvent('nav.deep_link', '收到磁力链深链唤醒并跳转下载器', {
           meta: { scheme: 'magnet', length: rawUrl.length },

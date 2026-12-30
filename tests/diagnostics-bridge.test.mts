@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  consumeSynologyFaultBeforeRequest,
+  createDebugRegistry,
+  getSynologyFaultState,
+  isDebugControlUrl,
+  parseDebugControlUrl,
+  resetSynologyFaultState,
+  setSynologyFaultState,
+} from '../src/lib/diagnostics/debugRegistryLogic.ts';
+import { redactLogMeta } from '../src/lib/diagnostics/logFormat.ts';
+
+test('DebugRegistry: 支持快照/动作注册注销、异常隔离与敏感字段统一脱敏', async () => {
+  const registry = createDebugRegistry({ sanitize: redactLogMeta });
+
+  const disposeApp = registry.registerSnapshotProvider('app', () => ({
+    pathname: '/tools/photo-cull',
+    password: 'TopSecretPassword',
+    _sid: 'SID_SHOULD_NOT_LEAK',
+    account: 'changzuozhen',
+  }));
+  const disposeBad = registry.registerSnapshotProvider('broken', () => {
+    throw new Error('模拟快照读取失败');
+  });
+
+  const snap = registry.collectSnapshots();
+  assert.equal((snap.app as Record<string, unknown>).pathname, '/tools/photo-cull');
+  assert.equal((snap.app as Record<string, unknown>).password, '[REDACTED]');
+  assert.equal((snap.app as Record<string, unknown>)._sid, '[REDACTED]');
+  assert.equal((snap.broken as Record<string, unknown>)._error, '模拟快照读取失败');
+
+  disposeBad();
+  assert.deepEqual(registry.listSnapshotKeys(), ['app']);
+
+  const disposeAct = registry.registerAction({
+    name: 'test.echo',
+    label: '回显测试',
+    group: 'logs',
+    run: (args) => ({ received: args?.val ?? null, token: 'SECRET_TOKEN_XYZ' }),
+  });
+
+  assert.equal(registry.listActions().length, 1);
+  const okRes = await registry.executeAction('test.echo', { val: 42 });
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    const out = okRes.result as Record<string, unknown>;
+    assert.equal(out.received, 42);
+    assert.equal(out.token, '[REDACTED]');
+  }
+
+  const missingRes = await registry.executeAction('non.existent');
+  assert.equal(missingRes.ok, false);
+
+  disposeAct();
+  disposeApp();
+  assert.equal(registry.listActions().length, 0);
+  assert.equal(registry.listSnapshotKeys().length, 0);
+});
+
+test('Synology 故障注入: 默认跳过 Auth 且单次消费后自动重置', () => {
+  resetSynologyFaultState();
+  assert.equal(getSynologyFaultState(), null);
+
+  setSynologyFaultState({ errorCode: 119, latencyMs: 1500, remainingCount: 1 });
+  assert.ok(getSynologyFaultState());
+
+  // 默认 excludeAuthLogin=true，登录请求不会被故障拦截
+  assert.equal(consumeSynologyFaultBeforeRequest('SYNO.API.Auth'), null);
+  assert.ok(getSynologyFaultState());
+
+  // 下一次业务请求消费故障后自动清零
+  const consumed = consumeSynologyFaultBeforeRequest('SYNO.Foto.Browse.Item');
+  assert.deepEqual(consumed, { injectedErrorCode: 119, extraLatencyMs: 1500 });
+  assert.equal(getSynologyFaultState(), null);
+  assert.equal(consumeSynologyFaultBeforeRequest('SYNO.Foto.Browse.Item'), null);
+
+  // apiMatch 定向过滤测试
+  setSynologyFaultState({ errorCode: 120, apiMatch: 'DownloadStation', remainingCount: 1 });
+  assert.equal(consumeSynologyFaultBeforeRequest('SYNO.Foto.Browse.Item'), null);
+  const dlConsumed = consumeSynologyFaultBeforeRequest('SYNO.DownloadStation.Task');
+  assert.deepEqual(dlConsumed, { injectedErrorCode: 120, extraLatencyMs: 0 });
+  assert.equal(getSynologyFaultState(), null);
+});
+
+test('Debug Control URL: 精确识别与安全解析 debug-ctl 深链', () => {
+  assert.equal(isDebugControlUrl('magnet:?xt=urn:btih:123'), false);
+  assert.equal(isDebugControlUrl('andyphonetool://other/path'), false);
+  assert.equal(isDebugControlUrl('andyphonetool://debug-ctl?action=logs.mark'), true);
+  assert.equal(isDebugControlUrl('/debug-ctl?mailbox=1&id=abc'), true);
+
+  const parsed = parseDebugControlUrl(
+    'andyphonetool://debug-ctl?id=req-1&action=logs.mark&args=%7B%22label%22%3A%22before-test%22%7D&mailbox=0'
+  );
+  assert.deepEqual(parsed, {
+    rawUrl:
+      'andyphonetool://debug-ctl?id=req-1&action=logs.mark&args=%7B%22label%22%3A%22before-test%22%7D&mailbox=0',
+    id: 'req-1',
+    action: 'logs.mark',
+    args: { label: 'before-test' },
+    mailbox: false,
+  });
+
+  const malformed = parseDebugControlUrl(
+    'andyphonetool://debug-ctl?id=req-2&mailbox=1&args=not-json&server=http%3A%2F%2F192.168.1.2%3A9876&token=tok1'
+  );
+  assert.deepEqual(malformed, {
+    rawUrl:
+      'andyphonetool://debug-ctl?id=req-2&mailbox=1&args=not-json&server=http%3A%2F%2F192.168.1.2%3A9876&token=tok1',
+    id: 'req-2',
+    args: { _rawArgs: 'not-json' },
+    mailbox: true,
+    serverUrl: 'http://192.168.1.2:9876',
+    token: 'tok1',
+  });
+});
