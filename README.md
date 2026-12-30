@@ -39,6 +39,7 @@ npm run ios                     # 启动 iOS 调试
   - 四向滑卡筛片（左滑入待删暂存池免中途弹窗、右滑保留、上滑精选、下滑跳过）+ 多步 Undo 撤销
   - 底部常驻快捷相册/星标胶囊栏（支持自定义新建胶囊）、3 秒连拍胶片条对比、双击 `2.4x` 对焦点放大与视口锁定
   - 支持本机系统相册（一次性确认移入「最近删除」）、Synology Photos（`RAW+JPG` / `MP4+XML` 同词干成组审片标星）与离线演示沙盒
+  - 完整交互与架构设计规格见 [`docs/photo-cull-design.md`](docs/photo-cull-design.md)
 - **NAS 下载管理（Synology Download Station）**：
   - 实时总速率仪表盘、任务状态筛选、暂停/继续/移除
   - 支持剪贴板 `magnet:`/URL、本地 `.torrent` 上传、NAS 共享目录浏览与 `magnet://` 深链直调
@@ -119,6 +120,7 @@ scripts/
 docs/
   setup.md              # 新机器配置指南
   aptool-cli.md         # aptool 使用说明
+  photo-cull-design.md  # 相册滑卡整理交互与架构设计规格
 ```
 
 ## 扩展新工具
