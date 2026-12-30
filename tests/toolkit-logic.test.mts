@@ -17,6 +17,7 @@ import {
 } from '../src/lib/net-speed/speedMetrics.ts';
 import {
   buildEffectiveReviewedMap,
+  buildSynologyThumbnailUrl,
   clusterBurstAssets,
   computeLocalCommitMutations,
   computeMonthSlices,
@@ -27,6 +28,7 @@ import {
   cullDeckReducer,
   DEFAULT_FAVORITE_ALBUM,
   filterAssetsByScope,
+  filterNasAssetsByRating,
   filterPendingByTab,
   formatAssetMetaLine,
   formatCompactSize,
@@ -35,13 +37,18 @@ import {
   formatNasStarLabel,
   getCapsuleMonogram,
   groupSynologyStemAssets,
+  mergePaginatedAssets,
   normalizePhotoStem,
   reconcileLocalPersistedReviewedIds,
   reconcileReviewedIds,
+  resolveNasThumbConcurrency,
+  runWithConcurrencyLimit,
+  selectNasGridThumbSize,
 } from '../src/lib/photo-cull/cullEngine.ts';
 import {
   buildNasPendingServerKey,
   CAMERA_PRESETS_V1_KEY,
+  deleteCameraPreset,
   hydratePhotoCullStorage,
   LEGACY_REVIEWED_V1_KEY,
   LOCAL_PENDING_V2_KEY,
@@ -50,6 +57,8 @@ import {
   saveLocalReviewedV2,
   saveSynoPendingV2,
   SYNO_PENDING_V2_KEY,
+  togglePinCameraPreset,
+  upsertCameraPreset,
   type StorageLike,
 } from '../src/lib/photo-cull/cullPersistence.ts';
 import {
@@ -1503,4 +1512,163 @@ test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双
   assert.deepEqual(deck.pendingMutations, snapshotPending);
   assert.deepEqual(deck.sessionSkippedIds, snapshotSkipped);
   assert.equal(deck.history.length, snapshotHistoryLen);
+});
+
+test('PhotoCull P2-①..④: 相机预设增删改置顶、NAS 状态筛选、>200 张连续分页 APPEND_ASSETS 与 sm/m/xl 缩略图分级 + Relay 并发限制', async () => {
+  // ① & ② 相机评审预设新建、编辑、置顶排序与删除
+  let presets = upsertCameraPreset(
+    [],
+    {
+      name: '日常旅行导入',
+      space: 'personal',
+      folderPath: '2026/trip/',
+      enableStemGrouping: true,
+      defaultFilter: 'unrated',
+      starOnlyGuard: true,
+      pinned: false,
+    },
+    'p-trip',
+  );
+  presets = upsertCameraPreset(
+    presets,
+    {
+      name: '微单收件箱',
+      space: 'shared',
+      folderPath: '/camera-inbox',
+      enableStemGrouping: true,
+      defaultFilter: 'unrated',
+      starOnlyGuard: true,
+      pinned: true,
+    },
+    'p-inbox',
+  );
+  assert.deepEqual(
+    presets.map((p) => `${p.id}:${p.folderPath}:${p.pinned}`),
+    ['p-inbox:/camera-inbox:true', 'p-trip:/2026/trip:false'],
+  );
+
+  // 取消置顶与编辑路径
+  presets = togglePinCameraPreset(presets, 'p-inbox');
+  presets = togglePinCameraPreset(presets, 'p-trip');
+  assert.equal(presets[0].id, 'p-trip');
+  presets = upsertCameraPreset(presets, {
+    ...presets[1],
+    folderPath: '/sony-a7m4',
+  });
+  assert.equal(presets.find((p) => p.id === 'p-inbox')?.folderPath, '/sony-a7m4');
+  presets = deleteCameraPreset(presets, 'p-trip');
+  assert.equal(presets.length, 1);
+
+  // NAS 状态筛选器：0★ 未标星 / 全部 / 1★ 待清理
+  const nasPool: CullAsset[] = [
+    { id: 'syno:shared:1:a:1', source: 'synology', mediaType: 'photo', filename: 'a.jpg', uri: '1', width: 10, height: 10, createdAt: 400, fileSize: 100, rating: 0 },
+    { id: 'syno:shared:1:b:2', source: 'synology', mediaType: 'photo', filename: 'b.jpg', uri: '2', width: 10, height: 10, createdAt: 300, fileSize: 100, rating: 0 },
+    { id: 'syno:shared:1:c:3', source: 'synology', mediaType: 'photo', filename: 'c.jpg', uri: '3', width: 10, height: 10, createdAt: 200, fileSize: 100, rating: 1 },
+    { id: 'syno:shared:1:d:4', source: 'synology', mediaType: 'photo', filename: 'd.jpg', uri: '4', width: 10, height: 10, createdAt: 100, fileSize: 100, rating: 5 },
+  ];
+  const pendingDrafts = {
+    'syno:shared:1:b:2': {
+      assetId: 'syno:shared:1:b:2',
+      asset: nasPool[1],
+      decision: 'trash' as const,
+      starRating: 1,
+      createdAt: 999,
+    },
+  };
+  assert.deepEqual(
+    filterNasAssetsByRating(nasPool, 'unrated', pendingDrafts).map((a) => a.id),
+    ['syno:shared:1:a:1'],
+  );
+  assert.equal(filterNasAssetsByRating(nasPool, 'all', pendingDrafts).length, 4);
+  assert.deepEqual(
+    filterNasAssetsByRating(nasPool, 'one_star', pendingDrafts).map((a) => a.id),
+    ['syno:shared:1:b:2', 'syno:shared:1:c:3'],
+  );
+
+  // ③ 突破 160/180 硬上限：连续 3 页（共 260 张媒体）分页合并与滑卡途中无损 APPEND_ASSETS
+  const mkPage = (startIdx: number, count: number): CullAsset[] =>
+    Array.from({ length: count }, (_, i) => {
+      const seq = startIdx + i;
+      return {
+        id: `local-${seq}`,
+        source: 'local',
+        mediaType: 'photo',
+        filename: `IMG_${seq}.HEIC`,
+        uri: `ph://${seq}`,
+        width: 1200,
+        height: 1600,
+        createdAt: 1_000_000 - seq * 5000,
+        fileSize: 2_000_000,
+      };
+    });
+
+  const page1 = mkPage(1, 100);
+  const page2 = mkPage(101, 100);
+  const page3 = mkPage(201, 60);
+  let allLoaded = mergePaginatedAssets([], page1, { reclusterBursts: true });
+  let liveDeck = createInitialDeckState(allLoaded);
+  liveDeck = cullDeckReducer(liveDeck, { type: 'DECIDE_CURRENT', decision: 'keep', now: 1 });
+  liveDeck = cullDeckReducer(liveDeck, { type: 'DECIDE_CURRENT', decision: 'skip', now: 2 });
+  assert.equal(liveDeck.currentIndex, 2);
+
+  // 翻页追加第 2 页、第 3 页（含重复 id 去重校验），不丢失 currentIndex、Undo 栈与本轮跳过记录
+  allLoaded = mergePaginatedAssets(allLoaded, [...page1.slice(-3), ...page2], { reclusterBursts: true });
+  liveDeck = cullDeckReducer(liveDeck, { type: 'APPEND_ASSETS', assets: [...page1.slice(-3), ...page2] });
+  allLoaded = mergePaginatedAssets(allLoaded, page3, { reclusterBursts: true });
+  liveDeck = cullDeckReducer(liveDeck, { type: 'APPEND_ASSETS', assets: page3 });
+
+  assert.equal(allLoaded.length, 260);
+  assert.equal(liveDeck.assets.length, 260);
+  assert.equal(liveDeck.currentIndex, 2);
+  assert.equal(liveDeck.history.length, 2);
+  assert.deepEqual(liveDeck.sessionSkippedIds, ['local-2']);
+
+  // ④ 缩略图分级（网格/胶片条使用 sm/m，主卡使用 xl）与 QuickConnect Relay 并发上限 <= 3
+  assert.equal(selectNasGridThumbSize('relay'), 'sm');
+  assert.equal(selectNasGridThumbSize('lan_smartdns'), 'm');
+  assert.equal(selectNasGridThumbSize(undefined), 'm');
+  assert.equal(resolveNasThumbConcurrency('relay'), 3);
+  assert.equal(resolveNasThumbConcurrency('lan_ip'), 8);
+
+  const relayGridUrl = buildSynologyThumbnailUrl({
+    baseUrl: 'https://my-nas.cn4.quickconnect.cn:443',
+    space: 'shared',
+    itemId: 42,
+    cacheKey: '42_1767',
+    sid: 'sid123',
+    size: selectNasGridThumbSize('relay'),
+  });
+  const mainPreviewUrl = buildSynologyThumbnailUrl({
+    baseUrl: 'https://my-nas.cn4.quickconnect.cn:443',
+    space: 'shared',
+    itemId: 42,
+    cacheKey: '42_1767',
+    sid: 'sid123',
+    size: 'xl',
+  });
+  assert.match(relayGridUrl, /size=sm/);
+  assert.doesNotMatch(relayGridUrl, /size=xl/);
+  assert.match(mainPreviewUrl, /size=xl/);
+  assert.match(relayGridUrl, /api=SYNO\.FotoTeam\.Thumbnail/);
+
+  // 验证并发限流器在 Relay (limit=3) 下峰值并发严格 <= 3 且保序返回
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const tasks = Array.from({ length: 14 }, (_, i) => i);
+  const outputs = await runWithConcurrencyLimit(
+    tasks,
+    resolveNasThumbConcurrency('relay'),
+    async (val) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 4));
+      inFlight -= 1;
+      return val * 2;
+    },
+  );
+  assert.equal(peakInFlight, 3);
+  assert.deepEqual(
+    outputs,
+    tasks.map((x) => x * 2),
+  );
 });

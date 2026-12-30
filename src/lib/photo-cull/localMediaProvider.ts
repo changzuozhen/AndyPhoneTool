@@ -1,11 +1,13 @@
 /**
  * 本机相册数据源（Expo SDK 57 `expo-media-library` 新版 OOP API）。
- * 运行时延迟加载以兼容 Web 预览，并在结算页一次性调用 Asset.delete 仅弹一次系统确认框。
+ * 支持增量游标/偏移分页（默认每页 100 条，移除旧版 180 条硬截断上限），并在结算页一次性调用 Asset.delete 仅弹一次系统确认框。
  */
 import type * as MediaLibraryTypes from 'expo-media-library';
 import { Platform } from 'react-native';
 import { clusterBurstAssets, DEFAULT_FAVORITE_ALBUM } from './cullEngine';
 import type { CullAsset } from './types';
+
+export const LOCAL_PAGE_SIZE = 100;
 
 function getMediaLib(): typeof MediaLibraryTypes {
   if (Platform.OS === 'web') {
@@ -35,11 +37,30 @@ export async function openLimitedLibraryPicker(): Promise<void> {
   }
 }
 
-export async function fetchLocalAssets(limit = 180): Promise<CullAsset[]> {
+export interface FetchLocalAssetsPageOptions {
+  offset?: number;
+  limit?: number;
+  ascending?: boolean;
+}
+
+export interface LocalAssetsPageResult {
+  assets: CullAsset[];
+  nextOffset: number;
+  hasMore: boolean;
+}
+
+export async function fetchLocalAssetsPage(
+  options: FetchLocalAssetsPageOptions = {},
+): Promise<LocalAssetsPageResult> {
   const lib = getMediaLib();
+  const offset = Math.max(0, options.offset ?? 0);
+  const limit = Math.max(1, options.limit ?? LOCAL_PAGE_SIZE);
+  const ascending = options.ascending ?? false;
+
   const metas = await new lib.Query()
     .within(lib.AssetField.MEDIA_TYPE, [lib.MediaType.IMAGE, lib.MediaType.VIDEO])
-    .orderBy({ key: lib.AssetField.CREATION_TIME, ascending: false })
+    .orderBy({ key: lib.AssetField.CREATION_TIME, ascending })
+    .offset(offset)
     .limit(limit)
     .exeForMetadata();
 
@@ -85,6 +106,8 @@ export async function fetchLocalAssets(limit = 180): Promise<CullAsset[]> {
         mediaType: isVideo ? 'video' : 'photo',
         filename,
         uri,
+        thumbUri: uri,
+        previewUri: uri,
         width,
         height,
         createdAt: meta.creationTime ?? meta.modificationTime ?? Date.now(),
@@ -99,7 +122,16 @@ export async function fetchLocalAssets(limit = 180): Promise<CullAsset[]> {
 
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
-  return clusterBurstAssets(mapped);
+  return {
+    assets: clusterBurstAssets(mapped),
+    nextOffset: offset + metas.length,
+    hasMore: metas.length >= limit,
+  };
+}
+
+export async function fetchLocalAssets(limit = LOCAL_PAGE_SIZE): Promise<CullAsset[]> {
+  const page = await fetchLocalAssetsPage({ offset: 0, limit });
+  return page.assets;
 }
 
 export async function commitLocalFavoritesAndAlbums(

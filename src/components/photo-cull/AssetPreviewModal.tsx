@@ -148,7 +148,11 @@ export function AssetPreviewModal({
         </View>
 
         <View style={styles.stage}>
-          <Image source={{ uri: asset.uri }} style={styles.image} contentFit="contain" />
+          <Image
+            source={{ uri: asset.previewUri || asset.uri }}
+            style={styles.image}
+            contentFit="contain"
+          />
           {asset.mediaType === 'video' && (
             <View style={styles.videoNotice} pointerEvents="none">
               <Ionicons name="videocam" size={14} color={AppTheme.accentWarm} />

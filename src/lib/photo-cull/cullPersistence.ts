@@ -298,3 +298,60 @@ export async function savePhotoCullPrefsV1(
 ): Promise<void> {
   await storage.setItem(PREFS_V1_KEY, JSON.stringify(prefs));
 }
+
+export function normalizePresetFolderPath(rawPath: string): string {
+  const clean = rawPath
+    .trim()
+    .replace(/\/+/g, '/')
+    .replace(/\/$/, '');
+  if (!clean || clean === '/') return '/';
+  return clean.startsWith('/') ? clean : `/${clean}`;
+}
+
+export function sortCameraPresets(presets: readonly CameraReviewPreset[]): CameraReviewPreset[] {
+  return [...presets].sort((a, b) => {
+    const pinA = a.pinned ? 1 : 0;
+    const pinB = b.pinned ? 1 : 0;
+    if (pinA !== pinB) return pinB - pinA;
+    return 0;
+  });
+}
+
+export function upsertCameraPreset(
+  existing: readonly CameraReviewPreset[],
+  draft: Omit<CameraReviewPreset, 'id' | 'folderPath'> & { id?: string; folderPath: string },
+  nowId?: string,
+): CameraReviewPreset[] {
+  const normalizedPath = normalizePresetFolderPath(draft.folderPath);
+  const cleanName = draft.name.trim() || normalizedPath;
+  const targetId = draft.id && draft.id.trim() ? draft.id.trim() : nowId ?? `preset-${Date.now()}`;
+  const item: CameraReviewPreset = {
+    id: targetId,
+    name: cleanName,
+    space: draft.space,
+    folderPath: normalizedPath,
+    enableStemGrouping: draft.enableStemGrouping,
+    defaultFilter: draft.defaultFilter,
+    starOnlyGuard: draft.starOnlyGuard,
+    pinned: Boolean(draft.pinned),
+  };
+  const idx = existing.findIndex((p) => p.id === targetId);
+  const next = idx >= 0 ? existing.map((p, i) => (i === idx ? item : p)) : [...existing, item];
+  return sortCameraPresets(next);
+}
+
+export function deleteCameraPreset(
+  existing: readonly CameraReviewPreset[],
+  presetId: string,
+): CameraReviewPreset[] {
+  return existing.filter((p) => p.id !== presetId);
+}
+
+export function togglePinCameraPreset(
+  existing: readonly CameraReviewPreset[],
+  presetId: string,
+): CameraReviewPreset[] {
+  return sortCameraPresets(
+    existing.map((p) => (p.id === presetId ? { ...p, pinned: !p.pinned } : p)),
+  );
+}

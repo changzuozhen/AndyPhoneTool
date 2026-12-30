@@ -9,6 +9,7 @@ import type {
   CullSortOrder,
   HistoryEntry,
   MonthSliceSummary,
+  NasRatingFilter,
   PendingMutation,
   QuickCapsule,
   ReviewFilterId,
@@ -390,6 +391,138 @@ export function filterAssetsByScope(
   return pool;
 }
 
+/**
+ * 按 NAS 状态筛选器过滤资产（服务端 rating 为进度唯一事实源）：
+ * - 'unrated'（默认 0★ 未标星）：服务端 rating === 0 且未在待提交草稿池中；
+ * - 'all'（全部）：包含已标星与未标星照片，方便复查或重调星级；
+ * - 'one_star'（1★ 待清理）：服务端已标 1★（或待提交 1★）的淘汰照片。
+ */
+export function filterNasAssetsByRating(
+  assets: readonly CullAsset[],
+  ratingFilter: NasRatingFilter,
+  pendingMutations: Record<string, PendingMutation> = {},
+  options: {
+    sortOrder?: CullSortOrder;
+    monthKey?: string | null;
+    scope?: CullScopeId;
+  } = {},
+): CullAsset[] {
+  let pool = assets.filter((asset) => {
+    const pending = pendingMutations[asset.id];
+    const serverRating = asset.rating ?? 0;
+    if (ratingFilter === 'unrated') {
+      return serverRating === 0 && !pending;
+    }
+    if (ratingFilter === 'one_star') {
+      const effectiveRating = pending?.starRating ?? serverRating;
+      return effectiveRating === 1;
+    }
+    return true;
+  });
+
+  if (options.monthKey) {
+    pool = pool.filter((a) => formatMonthKey(a.createdAt) === options.monthKey);
+  }
+  if (options.scope === 'videos') {
+    pool = pool.filter((a) => a.mediaType === 'video');
+  } else if (options.scope === 'bursts') {
+    pool = pool.filter((a) => Boolean(a.burstGroupId));
+  }
+
+  if (options.sortOrder) {
+    return sortCullAssets(pool, options.sortOrder);
+  }
+  return pool;
+}
+
+/**
+ * 增量翻页资产去重合并（突破旧版 160/180 硬上限，支持 >200 张连续分页加载）：
+ * - 按 asset.id 保序去重（新页更新同 id 元数据，新增 id 追加）；
+ * - 本机相册可选开启 `reclusterBursts` 使跨页边界的 3 秒连拍组正确聚合。
+ */
+export function mergePaginatedAssets(
+  existing: readonly CullAsset[],
+  incoming: readonly CullAsset[],
+  options: {
+    reclusterBursts?: boolean;
+    sortOrder?: CullSortOrder;
+  } = {},
+): CullAsset[] {
+  const byId = new Map<string, CullAsset>();
+  for (const item of existing) {
+    byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    byId.set(item.id, item);
+  }
+  let merged = [...byId.values()];
+  if (options.reclusterBursts) {
+    merged = clusterBurstAssets(merged);
+  }
+  if (options.sortOrder) {
+    merged = sortCullAssets(merged, options.sortOrder);
+  }
+  return merged;
+}
+
+export function selectNasGridThumbSize(resolvedRoute?: string): 'sm' | 'm' {
+  return resolvedRoute === 'relay' ? 'sm' : 'm';
+}
+
+export function resolveNasThumbConcurrency(resolvedRoute?: string): number {
+  return resolvedRoute === 'relay' ? 3 : 8;
+}
+
+export function buildSynologyThumbnailUrl(params: {
+  baseUrl: string;
+  space: SynologyPhotosSpace;
+  itemId: number;
+  cacheKey: string;
+  sid: string;
+  size: 'sm' | 'm' | 'xl';
+}): string {
+  const thumbApi =
+    params.space === 'shared' ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail';
+  const entries: [string, string][] = [
+    ['api', thumbApi],
+    ['version', '2'],
+    ['method', 'get'],
+    ['mode', 'download'],
+    ['id', String(params.itemId)],
+    ['type', 'unit'],
+    ['size', params.size],
+    ['cache_key', params.cacheKey],
+    ['_sid', params.sid],
+  ];
+  const query = entries
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+  return `${params.baseUrl}/webapi/entry.cgi?${query}`;
+}
+
+export async function runWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const safeLimit = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  async function runner(): Promise<void> {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: safeLimit }, () => runner()));
+  return results;
+}
+
 export function createInitialDeckState(
   assets: CullAsset[],
   reviewedIds: Record<string, CullDecision> = {},
@@ -422,6 +555,7 @@ export type DeckAction =
   | { type: 'RESCUE_BATCH'; assetIds: string[] }
   | { type: 'TOGGLE_ZOOM_LOCK'; scale?: number }
   | { type: 'SET_ZOOM_LOCK'; locked: boolean; scale?: number }
+  | { type: 'APPEND_ASSETS'; assets: CullAsset[] }
   | { type: 'COMMIT_PENDING_SUCCESS'; committedIds: string[] };
 
 export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullDeckState {
@@ -684,6 +818,17 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         ...state,
         zoomLocked: action.locked,
         zoomScale: action.locked ? (action.scale ?? 2.5) : 1,
+      };
+    }
+
+    case 'APPEND_ASSETS': {
+      if (action.assets.length === 0) return state;
+      const existingIds = new Set(state.assets.map((a) => a.id));
+      const fresh = action.assets.filter((a) => !existingIds.has(a.id));
+      if (fresh.length === 0) return state;
+      return {
+        ...state,
+        assets: [...state.assets, ...fresh],
       };
     }
 

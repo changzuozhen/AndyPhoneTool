@@ -7,7 +7,30 @@ export type PhotoSourceKind = 'local' | 'synology' | 'demo';
 
 export type SynologyPhotosSpace = 'shared' | 'personal';
 
+export type NasBrowseMode = 'timeline' | 'folder' | 'album';
+
 export type NasRatingFilter = 'unrated' | 'all' | 'one_star';
+
+export interface NasFolderEntry {
+  id: number;
+  name: string;
+  parentId: number;
+}
+
+export interface NasBreadcrumbNode {
+  id: number;
+  name: string;
+  path: string;
+}
+
+export interface NasAlbumEntry {
+  id: number;
+  name: string;
+  itemCount: number;
+  passphrase?: string;
+  type?: string;
+  shared?: boolean;
+}
 
 export type CullScopeId =
   | 'all'

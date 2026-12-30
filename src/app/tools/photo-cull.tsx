@@ -50,6 +50,8 @@ import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
+import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
+import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
 import {
   SwipeDeckCard,
@@ -67,6 +69,7 @@ import {
   cullDeckReducer,
   DEFAULT_FAVORITE_ALBUM,
   filterAssetsByScope,
+  filterNasAssetsByRating,
   filterPendingByTab,
   formatAssetMetaLine,
   formatCompactSize,
@@ -74,29 +77,40 @@ import {
   formatLastActionLabel,
   formatNasStarLabel,
   getCapsuleMonogram,
+  mergePaginatedAssets,
   reconcileLocalPersistedReviewedIds,
   reconcileReviewedIds,
+  resolveNasThumbConcurrency,
+  runWithConcurrencyLimit,
 } from '@/lib/photo-cull/cullEngine';
 import {
   buildNasPendingServerKey,
   CAPSULES_V1_KEY,
+  deleteCameraPreset,
   hydratePhotoCullStorage,
   LOCAL_REVIEWED_V2_KEY,
+  saveCameraPresetsV1,
   saveLocalPendingV2,
   saveLocalReviewedV2,
   savePhotoCullPrefsV1,
   saveSynoPendingV2,
+  sortCameraPresets,
+  togglePinCameraPreset,
+  upsertCameraPreset,
 } from '@/lib/photo-cull/cullPersistence';
 import { loadDemoAssets } from '@/lib/photo-cull/demoProvider';
 import {
   commitLocalFavoritesAndAlbums,
   commitLocalTrashBatch,
-  fetchLocalAssets,
+  fetchLocalAssetsPage,
+  LOCAL_PAGE_SIZE,
   openLimitedLibraryPicker,
   requestLocalPhotoPermission,
 } from '@/lib/photo-cull/localMediaProvider';
 import {
-  fetchNasPhotoAssets,
+  fetchNasPhotoAssetsPage,
+  NAS_PAGE_SIZE,
+  NasFolderNotFoundError,
   resolveNasThumbnailUriIfPinned,
   updateNasPhotoRatings,
 } from '@/lib/photo-cull/nasPhotosProvider';
@@ -108,6 +122,9 @@ import type {
   CullGestureMode,
   CullScopeId,
   CullSortOrder,
+  NasAlbumEntry,
+  NasBrowseMode,
+  NasRatingFilter,
   PendingMutation,
   PhotoSourceKind,
   QuickCapsule,
@@ -290,6 +307,35 @@ export default function PhotoCullScreen() {
   const [cameraPresets, setCameraPresets] = useState<CameraReviewPreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [nasSpace, setNasSpace] = useState<SynologyPhotosSpace>('shared');
+  const [nasBrowseMode, setNasBrowseMode] = useState<NasBrowseMode>('timeline');
+  const [nasSelectedFolder, setNasSelectedFolder] = useState<{ id?: number; path: string } | null>(
+    null,
+  );
+  const [nasSelectedAlbum, setNasSelectedAlbum] = useState<NasAlbumEntry | null>(null);
+  const [nasRatingFilter, setNasRatingFilter] = useState<NasRatingFilter>('unrated');
+  const [missingPresetInfo, setMissingPresetInfo] = useState<{
+    preset: CameraReviewPreset;
+    message: string;
+  } | null>(null);
+  const [presetModalState, setPresetModalState] = useState<{
+    open: boolean;
+    editing: CameraReviewPreset | null;
+    initialDraft?: {
+      space?: SynologyPhotosSpace;
+      folderPath?: string;
+      name?: string;
+    } | null;
+  }>({ open: false, editing: null });
+  const [scopeBrowserState, setScopeBrowserState] = useState<{
+    open: boolean;
+    initialTab: 'folder' | 'album';
+    pickForPresetOnly: boolean;
+  }>({ open: false, initialTab: 'folder', pickForPresetOnly: false });
+  const [nextPageOffset, setNextPageOffset] = useState(0);
+  const [hasMoreAssets, setHasMoreAssets] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadingMoreRef = useRef(false);
+  const inFlightThumbKeysRef = useRef<Set<string>>(new Set());
   const [nasCommitFailedCount, setNasCommitFailedCount] = useState(0);
 
   const [localCapsules, setLocalCapsules] = useState<QuickCapsule[]>(DEFAULT_LOCAL_CAPSULES);
@@ -575,7 +621,7 @@ export default function PhotoCullScreen() {
         setLocalReviewedStore(hydrated.localReviewed);
         setLocalPendingStore(hydrated.localPending);
         setSynoPendingByServer(hydrated.synoPendingByServer);
-        setCameraPresets(hydrated.cameraPresets);
+        setCameraPresets(sortCameraPresets(hydrated.cameraPresets));
         if (hydrated.capsules) {
           setLocalCapsules(hydrated.capsules);
         }
@@ -665,21 +711,87 @@ export default function PhotoCullScreen() {
       nextScope: CullScopeId,
       nextSortOrder: CullSortOrder = sortOrder,
       nextMonthKey: string | null = activeMonthKey,
-    ) => {
+      nextNasRatingFilter: NasRatingFilter = nasRatingFilter,
+    ): CullAsset[] => {
       const { persistedReviewed, pending } = getSourceStores(targetSource, targetServerKey);
       const effectiveRev = buildEffectiveReviewedMap(pool, persistedReviewed, pending);
-      const filtered = filterAssetsByScope(pool, nextScope, effectiveRev, {
-        sortOrder: nextSortOrder,
-        monthKey: nextMonthKey,
-      });
+      const filtered =
+        targetSource === 'synology'
+          ? filterNasAssetsByRating(pool, nextNasRatingFilter, pending, {
+              sortOrder: nextSortOrder,
+              monthKey: nextMonthKey,
+              scope: nextScope,
+            })
+          : filterAssetsByScope(pool, nextScope, effectiveRev, {
+              sortOrder: nextSortOrder,
+              monthKey: nextMonthKey,
+            });
       setOwnedDeck({
         source: targetSource,
         serverKey: targetServerKey,
         mutationSeq: 0,
         deck: createInitialDeckState(filtered, effectiveRev, pending),
       });
+      return filtered;
     },
-    [activeMonthKey, getSourceStores, sortOrder],
+    [activeMonthKey, getSourceStores, nasRatingFilter, sortOrder],
+  );
+
+  const executeNasPageFetchWithRecovery = useCallback(
+    async (
+      effectiveCfg: NasServerConfig,
+      effectiveSid: string,
+      fetchOpts: Parameters<typeof fetchNasPhotoAssetsPage>[2],
+    ) => {
+      try {
+        return await fetchNasPhotoAssetsPage(effectiveCfg, effectiveSid, fetchOpts);
+      } catch (nasErr) {
+        if (
+          nasErr instanceof SynologyNetworkError &&
+          effectiveCfg.connectionMode === 'quickconnect' &&
+          !qcReresolveInFlightRef.current
+        ) {
+          qcReresolveInFlightRef.current = true;
+          try {
+            const reconnected = await tryReconnectQuickConnect(effectiveCfg);
+            if (reconnected) {
+              setNasCfg(reconnected);
+              return await fetchNasPhotoAssetsPage(reconnected, effectiveSid, fetchOpts);
+            }
+            throw nasErr;
+          } finally {
+            qcReresolveInFlightRef.current = false;
+          }
+        }
+        if (
+          nasErr instanceof SynologyApiError &&
+          nasErr.isSessionExpired &&
+          !silentReloginInFlightRef.current
+        ) {
+          silentReloginInFlightRef.current = true;
+          try {
+            const relogin = await trySilentRelogin(effectiveCfg, 'Foto');
+            if (relogin.ok) {
+              setFotoSid(relogin.sid);
+              return await fetchNasPhotoAssetsPage(effectiveCfg, relogin.sid, fetchOpts);
+            }
+            if (relogin.reason === 'two_factor_required') {
+              enterNasOtpStep(
+                relogin.deviceTokenExpired
+                  ? '此设备的可信状态已失效，请重新输入 6 位验证码续期相册会话'
+                  : '相册会话已过期，请输入 6 位验证码重新验证',
+              );
+              throw new Error('相册会话已过期，请完成 2FA 验证');
+            }
+            throw nasErr;
+          } finally {
+            silentReloginInFlightRef.current = false;
+          }
+        }
+        throw nasErr;
+      }
+    },
+    [enterNasOtpStep],
   );
 
   const refreshSource = useCallback(
@@ -689,17 +801,44 @@ export default function PhotoCullScreen() {
         cfg?: NasServerConfig;
         sid?: string;
         space?: SynologyPhotosSpace;
+        browseMode?: NasBrowseMode;
         folderPath?: string;
+        folderId?: number;
+        album?: NasAlbumEntry | null;
+        ratingFilter?: NasRatingFilter;
+        enableStemGrouping?: boolean;
+        presetForError?: CameraReviewPreset | null;
+        enterDeckIfNonEmpty?: boolean;
       },
     ) => {
       const active = targetSource ?? source;
       const effectiveCfg = nasOverrides?.cfg ?? nasCfg;
       const effectiveSid = nasOverrides?.sid ?? fotoSid;
-      const effectiveSpace = nasOverrides?.space ?? activePreset?.space ?? nasSpace;
+      const effectivePreset =
+        nasOverrides?.presetForError !== undefined ? nasOverrides.presetForError : activePreset;
+      const effectiveSpace = nasOverrides?.space ?? effectivePreset?.space ?? nasSpace;
+      const effectiveBrowseMode: NasBrowseMode =
+        nasOverrides?.browseMode ??
+        (effectivePreset ? 'folder' : nasBrowseMode);
       const effectiveFolderPath =
         nasOverrides?.folderPath !== undefined
           ? nasOverrides.folderPath
-          : activePreset?.folderPath ?? '';
+          : effectivePreset?.folderPath ??
+            (effectiveBrowseMode === 'folder' ? nasSelectedFolder?.path ?? '' : '');
+      const effectiveFolderId =
+        nasOverrides?.folderId !== undefined
+          ? nasOverrides.folderId
+          : effectivePreset
+            ? undefined
+            : effectiveBrowseMode === 'folder'
+              ? nasSelectedFolder?.id
+              : undefined;
+      const effectiveAlbum =
+        nasOverrides?.album !== undefined ? nasOverrides.album : nasSelectedAlbum;
+      const effectiveRatingFilter =
+        nasOverrides?.ratingFilter ?? nasRatingFilter;
+      const effectiveStemGrouping =
+        nasOverrides?.enableStemGrouping ?? effectivePreset?.enableStemGrouping ?? true;
       const targetServerKey =
         active === 'synology' ? buildNasPendingServerKey(effectiveCfg) : active;
       const targetScope: CullScopeId =
@@ -708,95 +847,120 @@ export default function PhotoCullScreen() {
       setLoading(true);
       setErrorMsg(null);
       setCommitNotice(null);
+      setMissingPresetInfo(null);
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+
       try {
         let loaded: CullAsset[] = [];
+        let nextOffset = 0;
+        let more = false;
+
         if (active === 'demo') {
           loaded = loadDemoAssets();
+          nextOffset = loaded.length;
+          more = false;
         } else if (active === 'local') {
           const perm = await requestLocalPhotoPermission();
           setLocalPerm(
             perm.granted ? (perm.accessPrivileges === 'limited' ? 'limited' : 'all') : 'denied',
           );
           if (!perm.granted) throw new Error('未获得系统相册权限，请在系统设置开启');
-          loaded = await fetchLocalAssets(180);
+          const page = await fetchLocalAssetsPage({
+            offset: 0,
+            limit: LOCAL_PAGE_SIZE,
+            ascending: sortOrder === 'oldest',
+          });
+          loaded = page.assets;
+          nextOffset = page.nextOffset;
+          more = page.hasMore;
         } else if (active === 'synology') {
           if (!effectiveCfg.host || !effectiveSid) {
             openNasModal();
             setAllAssets([]);
-            rebuildDeckForSource('synology', targetServerKey, [], targetScope, sortOrder, null);
+            setNextPageOffset(0);
+            setHasMoreAssets(false);
+            rebuildDeckForSource(
+              'synology',
+              targetServerKey,
+              [],
+              targetScope,
+              sortOrder,
+              null,
+              effectiveRatingFilter,
+            );
             throw new Error('请先连接群晖 NAS 相册账号');
           }
-          const fetchOpts = {
+          const page = await executeNasPageFetchWithRecovery(effectiveCfg, effectiveSid, {
             space: effectiveSpace,
+            browseMode: effectiveBrowseMode,
             folderPath: effectiveFolderPath || undefined,
-            enableStemGrouping: activePreset?.enableStemGrouping ?? true,
-            limit: 160,
-          };
-          try {
-            loaded = await fetchNasPhotoAssets(effectiveCfg, effectiveSid, fetchOpts);
-          } catch (nasErr) {
-            if (
-              nasErr instanceof SynologyNetworkError &&
-              effectiveCfg.connectionMode === 'quickconnect' &&
-              !qcReresolveInFlightRef.current
-            ) {
-              qcReresolveInFlightRef.current = true;
-              try {
-                const reconnected = await tryReconnectQuickConnect(effectiveCfg);
-                if (reconnected) {
-                  setNasCfg(reconnected);
-                  loaded = await fetchNasPhotoAssets(reconnected, effectiveSid, fetchOpts);
-                } else {
-                  throw nasErr;
-                }
-              } finally {
-                qcReresolveInFlightRef.current = false;
-              }
-            } else if (
-              nasErr instanceof SynologyApiError &&
-              nasErr.isSessionExpired &&
-              !silentReloginInFlightRef.current
-            ) {
-              silentReloginInFlightRef.current = true;
-              try {
-                const relogin = await trySilentRelogin(effectiveCfg, 'Foto');
-                if (relogin.ok) {
-                  setFotoSid(relogin.sid);
-                  loaded = await fetchNasPhotoAssets(effectiveCfg, relogin.sid, fetchOpts);
-                } else if (relogin.reason === 'two_factor_required') {
-                  enterNasOtpStep(
-                    relogin.deviceTokenExpired
-                      ? '此设备的可信状态已失效，请重新输入 6 位验证码续期相册会话'
-                      : '相册会话已过期，请输入 6 位验证码重新验证',
-                  );
-                  throw new Error('相册会话已过期，请完成 2FA 验证');
-                } else {
-                  throw nasErr;
-                }
-              } finally {
-                silentReloginInFlightRef.current = false;
-              }
-            } else {
-              throw nasErr;
-            }
-          }
+            folderId: effectiveFolderId,
+            albumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+            albumName: effectiveBrowseMode === 'album' ? effectiveAlbum?.name : undefined,
+            albumPassphrase:
+              effectiveBrowseMode === 'album' ? effectiveAlbum?.passphrase : undefined,
+            sortOrder,
+            offset: 0,
+            limit: NAS_PAGE_SIZE,
+            enableStemGrouping: effectiveStemGrouping,
+          });
+          loaded = page.assets;
+          nextOffset = page.nextOffset;
+          more = page.hasMore;
         }
+
         setAllAssets(loaded);
+        setNextPageOffset(nextOffset);
+        setHasMoreAssets(more);
         setActiveMonthKey(null);
-        rebuildDeckForSource(active, targetServerKey, loaded, targetScope, sortOrder, null);
+        const filteredDeck = rebuildDeckForSource(
+          active,
+          targetServerKey,
+          loaded,
+          targetScope,
+          sortOrder,
+          null,
+          effectiveRatingFilter,
+        );
+        if (nasOverrides?.enterDeckIfNonEmpty && filteredDeck.length > 0) {
+          setViewMode('deck');
+        }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        if (err instanceof NasFolderNotFoundError && effectivePreset) {
+          setAllAssets([]);
+          setNextPageOffset(0);
+          setHasMoreAssets(false);
+          rebuildDeckForSource(
+            'synology',
+            targetServerKey,
+            [],
+            targetScope,
+            sortOrder,
+            null,
+            effectiveRatingFilter,
+          );
+          setMissingPresetInfo({
+            preset: effectivePreset,
+            message: `未找到目录「${effectivePreset.folderPath}」，点击编辑预设或浏览目录树重选（NAS 登录态不受影响）`,
+          });
+        } else {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         setLoading(false);
       }
     },
     [
-      activePreset?.enableStemGrouping,
-      activePreset?.folderPath,
-      activePreset?.space,
-      enterNasOtpStep,
+      activePreset,
+      executeNasPageFetchWithRecovery,
       fotoSid,
+      nasBrowseMode,
       nasCfg,
+      nasRatingFilter,
+      nasSelectedAlbum,
+      nasSelectedFolder?.id,
+      nasSelectedFolder?.path,
       nasSpace,
       openNasModal,
       rebuildDeckForSource,
@@ -806,6 +970,132 @@ export default function PhotoCullScreen() {
     ],
   );
 
+  const handleLoadMoreAssets = useCallback(async () => {
+    if (!hasMoreAssets || loading || loadingMoreRef.current) return;
+    if (source === 'demo') return;
+
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setErrorMsg(null);
+    try {
+      let incoming: CullAsset[] = [];
+      let updatedOffset = nextPageOffset;
+      let updatedHasMore = false;
+
+      if (source === 'local') {
+        const page = await fetchLocalAssetsPage({
+          offset: nextPageOffset,
+          limit: LOCAL_PAGE_SIZE,
+          ascending: sortOrder === 'oldest',
+        });
+        incoming = page.assets;
+        updatedOffset = page.nextOffset;
+        updatedHasMore = page.hasMore;
+      } else if (source === 'synology') {
+        if (!nasCfg.host || !fotoSid) return;
+        const effectiveSpace = activePreset?.space ?? nasSpace;
+        const effectiveBrowseMode: NasBrowseMode = activePreset ? 'folder' : nasBrowseMode;
+        const effectiveFolderPath =
+          activePreset?.folderPath ??
+          (effectiveBrowseMode === 'folder' ? nasSelectedFolder?.path ?? '' : '');
+        const page = await executeNasPageFetchWithRecovery(nasCfg, fotoSid, {
+          space: effectiveSpace,
+          browseMode: effectiveBrowseMode,
+          folderPath: effectiveFolderPath || undefined,
+          folderId:
+            !activePreset && effectiveBrowseMode === 'folder'
+              ? nasSelectedFolder?.id
+              : undefined,
+          albumId: effectiveBrowseMode === 'album' ? nasSelectedAlbum?.id : undefined,
+          albumName: effectiveBrowseMode === 'album' ? nasSelectedAlbum?.name : undefined,
+          albumPassphrase:
+            effectiveBrowseMode === 'album' ? nasSelectedAlbum?.passphrase : undefined,
+          sortOrder,
+          offset: nextPageOffset,
+          limit: NAS_PAGE_SIZE,
+          enableStemGrouping: activePreset?.enableStemGrouping ?? true,
+        });
+        incoming = page.assets;
+        updatedOffset = page.nextOffset;
+        updatedHasMore = page.hasMore;
+      }
+
+      setNextPageOffset(updatedOffset);
+      setHasMoreAssets(updatedHasMore);
+
+      if (incoming.length > 0) {
+        const merged = mergePaginatedAssets(allAssets, incoming, {
+          reclusterBursts: source === 'local',
+        });
+        setAllAssets(merged);
+
+        const targetServerKey = source === 'synology' ? activeNasServerKey : source;
+        const { persistedReviewed, pending } = getSourceStores(source, targetServerKey);
+        const effectiveRev = buildEffectiveReviewedMap(merged, persistedReviewed, pending);
+        const incomingFiltered =
+          source === 'synology'
+            ? filterNasAssetsByRating(incoming, nasRatingFilter, pending, {
+                sortOrder,
+                monthKey: activeMonthKey,
+                scope,
+              })
+            : filterAssetsByScope(incoming, scope, effectiveRev, {
+                sortOrder,
+                monthKey: activeMonthKey,
+              });
+        if (incomingFiltered.length > 0) {
+          dispatchDeck({ type: 'APPEND_ASSETS', assets: incomingFiltered });
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [
+    activeMonthKey,
+    activeNasServerKey,
+    activePreset,
+    allAssets,
+    dispatchDeck,
+    executeNasPageFetchWithRecovery,
+    fotoSid,
+    getSourceStores,
+    hasMoreAssets,
+    loading,
+    nasBrowseMode,
+    nasCfg,
+    nasRatingFilter,
+    nasSelectedAlbum?.id,
+    nasSelectedAlbum?.name,
+    nasSelectedAlbum?.passphrase,
+    nasSelectedFolder?.id,
+    nasSelectedFolder?.path,
+    nasSpace,
+    nextPageOffset,
+    scope,
+    sortOrder,
+    source,
+  ]);
+
+  // 滑卡临近末尾（剩余 <= 8 张）时自动无感增量加载下一页
+  useEffect(() => {
+    if (viewMode !== 'deck' || !hasMoreAssets || loading || loadingMore) return;
+    const remaining = deckState.assets.length - deckState.currentIndex;
+    if (remaining <= 8) {
+      void handleLoadMoreAssets();
+    }
+  }, [
+    deckState.assets.length,
+    deckState.currentIndex,
+    handleLoadMoreAssets,
+    hasMoreAssets,
+    loading,
+    loadingMore,
+    viewMode,
+  ]);
+
   const handleSourceSwitch = (next: PhotoSourceKind) => {
     setSource(next);
     const nextScope: CullScopeId = next === 'synology' ? 'nas_folder' : 'all';
@@ -814,6 +1104,7 @@ export default function PhotoCullScreen() {
     setSelectedReviewIds({});
     setMultiSelectMode(false);
     setActiveMonthKey(null);
+    setMissingPresetInfo(null);
     void refreshSource(next);
   };
 
@@ -823,32 +1114,114 @@ export default function PhotoCullScreen() {
     }
     setNasSpace(nextSpace);
     setActivePresetId(null);
+    setNasBrowseMode('timeline');
+    setNasSelectedFolder(null);
+    setNasSelectedAlbum(null);
     setActiveMonthKey(null);
-    void refreshSource('synology', { space: nextSpace, folderPath: '' });
+    setMissingPresetInfo(null);
+    void refreshSource('synology', {
+      space: nextSpace,
+      browseMode: 'timeline',
+      folderPath: '',
+      presetForError: null,
+    });
+  };
+
+  const handleNasRatingFilterChange = (nextFilter: NasRatingFilter) => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    setNasRatingFilter(nextFilter);
+    rebuildDeckForSource(
+      'synology',
+      activeNasServerKey,
+      allAssets,
+      scope,
+      sortOrder,
+      activeMonthKey,
+      nextFilter,
+    );
   };
 
   const handleActivatePreset = (preset: CameraReviewPreset | null) => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
     }
+    setMissingPresetInfo(null);
     if (!preset) {
       setActivePresetId(null);
-      void refreshSource('synology', { space: nasSpace, folderPath: '' });
+      setNasBrowseMode('timeline');
+      setNasSelectedFolder(null);
+      setNasSelectedAlbum(null);
+      void refreshSource('synology', {
+        space: nasSpace,
+        browseMode: 'timeline',
+        folderPath: '',
+        presetForError: null,
+      });
       return;
     }
     setActivePresetId(preset.id);
     setNasSpace(preset.space);
+    setNasBrowseMode('folder');
+    setNasSelectedFolder({ path: preset.folderPath });
+    setNasSelectedAlbum(null);
+    setNasRatingFilter(preset.defaultFilter);
     void refreshSource('synology', {
       space: preset.space,
+      browseMode: 'folder',
       folderPath: preset.folderPath,
+      ratingFilter: preset.defaultFilter,
+      enableStemGrouping: preset.enableStemGrouping,
+      presetForError: preset,
+      enterDeckIfNonEmpty: true,
     });
+  };
+
+  const handleSavePreset = (draft: Omit<CameraReviewPreset, 'id'> & { id?: string }) => {
+    const nextList = upsertCameraPreset(cameraPresets, draft);
+    setCameraPresets(nextList);
+    void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
+    setPresetModalState({ open: false, editing: null, initialDraft: null });
+    const saved =
+      (draft.id ? nextList.find((p) => p.id === draft.id) : null) ??
+      nextList.find((p) => p.name === draft.name && p.folderPath === draft.folderPath) ??
+      null;
+    if (saved) {
+      handleActivatePreset(saved);
+    }
+  };
+
+  const handleDeletePreset = (presetId: string) => {
+    const nextList = deleteCameraPreset(cameraPresets, presetId);
+    setCameraPresets(nextList);
+    void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
+    setPresetModalState({ open: false, editing: null, initialDraft: null });
+    if (activePresetId === presetId) {
+      handleActivatePreset(null);
+    }
+  };
+
+  const handleTogglePinPreset = (presetId: string) => {
+    if (Platform.OS !== 'web') void Haptics.selectionAsync();
+    const nextList = togglePinCameraPreset(cameraPresets, presetId);
+    setCameraPresets(nextList);
+    void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
   };
 
   const openScopeDeck = (nextScope: CullScopeId, monthKey: string | null = null) => {
     setScope(nextScope);
     setActiveMonthKey(monthKey);
     const targetServerKey = source === 'synology' ? activeNasServerKey : source;
-    rebuildDeckForSource(source, targetServerKey, allAssets, nextScope, sortOrder, monthKey);
+    rebuildDeckForSource(
+      source,
+      targetServerKey,
+      allAssets,
+      nextScope,
+      sortOrder,
+      monthKey,
+      nasRatingFilter,
+    );
     setViewMode('deck');
   };
 
@@ -858,7 +1231,15 @@ export default function PhotoCullScreen() {
       void Haptics.selectionAsync();
     }
     const targetServerKey = source === 'synology' ? activeNasServerKey : source;
-    rebuildDeckForSource(source, targetServerKey, allAssets, scope, next, activeMonthKey);
+    rebuildDeckForSource(
+      source,
+      targetServerKey,
+      allAssets,
+      scope,
+      next,
+      activeMonthKey,
+      nasRatingFilter,
+    );
   };
 
   const handleCycleZoomLock = () => {
@@ -1020,20 +1401,34 @@ export default function PhotoCullScreen() {
   const resolveThumbBatch = useCallback(
     async (targets: CullAsset[], variant: 'preview' | 'thumb' = 'preview') => {
       if (source !== 'synology' || nasCfg.scheme !== 'https') return;
-      const pending = targets.filter((it) => it && !resolvedNasUris[`${it.id}:${variant}`]);
+      const pending = targets.filter((it) => {
+        if (!it) return false;
+        const key = `${it.id}:${variant}`;
+        return !resolvedNasUris[key] && !inFlightThumbKeysRef.current.has(key);
+      });
       if (pending.length === 0) return;
+
+      const concurrency = resolveNasThumbConcurrency(nasCfg.resolvedRoute);
       const updates: Record<string, string> = {};
-      await Promise.all(
-        pending.map(async (it) => {
+      await runWithConcurrencyLimit(pending, concurrency, async (it) => {
+        const key = `${it.id}:${variant}`;
+        inFlightThumbKeysRef.current.add(key);
+        try {
           const targetUrl =
             variant === 'thumb'
               ? it.thumbUri || it.uri
               : it.previewUri || it.uri;
-          const cacheKey = `${it.id}_${variant}`;
-          const localUri = await resolveNasThumbnailUriIfPinned(nasCfg, targetUrl, cacheKey);
-          if (localUri) updates[`${it.id}:${variant}`] = localUri;
-        }),
-      );
+          const localUri = await resolveNasThumbnailUriIfPinned(
+            nasCfg,
+            targetUrl,
+            `${it.id}_${variant}`,
+          );
+          if (localUri) updates[key] = localUri;
+        } finally {
+          inFlightThumbKeysRef.current.delete(key);
+        }
+      });
+
       if (Object.keys(updates).length > 0) {
         setResolvedNasUris((prev) => ({ ...prev, ...updates }));
       }
@@ -1043,23 +1438,31 @@ export default function PhotoCullScreen() {
 
   useEffect(() => {
     if (source !== 'synology' || nasCfg.scheme !== 'https') return;
+    const isRelay = nasCfg.resolvedRoute === 'relay';
     if (viewMode === 'deck') {
-      const start = Math.max(0, deckState.currentIndex - 1);
-      const end = Math.min(deckState.assets.length, deckState.currentIndex + 5);
+      const start = Math.max(0, isRelay ? deckState.currentIndex : deckState.currentIndex - 1);
+      const end = Math.min(
+        deckState.assets.length,
+        deckState.currentIndex + (isRelay ? 2 : 5),
+      );
       void resolveThumbBatch(deckState.assets.slice(start, end), 'preview');
-      const filmStart = Math.max(0, deckState.currentIndex - 5);
-      const filmEnd = Math.min(deckState.assets.length, deckState.currentIndex + 6);
+      const filmStart = Math.max(0, deckState.currentIndex - (isRelay ? 3 : 5));
+      const filmEnd = Math.min(
+        deckState.assets.length,
+        deckState.currentIndex + (isRelay ? 4 : 6),
+      );
       void resolveThumbBatch(deckState.assets.slice(filmStart, filmEnd), 'thumb');
     } else if (viewMode === 'review') {
       const targets = Object.values(deckState.pendingMutations)
         .map((m) => m.asset)
-        .slice(0, 48);
+        .slice(0, isRelay ? 24 : 48);
       void resolveThumbBatch(targets, 'thumb');
     }
   }, [
     deckState.assets,
     deckState.currentIndex,
     deckState.pendingMutations,
+    nasCfg.resolvedRoute,
     nasCfg.scheme,
     resolveThumbBatch,
     source,
@@ -1589,8 +1992,24 @@ export default function PhotoCullScreen() {
       const m = monthSlices.find((it) => it.key === activeMonthKey);
       return m ? m.label : activeMonthKey;
     }
+    if (source === 'synology') {
+      if (activePreset) return `${activePreset.name}`;
+      if (nasBrowseMode === 'album' && nasSelectedAlbum) return `相册 · ${nasSelectedAlbum.name}`;
+      if (nasBrowseMode === 'folder' && nasSelectedFolder) return `目录 · ${nasSelectedFolder.path}`;
+      return `${nasSpace === 'shared' ? '共享空间' : '个人空间'} · 时间线`;
+    }
     return SCOPES.find((s) => s.id === scope)?.title ?? '相册整理';
-  }, [activeMonthKey, monthSlices, scope]);
+  }, [
+    activeMonthKey,
+    activePreset,
+    monthSlices,
+    nasBrowseMode,
+    nasSelectedAlbum,
+    nasSelectedFolder,
+    nasSpace,
+    scope,
+    source,
+  ]);
 
   // Review 预览上下张切换索引
   const previewReviewIdx = useMemo(() => {
@@ -1783,6 +2202,24 @@ export default function PhotoCullScreen() {
                 }
                 onPress={() => setViewMode('review')}
               />
+              {hasMoreAssets && (
+                <Pressable
+                  onPress={() => void handleLoadMoreAssets()}
+                  disabled={loadingMore}
+                  style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
+                >
+                  {loadingMore ? (
+                    <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                  ) : (
+                    <Ionicons name="cloud-download-outline" size={17} color={AppTheme.accentWarm} />
+                  )}
+                  <Text style={styles.emptyUndoBtnText}>
+                    {loadingMore
+                      ? '正在加载下一页...'
+                      : `继续加载下一批（已载入 ${allAssets.length} ${isNasMode ? '组' : '项'}）`}
+                  </Text>
+                </Pressable>
+              )}
               {undoCount > 0 && (
                 <Pressable
                   onPress={handleUndo}
@@ -2476,12 +2913,14 @@ export default function PhotoCullScreen() {
 
         {source === 'synology' && (
           <View style={styles.nasSpacePanel}>
+            {/* 场景一：空间切换 × 时间线/目录树/个人相册 × 状态筛选 */}
             <View style={styles.segRow}>
               {[
                 { id: 'shared' as const, label: '共享空间' },
                 { id: 'personal' as const, label: '个人空间' },
               ].map((sp) => {
-                const active = (activePreset ? activePreset.space : nasSpace) === sp.id;
+                const currentSp = activePreset ? activePreset.space : nasSpace;
+                const active = currentSp === sp.id;
                 return (
                   <Pressable
                     key={sp.id}
@@ -2495,52 +2934,302 @@ export default function PhotoCullScreen() {
                 );
               })}
             </View>
-            {cameraPresets.length > 0 && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ gap: 8 }}
+
+            <View style={styles.segRow}>
+              <Pressable
+                onPress={() => handleActivatePreset(null)}
+                style={[
+                  styles.nasModePill,
+                  !activePreset && nasBrowseMode === 'timeline' && styles.nasModePillActive,
+                ]}
               >
+                <Ionicons
+                  name="time-outline"
+                  size={14}
+                  color={
+                    !activePreset && nasBrowseMode === 'timeline'
+                      ? AppTheme.accentWarm
+                      : AppTheme.textSecondary
+                  }
+                />
+                <Text
+                  style={[
+                    styles.nasModePillText,
+                    !activePreset && nasBrowseMode === 'timeline' && { color: AppTheme.accentWarm },
+                  ]}
+                >
+                  全库时间线
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  if (!fotoSid || !nasCfg.host) {
+                    openNasModal();
+                    return;
+                  }
+                  setScopeBrowserState({
+                    open: true,
+                    initialTab: 'folder',
+                    pickForPresetOnly: false,
+                  });
+                }}
+                style={[
+                  styles.nasModePill,
+                  !activePreset && nasBrowseMode === 'folder' && styles.nasModePillActive,
+                ]}
+              >
+                <Ionicons
+                  name="folder-open-outline"
+                  size={14}
+                  color={
+                    !activePreset && nasBrowseMode === 'folder'
+                      ? AppTheme.accentWarm
+                      : AppTheme.textSecondary
+                  }
+                />
+                <Text
+                  style={[
+                    styles.nasModePillText,
+                    !activePreset && nasBrowseMode === 'folder' && { color: AppTheme.accentWarm },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {!activePreset && nasBrowseMode === 'folder' && nasSelectedFolder
+                    ? nasSelectedFolder.path
+                    : '目录树'}
+                </Text>
+              </Pressable>
+
+              {((activePreset ? activePreset.space : nasSpace) === 'personal') && (
                 <Pressable
-                  onPress={() => handleActivatePreset(null)}
-                  style={[styles.reviewTabPill, !activePreset && styles.reviewTabPillActive]}
+                  onPress={() => {
+                    if (!fotoSid || !nasCfg.host) {
+                      openNasModal();
+                      return;
+                    }
+                    setScopeBrowserState({
+                      open: true,
+                      initialTab: 'album',
+                      pickForPresetOnly: false,
+                    });
+                  }}
+                  style={[
+                    styles.nasModePill,
+                    !activePreset && nasBrowseMode === 'album' && styles.nasModePillActive,
+                  ]}
                 >
                   <Ionicons
-                    name="layers-outline"
-                    size={13}
-                    color={!activePreset ? AppTheme.accentWarm : AppTheme.textSecondary}
+                    name="albums-outline"
+                    size={14}
+                    color={
+                      !activePreset && nasBrowseMode === 'album'
+                        ? AppTheme.accentWarm
+                        : AppTheme.textSecondary
+                    }
                   />
                   <Text
-                    style={[styles.reviewTabLabel, !activePreset && styles.reviewTabLabelActive]}
+                    style={[
+                      styles.nasModePillText,
+                      !activePreset && nasBrowseMode === 'album' && { color: AppTheme.accentWarm },
+                    ]}
+                    numberOfLines={1}
                   >
-                    全空间时间线
+                    {!activePreset && nasBrowseMode === 'album' && nasSelectedAlbum
+                      ? nasSelectedAlbum.name
+                      : '相册'}
                   </Text>
                 </Pressable>
-                {cameraPresets.map((preset) => {
+              )}
+            </View>
+
+            {/* 状态筛选器（服务端 rating 唯一进度事实源） */}
+            <View style={styles.segRow}>
+              {(
+                [
+                  { id: 'unrated', label: '0★ 未标星' },
+                  { id: 'all', label: '全部' },
+                  { id: 'one_star', label: '1★ 待清理' },
+                ] as const
+              ).map((flt) => {
+                const active = nasRatingFilter === flt.id;
+                return (
+                  <Pressable
+                    key={flt.id}
+                    onPress={() => handleNasRatingFilterChange(flt.id)}
+                    style={[styles.nasFilterChip, active && styles.nasFilterChipActive]}
+                  >
+                    <Text
+                      style={[
+                        styles.nasFilterChipText,
+                        active && { color: AppTheme.accentWarm, fontWeight: '800' },
+                      ]}
+                    >
+                      {flt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* 场景二：相机评审预设列表（新建 / 编辑 / 置顶 / 一键直达沉浸滑卡） */}
+            <View style={styles.presetSectionHeader}>
+              <Text style={styles.presetSectionTitle}>相机评审预设</Text>
+              <Pressable
+                onPress={() =>
+                  setPresetModalState({
+                    open: true,
+                    editing: null,
+                    initialDraft: {
+                      space: nasSpace,
+                      folderPath:
+                        nasBrowseMode === 'folder' && nasSelectedFolder
+                          ? nasSelectedFolder.path
+                          : '/camera-inbox',
+                    },
+                  })
+                }
+                hitSlop={6}
+                style={styles.presetAddBtn}
+              >
+                <Ionicons name="add" size={14} color={AppTheme.accentWarm} />
+                <Text style={styles.presetAddBtnText}>新建预设</Text>
+              </Pressable>
+            </View>
+
+            {cameraPresets.length === 0 ? (
+              <Pressable
+                onPress={() =>
+                  setPresetModalState({
+                    open: true,
+                    editing: null,
+                    initialDraft: { space: nasSpace, folderPath: '/camera-inbox' },
+                  })
+                }
+                style={styles.presetEmptyCard}
+              >
+                <Ionicons name="camera-outline" size={18} color={AppTheme.accentWarm} />
+                <Text style={styles.presetEmptyText}>
+                  配置常用相机导入收件箱（如 /camera-inbox），一键开启 RAW+JPG 成组仅标星快筛
+                </Text>
+              </Pressable>
+            ) : (
+              <View style={styles.groupedCard}>
+                {cameraPresets.map((preset, idx) => {
                   const active = activePreset?.id === preset.id;
                   return (
-                    <Pressable
-                      key={preset.id}
-                      onPress={() => handleActivatePreset(preset)}
-                      style={[styles.reviewTabPill, active && styles.reviewTabPillActive]}
-                    >
-                      <Ionicons
-                        name="camera-outline"
-                        size={13}
-                        color={active ? AppTheme.accentWarm : AppTheme.textSecondary}
-                      />
-                      <Text style={[styles.reviewTabLabel, active && styles.reviewTabLabelActive]}>
-                        {preset.name} ({preset.folderPath})
-                      </Text>
-                    </Pressable>
+                    <React.Fragment key={preset.id}>
+                      {idx > 0 && <View style={styles.rowDivider} />}
+                      <View style={[styles.presetRow, active && styles.presetRowActive]}>
+                        <Pressable
+                          onPress={() => handleActivatePreset(preset)}
+                          style={styles.presetRowMain}
+                        >
+                          <View
+                            style={[
+                              styles.rowIconBox,
+                              {
+                                borderColor: active
+                                  ? AppTheme.accentWarm
+                                  : 'rgba(255,179,71,0.3)',
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name={preset.pinned ? 'pin' : 'camera-outline'}
+                              size={16}
+                              color={AppTheme.accentWarm}
+                            />
+                          </View>
+                          <View style={styles.rowTextCol}>
+                            <Text style={styles.rowTitle} numberOfLines={1}>
+                              {preset.name}
+                            </Text>
+                            <Text style={styles.rowDesc} numberOfLines={1}>
+                              {preset.space === 'shared' ? '共享' : '个人'} · {preset.folderPath}
+                              {preset.enableStemGrouping ? ' · 成组' : ''}
+                              {preset.starOnlyGuard ? ' · 仅标星保护' : ''}
+                            </Text>
+                          </View>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => handleTogglePinPreset(preset.id)}
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={preset.pinned ? '取消置顶' : '置顶预设'}
+                          style={styles.presetActionIcon}
+                        >
+                          <Ionicons
+                            name={preset.pinned ? 'star' : 'star-outline'}
+                            size={15}
+                            color={preset.pinned ? AppTheme.accentWarm : AppTheme.textSecondary}
+                          />
+                        </Pressable>
+                        <Pressable
+                          onPress={() => setPresetModalState({ open: true, editing: preset })}
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={`编辑预设 ${preset.name}`}
+                          style={styles.presetActionIcon}
+                        >
+                          <Ionicons
+                            name="options-outline"
+                            size={16}
+                            color={AppTheme.textSecondary}
+                          />
+                        </Pressable>
+                      </View>
+                    </React.Fragment>
                   );
                 })}
-              </ScrollView>
+              </View>
             )}
+
             {activePreset?.starOnlyGuard && (
-              <Text style={styles.qcHintText}>
-                相机预设 · 仅标星安全模式（左滑 1★ 淘汰 / 右滑 3★ 入库 / 上滑 5★ 精选，不会直接删除原文件）
-              </Text>
+              <View style={styles.guardSafeBanner}>
+                <Ionicons name="shield-checkmark-outline" size={15} color={AppTheme.success} />
+                <Text style={styles.guardSafeText}>
+                  相机预设 · 仅标星安全模式（不会直接删除原文件）
+                </Text>
+              </View>
+            )}
+
+            {missingPresetInfo && (
+              <View style={styles.missingFolderCard}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="alert-circle-outline" size={16} color={AppTheme.accentWarm} />
+                  <Text style={styles.missingFolderTitle}>{missingPresetInfo.message}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <Pressable
+                    onPress={() =>
+                      setPresetModalState({
+                        open: true,
+                        editing: missingPresetInfo.preset,
+                      })
+                    }
+                    style={styles.inlineActionBtn}
+                  >
+                    <Text style={styles.inlineActionBtnText}>编辑预设路径</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      if (!fotoSid || !nasCfg.host) {
+                        openNasModal();
+                        return;
+                      }
+                      setScopeBrowserState({
+                        open: true,
+                        initialTab: 'folder',
+                        pickForPresetOnly: false,
+                      });
+                    }}
+                    style={styles.inlineActionBtn}
+                  >
+                    <Text style={styles.inlineActionBtnText}>浏览目录树重选</Text>
+                  </Pressable>
+                </View>
+              </View>
             )}
           </View>
         )}
@@ -2595,16 +3284,22 @@ export default function PhotoCullScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.heroTitle}>
-                {isNasMode ? '未标星待审 (0★)' : '未整理 (Unsorted)'}
+                {isNasMode
+                  ? nasRatingFilter === 'one_star'
+                    ? '1★ 待清理条目'
+                    : nasRatingFilter === 'all'
+                      ? '全部照片与成组媒体'
+                      : '未标星待审 (0★)'
+                  : '未整理 (Unsorted)'}
               </Text>
               <Text style={styles.heroSubtitle}>
                 {isNasMode
-                  ? `当前范围 ${allAssets.length} 组 · 服务端已标星 ${nasRatedCount} 组`
-                  : `池内 ${allAssets.length} 项 · 已审 ${Object.keys(reviewedIds).length} 项`}
+                  ? `已载入 ${allAssets.length} 组${hasMoreAssets ? '+' : ''} · 服务端已标星 ${nasRatedCount} 组`
+                  : `已载入 ${allAssets.length} 项${hasMoreAssets ? '+' : ''} · 已审 ${Object.keys(reviewedIds).length} 项`}
               </Text>
             </View>
             <Text style={styles.heroCount}>
-              {isNasMode ? scopeCounts.nas_folder : scopeCounts.all}
+              {isNasMode ? deckState.assets.length : scopeCounts.all}
             </Text>
             <Ionicons name="chevron-forward" size={18} color={AppTheme.textSecondary} />
           </Pressable>
@@ -2654,6 +3349,25 @@ export default function PhotoCullScreen() {
             </View>
           </View>
         </View>
+
+        {hasMoreAssets && (
+          <Pressable
+            onPress={() => void handleLoadMoreAssets()}
+            disabled={loadingMore}
+            style={({ pressed }) => [styles.loadMoreCard, pressed && { opacity: 0.78 }]}
+          >
+            {loadingMore ? (
+              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+            ) : (
+              <Ionicons name="cloud-download-outline" size={16} color={AppTheme.accentWarm} />
+            )}
+            <Text style={styles.loadMoreText}>
+              {loadingMore
+                ? '正在加载下一批媒体...'
+                : `加载更多媒体（已载入 ${allAssets.length} ${isNasMode ? '组' : '项'}，滑卡末尾亦自动续载）`}
+            </Text>
+          </Pressable>
+        )}
 
         {/* 智能分类 grouped list（Phoom Collections 样式） */}
         <Text style={styles.groupHeader}>智能分类</Text>
@@ -3138,6 +3852,106 @@ export default function PhotoCullScreen() {
           </>
         )}
       </Modal>
+
+      <CameraPresetModal
+        visible={presetModalState.open}
+        editingPreset={presetModalState.editing}
+        initialDraft={presetModalState.initialDraft}
+        onSave={handleSavePreset}
+        onDelete={handleDeletePreset}
+        onOpenFolderTree={(targetSpace) => {
+          if (!fotoSid || !nasCfg.host) {
+            setPresetModalState((prev) => ({ ...prev, open: false }));
+            openNasModal();
+            return;
+          }
+          setNasSpace(targetSpace);
+          setPresetModalState((prev) => ({ ...prev, open: false }));
+          setScopeBrowserState({
+            open: true,
+            initialTab: 'folder',
+            pickForPresetOnly: true,
+          });
+        }}
+        onClose={() => setPresetModalState({ open: false, editing: null, initialDraft: null })}
+      />
+
+      <NasScopeBrowserModal
+        visible={scopeBrowserState.open}
+        cfg={nasCfg}
+        sid={fotoSid}
+        initialTab={scopeBrowserState.initialTab}
+        space={activePreset ? activePreset.space : nasSpace}
+        pickForPresetOnly={scopeBrowserState.pickForPresetOnly}
+        onSelectFolder={(sel) => {
+          setScopeBrowserState((prev) => ({ ...prev, open: false }));
+          if (scopeBrowserState.pickForPresetOnly) {
+            setPresetModalState((prev) => ({
+              open: true,
+              editing: prev.editing,
+              initialDraft: {
+                space: sel.space,
+                folderPath: sel.folderPath,
+                name: prev.editing?.name ?? (sel.folderPath.split('/').filter(Boolean).pop() || '相机预设'),
+              },
+            }));
+            return;
+          }
+          setActivePresetId(null);
+          setMissingPresetInfo(null);
+          setNasSpace(sel.space);
+          if (sel.folderId === 0) {
+            setNasBrowseMode('timeline');
+            setNasSelectedFolder(null);
+            setNasSelectedAlbum(null);
+            void refreshSource('synology', {
+              space: sel.space,
+              browseMode: 'timeline',
+              folderPath: '',
+              presetForError: null,
+            });
+          } else {
+            setNasBrowseMode('folder');
+            setNasSelectedFolder({ id: sel.folderId, path: sel.folderPath });
+            setNasSelectedAlbum(null);
+            void refreshSource('synology', {
+              space: sel.space,
+              browseMode: 'folder',
+              folderId: sel.folderId,
+              folderPath: sel.folderPath,
+              presetForError: null,
+            });
+          }
+        }}
+        onCreatePresetFromFolder={(sel) => {
+          setScopeBrowserState((prev) => ({ ...prev, open: false }));
+          setPresetModalState({
+            open: true,
+            editing: null,
+            initialDraft: {
+              space: sel.space,
+              folderPath: sel.folderPath,
+              name: sel.folderName,
+            },
+          });
+        }}
+        onSelectAlbum={(album) => {
+          setScopeBrowserState((prev) => ({ ...prev, open: false }));
+          setActivePresetId(null);
+          setMissingPresetInfo(null);
+          setNasSpace('personal');
+          setNasBrowseMode('album');
+          setNasSelectedAlbum(album);
+          setNasSelectedFolder(null);
+          void refreshSource('synology', {
+            space: 'personal',
+            browseMode: 'album',
+            album,
+            presetForError: null,
+          });
+        }}
+        onClose={() => setScopeBrowserState((prev) => ({ ...prev, open: false }))}
+      />
     </View>
   );
 }
@@ -3172,6 +3986,163 @@ const styles = StyleSheet.create({
   },
   nasSpacePanel: {
     gap: 8,
+  },
+  nasModePill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#141720',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
+  },
+  nasModePillActive: {
+    borderColor: 'rgba(255,179,71,0.65)',
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  nasModePillText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  nasFilterChip: {
+    flex: 1,
+    alignItems: 'center',
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#12151D',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
+  },
+  nasFilterChipActive: {
+    borderColor: 'rgba(255,179,71,0.65)',
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  nasFilterChipText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  presetSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+    marginTop: 2,
+  },
+  presetSectionTitle: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  presetAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,179,71,0.12)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.45)',
+  },
+  presetAddBtnText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  presetEmptyCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: '#141720',
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(255,179,71,0.35)',
+  },
+  presetEmptyText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  presetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingRight: 8,
+  },
+  presetRowActive: {
+    backgroundColor: 'rgba(255,179,71,0.08)',
+  },
+  presetRowMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    paddingLeft: 12,
+    paddingVertical: 10,
+  },
+  presetActionIcon: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  guardSafeBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: 'rgba(74,222,128,0.09)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(74,222,128,0.4)',
+  },
+  guardSafeText: {
+    flex: 1,
+    color: AppTheme.success,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  missingFolderCard: {
+    gap: 8,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255,179,71,0.09)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.45)',
+  },
+  missingFolderTitle: {
+    flex: 1,
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  loadMoreCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: '#141720',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.35)',
+  },
+  loadMoreText: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '700',
   },
   sourceBtn: { flex: 1, paddingVertical: 8, borderRadius: 9, alignItems: 'center' },
   sourceBtnActive: { backgroundColor: AppTheme.accentWarm },
