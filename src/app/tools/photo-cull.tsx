@@ -16,6 +16,7 @@ import {
   ActivityIndicator,
   Alert,
   AppState,
+  BackHandler,
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
@@ -53,6 +54,7 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
+import { DeckExitConfirmSheet } from '@/components/photo-cull/DeckExitConfirmSheet';
 import { FaceInspectFloatingPill } from '@/components/photo-cull/FaceInspectFloatingPill';
 import { NasOneStarCleanupModal } from '@/components/photo-cull/NasOneStarCleanupModal';
 import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
@@ -102,19 +104,26 @@ import {
   shouldOfferPostCommitCleanup,
 } from '@/lib/photo-cull/cullEngine';
 import {
+  buildCullScopeBookmarkKey,
   buildNasPendingServerKey,
   CAPSULES_V1_KEY,
   deleteCameraPreset,
   hydratePhotoCullStorage,
   LOCAL_REVIEWED_V2_KEY,
+  removeResumeBookmark,
+  resolveResumeDeckIndex,
   saveCameraPresetsV1,
   saveLocalPendingV2,
   saveLocalReviewedV2,
   savePhotoCullPrefsV1,
+  saveRecentNasScopesV1,
+  saveResumeBookmarksV1,
   saveSynoPendingV2,
   sortCameraPresets,
   togglePinCameraPreset,
   upsertCameraPreset,
+  upsertRecentNasScope,
+  upsertResumeBookmark,
 } from '@/lib/photo-cull/cullPersistence';
 import { getDemoFaceDetectionResult, loadDemoAssets } from '@/lib/photo-cull/demoProvider';
 import { FaceDetectionLruQueue } from '@/lib/photo-cull/faceDetectionQueue';
@@ -145,7 +154,9 @@ import type {
   CullDecision,
   CullDeckState,
   CullGestureMode,
+  CullResumeBookmark,
   CullScopeId,
+  CullSessionContext,
   CullSortOrder,
   DetectedFace,
   FaceDetectionResult,
@@ -156,6 +167,7 @@ import type {
   PendingMutation,
   PhotoSourceKind,
   QuickCapsule,
+  RecentNasScopeEntry,
   ReviewFilterId,
   SynologyPhotosSpace,
   ZoomLockMode,
@@ -306,6 +318,7 @@ const NAS_REVIEW_TABS: { id: ReviewFilterId; label: string }[] = [
 interface OwnedDeckState {
   source: PhotoSourceKind;
   serverKey: string;
+  scopeKey: string;
   mutationSeq: number;
   deck: CullDeckState;
 }
@@ -346,6 +359,23 @@ export default function PhotoCullScreen() {
   );
   const [nasSelectedAlbum, setNasSelectedAlbum] = useState<NasAlbumEntry | null>(null);
   const [nasRatingFilter, setNasRatingFilter] = useState<NasRatingFilter>('unrated');
+  const [resumeBookmarks, setResumeBookmarks] = useState<Record<string, CullResumeBookmark>>({});
+  const resumeBookmarksRef = useRef<Record<string, CullResumeBookmark>>({});
+  resumeBookmarksRef.current = resumeBookmarks;
+  const [recentNasScopes, setRecentNasScopes] = useState<RecentNasScopeEntry[]>([]);
+  const recentNasScopesRef = useRef<RecentNasScopeEntry[]>([]);
+  recentNasScopesRef.current = recentNasScopes;
+  const [reviewReturnView, setReviewReturnView] = useState<'home' | 'deck'>('home');
+  const [exitSheetOpen, setExitSheetOpen] = useState(false);
+  const [filmstripManualOpen, setFilmstripManualOpen] = useState(false);
+  const [resumedBannerText, setResumedBannerText] = useState<string | null>(null);
+  const bookmarkSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAutoRestoreRef = useRef<{
+    session: CullSessionContext;
+    cfg: NasServerConfig;
+    sid: string | null;
+    presets: CameraReviewPreset[];
+  } | null>(null);
   const [missingPresetInfo, setMissingPresetInfo] = useState<{
     preset: CameraReviewPreset;
     message: string;
@@ -461,6 +491,7 @@ export default function PhotoCullScreen() {
   useEffect(() => {
     return () => {
       if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
+      if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
     };
   }, []);
 
@@ -644,6 +675,7 @@ export default function PhotoCullScreen() {
   const [ownedDeck, setOwnedDeck] = useState<OwnedDeckState>(() => ({
     source: 'demo',
     serverKey: 'demo',
+    scopeKey: 'demo:all:all:newest',
     mutationSeq: 0,
     deck: createInitialDeckState(loadDemoAssets()),
   }));
@@ -911,10 +943,15 @@ export default function PhotoCullScreen() {
         setLocalReviewedStore(hydrated.localReviewed);
         setLocalPendingStore(hydrated.localPending);
         setSynoPendingByServer(hydrated.synoPendingByServer);
-        setCameraPresets(sortCameraPresets(hydrated.cameraPresets));
+        const sortedPresets = sortCameraPresets(hydrated.cameraPresets);
+        setCameraPresets(sortedPresets);
         if (hydrated.capsules) {
           setLocalCapsules(hydrated.capsules);
         }
+        setResumeBookmarks(hydrated.resumeBookmarks);
+        resumeBookmarksRef.current = hydrated.resumeBookmarks;
+        setRecentNasScopes(hydrated.recentNasScopes);
+        recentNasScopesRef.current = hydrated.recentNasScopes;
         setGestureMode(hydrated.prefs.gestureMode);
         setSortOrder(hydrated.prefs.sortOrder);
         setActivePresetId(hydrated.prefs.activePresetId ?? null);
@@ -934,6 +971,44 @@ export default function PhotoCullScreen() {
         if (sid) setFotoSid(sid);
         const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
         setHasTrustedDevice(Boolean(trustedDid));
+
+        const lastSession = hydrated.prefs.lastSession;
+        if (lastSession) {
+          if (lastSession.source === 'synology' && cfg.host && sid) {
+            const matchedPreset = lastSession.activePresetId
+              ? sortedPresets.find((p) => p.id === lastSession.activePresetId) ?? null
+              : null;
+            setSource('synology');
+            setScope(lastSession.scope || 'nas_folder');
+            setActiveMonthKey(lastSession.monthKey ?? null);
+            setNasSpace(matchedPreset ? matchedPreset.space : lastSession.nasSpace);
+            setNasBrowseMode(matchedPreset ? 'folder' : lastSession.nasBrowseMode);
+            setNasSelectedFolder(
+              matchedPreset
+                ? { path: matchedPreset.folderPath }
+                : lastSession.nasFolder ?? null,
+            );
+            setNasSelectedAlbum(matchedPreset ? null : lastSession.nasAlbum ?? null);
+            setNasRatingFilter(lastSession.nasRatingFilter);
+            setActivePresetId(matchedPreset ? matchedPreset.id : null);
+            pendingAutoRestoreRef.current = {
+              session: lastSession,
+              cfg,
+              sid,
+              presets: sortedPresets,
+            };
+          } else if (lastSession.source === 'local') {
+            setSource('local');
+            setScope(lastSession.scope || 'all');
+            setActiveMonthKey(lastSession.monthKey ?? null);
+            pendingAutoRestoreRef.current = {
+              session: lastSession,
+              cfg,
+              sid,
+              presets: sortedPresets,
+            };
+          }
+        }
       } catch {
         // 保持内存安全默认态
       } finally {
@@ -984,16 +1059,83 @@ export default function PhotoCullScreen() {
     }
   }, [ownedDeck, storageHydrated]);
 
-  // 持久化交互偏好设置
+  // 持久化交互偏好与上次活跃评审上下文（退出重进工具直接接续原范围）
   useEffect(() => {
     if (!storageHydrated) return;
+    const lastSession: CullSessionContext = {
+      source,
+      scope,
+      monthKey: activeMonthKey,
+      nasSpace,
+      nasBrowseMode,
+      nasFolder: nasSelectedFolder,
+      nasAlbum: nasSelectedAlbum,
+      nasRatingFilter,
+      activePresetId,
+    };
     void savePhotoCullPrefsV1(AsyncStorage, {
       gestureMode,
       sortOrder,
       activePresetId,
       nasSpace,
+      lastSession,
     }).catch(() => {});
-  }, [activePresetId, gestureMode, nasSpace, sortOrder, storageHydrated]);
+  }, [
+    activeMonthKey,
+    activePresetId,
+    gestureMode,
+    nasBrowseMode,
+    nasRatingFilter,
+    nasSelectedAlbum,
+    nasSelectedFolder,
+    nasSpace,
+    scope,
+    sortOrder,
+    source,
+    storageHydrated,
+  ]);
+
+  const getScopeKeyForParams = useCallback(
+    (params: {
+      targetSource: PhotoSourceKind;
+      targetServerKey: string;
+      nextScope: CullScopeId;
+      nextSortOrder?: CullSortOrder;
+      nextMonthKey?: string | null;
+      nextNasSpace?: SynologyPhotosSpace;
+      nextNasBrowseMode?: NasBrowseMode;
+      nextNasFolderPath?: string;
+      nextNasFolderId?: number;
+      nextNasAlbumId?: number;
+      nextNasRatingFilter?: NasRatingFilter;
+      nextPresetId?: string | null;
+    }) =>
+      buildCullScopeBookmarkKey({
+        source: params.targetSource,
+        serverKey: params.targetServerKey,
+        scope: params.nextScope,
+        monthKey: params.nextMonthKey ?? null,
+        sortOrder: params.nextSortOrder ?? sortOrder,
+        nasSpace: params.nextNasSpace ?? nasSpace,
+        nasBrowseMode: params.nextNasBrowseMode ?? nasBrowseMode,
+        nasFolderPath: params.nextNasFolderPath ?? nasSelectedFolder?.path,
+        nasFolderId: params.nextNasFolderId ?? nasSelectedFolder?.id,
+        nasAlbumId: params.nextNasAlbumId ?? nasSelectedAlbum?.id,
+        nasRatingFilter: params.nextNasRatingFilter ?? nasRatingFilter,
+        activePresetId:
+          params.nextPresetId !== undefined ? params.nextPresetId : activePresetId,
+      }),
+    [
+      activePresetId,
+      nasBrowseMode,
+      nasRatingFilter,
+      nasSelectedAlbum?.id,
+      nasSelectedFolder?.id,
+      nasSelectedFolder?.path,
+      nasSpace,
+      sortOrder,
+    ],
+  );
 
   const rebuildDeckForSource = useCallback(
     (
@@ -1004,6 +1146,15 @@ export default function PhotoCullScreen() {
       nextSortOrder: CullSortOrder = sortOrder,
       nextMonthKey: string | null = activeMonthKey,
       nextNasRatingFilter: NasRatingFilter = nasRatingFilter,
+      scopeOverrides?: {
+        nasSpace?: SynologyPhotosSpace;
+        nasBrowseMode?: NasBrowseMode;
+        nasFolderPath?: string;
+        nasFolderId?: number;
+        nasAlbumId?: number;
+        activePresetId?: string | null;
+        preserveBookmark?: boolean;
+      },
     ): CullAsset[] => {
       const { persistedReviewed, pending } = getSourceStores(targetSource, targetServerKey);
       const effectiveRev = buildEffectiveReviewedMap(pool, persistedReviewed, pending);
@@ -1018,15 +1169,44 @@ export default function PhotoCullScreen() {
               sortOrder: nextSortOrder,
               monthKey: nextMonthKey,
             });
+      const targetScopeKey = getScopeKeyForParams({
+        targetSource,
+        targetServerKey,
+        nextScope,
+        nextSortOrder,
+        nextMonthKey,
+        nextNasSpace: scopeOverrides?.nasSpace,
+        nextNasBrowseMode: scopeOverrides?.nasBrowseMode,
+        nextNasFolderPath: scopeOverrides?.nasFolderPath,
+        nextNasFolderId: scopeOverrides?.nasFolderId,
+        nextNasAlbumId: scopeOverrides?.nasAlbumId,
+        nextNasRatingFilter,
+        nextPresetId: scopeOverrides?.activePresetId,
+      });
+      const bookmark =
+        scopeOverrides?.preserveBookmark === false
+          ? null
+          : resumeBookmarksRef.current[targetScopeKey] ?? null;
+      const resumedIndex = resolveResumeDeckIndex(filtered, bookmark, nextSortOrder);
+      const restoredSkips = (bookmark?.sessionSkippedIds ?? []).filter((id) =>
+        filtered.some((a) => a.id === id),
+      );
       setOwnedDeck({
         source: targetSource,
         serverKey: targetServerKey,
+        scopeKey: targetScopeKey,
         mutationSeq: 0,
-        deck: createInitialDeckState(filtered, effectiveRev, pending),
+        deck: createInitialDeckState(
+          filtered,
+          effectiveRev,
+          pending,
+          restoredSkips,
+          resumedIndex,
+        ),
       });
       return filtered;
     },
-    [activeMonthKey, getSourceStores, nasRatingFilter, sortOrder],
+    [activeMonthKey, getScopeKeyForParams, getSourceStores, nasRatingFilter, sortOrder],
   );
 
   const clearCandidatePool = useCallback(
@@ -1036,6 +1216,7 @@ export default function PhotoCullScreen() {
       targetScope: CullScopeId,
       nextMonthKey: string | null,
       nextNasRatingFilter: NasRatingFilter,
+      scopeOverrides?: Parameters<typeof rebuildDeckForSource>[7],
     ) => {
       setAllAssets([]);
       setNextPageOffset(0);
@@ -1051,6 +1232,7 @@ export default function PhotoCullScreen() {
         sortOrder,
         nextMonthKey,
         nextNasRatingFilter,
+        scopeOverrides,
       );
     },
     [rebuildDeckForSource, sortOrder],
@@ -1130,6 +1312,8 @@ export default function PhotoCullScreen() {
         enterDeckIfNonEmpty?: boolean;
         resetPoolBeforeFetch?: boolean;
         resetScopeToRoot?: boolean;
+        scopeOverride?: CullScopeId;
+        monthKeyOverride?: string | null;
       },
     ) => {
       requestEpochRef.current += 1;
@@ -1168,12 +1352,42 @@ export default function PhotoCullScreen() {
         active === 'synology' ? buildNasPendingServerKey(effectiveCfg) : active;
       const rootScope: CullScopeId = active === 'synology' ? 'nas_folder' : 'all';
       const shouldResetScope = targetSource !== undefined || Boolean(nasOverrides?.resetScopeToRoot);
-      const targetScope: CullScopeId = shouldResetScope ? rootScope : scope;
+      const targetScope: CullScopeId =
+        nasOverrides?.scopeOverride ?? (shouldResetScope ? rootScope : scope);
+      const effectiveMonthKey =
+        nasOverrides?.monthKeyOverride !== undefined
+          ? nasOverrides.monthKeyOverride
+          : shouldResetScope
+            ? null
+            : activeMonthKey;
+      const scopeOverridesForKey = {
+        nasSpace: effectiveSpace,
+        nasBrowseMode: effectiveBrowseMode,
+        nasFolderPath: effectiveFolderPath,
+        nasFolderId: effectiveFolderId,
+        nasAlbumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+        activePresetId: effectivePreset?.id ?? null,
+      };
+      const expectedScopeKey = getScopeKeyForParams({
+        targetSource: active,
+        targetServerKey,
+        nextScope: targetScope,
+        nextSortOrder: sortOrder,
+        nextMonthKey: effectiveMonthKey,
+        nextNasSpace: effectiveSpace,
+        nextNasBrowseMode: effectiveBrowseMode,
+        nextNasFolderPath: effectiveFolderPath,
+        nextNasFolderId: effectiveFolderId,
+        nextNasAlbumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+        nextNasRatingFilter: effectiveRatingFilter,
+        nextPresetId: effectivePreset?.id ?? null,
+      });
 
       logActionEvent('cull.refresh.start', `开始加载评审范围 (${active})`, {
         meta: {
           reqEpoch,
           source: active,
+          scopeKey: expectedScopeKey,
           ...(active === 'synology'
             ? {
                 space: effectiveSpace,
@@ -1190,9 +1404,11 @@ export default function PhotoCullScreen() {
         },
       });
 
-      if (shouldResetScope) {
+      if (shouldResetScope || nasOverrides?.scopeOverride !== undefined) {
         setScope(targetScope);
-        setActiveMonthKey(null);
+      }
+      if (shouldResetScope || nasOverrides?.monthKeyOverride !== undefined) {
+        setActiveMonthKey(effectiveMonthKey);
       }
 
       setLoading(true);
@@ -1209,8 +1425,9 @@ export default function PhotoCullScreen() {
           active,
           targetServerKey,
           targetScope,
-          shouldResetScope ? null : activeMonthKey,
+          effectiveMonthKey,
           effectiveRatingFilter,
+          scopeOverridesForKey,
         );
       }
 
@@ -1247,8 +1464,9 @@ export default function PhotoCullScreen() {
               'synology',
               targetServerKey,
               targetScope,
-              null,
+              effectiveMonthKey,
               effectiveRatingFilter,
+              scopeOverridesForKey,
             );
             throw new Error('请先连接群晖 NAS 相册账号');
           }
@@ -1282,6 +1500,65 @@ export default function PhotoCullScreen() {
           }
         }
 
+        // 若存在深分页断点或第 1 页已全部被待提交草稿覆盖导致 0 组假空池，则静默续拉最多 4 页直到追上断点锚点或露出新照片
+        const bookmarkForScope = resumeBookmarksRef.current[expectedScopeKey] ?? null;
+        if (bookmarkForScope && more && active !== 'demo') {
+          let extraPages = 0;
+          const { persistedReviewed, pending } = getSourceStores(active, targetServerKey);
+          while (more && extraPages < 4 && loaded.length < 400) {
+            const effectiveRevNow = buildEffectiveReviewedMap(loaded, persistedReviewed, pending);
+            const filteredPreview =
+              active === 'synology'
+                ? filterNasAssetsByRating(loaded, effectiveRatingFilter, pending, {
+                    sortOrder,
+                    monthKey: effectiveMonthKey,
+                    scope: targetScope,
+                  })
+                : filterAssetsByScope(loaded, targetScope, effectiveRevNow, {
+                    sortOrder,
+                    monthKey: effectiveMonthKey,
+                  });
+            const anchorReady = loaded.some((a) => a.id === bookmarkForScope.anchorAssetId);
+            const needReachAnchor =
+              bookmarkForScope.loadedOffset > nextOffset && !anchorReady;
+            const needUnveilNext = filteredPreview.length === 0;
+            if (!needReachAnchor && !needUnveilNext) {
+              break;
+            }
+            if (active === 'synology') {
+              const extraPage = await executeNasPageFetchWithRecovery(effectiveCfg, effectiveSid!, {
+                space: effectiveSpace,
+                browseMode: effectiveBrowseMode,
+                folderPath: effectiveFolderPath || undefined,
+                folderId: effectiveFolderId,
+                albumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+                albumName: effectiveBrowseMode === 'album' ? effectiveAlbum?.name : undefined,
+                albumPassphrase:
+                  effectiveBrowseMode === 'album' ? effectiveAlbum?.passphrase : undefined,
+                sortOrder,
+                offset: nextOffset,
+                limit: NAS_PAGE_SIZE,
+                enableStemGrouping: effectiveStemGrouping,
+              });
+              if (reqEpoch !== requestEpochRef.current) return;
+              loaded = mergePaginatedAssets(loaded, extraPage.assets);
+              nextOffset = extraPage.nextOffset;
+              more = extraPage.hasMore;
+            } else if (active === 'local') {
+              const extraPage = await fetchLocalAssetsPage({
+                offset: nextOffset,
+                limit: LOCAL_PAGE_SIZE,
+                ascending: sortOrder === 'oldest',
+              });
+              if (reqEpoch !== requestEpochRef.current) return;
+              loaded = mergePaginatedAssets(loaded, extraPage.assets, { reclusterBursts: true });
+              nextOffset = extraPage.nextOffset;
+              more = extraPage.hasMore;
+            }
+            extraPages += 1;
+          }
+        }
+
         if (reqEpoch !== requestEpochRef.current) {
           logActionEvent('cull.refresh.stale_dropped', '丢弃过期的评审范围请求结果', {
             meta: { staleEpoch: reqEpoch, currentEpoch: requestEpochRef.current },
@@ -1291,15 +1568,15 @@ export default function PhotoCullScreen() {
         setAllAssets(loaded);
         setNextPageOffset(nextOffset);
         setHasMoreAssets(more);
-        setActiveMonthKey(null);
         const filteredDeck = rebuildDeckForSource(
           active,
           targetServerKey,
           loaded,
           targetScope,
           sortOrder,
-          null,
+          effectiveMonthKey,
           effectiveRatingFilter,
+          scopeOverridesForKey,
         );
         logActionEvent('cull.refresh.done', `评审范围加载完成：共 ${loaded.length} 组，当前待筛 ${filteredDeck.length}`, {
           durationMs: Date.now() - refreshStartedAt,
@@ -1353,6 +1630,14 @@ export default function PhotoCullScreen() {
               sortOrder,
               null,
               effectiveRatingFilter,
+              {
+                nasSpace: 'personal',
+                nasBrowseMode: 'timeline',
+                nasFolderPath: '',
+                nasFolderId: undefined,
+                nasAlbumId: undefined,
+                activePresetId: null,
+              },
             );
             setCommitNotice('当前账号未分配共享空间目录，已自动切换至「个人空间」');
             return;
@@ -1364,6 +1649,7 @@ export default function PhotoCullScreen() {
               targetScope,
               null,
               effectiveRatingFilter,
+              scopeOverridesForKey,
             );
             setErrorMsg(
               fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
@@ -1375,8 +1661,9 @@ export default function PhotoCullScreen() {
           active,
           targetServerKey,
           targetScope,
-          null,
+          effectiveMonthKey,
           effectiveRatingFilter,
+          scopeOverridesForKey,
         );
         if (err instanceof NasFolderNotFoundError && effectivePreset) {
           setMissingPresetInfo({
@@ -1409,6 +1696,8 @@ export default function PhotoCullScreen() {
       clearCandidatePool,
       executeNasPageFetchWithRecovery,
       fotoSid,
+      getScopeKeyForParams,
+      getSourceStores,
       nasBrowseMode,
       nasCfg,
       nasRatingFilter,
@@ -1423,6 +1712,40 @@ export default function PhotoCullScreen() {
       source,
     ],
   );
+
+  // 冷启动恢复上次停留的数据源与范围
+  useEffect(() => {
+    if (!storageHydrated || !pendingAutoRestoreRef.current) return;
+    const restored = pendingAutoRestoreRef.current;
+    pendingAutoRestoreRef.current = null;
+    const ls = restored.session;
+    if (ls.source === 'synology' && restored.cfg.host && restored.sid) {
+      const matchedPreset = ls.activePresetId
+        ? restored.presets.find((p) => p.id === ls.activePresetId) ?? null
+        : null;
+      void refreshSource('synology', {
+        cfg: restored.cfg,
+        sid: restored.sid,
+        space: matchedPreset ? matchedPreset.space : ls.nasSpace,
+        browseMode: matchedPreset ? 'folder' : ls.nasBrowseMode,
+        folderPath: matchedPreset ? matchedPreset.folderPath : ls.nasFolder?.path ?? '',
+        folderId: matchedPreset ? undefined : ls.nasFolder?.id,
+        album: matchedPreset ? null : ls.nasAlbum ?? null,
+        ratingFilter: ls.nasRatingFilter,
+        enableStemGrouping: matchedPreset?.enableStemGrouping ?? true,
+        presetForError: matchedPreset,
+        scopeOverride: ls.scope || 'nas_folder',
+        monthKeyOverride: ls.monthKey ?? null,
+        resetPoolBeforeFetch: true,
+      });
+    } else if (ls.source === 'local') {
+      void refreshSource('local', {
+        scopeOverride: ls.scope || 'all',
+        monthKeyOverride: ls.monthKey ?? null,
+        resetPoolBeforeFetch: true,
+      });
+    }
+  }, [refreshSource, storageHydrated]);
 
   const handleLoadMoreAssets = useCallback(async () => {
     if (!hasMoreAssets || loading || loadingMoreRef.current) return;
@@ -1698,7 +2021,31 @@ export default function PhotoCullScreen() {
     setScope(nextScope);
     setActiveMonthKey(monthKey);
     const targetServerKey = source === 'synology' ? activeNasServerKey : source;
-    rebuildDeckForSource(
+    const targetScopeKey = getScopeKeyForParams({
+      targetSource: source,
+      targetServerKey,
+      nextScope,
+      nextSortOrder: sortOrder,
+      nextMonthKey: monthKey,
+    });
+    const canReuseDeck =
+      ownedDeck.scopeKey === targetScopeKey &&
+      ownedDeck.deck.assets.length > 0 &&
+      ownedDeck.deck.currentIndex < ownedDeck.deck.assets.length;
+
+    if (canReuseDeck) {
+      if (ownedDeck.deck.currentIndex > 0) {
+        setResumedBannerText(
+          `已接续第 ${ownedDeck.deck.currentIndex + 1}/${ownedDeck.deck.assets.length} ${source === 'synology' ? '组' : '项'}`,
+        );
+      } else {
+        setResumedBannerText(null);
+      }
+      setViewMode('deck');
+      return;
+    }
+
+    const filtered = rebuildDeckForSource(
       source,
       targetServerKey,
       allAssets,
@@ -1707,6 +2054,15 @@ export default function PhotoCullScreen() {
       monthKey,
       nasRatingFilter,
     );
+    const bm = resumeBookmarksRef.current[targetScopeKey];
+    const resumedIdx = bm ? resolveResumeDeckIndex(filtered, bm, sortOrder) : 0;
+    if (resumedIdx > 0 && filtered.length > 0) {
+      setResumedBannerText(
+        `已恢复上次断点：第 ${resumedIdx + 1}/${filtered.length} ${source === 'synology' ? '组' : '项'}`,
+      );
+    } else {
+      setResumedBannerText(null);
+    }
     setViewMode('deck');
   };
 
@@ -2399,12 +2755,22 @@ export default function PhotoCullScreen() {
       demoReviewedRef.current = {};
       setDemoReviewedStore({});
     }
+    const nextBookmarks: Record<string, CullResumeBookmark> = {};
+    for (const [k, b] of Object.entries(resumeBookmarksRef.current)) {
+      if (b.source !== source) nextBookmarks[k] = b;
+    }
+    resumeBookmarksRef.current = nextBookmarks;
+    setResumeBookmarks(nextBookmarks);
+    void saveResumeBookmarksV1(AsyncStorage, nextBookmarks).catch(() => {});
+    setResumedBannerText(null);
     setResetConfirmOpen(false);
     const targetServerKey = source === 'synology' ? activeNasServerKey : source;
-    rebuildDeckForSource(source, targetServerKey, allAssets, scope, sortOrder, activeMonthKey);
+    rebuildDeckForSource(source, targetServerKey, allAssets, scope, sortOrder, activeMonthKey, nasRatingFilter, {
+      preserveBookmark: false,
+    });
     setCommitNotice('已清空本机已审保留记录，待结算草稿队列已保留。');
     setErrorMsg(null);
-  }, [activeMonthKey, activeNasServerKey, allAssets, rebuildDeckForSource, scope, sortOrder, source]);
+  }, [activeMonthKey, activeNasServerKey, allAssets, nasRatingFilter, rebuildDeckForSource, scope, sortOrder, source]);
 
   const handleResetPress = () => {
     if (Platform.OS === 'web') {
@@ -2421,9 +2787,9 @@ export default function PhotoCullScreen() {
     );
   };
 
-  const handleCommitBatch = async () => {
+  const handleCommitBatch = async (options?: { silentAlertOnSuccess?: boolean }): Promise<boolean> => {
     const items = Object.values(deckState.pendingMutations);
-    if (items.length === 0) return;
+    if (items.length === 0) return true;
     setSubmitting(true);
     setErrorMsg(null);
     setCommitNotice(null);
@@ -2553,6 +2919,8 @@ export default function PhotoCullScreen() {
         dispatchDeck({ type: 'COMMIT_PENDING_SUCCESS', committedIds });
       }
       if (removedLocalTrashIds.size > 0) {
+        const removedList = [...removedLocalTrashIds];
+        dispatchDeck({ type: 'REMOVE_DELETED_ASSETS', removedIds: removedList });
         setAllAssets((prev) => prev.filter((a) => !removedLocalTrashIds.has(a.id)));
       }
       setSelectedReviewIds({});
@@ -2578,11 +2946,14 @@ export default function PhotoCullScreen() {
         } else if (failSummary) {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
         }
-        Alert.alert(
-          failSummary ? '部分完成' : source === 'synology' ? '星标同步完成' : '结算完成',
-          [okSummary, failSummary].filter(Boolean).join('\n') || '已完成',
-        );
+        if (failSummary || !options?.silentAlertOnSuccess) {
+          Alert.alert(
+            failSummary ? '部分完成' : source === 'synology' ? '星标同步完成' : '结算完成',
+            [okSummary, failSummary].filter(Boolean).join('\n') || '已完成',
+          );
+        }
       }
+      return failSummary === '' && committedIds.length > 0;
     } finally {
       setSubmitting(false);
     }
@@ -2935,6 +3306,267 @@ export default function PhotoCullScreen() {
     void exportDiagnosticLogFile().catch(() => {});
   }, []);
 
+  const nasFourStarCapsule = useMemo(
+    () => NAS_STAR_CAPSULES.find((c) => c.starRating === 4) ?? NAS_STAR_CAPSULES[2],
+    [],
+  );
+
+  // 实时断点书签持久化（仅在进入滑卡台且产生游标/跳过进度时节流写入；全部滑完则移除该范围书签）
+  useEffect(() => {
+    if (!storageHydrated || viewMode !== 'deck') return;
+    const assets = ownedDeck.deck.assets;
+    if (assets.length === 0) return;
+
+    const currentIdx = ownedDeck.deck.currentIndex;
+    const skips = ownedDeck.deck.sessionSkippedIds;
+    const scopeKey = ownedDeck.scopeKey;
+
+    if (currentIdx >= assets.length && !hasMoreAssets && skips.length === 0) {
+      if (scopeKey in resumeBookmarksRef.current) {
+        const nextMap = removeResumeBookmark(resumeBookmarksRef.current, scopeKey);
+        resumeBookmarksRef.current = nextMap;
+        setResumeBookmarks(nextMap);
+        if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
+        bookmarkSaveTimerRef.current = setTimeout(() => {
+          void saveResumeBookmarksV1(AsyncStorage, nextMap).catch(() => {});
+        }, 250);
+      }
+      return;
+    }
+
+    if (currentIdx === 0 && skips.length === 0) {
+      return;
+    }
+
+    const clampedIdx = Math.min(currentIdx, assets.length - 1);
+    const anchor = assets[clampedIdx];
+    if (!anchor) return;
+
+    const nextBookmark: CullResumeBookmark = {
+      scopeKey,
+      title: activeScopeTitle,
+      source: ownedDeck.source,
+      anchorAssetId: anchor.id,
+      anchorCreatedAt: anchor.createdAt,
+      currentIndex: clampedIdx,
+      totalAtSave: assets.length,
+      loadedOffset: nextPageOffset,
+      sessionSkippedIds: skips,
+      updatedAt: Date.now(),
+    };
+    const nextMap = upsertResumeBookmark(resumeBookmarksRef.current, nextBookmark);
+    resumeBookmarksRef.current = nextMap;
+    setResumeBookmarks(nextMap);
+
+    if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
+    bookmarkSaveTimerRef.current = setTimeout(() => {
+      void saveResumeBookmarksV1(AsyncStorage, nextMap).catch(() => {});
+    }, 250);
+  }, [
+    activeScopeTitle,
+    hasMoreAssets,
+    nextPageOffset,
+    ownedDeck,
+    storageHydrated,
+    viewMode,
+  ]);
+
+  const recordRecentNasScope = useCallback(
+    (entry: Omit<RecentNasScopeEntry, 'updatedAt'>) => {
+      const nextList = upsertRecentNasScope(recentNasScopesRef.current, entry);
+      recentNasScopesRef.current = nextList;
+      setRecentNasScopes(nextList);
+      void saveRecentNasScopesV1(AsyncStorage, nextList).catch(() => {});
+    },
+    [],
+  );
+
+  const handleSelectRecentNasScope = useCallback(
+    (entry: RecentNasScopeEntry) => {
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      if (!fotoSid || !nasCfg.host) {
+        openNasModal();
+        return;
+      }
+      setActivePresetId(null);
+      setMissingPresetInfo(null);
+      setNasSpace(entry.space);
+      if (entry.browseMode === 'album' && entry.album) {
+        setNasBrowseMode('album');
+        setNasSelectedAlbum(entry.album);
+        setNasSelectedFolder(null);
+        recordRecentNasScope({
+          key: entry.key,
+          label: entry.label,
+          space: 'personal',
+          browseMode: 'album',
+          album: entry.album,
+        });
+        void refreshSource('synology', {
+          space: 'personal',
+          browseMode: 'album',
+          album: entry.album,
+          folderId: undefined,
+          folderPath: '',
+          presetForError: null,
+          resetPoolBeforeFetch: true,
+          resetScopeToRoot: true,
+        });
+      } else if (entry.browseMode === 'folder' && entry.folder) {
+        setNasBrowseMode('folder');
+        setNasSelectedFolder(entry.folder);
+        setNasSelectedAlbum(null);
+        recordRecentNasScope({
+          key: entry.key,
+          label: entry.label,
+          space: entry.space,
+          browseMode: 'folder',
+          folder: entry.folder,
+        });
+        void refreshSource('synology', {
+          space: entry.space,
+          browseMode: 'folder',
+          folderId: entry.folder.id,
+          folderPath: entry.folder.path,
+          album: null,
+          presetForError: null,
+          resetPoolBeforeFetch: true,
+          resetScopeToRoot: true,
+        });
+      }
+    },
+    [fotoSid, nasCfg.host, openNasModal, recordRecentNasScope, refreshSource],
+  );
+
+  const handleToggleFaceTrackFromPill = useCallback(() => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    lockedViewportRef.current = null;
+    if (zoomLockMode === 'face_track') {
+      setZoomLockMode('off');
+      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+      return;
+    }
+    const faceTrackAvailable = source === 'demo' || VisionFaceDetector.isSupported();
+    if (!faceTrackAvailable) return;
+    const chosen = currentAssetFaces[faceInspectState.faceIndex] ?? currentAssetFaces[0];
+    if (chosen) {
+      trackedFaceAnchorRef.current = {
+        ...(chosen.eyeCenter ?? chosen.center),
+        boxWidth: chosen.box.width,
+      };
+    }
+    setZoomLockMode('face_track');
+    dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 2.5 });
+  }, [currentAssetFaces, dispatchDeck, faceInspectState.faceIndex, source, zoomLockMode]);
+
+  const handleRequestExitDeck = useCallback(() => {
+    if (Object.keys(deckState.pendingMutations).length > 0) {
+      setExitSheetOpen(true);
+    } else {
+      setViewMode('home');
+    }
+  }, [deckState.pendingMutations]);
+
+  const handleSyncAndExitDeck = useCallback(() => {
+    void handleCommitBatch({ silentAlertOnSuccess: true }).then((ok) => {
+      if (ok) {
+        setExitSheetOpen(false);
+        setViewMode('home');
+      }
+    });
+  }, [handleCommitBatch]);
+
+  const handleSyncAndContinueDeck = useCallback(() => {
+    void handleCommitBatch({ silentAlertOnSuccess: true }).then((ok) => {
+      if (ok) {
+        setExitSheetOpen(false);
+      }
+    });
+  }, [handleCommitBatch]);
+
+  const handleSaveDraftAndExitDeck = useCallback(() => {
+    setExitSheetOpen(false);
+    setViewMode('home');
+  }, []);
+
+  const handleReviewBack = useCallback(() => {
+    if (multiSelectMode) {
+      setMultiSelectMode(false);
+      setSelectedReviewIds({});
+      return;
+    }
+    if (reviewReturnView === 'deck' && deckState.currentIndex < deckState.assets.length) {
+      setViewMode('deck');
+    } else {
+      setViewMode('home');
+    }
+  }, [deckState.assets.length, deckState.currentIndex, multiSelectMode, reviewReturnView]);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (viewMode === 'deck') {
+        if (exitSheetOpen) {
+          if (!submitting) setExitSheetOpen(false);
+          return true;
+        }
+        handleRequestExitDeck();
+        return true;
+      }
+      if (viewMode === 'review') {
+        handleReviewBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [exitSheetOpen, handleRequestExitDeck, handleReviewBack, submitting, viewMode]);
+
+  const activePrimaryScope: CullScopeId = isNasMode ? 'nas_folder' : 'all';
+  const activePrimaryScopeKey = useMemo(
+    () =>
+      getScopeKeyForParams({
+        targetSource: source,
+        targetServerKey: isNasMode ? activeNasServerKey : source,
+        nextScope: activePrimaryScope,
+        nextSortOrder: sortOrder,
+        nextMonthKey: null,
+      }),
+    [activeNasServerKey, activePrimaryScope, getScopeKeyForParams, isNasMode, sortOrder, source],
+  );
+  const activePrimaryPool = useMemo(() => {
+    if (isNasMode) {
+      return filterNasAssetsByRating(allAssets, nasRatingFilter, activeSourcePending, {
+        sortOrder,
+        monthKey: null,
+        scope: 'nas_folder',
+      });
+    }
+    return filterAssetsByScope(allAssets, 'all', reviewedIds, {
+      sortOrder,
+      monthKey: null,
+    });
+  }, [activeSourcePending, allAssets, isNasMode, nasRatingFilter, reviewedIds, sortOrder]);
+  const activePrimaryResumeIndex = useMemo(() => {
+    if (ownedDeck.scopeKey === activePrimaryScopeKey && ownedDeck.deck.assets.length > 0) {
+      return Math.min(ownedDeck.deck.currentIndex, ownedDeck.deck.assets.length - 1);
+    }
+    const bm = resumeBookmarks[activePrimaryScopeKey];
+    return resolveResumeDeckIndex(activePrimaryPool, bm, sortOrder);
+  }, [
+    activePrimaryPool,
+    activePrimaryScopeKey,
+    ownedDeck.deck.assets.length,
+    ownedDeck.deck.currentIndex,
+    ownedDeck.scopeKey,
+    resumeBookmarks,
+    sortOrder,
+  ]);
+
   // === 视图 2：全屏 Phoom 沉浸滑卡台 ===
   if (viewMode === 'deck') {
     const prevAsset = deckState.currentIndex > 0 ? deckState.assets[deckState.currentIndex - 1] : undefined;
@@ -2960,9 +3592,9 @@ export default function PhotoCullScreen() {
         {/* 超精简 Phoom 顶栏 */}
         <View style={styles.deckTopBar}>
           <Pressable
-            onPress={() => setViewMode('home')}
+            onPress={handleRequestExitDeck}
             accessibilityRole="button"
-            accessibilityLabel="返回分类"
+            accessibilityLabel="暂离并返回整理台"
             style={styles.slimIconBtn}
           >
             <Ionicons name="chevron-down" size={20} color={AppTheme.textPrimary} />
@@ -2990,22 +3622,23 @@ export default function PhotoCullScreen() {
 
           <View style={styles.deckTopRight}>
             <Pressable
-              onPress={() => dispatchDeck({ type: 'STEP_RELATIVE', delta: -1 })}
-              disabled={!canStepPrev}
+              onPress={() => {
+                if (deckState.currentIndex > 0) {
+                  if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                  dispatchDeck({ type: 'JUMP_TO_INDEX', index: 0 });
+                  setResumedBannerText(null);
+                }
+              }}
+              disabled={deckState.currentIndex === 0}
               accessibilityRole="button"
-              accessibilityLabel="上一张"
-              style={[styles.slimIconBtn, !canStepPrev && { opacity: 0.28 }]}
+              accessibilityLabel={
+                deckState.currentIndex > 0 ? '点此回到本轮第 1 张' : '当前评审进度'
+              }
+              style={styles.deckProgressChip}
             >
-              <Ionicons name="chevron-back" size={18} color={AppTheme.textPrimary} />
-            </Pressable>
-            <Pressable
-              onPress={() => dispatchDeck({ type: 'STEP_RELATIVE', delta: 1 })}
-              disabled={!canStepNext}
-              accessibilityRole="button"
-              accessibilityLabel="下一张"
-              style={[styles.slimIconBtn, !canStepNext && { opacity: 0.28 }]}
-            >
-              <Ionicons name="chevron-forward" size={18} color={AppTheme.textPrimary} />
+              <Text style={styles.deckProgressChipText}>
+                {total > 0 ? `${Math.min(deckState.currentIndex + 1, total)}/${total}${hasMoreAssets ? '+' : ''}` : '0/0'}
+              </Text>
             </Pressable>
             <Pressable
               onPress={handleCycleZoomLock}
@@ -3038,6 +3671,33 @@ export default function PhotoCullScreen() {
         <View style={styles.slimProgressTrack}>
           <View style={[styles.slimProgressFill, { width: `${progress * 100}%` }]} />
         </View>
+
+        {resumedBannerText && (
+          <View style={styles.resumedBanner}>
+            <Ionicons name="bookmark" size={13} color={AppTheme.accentWarm} />
+            <Text style={styles.resumedBannerText} numberOfLines={1}>
+              {resumedBannerText}
+            </Text>
+            <Pressable
+              onPress={() => {
+                if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                dispatchDeck({ type: 'JUMP_TO_INDEX', index: 0 });
+                setResumedBannerText(null);
+              }}
+              hitSlop={6}
+              style={styles.resumedResetBtn}
+            >
+              <Text style={styles.resumedResetText}>回首张</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setResumedBannerText(null)}
+              hitSlop={8}
+              accessibilityLabel="关闭续审提示"
+            >
+              <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+            </Pressable>
+          </View>
+        )}
 
         {/* 最大化暗房摄影画布 */}
         <View style={styles.deckStage}>
@@ -3099,10 +3759,16 @@ export default function PhotoCullScreen() {
                 faces={currentAssetFaces}
                 inspectActive={faceInspectState.active}
                 activeFaceIndex={faceInspectState.faceIndex}
+                faceTrackLocked={zoomLockMode === 'face_track'}
                 dragX={dragX}
                 dragY={dragY}
                 onPressMain={handleFloatingFacePillMainPress}
                 onPressClose={handleExitFaceInspect}
+                onToggleFaceTrackLock={
+                  source === 'demo' || VisionFaceDetector.isSupported()
+                    ? handleToggleFaceTrackFromPill
+                    : undefined
+                }
               />
               {/* 左右边缘轻点 ~220ms 高对比偏中上微闪方向浮标 */}
               <Animated.View
@@ -3143,7 +3809,10 @@ export default function PhotoCullScreen() {
                     ? `前往待同步星标 (${pendingItems.length})`
                     : `前往待结算队列 (${pendingItems.length})`
                 }
-                onPress={() => setViewMode('review')}
+                onPress={() => {
+                  setReviewReturnView('deck');
+                  setViewMode('review');
+                }}
               />
               {hasMoreAssets && (
                 <Pressable
@@ -3180,7 +3849,7 @@ export default function PhotoCullScreen() {
           )}
         </View>
 
-        {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 右侧 >=46pt 防误触撤回胶囊 */}
+        {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 按需胶片开关 + 右侧 >=46pt 防误触撤回胶囊 */}
         {currentAsset && (
           <View style={styles.stageFooterBar}>
             <View style={styles.stageMetaCol} pointerEvents="none">
@@ -3193,6 +3862,45 @@ export default function PhotoCullScreen() {
                 {formatAssetMetaLine(currentAsset)}
               </Text>
             </View>
+
+            {allAssets.length > 1 && (
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                  setFilmstripManualOpen((v) => !v);
+                }}
+                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  currentAsset.burstGroupId || filmstripManualOpen ? '收起胶片条' : '展开邻近胶片条'
+                }
+                style={[
+                  styles.filmstripTogglePill,
+                  (Boolean(currentAsset.burstGroupId) || filmstripManualOpen) &&
+                    styles.filmstripTogglePillActive,
+                ]}
+              >
+                <Ionicons
+                  name="film-outline"
+                  size={12}
+                  color={
+                    Boolean(currentAsset.burstGroupId) || filmstripManualOpen
+                      ? AppTheme.accentWarm
+                      : AppTheme.textSecondary
+                  }
+                />
+                <Text
+                  style={[
+                    styles.filmstripToggleText,
+                    (Boolean(currentAsset.burstGroupId) || filmstripManualOpen) && {
+                      color: AppTheme.accentWarm,
+                    },
+                  ]}
+                >
+                  {currentAsset.burstGroupId ? '连拍' : '胶片'}
+                </Text>
+              </Pressable>
+            )}
 
             {lastHistoryEntry && (
               <Animated.View style={undoPillAnimStyle}>
@@ -3221,8 +3929,8 @@ export default function PhotoCullScreen() {
           </View>
         )}
 
-        {/* 连拍优选 / 邻近时间线胶片条 */}
-        {currentAsset && (
+        {/* 连拍优选自动展开；单张图默认收起释放画布空间，点「胶片」按需展开 */}
+        {currentAsset && (Boolean(currentAsset.burstGroupId) || filmstripManualOpen) && (
           <BurstFilmstrip
             currentAsset={mapAssetUri(currentAsset)}
             allAssets={allAssets.map(mapAssetUri)}
@@ -3235,13 +3943,13 @@ export default function PhotoCullScreen() {
           />
         )}
 
-        {/* 二层 Phoom 拇指区底栏 */}
+        {/* 单层高可达拇指主控舱（NAS 去重并突出 4★ 优选 + 左下「暂离」；本机保留可折叠自定义相册） */}
         {currentAsset && (
           <View style={styles.bottomDeckBar}>
-            {albumDockOpen && (
+            {!isNasMode && albumDockOpen && (
               <QuickTagDock
                 capsules={activeCapsules}
-                allowCreateAlbum={source !== 'synology'}
+                allowCreateAlbum={true}
                 onPressCapsule={handleCapsulePress}
                 onCreateAlbum={handleAddAlbumCapsule}
               />
@@ -3250,59 +3958,45 @@ export default function PhotoCullScreen() {
             <View style={styles.phoomToolbar}>
               <View style={styles.toolbarLeft}>
                 <Pressable
-                  onPress={() => {
-                    if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                    setAlbumDockOpen((v) => !v);
-                  }}
+                  onPress={handleRequestExitDeck}
                   hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                   accessibilityRole="button"
-                  accessibilityLabel={isNasMode ? '展开或收起星标栏' : '展开或收起相册栏'}
+                  accessibilityLabel="暂离并返回"
                   style={styles.toolItem}
                 >
-                  <Ionicons
-                    name={
-                      isNasMode
-                        ? albumDockOpen
-                          ? 'star'
-                          : 'star-outline'
-                        : albumDockOpen
-                          ? 'albums'
-                          : 'albums-outline'
-                    }
-                    size={21}
-                    color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
-                  />
-                  <Text
-                    style={[
-                      styles.toolLabel,
-                      albumDockOpen && { color: AppTheme.accentWarm },
-                    ]}
-                  >
-                    {isNasMode ? '星标' : '相册'}
-                  </Text>
+                  <Ionicons name="chevron-down-circle-outline" size={21} color={AppTheme.textSecondary} />
+                  <Text style={styles.toolLabel}>暂离</Text>
                 </Pressable>
+
+                {!isNasMode && (
+                  <Pressable
+                    onPress={() => {
+                      if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                      setAlbumDockOpen((v) => !v);
+                    }}
+                    hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="展开或收起相册栏"
+                    style={styles.toolItem}
+                  >
+                    <Ionicons
+                      name={albumDockOpen ? 'albums' : 'albums-outline'}
+                      size={21}
+                      color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
+                    />
+                    <Text
+                      style={[
+                        styles.toolLabel,
+                        albumDockOpen && { color: AppTheme.accentWarm },
+                      ]}
+                    >
+                      相册
+                    </Text>
+                  </Pressable>
+                )}
 
                 {isPhoomUp ? (
                   <>
-                    <Animated.View style={favBtnAnim}>
-                      <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
-                        accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
-                        style={styles.toolItem}
-                      >
-                        <Ionicons
-                          name={isNasMode ? 'star-outline' : 'heart-outline'}
-                          size={21}
-                          color={AppTheme.accentWarm}
-                        />
-                        <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
-                          {isNasMode ? '5★精选' : '精选'}
-                        </Text>
-                      </Pressable>
-                    </Animated.View>
-
                     <Animated.View style={trashBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('trash')}
@@ -3321,6 +4015,38 @@ export default function PhotoCullScreen() {
                         </Text>
                       </Pressable>
                     </Animated.View>
+
+                    {isNasMode && (
+                      <Pressable
+                        onPress={() => handleCapsulePress(nasFourStarCapsule)}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        accessibilityRole="button"
+                        accessibilityLabel="4★ 优选"
+                        style={[styles.toolItem, styles.fourStarToolItem]}
+                      >
+                        <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                      </Pressable>
+                    )}
+
+                    <Animated.View style={favBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
+                        style={styles.toolItem}
+                      >
+                        <Ionicons
+                          name={isNasMode ? 'star-outline' : 'heart-outline'}
+                          size={21}
+                          color={AppTheme.accentWarm}
+                        />
+                        <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                          {isNasMode ? '5★精选' : '精选'}
+                        </Text>
+                      </Pressable>
+                    </Animated.View>
                   </>
                 ) : (
                   <>
@@ -3332,7 +4058,7 @@ export default function PhotoCullScreen() {
                         accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
                         style={styles.toolItem}
                       >
-                        <Ionicons name="close-circle-outline" size={22} color={AppTheme.danger} />
+                        <Ionicons name="close-circle-outline" size={21} color={AppTheme.danger} />
                         <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
                           {isNasMode ? '1★淘汰' : '待删'}
                         </Text>
@@ -3347,10 +4073,38 @@ export default function PhotoCullScreen() {
                         accessibilityLabel="仅本轮跳过"
                         style={styles.toolItem}
                       >
-                        <Ionicons name="arrow-down-circle-outline" size={21} color={AppTheme.accent} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>跳过</Text>
+                        <Ionicons name="arrow-down-circle-outline" size={20} color={AppTheme.textSecondary} />
+                        <Text style={styles.toolLabel}>跳过</Text>
                       </Pressable>
                     </Animated.View>
+
+                    <Animated.View style={keepBtnAnim}>
+                      <Pressable
+                        onPress={() => topCardRef.current?.triggerSwipe('keep')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
+                        style={styles.toolItem}
+                      >
+                        <Ionicons name="checkmark-circle-outline" size={21} color={AppTheme.success} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
+                          {isNasMode ? '3★入库' : '保留'}
+                        </Text>
+                      </Pressable>
+                    </Animated.View>
+
+                    {isNasMode && (
+                      <Pressable
+                        onPress={() => handleCapsulePress(nasFourStarCapsule)}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        accessibilityRole="button"
+                        accessibilityLabel="4★ 优选"
+                        style={[styles.toolItem, styles.fourStarToolItem]}
+                      >
+                        <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
+                        <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                      </Pressable>
+                    )}
 
                     <Animated.View style={favBtnAnim}>
                       <Pressable
@@ -3366,64 +4120,28 @@ export default function PhotoCullScreen() {
                         </Text>
                       </Pressable>
                     </Animated.View>
-
-                    <Animated.View style={keepBtnAnim}>
-                      <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('keep')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
-                        accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
-                        style={styles.toolItem}
-                      >
-                        <Ionicons name="checkmark-circle-outline" size={22} color={AppTheme.success} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
-                          {isNasMode ? '3★入库' : '保留'}
-                        </Text>
-                      </Pressable>
-                    </Animated.View>
                   </>
                 )}
-
-                <Pressable
-                  onPress={handleUndo}
-                  disabled={undoCount === 0}
-                  hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
-                  accessibilityRole="button"
-                  accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
-                  style={[styles.toolItem, undoCount === 0 && { opacity: 0.3 }]}
-                >
-                  <View style={styles.undoIconWrap}>
-                    <Ionicons
-                      name="arrow-undo"
-                      size={20}
-                      color={undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
-                    />
-                    {undoCount > 1 && (
-                      <View style={styles.undoMiniBadge}>
-                        <Text style={styles.undoMiniBadgeText}>
-                          {undoCount > 99 ? '99' : undoCount}
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-                  <Text
-                    style={[
-                      styles.toolLabel,
-                      { color: undoCount > 0 ? AppTheme.accentWarm : AppTheme.textSecondary },
-                    ]}
-                  >
-                    撤销
-                  </Text>
-                </Pressable>
               </View>
 
-              {/* Phoom 右下常驻实时待结算/待同步星标计数胶囊 */}
+              {/* Phoom 右下常驻实时待结算/待同步星标计数胶囊（短按核对，长按可立即同步） */}
               <Pressable
-                onPress={() => setViewMode('review')}
+                onPress={() => {
+                  setReviewReturnView('deck');
+                  setViewMode('review');
+                }}
+                onLongPress={() => {
+                  if (pendingItems.length > 0) {
+                    if (Platform.OS !== 'web') {
+                      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                    }
+                    setExitSheetOpen(true);
+                  }
+                }}
                 accessibilityRole="button"
                 accessibilityLabel={
                   isNasMode
-                    ? `打开待同步星标队列，共 ${pendingItems.length} 组`
+                    ? `打开待同步星标队列，共 ${pendingItems.length} 组，长按可立即同步`
                     : `打开待结算队列，共 ${pendingItems.length} 项`
                 }
                 style={({ pressed }) => [
@@ -3467,6 +4185,26 @@ export default function PhotoCullScreen() {
           }
           onClose={() => setPreviewState(null)}
         />
+        <DeckExitConfirmSheet
+          visible={exitSheetOpen}
+          isNasMode={isNasMode}
+          pendingCount={pendingItems.length}
+          trashBytes={trashBytes}
+          scopeTitle={activeScopeTitle}
+          progressLabel={
+            total > 0
+              ? `第 ${Math.min(deckState.currentIndex + 1, total)}/${total} ${isNasMode ? '组' : '项'}`
+              : '已完成本页'
+          }
+          hasRemainingCards={deckState.currentIndex < total}
+          submitting={submitting}
+          onSyncAndExit={handleSyncAndExitDeck}
+          onSyncAndContinueDeck={handleSyncAndContinueDeck}
+          onSaveDraftAndExit={handleSaveDraftAndExitDeck}
+          onCancel={() => {
+            if (!submitting) setExitSheetOpen(false);
+          }}
+        />
       </View>
     );
   }
@@ -3476,6 +4214,7 @@ export default function PhotoCullScreen() {
     const allFilteredSelected =
       filteredReviewItems.length > 0 &&
       selectedReviewList.length === filteredReviewItems.length;
+    const remainingDeckCount = Math.max(0, deckState.assets.length - deckState.currentIndex);
 
     return (
       <View style={[styles.rootDark, { paddingBottom: insets.bottom }]}>
@@ -3488,14 +4227,7 @@ export default function PhotoCullScreen() {
                 ? `待同步星标 (${pendingItems.length})`
                 : `待结算 (${pendingItems.length})`
           }
-          onBack={() => {
-            if (multiSelectMode) {
-              setMultiSelectMode(false);
-              setSelectedReviewIds({});
-            } else {
-              setViewMode('home');
-            }
-          }}
+          onBack={handleReviewBack}
           rightSlot={
             <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
               {filteredReviewItems.length > 0 && (
@@ -3741,7 +4473,7 @@ export default function PhotoCullScreen() {
           }}
         />
 
-        {(undoCount > 0 || pendingItems.length > 0) && (
+        {(undoCount > 0 || pendingItems.length > 0 || remainingDeckCount > 0) && (
           <View style={styles.reviewFooter}>
             {multiSelectMode ? (
               <View style={styles.batchBar}>
@@ -3797,7 +4529,7 @@ export default function PhotoCullScreen() {
                     </View>
                   </Pressable>
                 )}
-                {pendingItems.length > 0 && (
+                {pendingItems.length > 0 ? (
                   <PrimaryButton
                     label={
                       submitting
@@ -3813,6 +4545,26 @@ export default function PhotoCullScreen() {
                     onPress={() => void handleCommitBatch()}
                     disabled={submitting}
                   />
+                ) : (
+                  remainingDeckCount > 0 && (
+                    <View style={styles.batchBar}>
+                      <Pressable
+                        onPress={() => setViewMode('home')}
+                        style={styles.batchGhostBtn}
+                      >
+                        <Text style={styles.batchGhostText}>返回整理台</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => setViewMode('deck')}
+                        style={styles.batchPrimaryBtn}
+                      >
+                        <Ionicons name="play" size={16} color="#090D14" />
+                        <Text style={styles.batchPrimaryText}>
+                          继续评审（剩余 {remainingDeckCount} {isNasMode ? '组' : '项'}）
+                        </Text>
+                      </Pressable>
+                    </View>
+                  )
                 )}
               </>
             )}
@@ -3848,6 +4600,13 @@ export default function PhotoCullScreen() {
             handleRescuePending(assetId);
             setPreviewState(null);
           }}
+          onChangeNasStar={
+            isNasMode
+              ? (assetId, starRating) => {
+                  dispatchDeck({ type: 'UPDATE_PENDING_STAR', assetId, starRating });
+                }
+              : undefined
+          }
           onClose={() => setPreviewState(null)}
         />
         <NasLogoutConfirmModal
@@ -3912,7 +4671,12 @@ export default function PhotoCullScreen() {
         }
       />
 
-      <ScrollView contentContainerStyle={[styles.homeScroll, { paddingBottom: insets.bottom + 28 }]}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.homeScroll,
+          { paddingBottom: Math.max(insets.bottom + 94, 112) },
+        ]}
+      >
         {/* 数据源切换条 */}
         <View style={styles.sourceBar}>
           {[
@@ -4131,6 +4895,55 @@ export default function PhotoCullScreen() {
                 );
               })}
             </View>
+
+            {/* 最近审过的目录 / 相册横向快切胶囊 */}
+            {recentNasScopes.length > 0 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.recentScopesRow}
+                style={styles.recentScopesScroll}
+              >
+                <Text style={styles.recentScopesLabel}>最近：</Text>
+                {recentNasScopes.map((entry) => {
+                  const isCurrent =
+                    !activePreset &&
+                    ((entry.browseMode === 'album' &&
+                      nasBrowseMode === 'album' &&
+                      nasSelectedAlbum?.id === entry.album?.id) ||
+                      (entry.browseMode === 'folder' &&
+                        nasBrowseMode === 'folder' &&
+                        nasSpace === entry.space &&
+                        nasSelectedFolder?.path === entry.folder?.path));
+                  return (
+                    <Pressable
+                      key={entry.key}
+                      onPress={() => handleSelectRecentNasScope(entry)}
+                      style={({ pressed }) => [
+                        styles.recentScopeChip,
+                        isCurrent && styles.recentScopeChipActive,
+                        pressed && { opacity: 0.78 },
+                      ]}
+                    >
+                      <Ionicons
+                        name={entry.browseMode === 'album' ? 'albums-outline' : 'folder-outline'}
+                        size={12}
+                        color={isCurrent ? AppTheme.accentWarm : AppTheme.textSecondary}
+                      />
+                      <Text
+                        style={[
+                          styles.recentScopeChipText,
+                          isCurrent && { color: AppTheme.accentWarm, fontWeight: '800' },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {entry.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
 
             {/* 场景二：相机评审预设列表（新建 / 编辑 / 置顶 / 一键直达沉浸滑卡） */}
             <View style={styles.presetSectionHeader}>
@@ -4440,7 +5253,10 @@ export default function PhotoCullScreen() {
 
           <View style={styles.heroBottomRow}>
             <Pressable
-              onPress={() => setViewMode('review')}
+              onPress={() => {
+                setReviewReturnView('home');
+                setViewMode('review');
+              }}
               style={styles.heroPendingPill}
             >
               <Ionicons
@@ -4557,36 +5373,45 @@ export default function PhotoCullScreen() {
           </>
         )}
 
-        {/* 快捷相册 Monogram 预览 */}
-        <Text style={styles.groupHeader}>
-          {source === 'synology' ? 'NAS 星标规则' : '常用相册胶囊'}
-        </Text>
-        <View style={styles.groupedCard}>
-          {activeCapsules.map((cap, idx) => (
-            <React.Fragment key={cap.id}>
-              {idx > 0 && <View style={styles.rowDivider} />}
-              <Pressable
-                onPress={() => openScopeDeck('all')}
-                style={({ pressed }) => [styles.listRow, pressed && styles.listRowPressed]}
-              >
-                <View style={[styles.monogramCircle, { borderColor: `${cap.accentColor}88` }]}>
-                  <Text style={[styles.monogramCircleText, { color: cap.accentColor }]}>
-                    {getCapsuleMonogram(cap.label)}
-                  </Text>
-                </View>
-                <View style={styles.rowTextCol}>
-                  <Text style={styles.rowTitle}>{cap.label}</Text>
-                  <Text style={styles.rowDesc}>
-                    {cap.targetAlbumName
-                      ? `点击归入系统相册「${cap.targetAlbumName}」`
-                      : `写回群晖 ${cap.starRating}★ 星标`}
-                  </Text>
-                </View>
-                <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
-              </Pressable>
-            </React.Fragment>
-          ))}
-        </View>
+        {/* NAS 改为单行紧凑手势提示条减少纵向占用；本机/演示保留快捷相册 Monogram 列表 */}
+        {isNasMode ? (
+          <View style={styles.nasCompactRuleStrip}>
+            <Ionicons name="hand-left-outline" size={14} color={AppTheme.accentWarm} />
+            <Text style={styles.nasCompactRuleText}>
+              手势：左 1★淘汰 · 右 3★入库 · 上 5★精选 · 底栏 4★优选 · 下跳过
+            </Text>
+          </View>
+        ) : (
+          <>
+            <Text style={styles.groupHeader}>常用相册胶囊</Text>
+            <View style={styles.groupedCard}>
+              {activeCapsules.map((cap, idx) => (
+                <React.Fragment key={cap.id}>
+                  {idx > 0 && <View style={styles.rowDivider} />}
+                  <Pressable
+                    onPress={() => openScopeDeck('all')}
+                    style={({ pressed }) => [styles.listRow, pressed && styles.listRowPressed]}
+                  >
+                    <View style={[styles.monogramCircle, { borderColor: `${cap.accentColor}88` }]}>
+                      <Text style={[styles.monogramCircleText, { color: cap.accentColor }]}>
+                        {getCapsuleMonogram(cap.label)}
+                      </Text>
+                    </View>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowTitle}>{cap.label}</Text>
+                      <Text style={styles.rowDesc}>
+                        {cap.targetAlbumName
+                          ? `点击归入系统相册「${cap.targetAlbumName}」`
+                          : `写回群晖 ${cap.starRating}★ 星标`}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
+                  </Pressable>
+                </React.Fragment>
+              ))}
+            </View>
+          </>
+        )}
 
         {!isNasMode &&
           (resetConfirmOpen ? (
@@ -4609,6 +5434,94 @@ export default function PhotoCullScreen() {
             </Pressable>
           ))}
       </ScrollView>
+
+      {/* 整理台首页底部常驻拇指浮岛：左一键同步草稿 / 右一键续审或开评 */}
+      <View
+        style={[
+          styles.stickyResumeBar,
+          { paddingBottom: Math.max(insets.bottom + 6, 14) },
+        ]}
+      >
+        {pendingItems.length > 0 && (
+          <Pressable
+            onPress={() => {
+              if (isNasMode) {
+                void handleCommitBatch({ silentAlertOnSuccess: true });
+              } else {
+                setReviewReturnView('home');
+                setViewMode('review');
+              }
+            }}
+            disabled={submitting}
+            accessibilityRole="button"
+            accessibilityLabel={
+              isNasMode
+                ? `一键同步 ${pendingItems.length} 组星标草稿`
+                : `前往待结算队列，共 ${pendingItems.length} 项`
+            }
+            style={({ pressed }) => [
+              styles.stickySyncBtn,
+              submitting && { opacity: 0.6 },
+              pressed && !submitting && { opacity: 0.8 },
+            ]}
+          >
+            {submitting ? (
+              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+            ) : (
+              <Ionicons
+                name={isNasMode ? 'cloud-upload-outline' : 'layers-outline'}
+                size={16}
+                color={AppTheme.accentWarm}
+              />
+            )}
+            <Text style={styles.stickySyncText} numberOfLines={1}>
+              {isNasMode ? `同步 ${pendingItems.length} 组` : `结算 ${pendingItems.length}`}
+            </Text>
+          </Pressable>
+        )}
+
+        <Pressable
+          onPress={() => {
+            if (isNasMode && (!fotoSid || !nasCfg.host)) {
+              openNasModal();
+              return;
+            }
+            if (activePrimaryPool.length === 0 && pendingItems.length > 0) {
+              setReviewReturnView('home');
+              setViewMode('review');
+              return;
+            }
+            openScopeDeck(activePrimaryScope);
+          }}
+          disabled={loading && activePrimaryPool.length === 0}
+          accessibilityRole="button"
+          accessibilityLabel="开始或继续评审"
+          style={({ pressed }) => [
+            styles.stickyResumeBtn,
+            (loading && activePrimaryPool.length === 0) && { opacity: 0.6 },
+            pressed && { opacity: 0.86 },
+          ]}
+        >
+          {loading && activePrimaryPool.length === 0 ? (
+            <ActivityIndicator size="small" color="#090D14" />
+          ) : (
+            <Ionicons name="play" size={16} color="#090D14" />
+          )}
+          <Text style={styles.stickyResumeText} numberOfLines={1}>
+            {isNasMode && (!fotoSid || !nasCfg.host)
+              ? '先连接群晖 NAS'
+              : loading && activePrimaryPool.length === 0
+                ? '正在加载当前范围...'
+                : activePrimaryPool.length > 0
+                  ? activePrimaryResumeIndex > 0
+                    ? `继续评审 · 第 ${activePrimaryResumeIndex + 1}/${activePrimaryPool.length} ${isNasMode ? '组' : '项'}`
+                    : `开始评审（${activePrimaryPool.length} ${isNasMode ? '组' : '项'}）`
+                  : pendingItems.length > 0
+                    ? `前往同步草稿 (${pendingItems.length})`
+                    : '当前范围暂无待审项'}
+          </Text>
+        </Pressable>
+      </View>
 
       {/* 群晖相册配置弹窗（严格保留 KeyboardAvoidingView + ScrollView + 1:1 唯一 KeyboardDoneAccessory） */}
       <Modal visible={nasModalOpen} transparent animationType="slide" onRequestClose={closeNasModal}>
@@ -5053,6 +5966,13 @@ export default function PhotoCullScreen() {
             setNasBrowseMode('folder');
             setNasSelectedFolder({ id: sel.folderId, path: sel.folderPath });
             setNasSelectedAlbum(null);
+            recordRecentNasScope({
+              key: `folder:${sel.space}:${sel.folderPath}`,
+              label: sel.folderPath.split('/').filter(Boolean).pop() || sel.folderPath,
+              space: sel.space,
+              browseMode: 'folder',
+              folder: { id: sel.folderId, path: sel.folderPath },
+            });
             void refreshSource('synology', {
               space: sel.space,
               browseMode: 'folder',
@@ -5085,6 +6005,13 @@ export default function PhotoCullScreen() {
           setNasBrowseMode('album');
           setNasSelectedAlbum(album);
           setNasSelectedFolder(null);
+          recordRecentNasScope({
+            key: `album:personal:${album.id}`,
+            label: album.name,
+            space: 'personal',
+            browseMode: 'album',
+            album,
+          });
           void refreshSource('synology', {
             space: 'personal',
             browseMode: 'album',
@@ -5186,6 +6113,103 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     fontWeight: '700',
+  },
+  recentScopesScroll: {
+    flexGrow: 0,
+  },
+  recentScopesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 1,
+  },
+  recentScopesLabel: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  recentScopeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: '#141720',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+    maxWidth: 160,
+  },
+  recentScopeChipActive: {
+    borderColor: 'rgba(255,179,71,0.65)',
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  recentScopeChipText: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  nasCompactRuleStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    backgroundColor: '#12151D',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  nasCompactRuleText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  stickyResumeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    backgroundColor: 'rgba(11, 13, 18, 0.96)',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.12)',
+  },
+  stickySyncBtn: {
+    minHeight: 46,
+    paddingHorizontal: 13,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.55)',
+    backgroundColor: 'rgba(255,179,71,0.14)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  stickySyncText: {
+    color: AppTheme.accentWarm,
+    fontSize: 13,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  stickyResumeBtn: {
+    flex: 1,
+    minHeight: 46,
+    paddingHorizontal: 14,
+    borderRadius: 13,
+    backgroundColor: AppTheme.accentWarm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  stickyResumeText: {
+    color: '#090D14',
+    fontSize: 14,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
   },
   presetSectionHeader: {
     flexDirection: 'row',
@@ -5597,6 +6621,55 @@ const styles = StyleSheet.create({
   },
   modeChipText: { color: AppTheme.textSecondary, fontSize: 10, fontWeight: '700' },
   deckTopRight: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  deckProgressChip: {
+    height: 30,
+    paddingHorizontal: 9,
+    borderRadius: 9,
+    backgroundColor: '#161922',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  deckProgressChipText: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  resumedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginHorizontal: 12,
+    marginTop: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255,179,71,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.45)',
+  },
+  resumedBannerText: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  resumedResetBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,179,71,0.2)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppTheme.accentWarm,
+  },
+  resumedResetText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '800',
+  },
   zoomLockPill: {
     height: 34,
     minWidth: 34,
@@ -5683,6 +6756,27 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
     flexShrink: 1,
+  },
+  filmstripTogglePill: {
+    height: 28,
+    paddingHorizontal: 8,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
+    backgroundColor: '#141720',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
+  filmstripTogglePillActive: {
+    borderColor: 'rgba(255,179,71,0.6)',
+    backgroundColor: 'rgba(255,179,71,0.12)',
+  },
+  filmstripToggleText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
   },
   undoPromptPill: {
     height: 36,
@@ -5785,6 +6879,13 @@ const styles = StyleSheet.create({
     minWidth: 42,
     minHeight: 44,
     flexShrink: 1,
+  },
+  fourStarToolItem: {
+    borderRadius: 10,
+    backgroundColor: 'rgba(77, 163, 255, 0.14)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(77, 163, 255, 0.45)',
+    paddingHorizontal: 4,
   },
   toolLabel: { color: AppTheme.textSecondary, fontSize: 9, fontWeight: '700' },
   undoIconWrap: { position: 'relative' },

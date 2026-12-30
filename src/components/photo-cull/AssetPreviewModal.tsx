@@ -4,9 +4,10 @@
  * - 零新增视频依赖：视频资源展示高清封面帧、时长与分辨率元数据提示。
  */
 import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppTheme } from '@/constants/theme';
 import {
@@ -27,8 +28,16 @@ interface Props {
   onStepPrev?: () => void;
   onStepNext?: () => void;
   onRescue?: (assetId: string) => void;
+  onChangeNasStar?: (assetId: string, starRating: 1 | 3 | 4 | 5) => void;
   onClose: () => void;
 }
+
+const NAS_QUICK_STARS: { rating: 1 | 3 | 4 | 5; label: string; color: string }[] = [
+  { rating: 1, label: '1★ 淘汰', color: AppTheme.danger },
+  { rating: 3, label: '3★ 入库', color: AppTheme.success },
+  { rating: 4, label: '4★ 优选', color: AppTheme.accent },
+  { rating: 5, label: '5★ 精选', color: AppTheme.accentWarm },
+];
 
 const DECISION_TEXT: Record<CullDecision, { label: string; color: string }> = {
   trash: { label: '待删', color: AppTheme.danger },
@@ -48,6 +57,7 @@ export function AssetPreviewModal({
   onStepPrev,
   onStepNext,
   onRescue,
+  onChangeNasStar,
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
@@ -181,6 +191,44 @@ export function AssetPreviewModal({
             {formatAssetMetaLine(asset)}
             {asset.subtitle ? ` · ${asset.subtitle}` : ''}
           </Text>
+
+          {pendingItem && asset.source === 'synology' && onChangeNasStar && (
+            <View style={styles.retagRow}>
+              {NAS_QUICK_STARS.map((opt) => {
+                const active = pendingItem.starRating === opt.rating;
+                return (
+                  <Pressable
+                    key={opt.rating}
+                    onPress={() => {
+                      if (Platform.OS !== 'web') {
+                        void Haptics.selectionAsync();
+                      }
+                      onChangeNasStar(asset.id, opt.rating);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`改为 ${opt.label}`}
+                    style={({ pressed }) => [
+                      styles.retagChip,
+                      active && {
+                        borderColor: opt.color,
+                        backgroundColor: `${opt.color}24`,
+                      },
+                      pressed && { opacity: 0.78 },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.retagChipText,
+                        active && { color: opt.color, fontWeight: '800' },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
 
           <View style={styles.actionRow}>
             <Pressable
@@ -331,6 +379,27 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     fontVariant: ['tabular-nums'],
+  },
+  retagRow: {
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: 2,
+  },
+  retagChip: {
+    flex: 1,
+    minHeight: 38,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+    backgroundColor: AppTheme.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+  },
+  retagChipText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
   },
   actionRow: {
     flexDirection: 'row',

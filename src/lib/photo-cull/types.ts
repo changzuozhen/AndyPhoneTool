@@ -126,11 +126,47 @@ export interface CameraReviewPreset {
   pinned?: boolean;
 }
 
+export interface CullSessionContext {
+  source: PhotoSourceKind;
+  scope: CullScopeId;
+  monthKey?: string | null;
+  nasSpace: SynologyPhotosSpace;
+  nasBrowseMode: NasBrowseMode;
+  nasFolder?: { id?: number; path: string } | null;
+  nasAlbum?: NasAlbumEntry | null;
+  nasRatingFilter: NasRatingFilter;
+  activePresetId?: string | null;
+}
+
+export interface CullResumeBookmark {
+  scopeKey: string;
+  title: string;
+  source: PhotoSourceKind;
+  anchorAssetId: string;
+  anchorCreatedAt: number;
+  currentIndex: number;
+  totalAtSave: number;
+  loadedOffset: number;
+  sessionSkippedIds: string[];
+  updatedAt: number;
+}
+
+export interface RecentNasScopeEntry {
+  key: string;
+  label: string;
+  space: SynologyPhotosSpace;
+  browseMode: 'folder' | 'album';
+  folder?: { id?: number; path: string } | null;
+  album?: NasAlbumEntry | null;
+  updatedAt: number;
+}
+
 export interface PhotoCullPrefs {
   gestureMode: CullGestureMode;
   sortOrder: CullSortOrder;
   activePresetId?: string | null;
   nasSpace?: SynologyPhotosSpace;
+  lastSession?: CullSessionContext | null;
 }
 
 export interface QuickCapsule {
@@ -153,7 +189,7 @@ export interface PendingMutation {
   createdAt: number;
 }
 
-export type HistoryActionKind = 'decide' | 'rescue';
+export type HistoryActionKind = 'decide' | 'rescue' | 'retag';
 
 export interface HistoryEntry {
   kind: HistoryActionKind;

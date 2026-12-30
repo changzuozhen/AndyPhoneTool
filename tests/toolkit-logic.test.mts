@@ -60,6 +60,7 @@ import {
   shouldRetrySynologyBrowseWithoutSort,
 } from '../src/lib/photo-cull/cullEngine.ts';
 import {
+  buildCullScopeBookmarkKey,
   buildNasPendingServerKey,
   CAMERA_PRESETS_V1_KEY,
   deleteCameraPreset,
@@ -67,12 +68,21 @@ import {
   LEGACY_REVIEWED_V1_KEY,
   LOCAL_PENDING_V2_KEY,
   LOCAL_REVIEWED_V2_KEY,
+  RECENT_NAS_SCOPES_V1_KEY,
+  removeResumeBookmark,
+  resolveResumeDeckIndex,
+  RESUME_BOOKMARKS_V1_KEY,
   saveLocalPendingV2,
   saveLocalReviewedV2,
+  savePhotoCullPrefsV1,
+  saveRecentNasScopesV1,
+  saveResumeBookmarksV1,
   saveSynoPendingV2,
   SYNO_PENDING_V2_KEY,
   togglePinCameraPreset,
   upsertCameraPreset,
+  upsertRecentNasScope,
+  upsertResumeBookmark,
   type StorageLike,
 } from '../src/lib/photo-cull/cullPersistence.ts';
 import {
@@ -2849,5 +2859,250 @@ test('NAS 2FA Secure SignIn 快捷指令 URL 构造与跳出剪贴板快照自�
       currentRaw: '1234567',
     }),
     { otpCode: null, isNewOtp: false, shouldAutoSubmit: false },
+  );
+});
+
+test('PhotoCull P6: 断点续审书签隔离/三级定位、最近范围置顶、lastSession 持久化、就地改星级与验脸追脸锁', async () => {
+  // 1. scopeKey 严格按数据源 / 空间 / 目录 / 相册 / 预设 / 筛选 / 排序隔离
+  const keyLocal = buildCullScopeBookmarkKey({
+    source: 'local',
+    scope: 'all',
+    monthKey: null,
+    sortOrder: 'newest',
+  });
+  const keyAlbumXiaoman = buildCullScopeBookmarkKey({
+    source: 'synology',
+    serverKey: 'qc:demo:andy',
+    scope: 'nas_folder',
+    nasSpace: 'personal',
+    nasBrowseMode: 'album',
+    nasAlbumId: 18,
+    nasRatingFilter: 'unrated',
+    sortOrder: 'newest',
+  });
+  const keyFolderTravel = buildCullScopeBookmarkKey({
+    source: 'synology',
+    serverKey: 'qc:demo:andy',
+    scope: 'nas_folder',
+    nasSpace: 'personal',
+    nasBrowseMode: 'folder',
+    nasFolderId: 42,
+    nasFolderPath: '/2026/旅行/',
+    nasRatingFilter: 'unrated',
+    sortOrder: 'newest',
+  });
+  const keyPresetInbox = buildCullScopeBookmarkKey({
+    source: 'synology',
+    serverKey: 'qc:demo:andy',
+    scope: 'nas_folder',
+    nasSpace: 'shared',
+    nasBrowseMode: 'folder',
+    activePresetId: 'preset-a7m4',
+    nasRatingFilter: 'unrated',
+    sortOrder: 'newest',
+  });
+  assert.equal(keyLocal, 'local:all:all:newest');
+  assert.notEqual(keyAlbumXiaoman, keyFolderTravel);
+  assert.notEqual(keyFolderTravel, keyPresetInbox);
+  assert.ok(keyFolderTravel.includes('folder:42:/2026/旅行:'));
+
+  // 2. resolveResumeDeckIndex 三级定位：精确 ID -> newest/oldest 相邻顺延 -> 索引兜底
+  const mkAsset = (id: string, createdAt: number): CullAsset => ({
+    id,
+    source: 'synology',
+    mediaType: 'photo',
+    filename: `${id}.JPG`,
+    uri: `https://nas/${id}`,
+    width: 1600,
+    height: 1067,
+    createdAt,
+    fileSize: 1000,
+    synologyItemIds: [Number(id.replace(/\D/g, '')) || 1],
+    rating: 0,
+  });
+  const newestList = [mkAsset('a1', 500), mkAsset('a2', 400), mkAsset('a3', 300), mkAsset('a4', 200)];
+  assert.equal(
+    resolveResumeDeckIndex(
+      newestList,
+      {
+        scopeKey: keyAlbumXiaoman,
+        title: '小满',
+        source: 'synology',
+        anchorAssetId: 'a3',
+        anchorCreatedAt: 300,
+        currentIndex: 2,
+        totalAtSave: 4,
+        loadedOffset: 80,
+        sessionSkippedIds: [],
+        updatedAt: 100,
+      },
+      'newest',
+    ),
+    2,
+  );
+  // 若 a3(300) 已被提交过滤出未审池，按 newest 应顺延落在紧邻其后的 a4(200) -> index 2
+  const afterCommitList = [mkAsset('a1', 500), mkAsset('a2', 400), mkAsset('a4', 200)];
+  assert.equal(
+    resolveResumeDeckIndex(
+      afterCommitList,
+      {
+        scopeKey: keyAlbumXiaoman,
+        title: '小满',
+        source: 'synology',
+        anchorAssetId: 'a3',
+        anchorCreatedAt: 300,
+        currentIndex: 2,
+        totalAtSave: 4,
+        loadedOffset: 80,
+        sessionSkippedIds: [],
+        updatedAt: 100,
+      },
+      'newest',
+    ),
+    2,
+  );
+  // 若全部时间戳已不可匹配，兜底钳制到最后一项
+  assert.equal(
+    resolveResumeDeckIndex(
+      [mkAsset('x1', 900), mkAsset('x2', 800)],
+      {
+        scopeKey: keyAlbumXiaoman,
+        title: '小满',
+        source: 'synology',
+        anchorAssetId: 'missing',
+        anchorCreatedAt: 100,
+        currentIndex: 10,
+        totalAtSave: 12,
+        loadedOffset: 80,
+        sessionSkippedIds: [],
+        updatedAt: 100,
+      },
+      'newest',
+    ),
+    1,
+  );
+
+  // 3. upsertResumeBookmark 容量淘汰 / removeResumeBookmark / upsertRecentNasScope / hydratePhotoCullStorage 往返
+  let bookmarks: Record<string, ReturnType<typeof upsertResumeBookmark>[string]> = {};
+  for (let i = 1; i <= 5; i += 1) {
+    bookmarks = upsertResumeBookmark(
+      bookmarks,
+      {
+        scopeKey: `k${i}`,
+        title: `范围${i}`,
+        source: 'synology',
+        anchorAssetId: `a${i}`,
+        anchorCreatedAt: i * 100,
+        currentIndex: i,
+        totalAtSave: 20,
+        loadedOffset: 80,
+        sessionSkippedIds: [`skip-${i}`],
+        updatedAt: i * 10,
+      },
+      3,
+    );
+  }
+  assert.deepEqual(Object.keys(bookmarks).sort(), ['k3', 'k4', 'k5']);
+  bookmarks = removeResumeBookmark(bookmarks, 'k4');
+  assert.deepEqual(Object.keys(bookmarks).sort(), ['k3', 'k5']);
+
+  const recentScopes = upsertRecentNasScope(
+    [
+      {
+        key: 'album:personal:18',
+        label: '小满',
+        space: 'personal',
+        browseMode: 'album',
+        album: { id: 18, name: '小满', itemCount: 55 },
+        updatedAt: 10,
+      },
+    ],
+    {
+      key: 'folder:personal:/旅行',
+      label: '旅行',
+      space: 'personal',
+      browseMode: 'folder',
+      folder: { id: 7, path: '/旅行' },
+      updatedAt: 20,
+    },
+  );
+  assert.equal(recentScopes[0].key, 'folder:personal:/旅行');
+
+  const backing = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: async (k) => backing.get(k) ?? null,
+    setItem: async (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: async (k) => {
+      backing.delete(k);
+    },
+  };
+  await saveResumeBookmarksV1(mockStorage, bookmarks);
+  await saveRecentNasScopesV1(mockStorage, recentScopes);
+  await savePhotoCullPrefsV1(mockStorage, {
+    gestureMode: 'four_way',
+    sortOrder: 'newest',
+    activePresetId: null,
+    nasSpace: 'personal',
+    lastSession: {
+      source: 'synology',
+      scope: 'nas_folder',
+      monthKey: null,
+      nasSpace: 'personal',
+      nasBrowseMode: 'album',
+      nasAlbum: { id: 18, name: '小满', itemCount: 55 },
+      nasRatingFilter: 'unrated',
+    },
+  });
+  assert.ok(backing.has(RESUME_BOOKMARKS_V1_KEY));
+  assert.ok(backing.has(RECENT_NAS_SCOPES_V1_KEY));
+  const hydratedP6 = await hydratePhotoCullStorage(mockStorage);
+  assert.equal(hydratedP6.resumeBookmarks['k5']?.anchorAssetId, 'a5');
+  assert.equal(hydratedP6.recentNasScopes.length, 2);
+  assert.equal(hydratedP6.prefs.lastSession?.nasAlbum?.name, '小满');
+
+  // 4. cullDeckReducer 新增动作：createInitialDeckState(initialIndex) / JUMP_TO_INDEX / UPDATE_PENDING_STAR + UNDO / REMOVE_DELETED_ASSETS
+  const deckAssets = [mkAsset('d1', 4), mkAsset('d2', 3), mkAsset('d3', 2), mkAsset('d4', 1)];
+  let s = createInitialDeckState(deckAssets, {}, {}, ['d1'], 2);
+  assert.equal(s.currentIndex, 2);
+  assert.deepEqual(s.sessionSkippedIds, ['d1']);
+
+  s = cullDeckReducer(s, { type: 'DECIDE_CURRENT', decision: 'trash', now: 500 }); // d3 标 1★ 淘汰，index -> 3
+  assert.equal(s.pendingMutations['d3']?.starRating, 1);
+
+  s = cullDeckReducer(s, { type: 'UPDATE_PENDING_STAR', assetId: 'd3', starRating: 4, now: 501 });
+  assert.equal(s.pendingMutations['d3']?.starRating, 4);
+  assert.equal(s.pendingMutations['d3']?.decision, 'favorite');
+  assert.equal(formatCompactUndoAction(s.history.at(-1)!), '改标 4★ 优选');
+  assert.equal(formatLastActionLabel(s.history.at(-1)!), '改标 4★ 优选 · d3.JPG');
+
+  // UNDO 必须准确将 d3 还原回原来的 1★ 淘汰
+  s = cullDeckReducer(s, { type: 'UNDO' });
+  assert.equal(s.pendingMutations['d3']?.starRating, 1);
+
+  // JUMP_TO_INDEX 回到首张
+  s = cullDeckReducer(s, { type: 'JUMP_TO_INDEX', index: 0 });
+  assert.equal(s.currentIndex, 0);
+
+  // REMOVE_DELETED_ASSETS 物理删除当前位置之前的项后自动前移补偿游标
+  let shiftDeck = createInitialDeckState(deckAssets, {}, {}, [], 2); // 当前停在 d3 (index=2)
+  shiftDeck = cullDeckReducer(shiftDeck, {
+    type: 'REMOVE_DELETED_ASSETS',
+    removedIds: ['d1'],
+  });
+  assert.equal(shiftDeck.assets[shiftDeck.currentIndex]?.id, 'd3');
+  assert.equal(shiftDeck.currentIndex, 1);
+
+  // 5. resolveFaceInspectPillModel 透出 faceTrackLocked 状态
+  const demoFaces = getDemoFaceDetectionResult(loadDemoAssets()[0]).faces;
+  assert.equal(
+    resolveFaceInspectPillModel({
+      faces: demoFaces,
+      inspectActive: true,
+      activeFaceIndex: 0,
+      faceTrackLocked: true,
+    }).faceTrackLocked,
+    true,
   );
 });

@@ -1,8 +1,8 @@
 # 相册滑卡整理（光筛 / Photo Cull）· 交互与架构设计规格
 
-> **状态**：P0–P5 已分阶段重构落地 · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
+> **状态**：P0–P6 已分阶段重构落地 · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
 >
-> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`）、`src/lib/synology/nasKeychain.ts`、`modules/vision-face-detector`。
+> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`DeckExitConfirmSheet.tsx`、`AssetPreviewModal.tsx`、`FaceInspectFloatingPill.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`）、`src/lib/synology/nasKeychain.ts`、`modules/vision-face-detector`。
 
 ## 1. 文档定位与核心设计原则
 
@@ -353,7 +353,7 @@ export interface FaceDetectionResult {
 
 ---
 
-## 8. 分阶段实施路线图（P0–P5）与验收准则
+## 8. 分阶段实施路线图（P0–P6）与验收准则
 
 后续新开会话按以下四个阶段循序推进；**每阶段完成后必须通过 `npm run verify`（`tsc --noEmit` + 全量单测）与真机实测，并及时提交中文 commit 推送至远端以便多机协同**：
 
@@ -366,6 +366,8 @@ export interface FaceDetectionResult {
 | **P4 · 实机触控与撤回体验打磨** | 升级贴边 `26%` 左右 `0ms` 瞬时快翻（`1x` 边缘双击不劫持、放宽拇指容差与 `minDistance(14)`、边界提示与已审暂存角标）；将撤回提示移出飞卡夹缝并融合进固定 `42pt` `StageFooterBar` 右侧大热区胶囊（`46–48pt` 触控高） | `src/lib/photo-cull/zoomMath.ts`、`src/components/photo-cull/SwipeDeckCard.tsx`、`src/app/tools/photo-cull.tsx`、`tests/toolkit-logic.test.mts` | ① `1x` 态左右贴边 `0–26%` / `74–100%` 连点可无延迟连翻多张且绝不误放大，中间 `26–74%` 双击正常 `2.5x` 放大，放大态全屏双击还原 `1x`；<br>② 首尾边界与回看已审照片有明确提示/角标；<br>③ `undoPromptPill` 有效触控高 `>= 46pt` 且上下四周点偏不误触胶囊/画布/底栏；<br>④ 新增与滑卡开始时不出现画布高度跳动 |
 | **P5a · 端侧人脸与闭眼检测模块** | 新增本地 Expo 模块 `modules/vision-face-detector`（iOS `Vision.framework` 双眼+EAR+左下角坐标翻转 + `PHAsset`/缓存图支持；Android ML Kit + demo 沙盒 mock）与 `faceZoomMath.ts` 纯函数库 | `modules/vision-face-detector/*`、`src/lib/photo-cull/faceZoomMath.ts`、`src/lib/photo-cull/demoProvider.ts`、`tests/toolkit-logic.test.mts` | ① Swift 层返回左上角 `[0,1]` 坐标且 `centerX` 严格从左到右排序；<br>② 自适应倍率 `[2.0x, 4.8x]` + 双眼锚点经 `clampZoomPan` 不露黑底；<br>③ 闭眼 EAR/概率及大侧脸/小脸防误报单测全绿；<br>④ iOS 真机原生构建通过且单张检测耗时 `<= 25ms` |
 | **P5b · 智能验脸巡检与跨图追脸交互** | 接入右下角悬浮 `[🙂 验脸]` 胶囊（防穿透兄弟层）、多人巡检态左右贴边 `26%` `0ms` 切脸、`1x` 中间双击磁吸、顶栏 `🙂 追脸锁` 跨帧匹配与放大态直接判片 | `src/components/photo-cull/SwipeDeckCard.tsx`、`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/zoomMath.ts` | ① 多人照点击右下角胶囊从最左人脸起逐个巡检，点两侧边缘切上一张/下一张脸，点 `×` 或中间双击回 `1x` 后恢复切照片；<br>② 含闭眼人脸正确展示「疑似闭眼」警示且不自动淘汰；<br>③ 点击右下角悬浮胶囊不穿透触发右边缘切图；<br>④ 开启 `🙂 追脸锁` 切卡自动追焦同行主角脸部 |
+| **P6a · 断点续审与退场同步闭环** | 持久化 `lastSession` 与按范围隔离的断点续审书签（`anchorAssetId` + 时间戳顺延兜底 + 跨页深自动续拉 + `sessionSkippedIds` 保留）；首页「最近审过」快切与底部 `StickyResumeBar`（一键续审 + 一键同步）；退滑卡台有草稿弹出底部 `DeckExitConfirmSheet`；`Deck ↔ Review` 原路返回且提交完原地变身 `▶ 继续评审` | `src/lib/photo-cull/types.ts`、`cullPersistence.ts`、`cullEngine.ts`、`src/components/photo-cull/DeckExitConfirmSheet.tsx`、`src/app/tools/photo-cull.tsx`、`tests/toolkit-logic.test.mts` | ① 评到一半退滑卡台或退出工具页再进，自动恢复原数据源/空间/目录/相册并定位至上次断点；<br>② 有未同步草稿退出滑卡台触发底部轻抽屉，支持「立即同步并退出」「同步并继续审」「暂存退出」「取消」；<br>③ 从复查页提交完毕后原地直接点 `▶ 继续评审` 返回牌桌，不丢游标 |
+| **P6b · 全链路拇指可达主控舱** | NAS 滑卡底栏去重整合为单层高可达主控舱（左下 `⌄ 暂离` + `4★优选` 突出 + 长按 `待标星` 同步）；顶栏精简为进度胶囊并带续审 `回首张` 条；右下角 `[🙂 验脸]` 就近接入 `[🔒 追脸]` 开关；非连拍单图按需收起胶片条；复查大图底部就地改判 `1★/3★/4★/5★` | `src/components/photo-cull/FaceInspectFloatingPill.tsx`、`AssetPreviewModal.tsx`、`src/app/tools/photo-cull.tsx`、`tests/toolkit-logic.test.mts` | ① NAS 底栏不再重复堆叠两排星标与撤回；<br>② 单手拇指在屏幕下半区可完成暂离、4★优选、追脸锁开关、胶片显隐与复查大图就地改星级 |
 
 ### 多机协同与提交规范
 

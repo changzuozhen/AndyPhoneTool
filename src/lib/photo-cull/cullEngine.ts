@@ -694,10 +694,15 @@ export function createInitialDeckState(
   reviewedIds: Record<string, CullDecision> = {},
   pendingMutations: Record<string, PendingMutation> = {},
   sessionSkippedIds: string[] = [],
+  initialIndex = 0,
 ): CullDeckState {
+  const safeIndex =
+    assets.length === 0
+      ? 0
+      : Math.min(Math.max(0, Math.floor(initialIndex) || 0), assets.length - 1);
   return {
     assets,
-    currentIndex: 0,
+    currentIndex: safeIndex,
     reviewedIds: { ...reviewedIds },
     pendingMutations: { ...pendingMutations },
     sessionSkippedIds: [...sessionSkippedIds],
@@ -716,9 +721,12 @@ export type DeckAction =
     }
   | { type: 'UNDO' }
   | { type: 'JUMP_TO_ASSET'; assetId: string }
+  | { type: 'JUMP_TO_INDEX'; index: number }
   | { type: 'STEP_RELATIVE'; delta: number }
   | { type: 'RESCUE_PENDING'; assetId: string }
   | { type: 'RESCUE_BATCH'; assetIds: string[] }
+  | { type: 'UPDATE_PENDING_STAR'; assetId: string; starRating: 1 | 3 | 4 | 5; now?: number }
+  | { type: 'REMOVE_DELETED_ASSETS'; removedIds: string[] }
   | { type: 'TOGGLE_ZOOM_LOCK'; scale?: number }
   | { type: 'SET_ZOOM_LOCK'; locked: boolean; scale?: number }
   | { type: 'APPEND_ASSETS'; assets: CullAsset[] }
@@ -882,6 +890,13 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       return { ...state, currentIndex: idx };
     }
 
+    case 'JUMP_TO_INDEX': {
+      if (state.assets.length === 0) return state;
+      const safeIdx = Math.min(Math.max(0, Math.floor(action.index) || 0), state.assets.length - 1);
+      if (safeIdx === state.currentIndex) return state;
+      return { ...state, currentIndex: safeIdx };
+    }
+
     case 'STEP_RELATIVE': {
       if (state.assets.length === 0) return state;
       const maxIndex = Math.max(0, state.assets.length - 1);
@@ -967,6 +982,67 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         reviewedIds: nextReviewed,
         pendingMutations: nextPending,
         history: [...state.history, ...addedHistory],
+      };
+    }
+
+    case 'UPDATE_PENDING_STAR': {
+      const prevPending = state.pendingMutations[action.assetId];
+      if (!prevPending || prevPending.starRating === action.starRating) return state;
+      const nextDecision = mapNasRatingToDecision(action.starRating);
+      const nextLabel = formatNasStarLabel(action.starRating);
+      const updatedPending: PendingMutation = {
+        ...prevPending,
+        decision: nextDecision,
+        starRating: action.starRating,
+        createdAt: action.now ?? prevPending.createdAt,
+      };
+      return {
+        ...state,
+        reviewedIds: {
+          ...state.reviewedIds,
+          [action.assetId]: nextDecision,
+        },
+        pendingMutations: {
+          ...state.pendingMutations,
+          [action.assetId]: updatedPending,
+        },
+        history: [
+          ...state.history,
+          {
+            kind: 'retag',
+            source: prevPending.asset.source,
+            assetId: action.assetId,
+            assetFilename: prevPending.asset.filename,
+            prevIndex: state.currentIndex,
+            prevDecision: state.reviewedIds[action.assetId],
+            decision: nextDecision,
+            capsuleLabel: nextLabel,
+            starRating: action.starRating,
+            prevPending,
+            newPending: updatedPending,
+          },
+        ],
+      };
+    }
+
+    case 'REMOVE_DELETED_ASSETS': {
+      if (action.removedIds.length === 0) return state;
+      const removedSet = new Set(action.removedIds);
+      let shiftBeforeCurrent = 0;
+      for (let i = 0; i < state.currentIndex && i < state.assets.length; i += 1) {
+        if (removedSet.has(state.assets[i].id)) {
+          shiftBeforeCurrent += 1;
+        }
+      }
+      const nextAssets = state.assets.filter((a) => !removedSet.has(a.id));
+      const nextIndex = Math.max(
+        0,
+        Math.min(state.currentIndex - shiftBeforeCurrent, nextAssets.length),
+      );
+      return {
+        ...state,
+        assets: nextAssets,
+        currentIndex: nextIndex,
       };
     }
 
@@ -1176,6 +1252,9 @@ export function formatCompactUndoAction(entry: HistoryEntry): string {
       entry.source === 'synology' || typeof entry.prevPending?.starRating === 'number';
     return isNas ? '已撤回星标' : '已救回';
   }
+  if (entry.kind === 'retag') {
+    return `改标 ${formatNasStarLabel(entry.starRating)}`;
+  }
   if (entry.targetAlbumName) {
     return `归入「${entry.targetAlbumName}」`;
   }
@@ -1194,6 +1273,9 @@ export function formatLastActionLabel(entry: HistoryEntry): string {
     const isNas =
       entry.source === 'synology' || typeof entry.prevPending?.starRating === 'number';
     return `${isNas ? '已撤回星标' : '已救回'}${suffix}`;
+  }
+  if (entry.kind === 'retag') {
+    return `改标 ${formatNasStarLabel(entry.starRating)}${suffix}`;
   }
   if (entry.targetAlbumName) {
     return `归入「${entry.targetAlbumName}」${suffix}`;
@@ -1564,6 +1646,7 @@ export interface FaceInspectPillModel {
   hasBlinkWarning: boolean;
   showNextChevron: boolean;
   showCloseButton: boolean;
+  faceTrackLocked?: boolean;
 }
 
 /**
@@ -1576,9 +1659,12 @@ export function resolveFaceInspectPillModel(params: {
   faces: readonly DetectedFace[];
   inspectActive: boolean;
   activeFaceIndex: number;
+  faceTrackLocked?: boolean;
 }): FaceInspectPillModel {
-  const { faces, inspectActive, activeFaceIndex } = params;
+  const { faces, inspectActive, activeFaceIndex, faceTrackLocked } = params;
   const total = faces.length;
+  const trackPatch =
+    typeof faceTrackLocked === 'boolean' ? { faceTrackLocked } : {};
   if (total === 0) {
     return {
       visible: false,
@@ -1586,6 +1672,7 @@ export function resolveFaceInspectPillModel(params: {
       hasBlinkWarning: false,
       showNextChevron: false,
       showCloseButton: false,
+      ...trackPatch,
     };
   }
 
@@ -1598,6 +1685,7 @@ export function resolveFaceInspectPillModel(params: {
         hasBlinkWarning: true,
         showNextChevron: false,
         showCloseButton: false,
+        ...trackPatch,
       };
     }
     return {
@@ -1606,6 +1694,7 @@ export function resolveFaceInspectPillModel(params: {
       hasBlinkWarning: false,
       showNextChevron: false,
       showCloseButton: false,
+      ...trackPatch,
     };
   }
 
@@ -1618,5 +1707,6 @@ export function resolveFaceInspectPillModel(params: {
     hasBlinkWarning: blink,
     showNextChevron: total >= 2,
     showCloseButton: true,
+    ...trackPatch,
   };
 }

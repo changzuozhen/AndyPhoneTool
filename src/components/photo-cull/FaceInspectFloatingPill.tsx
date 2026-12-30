@@ -25,25 +25,30 @@ interface Props {
   faces: readonly DetectedFace[];
   inspectActive: boolean;
   activeFaceIndex: number;
+  faceTrackLocked?: boolean;
   dragX: SharedValue<number>;
   dragY: SharedValue<number>;
   onPressMain: () => void;
   onPressClose: () => void;
+  onToggleFaceTrackLock?: () => void;
 }
 
 export function FaceInspectFloatingPill({
   faces,
   inspectActive,
   activeFaceIndex,
+  faceTrackLocked = false,
   dragX,
   dragY,
   onPressMain,
   onPressClose,
+  onToggleFaceTrackLock,
 }: Props) {
   const model = resolveFaceInspectPillModel({
     faces,
     inspectActive,
     activeFaceIndex,
+    faceTrackLocked,
   });
 
   const pulseScale = useSharedValue(1);
@@ -126,6 +131,44 @@ export function FaceInspectFloatingPill({
               />
             )}
           </Pressable>
+
+          {inspectActive && onToggleFaceTrackLock && (
+            <>
+              <View style={styles.divider} />
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.selectionAsync();
+                  }
+                  onToggleFaceTrackLock();
+                }}
+                hitSlop={{ top: 6, bottom: 6, left: 2, right: 2 }}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  model.faceTrackLocked ? '解除跨图追脸锁' : '开启跨图追脸锁'
+                }
+                style={({ pressed }) => [
+                  styles.trackLockTouchArea,
+                  model.faceTrackLocked && styles.trackLockTouchAreaActive,
+                  pressed && { opacity: 0.75 },
+                ]}
+              >
+                <Ionicons
+                  name={model.faceTrackLocked ? 'lock-closed' : 'lock-open-outline'}
+                  size={12}
+                  color={model.faceTrackLocked ? '#090D14' : AppTheme.accentWarm}
+                />
+                <Text
+                  style={[
+                    styles.trackLockText,
+                    model.faceTrackLocked && { color: '#090D14' },
+                  ]}
+                >
+                  追脸
+                </Text>
+              </Pressable>
+            </>
+          )}
 
           {model.showCloseButton && (
             <>
@@ -211,6 +254,21 @@ const styles = StyleSheet.create({
     width: StyleSheet.hairlineWidth,
     height: 18,
     backgroundColor: 'rgba(255, 255, 255, 0.2)',
+  },
+  trackLockTouchArea: {
+    height: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 9,
+  },
+  trackLockTouchAreaActive: {
+    backgroundColor: AppTheme.accentWarm,
+  },
+  trackLockText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '800',
   },
   closeTouchArea: {
     height: '100%',
