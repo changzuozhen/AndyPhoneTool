@@ -1,6 +1,15 @@
 import { Command } from 'commander';
 
 import {
+  diagActions,
+  diagDiff,
+  diagExec,
+  diagMark,
+  diagPull,
+  diagSnapshot,
+  diagTail,
+} from './commands/diag.js';
+import {
   buildAndroid,
   buildIos,
   devAndroid,
@@ -230,6 +239,131 @@ export function createCli(): Command {
     .command('status')
     .description('查看当前 Git/Bundle 溯源文案与原生图标 journal 状态')
     .action(() => iconStatus());
+
+  const diag = program.command('diag').description('真机零人工日志拉取、状态快照与远程调试指令桥接');
+
+  diag
+    .command('pull')
+    .description('零点击从真机拉取日志与状态快照到 .aptool/diag/')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--json', '输出结构化 JSON')
+    .action(async (opts: { platform?: 'ios' | 'android'; device?: string; bundleId?: string; json?: boolean }) =>
+      diagPull(opts),
+    );
+
+  diag
+    .command('snapshot')
+    .description('采集并查看当前设备端状态快照（含各页面实时态与注册动作）')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--strict', '禁止离线回退缓存快照')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (opts: {
+        platform?: 'ios' | 'android';
+        device?: string;
+        bundleId?: string;
+        strict?: boolean;
+        json?: boolean;
+      }) => diagSnapshot(opts),
+    );
+
+  diag
+    .command('mark')
+    .description('向真机发送 logs.mark 打点锚点，供后续 diff 对照')
+    .argument('[label]', '锚点名称', 'manual-mark')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (
+        label: string,
+        opts: { platform?: 'ios' | 'android'; device?: string; bundleId?: string; json?: boolean },
+      ) => diagMark(label, opts),
+    );
+
+  diag
+    .command('diff')
+    .description('拉取并与指定 mark 或上次快照对比增量日志/错误/状态变更')
+    .option('--since-mark <label>', '按打点标签过滤起点')
+    .option('--since-ts <ms>', '按毫秒时间戳过滤起点')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (opts: {
+        sinceMark?: string;
+        sinceTs?: string;
+        platform?: 'ios' | 'android';
+        device?: string;
+        bundleId?: string;
+        json?: boolean;
+      }) => diagDiff(opts),
+    );
+
+  diag
+    .command('actions')
+    .description('列出设备端已注册可远程调用的调试动作')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--json', '输出结构化 JSON')
+    .action(async (opts: { platform?: 'ios' | 'android'; device?: string; bundleId?: string; json?: boolean }) =>
+      diagActions(opts),
+    );
+
+  diag
+    .command('exec')
+    .description('在真机执行已注册的远程调试动作（如 fault.inject_119 / nav.goto）')
+    .argument('<action>', '动作名称')
+    .option('--args <json>', 'JSON 参数对象')
+    .option('--timeout <ms>', '等待结果超时（默认 8000ms）')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (
+        action: string,
+        opts: {
+          args?: string;
+          timeout?: string;
+          platform?: 'ios' | 'android';
+          device?: string;
+          bundleId?: string;
+          json?: boolean;
+        },
+      ) => diagExec(action, opts),
+    );
+
+  diag
+    .command('tail')
+    .description('持续追踪真机日志（支持 L2 HTTP Live 流或自动降级 L1 物理轮询）')
+    .option('--live', '启动 L2 本地 HTTP 服务并唤醒手机端直推')
+    .option('--port <port>', 'L2 服务监听端口')
+    .option('--channel <channel>', '按日志通道过滤 (net|action|nav|lifecycle|error)')
+    .option('--level <level>', '按级别过滤 (info|warn|error|warn+)')
+    .option('-p, --platform <platform>', 'ios | android')
+    .option('-d, --device <name>', '指定设备名称或 UDID/serial')
+    .option('--bundle-id <id>', '覆盖 Bundle ID / Android 包名')
+    .option('--json', '按 NDJSON 格式逐行输出')
+    .action(
+      async (opts: {
+        live?: boolean;
+        port?: string;
+        channel?: string;
+        level?: string;
+        platform?: 'ios' | 'android';
+        device?: string;
+        bundleId?: string;
+        json?: boolean;
+      }) => diagTail(opts),
+    );
 
   program
     .command('package')

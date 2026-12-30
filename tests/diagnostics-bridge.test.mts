@@ -11,6 +11,12 @@ import {
   setSynologyFaultState,
 } from '../src/lib/diagnostics/debugRegistryLogic.ts';
 import {
+  computeDiagDiff,
+  findMarkEntry,
+  mergeDiagLogs,
+  parseDiagJsonl,
+} from '../packages/aptool/src/lib/diag/parser.ts';
+import {
   clampPillPosition,
   resolvePillPointFromRatio,
   snapPillToHorizontalEdge,
@@ -153,4 +159,40 @@ test('FloatingPillMath: 位置钳制、左右贴边吸附与光筛滑卡底部�
   assert.equal(restored.edge, 'right');
   assert.equal(restored.x, 390 - 10 - 78);
   assert.ok(restored.y >= 47 + 56);
+});
+
+test('aptool diag parser: JSONL 去重合并、mark 锚点查找、通道异常汇总与快照差异分析', () => {
+  const prevJsonl = [
+    JSON.stringify({ seq: 1, ts: 1000, iso: '2026-12-30T00:00:01.000Z', channel: 'nav', level: 'info', event: 'nav.route_change', message: '进入首页' }),
+    '{"broken": ',
+    JSON.stringify({ seq: 2, ts: 2000, iso: '2026-12-30T00:00:02.000Z', channel: 'action', level: 'info', event: 'debug.mark', message: '调试锚点: before-cull', meta: { label: 'before-cull' } }),
+  ].join('\n');
+
+  const currentJsonl = [
+    // 重复行应被去重
+    JSON.stringify({ seq: 2, ts: 2000, iso: '2026-12-30T00:00:02.000Z', channel: 'action', level: 'info', event: 'debug.mark', message: '调试锚点: before-cull', meta: { label: 'before-cull' } }),
+    JSON.stringify({ seq: 3, ts: 3000, iso: '2026-12-30T00:00:03.000Z', channel: 'net', level: 'warn', event: 'nas.api.request', message: '失败 119' }),
+    JSON.stringify({ seq: 4, ts: 4000, iso: '2026-12-30T00:00:04.000Z', channel: 'error', level: 'error', event: 'photo_cull.load_failed', message: '加载异常' }),
+  ].join('\n');
+
+  assert.equal(parseDiagJsonl(prevJsonl).length, 2);
+  const merged = mergeDiagLogs(prevJsonl, currentJsonl);
+  assert.equal(merged.length, 4);
+  assert.equal(findMarkEntry(merged, 'before-cull')?.seq, 2);
+
+  const diff = computeDiagDiff({
+    entries: merged,
+    sinceMark: 'before-cull',
+    baselineSnapshot: { snapshots: { app: { pathname: '/' }, photoCull: { viewMode: 'home' } } },
+    currentSnapshot: { snapshots: { app: { pathname: '/' }, photoCull: { viewMode: 'deck' } } },
+  });
+
+  assert.equal(diff.anchorFound, true);
+  assert.equal(diff.anchorLabel, 'before-cull');
+  assert.equal(diff.addedCount, 2);
+  assert.deepEqual(diff.countsByChannel, { net: 1, error: 1 });
+  assert.equal(diff.errors.length, 1);
+  assert.equal(diff.warnings.length, 1);
+  assert.equal(diff.netFailures.length, 1);
+  assert.deepEqual(diff.changedSnapshotKeys, ['photoCull']);
 });

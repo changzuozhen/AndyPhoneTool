@@ -44,6 +44,7 @@ aptool adr
 | `build android debug\|release` | 本地 APK 构建（自动注入调试图标） |
 | `build ios debug\|release` | iOS 构建（需 Xcode，自动注入调试图标） |
 | `icon preview\|apply\|restore\|status` | 调试 App Icon 预览图生成、原生工程注入与恢复 |
+| `diag pull\|snapshot\|mark\|diff\|actions\|exec\|tail` | 真机零点击日志拉取、状态快照与远程调试指令桥接 |
 | `package` | 交互选择平台及 debug/release 后构建 |
 | `env setup-cn` | 国内镜像配置 |
 | `shell install\|uninstall\|status` | zsh 集成 |
@@ -61,6 +62,9 @@ aptool adr
 | `bar` | `build android release` |
 | `bir` | `build ios release` |
 | `ic` | `icon preview` |
+| `dg` | `diag pull` |
+| `dgs` | `diag snapshot` |
+| `dgt` | `diag tail` |
 | `pkg` | `package` |
 | `rr` | `repeat` |
 

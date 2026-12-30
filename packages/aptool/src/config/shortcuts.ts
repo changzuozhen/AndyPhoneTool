@@ -6,6 +6,9 @@ export const shortcuts = {
   bar: 'build android release',
   bir: 'build ios release',
   ic: 'icon preview',
+  dg: 'diag pull',
+  dgs: 'diag snapshot',
+  dgt: 'diag tail',
   pkg: 'package',
   rr: 'repeat',
 } as const;
