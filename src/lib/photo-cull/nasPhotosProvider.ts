@@ -11,6 +11,7 @@ import {
 } from '@/lib/synology/formEncoding';
 import {
   buildNasBaseUrl,
+  downloadNasImageToCacheForVision,
   downloadSynologyThumbToCache,
   postSynologyForm,
   SynologyApiError,
@@ -512,6 +513,14 @@ export async function resolveNasThumbnailUriIfPinned(
   cacheKey: string,
 ): Promise<string | null> {
   return downloadSynologyThumbToCache(cfg, uri, cacheKey);
+}
+
+export async function resolveNasVisionCacheUri(
+  cfg: NasServerConfig,
+  uri: string,
+  cacheKey: string,
+): Promise<string | null> {
+  return downloadNasImageToCacheForVision(cfg, uri, cacheKey);
 }
 
 export async function updateNasPhotoRatings(

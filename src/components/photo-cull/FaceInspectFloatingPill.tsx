@@ -1,0 +1,222 @@
+/**
+ * 画布右下角内侧悬浮验脸胶囊（挂载在 SwipeDeckCard GestureDetector 上方的兄弟层）：
+ * - 外层 `pointerEvents="box-none"`，胶囊原生视图直接消费点击，绝不穿透触发卡片右边缘 26% 翻页手势；
+ * - 拖拽卡片（|dragX| > 18 || |dragY| > 18）时平滑淡出，不遮挡飞卡或画面主体；
+ * - 支持三态展示：1x 待检态（含闭眼暖色警示点）、巡检态主热区循环切脸 + 右侧独立 [×] 一键还原 1x。
+ */
+import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
+import React, { useEffect } from 'react';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import Animated, {
+  useAnimatedProps,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
+
+import { AppTheme } from '@/constants/theme';
+import { resolveFaceInspectPillModel } from '@/lib/photo-cull/cullEngine';
+import type { DetectedFace } from '@/lib/photo-cull/types';
+
+interface Props {
+  faces: readonly DetectedFace[];
+  inspectActive: boolean;
+  activeFaceIndex: number;
+  dragX: SharedValue<number>;
+  dragY: SharedValue<number>;
+  onPressMain: () => void;
+  onPressClose: () => void;
+}
+
+export function FaceInspectFloatingPill({
+  faces,
+  inspectActive,
+  activeFaceIndex,
+  dragX,
+  dragY,
+  onPressMain,
+  onPressClose,
+}: Props) {
+  const model = resolveFaceInspectPillModel({
+    faces,
+    inspectActive,
+    activeFaceIndex,
+  });
+
+  const pulseScale = useSharedValue(1);
+
+  useEffect(() => {
+    if (!model.visible) return;
+    pulseScale.value = withSequence(
+      withTiming(1.06, { duration: 70 }),
+      withTiming(1, { duration: 120 }),
+    );
+  }, [activeFaceIndex, inspectActive, model.visible, pulseScale]);
+
+  const wrapperAnimStyle = useAnimatedStyle(() => {
+    const dragging = Math.abs(dragX.value) > 18 || Math.abs(dragY.value) > 18;
+    return {
+      opacity: withTiming(dragging ? 0 : 1, { duration: 110 }),
+      transform: [{ scale: pulseScale.value }],
+    };
+  });
+
+  const wrapperAnimatedProps = useAnimatedProps(() => {
+    const dragging = Math.abs(dragX.value) > 18 || Math.abs(dragY.value) > 18;
+    return {
+      pointerEvents: (dragging ? 'none' : 'box-none') as 'none' | 'box-none',
+    };
+  });
+
+  if (!model.visible) {
+    return null;
+  }
+
+  return (
+    <View style={styles.overlayRoot} pointerEvents="box-none">
+      <Animated.View
+        animatedProps={wrapperAnimatedProps}
+        style={[styles.pillAnchor, wrapperAnimStyle]}
+      >
+        <View
+          style={[
+            styles.pillContainer,
+            inspectActive && styles.pillContainerInspect,
+            model.hasBlinkWarning && styles.pillContainerBlink,
+          ]}
+        >
+          <Pressable
+            onPress={() => {
+              if (Platform.OS !== 'web') {
+                void Haptics.selectionAsync();
+              }
+              onPressMain();
+            }}
+            hitSlop={{ top: 6, bottom: 6, left: 6, right: model.showCloseButton ? 2 : 6 }}
+            accessibilityRole="button"
+            accessibilityLabel={
+              inspectActive
+                ? `当前人脸 ${model.mainLabel}，点此切换下一张人脸`
+                : `验脸：${model.mainLabel}`
+            }
+            style={({ pressed }) => [
+              styles.mainTouchArea,
+              pressed && { opacity: 0.78 },
+            ]}
+          >
+            <Text style={styles.emojiIcon}>🙂</Text>
+            {model.hasBlinkWarning && <View style={styles.blinkDot} />}
+            <Text
+              style={[
+                styles.mainText,
+                model.hasBlinkWarning && { color: AppTheme.accentWarm },
+              ]}
+              numberOfLines={1}
+            >
+              {model.mainLabel}
+            </Text>
+            {model.showNextChevron && (
+              <Ionicons
+                name="caret-forward"
+                size={11}
+                color={model.hasBlinkWarning ? AppTheme.accentWarm : AppTheme.textSecondary}
+              />
+            )}
+          </Pressable>
+
+          {model.showCloseButton && (
+            <>
+              <View style={styles.divider} />
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.selectionAsync();
+                  }
+                  onPressClose();
+                }}
+                hitSlop={{ top: 6, bottom: 6, left: 2, right: 6 }}
+                accessibilityRole="button"
+                accessibilityLabel="退出验脸巡检"
+                style={({ pressed }) => [
+                  styles.closeTouchArea,
+                  pressed && { opacity: 0.75 },
+                ]}
+              >
+                <Ionicons name="close" size={15} color={AppTheme.textPrimary} />
+              </Pressable>
+            </>
+          )}
+        </View>
+      </Animated.View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  overlayRoot: {
+    ...StyleSheet.absoluteFill,
+  },
+  pillAnchor: {
+    position: 'absolute',
+    right: 18,
+    bottom: 12,
+  },
+  pillContainer: {
+    height: 37,
+    borderRadius: 999,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(10, 12, 18, 0.88)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.24)',
+    shadowColor: '#000',
+    shadowOpacity: 0.4,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+  },
+  pillContainerInspect: {
+    borderColor: 'rgba(77, 163, 255, 0.72)',
+    backgroundColor: 'rgba(12, 16, 26, 0.94)',
+  },
+  pillContainerBlink: {
+    borderColor: 'rgba(255, 179, 71, 0.82)',
+    backgroundColor: 'rgba(24, 17, 10, 0.94)',
+  },
+  mainTouchArea: {
+    height: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+  },
+  emojiIcon: {
+    fontSize: 13,
+  },
+  blinkDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: AppTheme.accentWarm,
+  },
+  mainText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  divider: {
+    width: StyleSheet.hairlineWidth,
+    height: 18,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+  },
+  closeTouchArea: {
+    height: '100%',
+    minWidth: 34,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

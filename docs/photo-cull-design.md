@@ -1,6 +1,6 @@
 # 相册滑卡整理（光筛 / Photo Cull）· 交互与架构设计规格
 
-> **状态**：P0–P4 已分阶段重构落地 · P5（端侧智能验脸、边缘切脸巡检 & 疑似闭眼提示）已锁定规格待实施 · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
+> **状态**：P0–P5 已分阶段重构落地 · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
 >
 > 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`）、`src/lib/synology/nasKeychain.ts`、`modules/vision-face-detector`。
 

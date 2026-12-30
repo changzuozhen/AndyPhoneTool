@@ -633,6 +633,32 @@ export async function downloadSynologyThumbToCache(
   return res?.ok && res.fileUri ? res.fileUri : null;
 }
 
+/**
+ * 为端侧 Vision / ML Kit 验脸统一下载（或 0ms 命中磁盘缓存）NAS 预览图，
+ * 兼容 HTTP、QuickConnect 公信 CA HTTPS 及已固定自签名指纹的 HTTPS。
+ */
+export async function downloadNasImageToCacheForVision(
+  cfg: NasServerConfig,
+  url: string,
+  cacheKey: string,
+): Promise<string | null> {
+  if (!NasTlsClient.isSupported() || !url) {
+    return null;
+  }
+  const normalized = normalizeNasServerEndpoint(cfg.host, cfg.scheme, cfg.port);
+  const pinnedSha256 =
+    cfg.scheme === 'https' && normalized.host
+      ? await getPinnedCertFingerprint(normalized.host, normalized.port)
+      : null;
+  const res = await NasTlsClient.downloadToCacheAsync({
+    url,
+    cacheKey,
+    pinnedSha256: pinnedSha256 ?? undefined,
+    timeoutMs: 15_000,
+  });
+  return res?.ok && res.fileUri ? res.fileUri : null;
+}
+
 export interface LoginSynologyOptions {
   otpCode?: string;
   rememberPassword?: boolean;

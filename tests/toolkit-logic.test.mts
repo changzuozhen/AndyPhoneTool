@@ -28,6 +28,7 @@ import {
   computeScopeCounts,
   createInitialDeckState,
   cullDeckReducer,
+  cycleZoomLockMode,
   DEFAULT_FAVORITE_ALBUM,
   extractCommittedOneStarNasAssets,
   filterAssetsByScope,
@@ -48,6 +49,7 @@ import {
   reconcileNasCleanupCandidates,
   reconcileReviewedIds,
   resolveAssetReviewBadge,
+  resolveFaceInspectPillModel,
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   selectNasGridThumbSize,
@@ -2447,4 +2449,143 @@ test('PhotoCull P5a-①..④: Vision 坐标翻转、从左到右排序、自适�
   assert.equal(startedIds.includes('stale-3'), false);
   assert.equal(startedIds.includes('stale-4'), false);
   assert.equal(queue.getCached('b1')?.assetId, 'b1');
+});
+
+test('PhotoCull P5b-①..④: 悬浮验脸胶囊三态与闭眼警示、多人巡检边缘切脸循环、追脸锁四态循环与跨帧追焦', () => {
+  const demoAssets = loadDemoAssets();
+  const groupAsset = demoAssets.find((a) => a.id === 'demo-group-1')!;
+  const groupFaces = getDemoFaceDetectionResult(groupAsset).faces;
+  const cam1Faces = getDemoFaceDetectionResult(demoAssets[0]).faces;
+  const cam2Faces = getDemoFaceDetectionResult(demoAssets[1]).faces; // blinkSuspected = true
+
+  // ① 0 人脸隐藏胶囊
+  assert.deepEqual(
+    resolveFaceInspectPillModel({ faces: [], inspectActive: false, activeFaceIndex: 0 }),
+    {
+      visible: false,
+      mainLabel: '',
+      hasBlinkWarning: false,
+      showNextChevron: false,
+      showCloseButton: false,
+    },
+  );
+
+  // ② 1x 待检态：正常单人/闭眼单人/含闭眼多人
+  assert.deepEqual(
+    resolveFaceInspectPillModel({ faces: cam1Faces, inspectActive: false, activeFaceIndex: 0 }),
+    {
+      visible: true,
+      mainLabel: '验脸',
+      hasBlinkWarning: false,
+      showNextChevron: false,
+      showCloseButton: false,
+    },
+  );
+  assert.deepEqual(
+    resolveFaceInspectPillModel({ faces: cam2Faces, inspectActive: false, activeFaceIndex: 0 }),
+    {
+      visible: true,
+      mainLabel: '疑似闭眼',
+      hasBlinkWarning: true,
+      showNextChevron: false,
+      showCloseButton: false,
+    },
+  );
+  assert.deepEqual(
+    resolveFaceInspectPillModel({ faces: groupFaces, inspectActive: false, activeFaceIndex: 0 }),
+    {
+      visible: true,
+      mainLabel: '3 · 疑似闭眼',
+      hasBlinkWarning: true,
+      showNextChevron: false,
+      showCloseButton: false,
+    },
+  );
+
+  // ③ 巡检放大态：多人从左到右逐脸切 + 闭眼脸显示「2/3 · 疑似闭眼」+ 左右边缘 26% 0ms 循环切脸
+  assert.deepEqual(
+    resolveFaceInspectPillModel({ faces: groupFaces, inspectActive: true, activeFaceIndex: 0 }),
+    {
+      visible: true,
+      mainLabel: '1/3',
+      hasBlinkWarning: false,
+      showNextChevron: true,
+      showCloseButton: true,
+    },
+  );
+  const idxAfterRight = cycleFaceIndex(0, groupFaces.length, 1);
+  assert.equal(idxAfterRight, 1);
+  assert.deepEqual(
+    resolveFaceInspectPillModel({
+      faces: groupFaces,
+      inspectActive: true,
+      activeFaceIndex: idxAfterRight,
+    }),
+    {
+      visible: true,
+      mainLabel: '2/3 · 疑似闭眼',
+      hasBlinkWarning: true,
+      showNextChevron: true,
+      showCloseButton: true,
+    },
+  );
+  const idxWrapLeft = cycleFaceIndex(0, groupFaces.length, -1);
+  assert.equal(idxWrapLeft, 2);
+
+  // 多人脸巡检放大态下左右 26% 热区返回 step_face，退出至 1x 后自动恢复切上一张/下一张照片
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 370,
+      viewportW: 400,
+      currentScale: 2.9,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: groupFaces.length,
+    }),
+    { action: 'step_face', delta: 1, side: 'right' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 370,
+      viewportW: 400,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: false,
+      faceCount: groupFaces.length,
+    }),
+    { action: 'step', delta: 1, side: 'right' },
+  );
+
+  // ④ 顶栏 zoomLockPill 四态循环（关闭 -> 🙂 追脸锁 -> 2.4x -> 3.6x -> 关闭）与跨图追脸
+  const step1 = cycleZoomLockMode('off', true);
+  assert.equal(step1.mode, 'face_track');
+  assert.equal(step1.label, '🙂 追脸锁');
+  assert.equal(step1.zoomLocked, true);
+
+  const step2 = cycleZoomLockMode(step1.mode, true);
+  assert.equal(step2.mode, 'fixed_2_4');
+  assert.equal(step2.zoomScale, 2.4);
+
+  const step3 = cycleZoomLockMode(step2.mode, true);
+  assert.equal(step3.mode, 'fixed_3_6');
+  assert.equal(step3.zoomScale, 3.6);
+
+  const step4 = cycleZoomLockMode(step3.mode, true);
+  assert.equal(step4.mode, 'off');
+  assert.equal(step4.zoomLocked, false);
+
+  // 端侧检测不可用时自动跳过追脸锁直达 2.4x
+  assert.equal(cycleZoomLockMode('off', false).mode, 'fixed_2_4');
+
+  // 连拍跨帧追脸：上一张锁定中间人物 (x≈0.51, y≈0.32)，下一张合照中匹配到最接近人物 #2
+  const trackedNext = matchFaceAcrossFrames({ x: 0.5, y: 0.33, boxWidth: 0.17 }, groupFaces);
+  assert.equal(trackedNext?.index, 2);
 });

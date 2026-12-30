@@ -7,6 +7,7 @@ import type {
   CullDeckState,
   CullScopeId,
   CullSortOrder,
+  DetectedFace,
   HistoryEntry,
   MonthSliceSummary,
   NasCleanupGroupItem,
@@ -18,6 +19,7 @@ import type {
   SynologyGroupFileMember,
   SynologyPhotosSpace,
   SynologyRawItem,
+  ZoomLockMode,
 } from './types';
 
 export const DEFAULT_FAVORITE_ALBUM = '光筛精选';
@@ -1363,5 +1365,130 @@ export function reconcileNasCleanupCandidates(
   return {
     remainingCandidates: candidates.filter((a) => !removedSet.has(a.id)),
     removedSet,
+  };
+}
+
+export interface ZoomLockStateDescriptor {
+  mode: ZoomLockMode;
+  zoomLocked: boolean;
+  zoomScale: number;
+  label: string;
+}
+
+export function describeZoomLockMode(mode: ZoomLockMode): ZoomLockStateDescriptor {
+  switch (mode) {
+    case 'face_track':
+      return {
+        mode: 'face_track',
+        zoomLocked: true,
+        zoomScale: 2.5,
+        label: '🙂 追脸锁',
+      };
+    case 'fixed_2_4':
+      return {
+        mode: 'fixed_2_4',
+        zoomLocked: true,
+        zoomScale: 2.4,
+        label: '2.4x',
+      };
+    case 'fixed_3_6':
+      return {
+        mode: 'fixed_3_6',
+        zoomLocked: true,
+        zoomScale: 3.6,
+        label: '3.6x',
+      };
+    case 'off':
+    default:
+      return {
+        mode: 'off',
+        zoomLocked: false,
+        zoomScale: 1,
+        label: '关闭',
+      };
+  }
+}
+
+/**
+ * 顶栏 zoomLockPill 四态循环：
+ * 关闭 -> 🙂 追脸锁（若当前端侧检测不可用则跳过）-> 2.4x -> 3.6x -> 关闭
+ */
+export function cycleZoomLockMode(
+  current: ZoomLockMode,
+  faceTrackAvailable = true,
+): ZoomLockStateDescriptor {
+  let next: ZoomLockMode;
+  if (current === 'off') {
+    next = faceTrackAvailable ? 'face_track' : 'fixed_2_4';
+  } else if (current === 'face_track') {
+    next = 'fixed_2_4';
+  } else if (current === 'fixed_2_4') {
+    next = 'fixed_3_6';
+  } else {
+    next = 'off';
+  }
+  return describeZoomLockMode(next);
+}
+
+export interface FaceInspectPillModel {
+  visible: boolean;
+  mainLabel: string;
+  hasBlinkWarning: boolean;
+  showNextChevron: boolean;
+  showCloseButton: boolean;
+}
+
+/**
+ * 计算画布右下角悬浮验脸胶囊的三态显示模型：
+ * - 0 人脸：隐藏；
+ * - 1x 待检态：显示「验脸 / 验脸 N」或「疑似闭眼 / N · 疑似闭眼」；
+ * - 巡检放大态：显示「k/N」或「k/N · 疑似闭眼」+ 多人下一张箭头 + 独立关闭按钮 ×。
+ */
+export function resolveFaceInspectPillModel(params: {
+  faces: readonly DetectedFace[];
+  inspectActive: boolean;
+  activeFaceIndex: number;
+}): FaceInspectPillModel {
+  const { faces, inspectActive, activeFaceIndex } = params;
+  const total = faces.length;
+  if (total === 0) {
+    return {
+      visible: false,
+      mainLabel: '',
+      hasBlinkWarning: false,
+      showNextChevron: false,
+      showCloseButton: false,
+    };
+  }
+
+  if (!inspectActive) {
+    const anyBlink = faces.some((f) => f.blinkSuspected);
+    if (anyBlink) {
+      return {
+        visible: true,
+        mainLabel: total === 1 ? '疑似闭眼' : `${total} · 疑似闭眼`,
+        hasBlinkWarning: true,
+        showNextChevron: false,
+        showCloseButton: false,
+      };
+    }
+    return {
+      visible: true,
+      mainLabel: total === 1 ? '验脸' : `验脸 ${total}`,
+      hasBlinkWarning: false,
+      showNextChevron: false,
+      showCloseButton: false,
+    };
+  }
+
+  const safeIdx = ((activeFaceIndex % total) + total) % total;
+  const activeFace = faces[safeIdx];
+  const blink = Boolean(activeFace?.blinkSuspected);
+  return {
+    visible: true,
+    mainLabel: blink ? `${safeIdx + 1}/${total} · 疑似闭眼` : `${safeIdx + 1}/${total}`,
+    hasBlinkWarning: blink,
+    showNextChevron: total >= 2,
+    showCloseButton: true,
   };
 }

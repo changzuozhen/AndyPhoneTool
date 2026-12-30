@@ -51,6 +51,7 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
+import { FaceInspectFloatingPill } from '@/components/photo-cull/FaceInspectFloatingPill';
 import { NasOneStarCleanupModal } from '@/components/photo-cull/NasOneStarCleanupModal';
 import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
@@ -68,6 +69,7 @@ import {
   computeScopeCounts,
   createInitialDeckState,
   cullDeckReducer,
+  cycleZoomLockMode,
   DEFAULT_FAVORITE_ALBUM,
   extractCommittedOneStarNasAssets,
   filterAssetsByScope,
@@ -104,7 +106,9 @@ import {
   togglePinCameraPreset,
   upsertCameraPreset,
 } from '@/lib/photo-cull/cullPersistence';
-import { loadDemoAssets } from '@/lib/photo-cull/demoProvider';
+import { getDemoFaceDetectionResult, loadDemoAssets } from '@/lib/photo-cull/demoProvider';
+import { FaceDetectionLruQueue } from '@/lib/photo-cull/faceDetectionQueue';
+import { cycleFaceIndex, matchFaceAcrossFrames } from '@/lib/photo-cull/faceZoomMath';
 import {
   commitLocalFavoritesAndAlbums,
   commitLocalTrashBatch,
@@ -121,6 +125,7 @@ import {
   NasFolderNotFoundError,
   NasSharedSpaceRestrictedError,
   resolveNasThumbnailUriIfPinned,
+  resolveNasVisionCacheUri,
   updateNasPhotoRatings,
 } from '@/lib/photo-cull/nasPhotosProvider';
 import type {
@@ -131,6 +136,8 @@ import type {
   CullGestureMode,
   CullScopeId,
   CullSortOrder,
+  DetectedFace,
+  FaceDetectionResult,
   NasAlbumEntry,
   NasBrowseMode,
   NasCleanupGroupItem,
@@ -140,7 +147,9 @@ import type {
   QuickCapsule,
   ReviewFilterId,
   SynologyPhotosSpace,
+  ZoomLockMode,
 } from '@/lib/photo-cull/types';
+import VisionFaceDetector from 'vision-face-detector';
 import {
   classifyNasNetworkError,
   detectSuspiciousNasHost,
@@ -641,12 +650,149 @@ export default function PhotoCullScreen() {
 
   // 切卡或离开滑卡台时重置拖拽共享值、胶囊暂存与首尾边界提示
   const currentDeckAssetId = deckState.assets[deckState.currentIndex]?.id ?? null;
+  const currentDeckAsset = deckState.assets[deckState.currentIndex] ?? null;
+  const nextDeckAsset = deckState.assets[deckState.currentIndex + 1] ?? null;
+
+  const faceQueueRef = useRef<FaceDetectionLruQueue | null>(null);
+  if (!faceQueueRef.current) {
+    faceQueueRef.current = new FaceDetectionLruQueue({ maxConcurrency: 2, maxCacheEntries: 128 });
+  }
+  const [faceDetectionMap, setFaceDetectionMap] = useState<Record<string, FaceDetectionResult>>({});
+  const [faceInspectState, setFaceInspectState] = useState<{ active: boolean; faceIndex: number }>({
+    active: false,
+    faceIndex: 0,
+  });
+  const [zoomLockMode, setZoomLockMode] = useState<ZoomLockMode>('off');
+  const trackedFaceAnchorRef = useRef<{ x: number; y: number; boxWidth?: number } | null>(null);
+  const resolvedNasUrisRef = useRef(resolvedNasUris);
+  resolvedNasUrisRef.current = resolvedNasUris;
+  const nasCfgRef = useRef(nasCfg);
+  nasCfgRef.current = nasCfg;
+
+  const currentAssetFaces = useMemo<DetectedFace[]>(() => {
+    if (!currentDeckAssetId) return [];
+    return faceDetectionMap[currentDeckAssetId]?.faces ?? [];
+  }, [currentDeckAssetId, faceDetectionMap]);
+
+  const runAssetFaceDetection = useCallback(
+    async (rawAsset: CullAsset): Promise<FaceDetectionResult | null> => {
+      if (rawAsset.mediaType !== 'photo') {
+        return {
+          assetId: rawAsset.id,
+          imageWidth: rawAsset.width || 0,
+          imageHeight: rawAsset.height || 0,
+          faces: [],
+          durationMs: 0,
+        };
+      }
+      if (rawAsset.source === 'demo') {
+        return getDemoFaceDetectionResult(rawAsset);
+      }
+      if (!VisionFaceDetector.isSupported()) {
+        return null;
+      }
+      if (rawAsset.source === 'local') {
+        return VisionFaceDetector.detectFacesAsync({
+          assetId: rawAsset.id,
+          fileUri: rawAsset.previewUri || rawAsset.uri,
+          localIdentifier: rawAsset.id,
+          maxDimension: 1280,
+        });
+      }
+      if (rawAsset.source === 'synology') {
+        const cachedLocal =
+          resolvedNasUrisRef.current[`${rawAsset.id}:preview`] ??
+          resolvedNasUrisRef.current[rawAsset.id];
+        const targetUrl = rawAsset.previewUri || rawAsset.uri;
+        const localFileUri =
+          cachedLocal ??
+          (await resolveNasVisionCacheUri(
+            nasCfgRef.current,
+            targetUrl,
+            `${rawAsset.id}_preview`,
+          ));
+        if (!localFileUri) {
+          return null;
+        }
+        if (!cachedLocal) {
+          setResolvedNasUris((prev) =>
+            prev[`${rawAsset.id}:preview`]
+              ? prev
+              : { ...prev, [`${rawAsset.id}:preview`]: localFileUri },
+          );
+        }
+        return VisionFaceDetector.detectFacesAsync({
+          assetId: rawAsset.id,
+          fileUri: localFileUri,
+          maxDimension: 1280,
+        });
+      }
+      return null;
+    },
+    [],
+  );
+
+  // 滑卡台预检测队列：优先检测当前主卡并后台预检下一张，切卡自动取消过期低优请求
+  useEffect(() => {
+    if (viewMode !== 'deck' || !currentDeckAsset) return;
+    const queue = faceQueueRef.current;
+    if (!queue) return;
+
+    const targets = [
+      {
+        assetId: currentDeckAsset.id,
+        priority: 0,
+        run: () => runAssetFaceDetection(currentDeckAsset),
+      },
+    ];
+    if (nextDeckAsset) {
+      targets.push({
+        assetId: nextDeckAsset.id,
+        priority: 1,
+        run: () => runAssetFaceDetection(nextDeckAsset),
+      });
+    }
+
+    queue.scheduleWindow(targets, (result) => {
+      setFaceDetectionMap((prev) => {
+        if (prev[result.assetId] === result) return prev;
+        return { ...prev, [result.assetId]: result };
+      });
+    });
+  }, [currentDeckAsset, nextDeckAsset, runAssetFaceDetection, viewMode]);
+
   useEffect(() => {
     dragX.value = 0;
     dragY.value = 0;
     pendingCapsuleRef.current = null;
     setBoundaryNotice(null);
   }, [currentDeckAssetId, dragX, dragY, viewMode]);
+
+  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 自动追焦同行主角；非追脸锁模式切卡恢复 1x
+  useEffect(() => {
+    if (viewMode !== 'deck' || !currentDeckAssetId) {
+      setFaceInspectState((prev) => (prev.active ? { active: false, faceIndex: 0 } : prev));
+      return;
+    }
+    if (zoomLockMode === 'face_track') {
+      if (currentAssetFaces.length > 0) {
+        const matched = matchFaceAcrossFrames(trackedFaceAnchorRef.current, currentAssetFaces);
+        const idx = matched ? Math.max(0, matched.index - 1) : 0;
+        const chosen = currentAssetFaces[idx];
+        if (chosen) {
+          trackedFaceAnchorRef.current = {
+            ...(chosen.eyeCenter ?? chosen.center),
+            boxWidth: chosen.box.width,
+          };
+        }
+        setFaceInspectState({ active: true, faceIndex: idx });
+      } else {
+        setFaceInspectState({ active: false, faceIndex: 0 });
+      }
+      return;
+    }
+    setFaceInspectState({ active: false, faceIndex: 0 });
+  }, [currentAssetFaces, currentDeckAssetId, viewMode, zoomLockMode]);
 
   useEffect(() => {
     if (deckState.history.length > 0) {
@@ -1348,14 +1494,95 @@ export default function PhotoCullScreen() {
       void Haptics.selectionAsync();
     }
     lockedViewportRef.current = null;
-    if (!deckState.zoomLocked) {
-      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 2.5 });
-    } else if (deckState.zoomScale < 3.2) {
-      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 3.5 });
+    const faceTrackAvailable = source === 'demo' || VisionFaceDetector.isSupported();
+    const next = cycleZoomLockMode(zoomLockMode, faceTrackAvailable);
+    setZoomLockMode(next.mode);
+    dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: next.zoomLocked, scale: next.zoomScale });
+
+    if (next.mode === 'face_track') {
+      if (currentAssetFaces.length > 0) {
+        const matched = matchFaceAcrossFrames(trackedFaceAnchorRef.current, currentAssetFaces);
+        const idx = matched ? Math.max(0, matched.index - 1) : 0;
+        const chosen = currentAssetFaces[idx];
+        if (chosen) {
+          trackedFaceAnchorRef.current = {
+            ...(chosen.eyeCenter ?? chosen.center),
+            boxWidth: chosen.box.width,
+          };
+        }
+        setFaceInspectState({ active: true, faceIndex: idx });
+      }
+    } else if (next.mode === 'off') {
+      trackedFaceAnchorRef.current = null;
+      setFaceInspectState({ active: false, faceIndex: 0 });
     } else {
-      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+      setFaceInspectState({ active: false, faceIndex: 0 });
     }
   };
+
+  const handleEnterFaceInspect = useCallback(
+    (zeroBasedIdx: number) => {
+      const totalFaces = currentAssetFaces.length;
+      if (totalFaces === 0) return;
+      const safeIdx = ((zeroBasedIdx % totalFaces) + totalFaces) % totalFaces;
+      const face = currentAssetFaces[safeIdx];
+      if (face) {
+        trackedFaceAnchorRef.current = {
+          ...(face.eyeCenter ?? face.center),
+          boxWidth: face.box.width,
+        };
+      }
+      setFaceInspectState({ active: true, faceIndex: safeIdx });
+    },
+    [currentAssetFaces],
+  );
+
+  const handleStepFace = useCallback(
+    (delta: -1 | 1, _side?: 'left' | 'right') => {
+      const totalFaces = currentAssetFaces.length;
+      if (totalFaces === 0) return;
+      setFaceInspectState((prev) => {
+        const nextIdx = cycleFaceIndex(prev.faceIndex, totalFaces, delta);
+        const face = currentAssetFaces[nextIdx];
+        if (face) {
+          trackedFaceAnchorRef.current = {
+            ...(face.eyeCenter ?? face.center),
+            boxWidth: face.box.width,
+          };
+        }
+        return { active: true, faceIndex: nextIdx };
+      });
+    },
+    [currentAssetFaces],
+  );
+
+  const handleExitFaceInspect = useCallback(() => {
+    setFaceInspectState({ active: false, faceIndex: 0 });
+    if (zoomLockMode === 'face_track') {
+      setZoomLockMode('off');
+      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+    }
+  }, [dispatchDeck, zoomLockMode]);
+
+  const handleFloatingFacePillMainPress = useCallback(() => {
+    const totalFaces = currentAssetFaces.length;
+    if (totalFaces === 0) return;
+    if (!faceInspectState.active) {
+      handleEnterFaceInspect(0);
+      return;
+    }
+    if (totalFaces === 1) {
+      handleExitFaceInspect();
+      return;
+    }
+    handleStepFace(1);
+  }, [
+    currentAssetFaces.length,
+    faceInspectState.active,
+    handleEnterFaceInspect,
+    handleExitFaceInspect,
+    handleStepFace,
+  ]);
 
   const handleCapsulePress = useCallback(
     (capsule: QuickCapsule) => {
@@ -2356,16 +2583,26 @@ export default function PhotoCullScreen() {
             <Pressable
               onPress={handleCycleZoomLock}
               accessibilityRole="button"
-              accessibilityLabel="切换对焦点锁定倍率"
+              accessibilityLabel="切换追脸锁或固定倍率锁定"
               style={[styles.zoomLockPill, deckState.zoomLocked && styles.zoomLockPillActive]}
             >
               <Ionicons
-                name={deckState.zoomLocked ? 'lock-closed' : 'scan'}
+                name={
+                  zoomLockMode === 'face_track'
+                    ? 'happy-outline'
+                    : deckState.zoomLocked
+                      ? 'lock-closed'
+                      : 'scan'
+                }
                 size={13}
                 color={deckState.zoomLocked ? '#090D14' : AppTheme.textPrimary}
               />
-              {deckState.zoomLocked && (
-                <Text style={styles.zoomLockText}>{deckState.zoomScale.toFixed(1)}x</Text>
+              {zoomLockMode === 'face_track' ? (
+                <Text style={styles.zoomLockText}>追脸锁</Text>
+              ) : (
+                deckState.zoomLocked && (
+                  <Text style={styles.zoomLockText}>{deckState.zoomScale.toFixed(1)}x</Text>
+                )
               )}
             </Pressable>
           </View>
@@ -2414,6 +2651,10 @@ export default function PhotoCullScreen() {
                 reviewBadge={currentReviewBadge}
                 zoomLocked={deckState.zoomLocked}
                 zoomScale={deckState.zoomScale}
+                zoomLockMode={zoomLockMode}
+                detectedFaces={currentAssetFaces}
+                faceInspectActive={faceInspectState.active}
+                activeFaceIndex={faceInspectState.faceIndex}
                 gestureMode={gestureMode}
                 canStepPrev={canStepPrev}
                 canStepNext={canStepNext}
@@ -2423,6 +2664,18 @@ export default function PhotoCullScreen() {
                 onSwipeDecision={handleCardSwipeDecision}
                 onStepRelative={(delta) => dispatchDeck({ type: 'STEP_RELATIVE', delta })}
                 onEdgeTapFeedback={triggerEdgeTapFeedback}
+                onEnterFaceInspect={handleEnterFaceInspect}
+                onStepFace={handleStepFace}
+                onExitFaceInspect={handleExitFaceInspect}
+              />
+              <FaceInspectFloatingPill
+                faces={currentAssetFaces}
+                inspectActive={faceInspectState.active}
+                activeFaceIndex={faceInspectState.faceIndex}
+                dragX={dragX}
+                dragY={dragY}
+                onPressMain={handleFloatingFacePillMainPress}
+                onPressClose={handleExitFaceInspect}
               />
               {/* 左右边缘轻点 ~220ms 高对比偏中上微闪方向浮标 */}
               <Animated.View

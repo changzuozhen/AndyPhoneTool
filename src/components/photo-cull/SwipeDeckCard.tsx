@@ -30,7 +30,17 @@ import Animated, {
 } from 'react-native-reanimated';
 import { AppTheme } from '@/constants/theme';
 import { formatDurationSec, type AssetReviewBadge } from '@/lib/photo-cull/cullEngine';
-import type { CullAsset, CullDecision, CullGestureMode } from '@/lib/photo-cull/types';
+import {
+  computeFaceFocusTransform,
+  findMagneticFaceAtTap,
+} from '@/lib/photo-cull/faceZoomMath';
+import type {
+  CullAsset,
+  CullDecision,
+  CullGestureMode,
+  DetectedFace,
+  ZoomLockMode,
+} from '@/lib/photo-cull/types';
 import {
   CARD_PAN_MIN_DISTANCE_PT,
   clampZoomPan,
@@ -51,6 +61,7 @@ import {
 const FLING_VELOCITY = 740;
 const VERTICAL_THRESHOLD = 88;
 const CARD_STAGE_SIDE_INSET = 10;
+const EMPTY_FACES: DetectedFace[] = [];
 
 export interface SwipeDeckCardHandle {
   triggerSwipe: (decision: CullDecision) => void;
@@ -70,6 +81,10 @@ interface Props {
   reviewBadge?: AssetReviewBadge | null;
   zoomLocked: boolean;
   zoomScale: number;
+  zoomLockMode?: ZoomLockMode;
+  detectedFaces?: DetectedFace[];
+  faceInspectActive?: boolean;
+  activeFaceIndex?: number;
   gestureMode?: CullGestureMode;
   canStepPrev?: boolean;
   canStepNext?: boolean;
@@ -79,6 +94,9 @@ interface Props {
   onSwipeDecision: (decision: CullDecision) => void;
   onStepRelative?: (delta: -1 | 1) => void;
   onEdgeTapFeedback?: (side: 'left' | 'right', kind: 'step' | 'boundary') => void;
+  onEnterFaceInspect?: (zeroBasedIdx: number) => void;
+  onStepFace?: (delta: -1 | 1, side: 'left' | 'right') => void;
+  onExitFaceInspect?: () => void;
 }
 
 export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
@@ -90,6 +108,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       reviewBadge = null,
       zoomLocked,
       zoomScale,
+      zoomLockMode = 'off',
+      detectedFaces = EMPTY_FACES,
+      faceInspectActive = false,
+      activeFaceIndex = 0,
       gestureMode = 'four_way',
       canStepPrev = false,
       canStepNext = false,
@@ -99,6 +121,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onSwipeDecision,
       onStepRelative,
       onEdgeTapFeedback,
+      onEnterFaceInspect,
+      onStepFace,
+      onExitFaceInspect,
     },
     ref,
   ) => {
@@ -135,10 +160,21 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const hadActiveDragOrPinchSV = useSharedValue(false);
     const canStepPrevSV = useSharedValue(canStepPrev);
     const canStepNextSV = useSharedValue(canStepNext);
+    const facesSV = useSharedValue<DetectedFace[]>(detectedFaces);
+    const faceInspectActiveSV = useSharedValue(faceInspectActive);
+    const faceCountSV = useSharedValue(detectedFaces.length);
+    const faceHintOpacity = useSharedValue(0);
     useEffect(() => {
       canStepPrevSV.value = canStepPrev;
       canStepNextSV.value = canStepNext;
     }, [canStepNext, canStepNextSV, canStepPrev, canStepPrevSV]);
+    useEffect(() => {
+      facesSV.value = detectedFaces;
+      faceCountSV.value = detectedFaces.length;
+    }, [detectedFaces, faceCountSV, facesSV]);
+    useEffect(() => {
+      faceInspectActiveSV.value = faceInspectActive;
+    }, [faceInspectActive, faceInspectActiveSV]);
 
     const [displayZoom, setDisplayZoom] = useState(MIN_ZOOM);
     const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -148,6 +184,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     });
     const prevAssetIdRef = useRef<string | null>(null);
     const prevIsTopRef = useRef<boolean>(isTop);
+    const flashedHintAssetRef = useRef<string | null>(null);
     const isFlyingOutRef = useRef(false);
     const onSwipeDecisionRef = useRef(onSwipeDecision);
     onSwipeDecisionRef.current = onSwipeDecision;
@@ -155,6 +192,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     onStepRelativeRef.current = onStepRelative;
     const onEdgeTapFeedbackRef = useRef(onEdgeTapFeedback);
     onEdgeTapFeedbackRef.current = onEdgeTapFeedback;
+    const onEnterFaceInspectRef = useRef(onEnterFaceInspect);
+    onEnterFaceInspectRef.current = onEnterFaceInspect;
+    const onStepFaceRef = useRef(onStepFace);
+    onStepFaceRef.current = onStepFace;
+    const onExitFaceInspectRef = useRef(onExitFaceInspect);
+    onExitFaceInspectRef.current = onExitFaceInspect;
 
     const recordLockedViewport = useCallback(
       (scale: number, nextPanX: number, nextPanY: number) => {
@@ -204,11 +247,48 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onEdgeTapFeedbackRef.current?.(edgeSide, 'boundary');
     }, []);
 
+    const notifyEnterFaceInspect = useCallback((zeroBasedIdx: number) => {
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      onEnterFaceInspectRef.current?.(zeroBasedIdx);
+    }, []);
+
+    const notifyStepFace = useCallback((delta: -1 | 1, side: 'left' | 'right') => {
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      onEdgeTapFeedbackRef.current?.(side, 'step');
+      onStepFaceRef.current?.(delta, side);
+    }, []);
+
+    const notifyExitFaceInspect = useCallback(() => {
+      onExitFaceInspectRef.current?.();
+    }, []);
+
+    // 顶卡首次检出人脸时在对应位置闪现 ~400ms 极细四角微标后自动淡出，绝不常驻遮挡五官
+    useEffect(() => {
+      if (!isTop || detectedFaces.length === 0) {
+        faceHintOpacity.value = 0;
+        return;
+      }
+      if (flashedHintAssetRef.current === asset.id) return;
+      flashedHintAssetRef.current = asset.id;
+      faceHintOpacity.value = 0.9;
+      faceHintOpacity.value = withTiming(0, { duration: 420 });
+    }, [asset.id, detectedFaces.length, faceHintOpacity, isTop]);
+
+    const prevFaceInspectRef = useRef<boolean>(false);
+    const prevFaceIndexRef = useRef<number>(activeFaceIndex);
+
     useEffect(() => {
       const assetChanged = prevAssetIdRef.current !== asset.id;
       const becameTop = isTop && !prevIsTopRef.current;
+      const inspectToggledOff = prevFaceInspectRef.current && !faceInspectActive;
       prevAssetIdRef.current = asset.id;
       prevIsTopRef.current = isTop;
+      prevFaceInspectRef.current = faceInspectActive;
+      prevFaceIndexRef.current = activeFaceIndex;
 
       if (assetChanged || becameTop) {
         isFlyingOutRef.current = false;
@@ -226,8 +306,58 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         setLoadedSize({ w: asset.width || 0, h: asset.height || 0 });
       }
 
-      if (zoomLocked && isTop) {
+      if (!isTop) {
+        scaleSV.value = MIN_ZOOM;
+        panX.value = 0;
+        panY.value = 0;
+        lastReportedZoomSV.value = MIN_ZOOM;
+        setDisplayZoom(MIN_ZOOM);
+        return;
+      }
+
+      const activeFace =
+        faceInspectActive && detectedFaces.length > 0
+          ? detectedFaces[((activeFaceIndex % detectedFaces.length) + detectedFaces.length) % detectedFaces.length]
+          : null;
+
+      if (activeFace) {
+        const target = computeFaceFocusTransform({
+          face: activeFace,
+          viewportW: viewportW.value,
+          viewportH: viewportH.value,
+          imageW: asset.width || imgW.value,
+          imageH: asset.height || imgH.value,
+        });
+        if (assetChanged || becameTop) {
+          scaleSV.value = target.scale;
+          panX.value = target.panX;
+          panY.value = target.panY;
+        } else {
+          scaleSV.value = withTiming(target.scale, { duration: 190 });
+          panX.value = withTiming(target.panX, { duration: 190 });
+          panY.value = withTiming(target.panY, { duration: 190 });
+        }
+        lastReportedZoomSV.value = target.scale;
+        setDisplayZoom(Number(target.scale.toFixed(2)));
+        return;
+      }
+
+      if (inspectToggledOff && zoomLockMode !== 'face_track' && !zoomLocked) {
+        scaleSV.value = withTiming(MIN_ZOOM, { duration: 190 });
+        panX.value = withTiming(0, { duration: 190 });
+        panY.value = withTiming(0, { duration: 190 });
+        lastReportedZoomSV.value = MIN_ZOOM;
+        setDisplayZoom(MIN_ZOOM);
+        return;
+      }
+
+      if (zoomLocked && zoomLockMode !== 'face_track') {
         const savedSnap = lockedViewportRef?.current;
+        const primaryFace = detectedFaces[0];
+        const fallbackFocusX =
+          asset.focusPoint?.x ?? primaryFace?.eyeCenter?.x ?? primaryFace?.center.x;
+        const fallbackFocusY =
+          asset.focusPoint?.y ?? primaryFace?.eyeCenter?.y ?? primaryFace?.center.y;
         const target =
           savedSnap && savedSnap.hasCustomPan && Math.abs(savedSnap.scale - zoomScale) < 0.05
             ? (() => {
@@ -244,8 +374,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               })()
             : computeFocusPointTransform({
                 targetZoomScale: zoomScale,
-                focusX: asset.focusPoint?.x,
-                focusY: asset.focusPoint?.y,
+                focusX: fallbackFocusX,
+                focusY: fallbackFocusY,
                 viewportW: viewportW.value,
                 viewportH: viewportH.value,
                 imageW: asset.width || imgW.value,
@@ -276,13 +406,16 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         setDisplayZoom(MIN_ZOOM);
       }
     }, [
+      activeFaceIndex,
       asset.focusPoint?.x,
       asset.focusPoint?.y,
       asset.height,
       asset.id,
       asset.width,
+      detectedFaces,
       dragX,
       dragY,
+      faceInspectActive,
       hadActiveDragOrPinchSV,
       imgH,
       imgW,
@@ -298,6 +431,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       translateY,
       viewportH,
       viewportW,
+      zoomLockMode,
       zoomLocked,
       zoomScale,
     ]);
@@ -346,7 +480,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       panY.value = withTiming(0, { duration: 180 });
       lastReportedZoomSV.value = MIN_ZOOM;
       setDisplayZoom(MIN_ZOOM);
-    }, [lastReportedZoomSV, lockedViewportRef, panX, panY, scaleSV]);
+      if (faceInspectActive) {
+        onExitFaceInspectRef.current?.();
+      }
+    }, [faceInspectActive, lastReportedZoomSV, lockedViewportRef, panX, panY, scaleSV]);
 
     const pinchGesture = useMemo(
       () =>
@@ -402,6 +539,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               panY.value = withTiming(0, { duration: 180 });
               lastReportedZoomSV.value = MIN_ZOOM;
               runOnJS(setDisplayZoom)(MIN_ZOOM);
+              if (faceInspectActiveSV.value) {
+                runOnJS(notifyExitFaceInspect)();
+              }
               return;
             }
             const clampedScale = Math.min(scaleSV.value, MAX_ZOOM);
@@ -622,6 +762,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 currentScale: scaleSV.value,
                 isPinching: isPinching.value,
                 panMode: panMode.value,
+                faceInspectActive: faceInspectActiveSV.value,
+                faceCount: faceCountSV.value,
               })
             ) {
               stateManager.fail();
@@ -632,6 +774,34 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               0,
               Math.min(viewportW.value, e.x - CARD_STAGE_SIDE_INSET),
             );
+            if (scaleSV.value <= 1.05 && facesSV.value.length > 0) {
+              const matched = findMagneticFaceAtTap({
+                faces: facesSV.value,
+                tapX: innerTapX,
+                tapY: e.y,
+                viewportW: viewportW.value,
+                viewportH: viewportH.value,
+                imageW: imgW.value,
+                imageH: imgH.value,
+              });
+              if (matched) {
+                const faceTarget = computeFaceFocusTransform({
+                  face: matched,
+                  viewportW: viewportW.value,
+                  viewportH: viewportH.value,
+                  imageW: imgW.value,
+                  imageH: imgH.value,
+                });
+                scaleSV.value = withTiming(faceTarget.scale, { duration: 220 });
+                panX.value = withTiming(faceTarget.panX, { duration: 220 });
+                panY.value = withTiming(faceTarget.panY, { duration: 220 });
+                lastReportedZoomSV.value = faceTarget.scale;
+                runOnJS(setDisplayZoom)(Number(faceTarget.scale.toFixed(2)));
+                runOnJS(notifyEnterFaceInspect)(Math.max(0, matched.index - 1));
+                return;
+              }
+            }
+            const wasZoomed = scaleSV.value > 1.05;
             const target = computeDoubleTapTransform({
               currentScale: scaleSV.value,
               targetZoomScale: zoomLocked ? Math.max(2, zoomScale) : DEFAULT_DOUBLE_TAP_ZOOM,
@@ -647,13 +817,21 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             panY.value = withTiming(target.panY, { duration: 220 });
             lastReportedZoomSV.value = target.scale;
             runOnJS(setDisplayZoom)(Number(target.scale.toFixed(2)));
+            if (wasZoomed && faceInspectActiveSV.value) {
+              runOnJS(notifyExitFaceInspect)();
+            }
           }),
       [
+        faceCountSV,
+        faceInspectActiveSV,
+        facesSV,
         imgH,
         imgW,
         isPinching,
         isTop,
         lastReportedZoomSV,
+        notifyEnterFaceInspect,
+        notifyExitFaceInspect,
         panMode,
         panX,
         panY,
@@ -691,8 +869,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               hadActiveDragOrPinch: hadActiveDragOrPinchSV.value,
               canStepPrev: canStepPrevSV.value,
               canStepNext: canStepNextSV.value,
+              faceInspectActive: faceInspectActiveSV.value,
+              faceCount: faceCountSV.value,
             });
-            if (verdict.action === 'step') {
+            if (verdict.action === 'step_face') {
+              runOnJS(notifyStepFace)(verdict.delta, verdict.side);
+            } else if (verdict.action === 'step') {
               runOnJS(completeStep)(verdict.delta, verdict.side);
             } else if (verdict.action === 'boundary') {
               runOnJS(completeBoundaryTap)(verdict.side);
@@ -703,9 +885,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         canStepPrevSV,
         completeBoundaryTap,
         completeStep,
+        faceCountSV,
+        faceInspectActiveSV,
         hadActiveDragOrPinchSV,
         isPinching,
         isTop,
+        notifyStepFace,
         panMode,
         scaleSV,
         stageW,
@@ -811,6 +996,38 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       return { left, top, width: boxSize, height: boxSize };
     }, [asset.focusPoint, asset.height, asset.width, loadedSize.h, loadedSize.w, viewportSize.h, viewportSize.w]);
 
+    const faceHintBoxes = useMemo(() => {
+      if (!isTop || detectedFaces.length === 0 || viewportSize.w <= 0 || viewportSize.h <= 0) {
+        return [];
+      }
+      const srcW = loadedSize.w > 0 ? loadedSize.w : asset.width || 1200;
+      const srcH = loadedSize.h > 0 ? loadedSize.h : asset.height || 1600;
+      const { fitW, fitH } = computeFittedImageSize(viewportSize.w, viewportSize.h, srcW, srcH);
+      const offsetX = (viewportSize.w - fitW) / 2;
+      const offsetY = (viewportSize.h - fitH) / 2;
+      return detectedFaces.map((f) => ({
+        index: f.index,
+        blinkSuspected: f.blinkSuspected,
+        left: offsetX + f.box.x * fitW,
+        top: offsetY + f.box.y * fitH,
+        width: Math.max(18, f.box.width * fitW),
+        height: Math.max(18, f.box.height * fitH),
+      }));
+    }, [
+      asset.height,
+      asset.width,
+      detectedFaces,
+      isTop,
+      loadedSize.h,
+      loadedSize.w,
+      viewportSize.h,
+      viewportSize.w,
+    ]);
+
+    const faceHintAnimStyle = useAnimatedStyle(() => ({
+      opacity: faceHintOpacity.value,
+    }));
+
     const videoDurationText = asset.mediaType === 'video' ? formatDurationSec(asset.durationSec) : '';
 
     const reviewBadgeColors = reviewBadge
@@ -900,6 +1117,57 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                   <Text style={styles.focusTag}>AF</Text>
                 </View>
               )}
+              {faceHintBoxes.length > 0 && (
+                <Animated.View
+                  pointerEvents="none"
+                  style={[StyleSheet.absoluteFill, faceHintAnimStyle]}
+                >
+                  {faceHintBoxes.map((fb) => {
+                    const cornerColor = fb.blinkSuspected
+                      ? AppTheme.accentWarm
+                      : 'rgba(255,255,255,0.88)';
+                    return (
+                      <View
+                        key={fb.index}
+                        style={[
+                          styles.faceCornerFrame,
+                          {
+                            left: fb.left,
+                            top: fb.top,
+                            width: fb.width,
+                            height: fb.height,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.faceCornerTL,
+                            { borderColor: cornerColor },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.faceCornerTR,
+                            { borderColor: cornerColor },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.faceCornerBL,
+                            { borderColor: cornerColor },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.faceCornerBR,
+                            { borderColor: cornerColor },
+                          ]}
+                        />
+                      </View>
+                    );
+                  })}
+                </Animated.View>
+              )}
             </Animated.View>
 
             {/* 极简角标：不遮挡摄影主体（Phoom 沉浸暗房原则） */}
@@ -950,8 +1218,14 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               <View style={styles.rightPills}>
                 {zoomLocked && (
                   <View style={styles.lockBadge}>
-                    <Ionicons name="lock-closed" size={10} color="#090D14" />
-                    <Text style={styles.lockBadgeText}>{zoomScale.toFixed(1)}x</Text>
+                    <Ionicons
+                      name={zoomLockMode === 'face_track' ? 'happy-outline' : 'lock-closed'}
+                      size={10}
+                      color="#090D14"
+                    />
+                    <Text style={styles.lockBadgeText}>
+                      {zoomLockMode === 'face_track' ? '追脸' : `${zoomScale.toFixed(1)}x`}
+                    </Text>
                   </View>
                 )}
                 {displayZoom > 1.05 && (
@@ -1075,6 +1349,49 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     paddingHorizontal: 3,
     paddingVertical: 1,
+  },
+  faceCornerFrame: {
+    position: 'absolute',
+  },
+  faceCornerTL: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    width: 10,
+    height: 10,
+    borderTopWidth: 1.5,
+    borderLeftWidth: 1.5,
+    borderTopLeftRadius: 3,
+  },
+  faceCornerTR: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    width: 10,
+    height: 10,
+    borderTopWidth: 1.5,
+    borderRightWidth: 1.5,
+    borderTopRightRadius: 3,
+  },
+  faceCornerBL: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    width: 10,
+    height: 10,
+    borderBottomWidth: 1.5,
+    borderLeftWidth: 1.5,
+    borderBottomLeftRadius: 3,
+  },
+  faceCornerBR: {
+    position: 'absolute',
+    bottom: 0,
+    right: 0,
+    width: 10,
+    height: 10,
+    borderBottomWidth: 1.5,
+    borderRightWidth: 1.5,
+    borderBottomRightRadius: 3,
   },
   topOverlay: {
     position: 'absolute',
