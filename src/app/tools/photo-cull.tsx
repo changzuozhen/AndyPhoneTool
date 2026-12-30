@@ -75,6 +75,7 @@ import {
   filterPendingByTab,
   formatAssetMetaLine,
   formatCompactSize,
+  formatCompactUndoAction,
   formatDurationSec,
   formatLastActionLabel,
   formatNasStarLabel,
@@ -83,6 +84,7 @@ import {
   reconcileLocalPersistedReviewedIds,
   reconcileNasCleanupCandidates,
   reconcileReviewedIds,
+  resolveAssetReviewBadge,
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   shouldOfferPostCommitCleanup,
@@ -410,20 +412,38 @@ export default function PhotoCullScreen() {
   const otpInputRef = useRef<TextInput>(null);
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
-  // 拖拽进度共享值与左右边缘轻点 ~160ms 微闪浮标共享值（UI 线程）
+  // 拖拽进度共享值、左右边缘轻点 ~220ms 微闪浮标共享值、边界提示与撤回胶囊微动（UI 线程）
   const dragX = useSharedValue(0);
   const dragY = useSharedValue(0);
   const leftEdgeFlashOpacity = useSharedValue(0);
   const rightEdgeFlashOpacity = useSharedValue(0);
+  const undoPillScale = useSharedValue(1);
+  const [boundaryNotice, setBoundaryNotice] = useState<string | null>(null);
+  const boundaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
+    };
+  }, []);
 
   const triggerEdgeTapFeedback = useCallback(
     (side: 'left' | 'right', kind: 'step' | 'boundary') => {
       const targetSV = side === 'left' ? leftEdgeFlashOpacity : rightEdgeFlashOpacity;
-      const peak = kind === 'step' ? 0.88 : 0.32;
+      const peak = kind === 'step' ? 0.94 : 0.42;
       targetSV.value = withSequence(
-        withTiming(peak, { duration: 36 }),
-        withTiming(0, { duration: 130 }),
+        withTiming(peak, { duration: 40 }),
+        withTiming(0, { duration: 180 }),
       );
+      if (kind === 'boundary') {
+        setBoundaryNotice(side === 'left' ? '已是第 1 张' : '已是最后 1 张');
+        if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
+        boundaryTimerRef.current = setTimeout(() => {
+          setBoundaryNotice(null);
+        }, 950);
+      } else {
+        setBoundaryNotice(null);
+      }
     },
     [leftEdgeFlashOpacity, rightEdgeFlashOpacity],
   );
@@ -434,7 +454,7 @@ export default function PhotoCullScreen() {
       {
         scale: interpolate(
           leftEdgeFlashOpacity.value,
-          [0, 0.88],
+          [0, 0.94],
           [0.9, 1],
           Extrapolation.CLAMP,
         ),
@@ -447,12 +467,15 @@ export default function PhotoCullScreen() {
       {
         scale: interpolate(
           rightEdgeFlashOpacity.value,
-          [0, 0.88],
+          [0, 0.94],
           [0.9, 1],
           Extrapolation.CLAMP,
         ),
       },
     ],
+  }));
+  const undoPillAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: undoPillScale.value }],
   }));
 
   const clearNasModalErrors = useCallback(() => {
@@ -616,13 +639,21 @@ export default function PhotoCullScreen() {
     [dispatchDeck],
   );
 
-  // 切卡或离开滑卡台时重置拖拽共享值与胶囊暂存
+  // 切卡或离开滑卡台时重置拖拽共享值、胶囊暂存与首尾边界提示
   const currentDeckAssetId = deckState.assets[deckState.currentIndex]?.id ?? null;
   useEffect(() => {
     dragX.value = 0;
     dragY.value = 0;
     pendingCapsuleRef.current = null;
+    setBoundaryNotice(null);
   }, [currentDeckAssetId, dragX, dragY, viewMode]);
+
+  useEffect(() => {
+    if (deckState.history.length > 0) {
+      undoPillScale.value = 0.93;
+      undoPillScale.value = withTiming(1, { duration: 160 });
+    }
+  }, [deckState.history.length, undoPillScale]);
 
   // 启动水合：迁移旧版 v1 数据与历史 NAS 目录配置，加载 v2 分源草稿与偏好
   useEffect(() => {
@@ -2151,6 +2182,10 @@ export default function PhotoCullScreen() {
     () => (lastHistoryEntry ? formatLastActionLabel(lastHistoryEntry) : ''),
     [lastHistoryEntry],
   );
+  const compactUndoAction = useMemo(
+    () => (lastHistoryEntry ? formatCompactUndoAction(lastHistoryEntry) : ''),
+    [lastHistoryEntry],
+  );
 
   // 底栏动作按钮随拖拽实时高亮缩放（UI 线程）
   const isPhoomUp = gestureMode === 'phoom_up';
@@ -2248,12 +2283,21 @@ export default function PhotoCullScreen() {
 
   // === 视图 2：全屏 Phoom 沉浸滑卡台 ===
   if (viewMode === 'deck') {
+    const prevAsset = deckState.currentIndex > 0 ? deckState.assets[deckState.currentIndex - 1] : undefined;
     const currentAsset = deckState.assets[deckState.currentIndex];
     const nextAsset = deckState.assets[deckState.currentIndex + 1];
     const total = deckState.assets.length;
     const progress = total > 0 ? Math.min(1, deckState.currentIndex / total) : 1;
     const canStepPrev = deckState.currentIndex > 0;
     const canStepNext = deckState.currentIndex < total - 1;
+    const currentReviewBadge = currentAsset
+      ? resolveAssetReviewBadge({
+          asset: currentAsset,
+          pending: deckState.pendingMutations[currentAsset.id] ?? null,
+          reviewedDecision: deckState.reviewedIds[currentAsset.id],
+          isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
+        })
+      : null;
 
     return (
       <View style={[styles.rootDark, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
@@ -2335,11 +2379,24 @@ export default function PhotoCullScreen() {
         <View style={styles.deckStage}>
           {currentAsset ? (
             <>
+              {prevAsset && (
+                <SwipeDeckCard
+                  key={prevAsset.id}
+                  asset={mapAssetUri(prevAsset)}
+                  isTop={false}
+                  deckRole="prev"
+                  zoomLocked={false}
+                  zoomScale={1}
+                  gestureMode={gestureMode}
+                  onSwipeDecision={() => {}}
+                />
+              )}
               {nextAsset && (
                 <SwipeDeckCard
                   key={nextAsset.id}
                   asset={mapAssetUri(nextAsset)}
                   isTop={false}
+                  deckRole="next"
                   zoomLocked={false}
                   zoomScale={1}
                   gestureMode={gestureMode}
@@ -2353,6 +2410,8 @@ export default function PhotoCullScreen() {
                 ref={topCardRef}
                 asset={mapAssetUri(currentAsset)}
                 isTop={true}
+                deckRole="current"
+                reviewBadge={currentReviewBadge}
                 zoomLocked={deckState.zoomLocked}
                 zoomScale={deckState.zoomScale}
                 gestureMode={gestureMode}
@@ -2365,7 +2424,7 @@ export default function PhotoCullScreen() {
                 onStepRelative={(delta) => dispatchDeck({ type: 'STEP_RELATIVE', delta })}
                 onEdgeTapFeedback={triggerEdgeTapFeedback}
               />
-              {/* 左右边缘轻点 ~160ms 微闪方向浮标（跨切卡挂载保留，放大态不触发） */}
+              {/* 左右边缘轻点 ~220ms 高对比偏中上微闪方向浮标 */}
               <Animated.View
                 pointerEvents="none"
                 style={[styles.edgeFlashPill, styles.edgeFlashLeft, leftEdgeFlashAnim]}
@@ -2378,6 +2437,11 @@ export default function PhotoCullScreen() {
               >
                 <Ionicons name="chevron-forward" size={20} color={AppTheme.textPrimary} />
               </Animated.View>
+              {boundaryNotice && (
+                <View pointerEvents="none" style={styles.boundaryNoticePill}>
+                  <Text style={styles.boundaryNoticeText}>{boundaryNotice}</Text>
+                </View>
+              )}
             </>
           ) : (
             <View style={styles.emptyCard}>
@@ -2436,17 +2500,44 @@ export default function PhotoCullScreen() {
           )}
         </View>
 
-        {/* 照片下方单行等宽元数据条（Phoom 标志性排布，不遮挡照片主体） */}
+        {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 右侧 >=46pt 防误触撤回胶囊 */}
         {currentAsset && (
-          <View style={styles.metaStrip}>
-            <Text style={styles.metaIndex}>
-              {deckState.currentIndex + 1}/{total}
-            </Text>
-            <Text style={styles.metaDot}>·</Text>
-            <Text style={styles.metaDetail} numberOfLines={1} ellipsizeMode="middle">
-              {currentAsset.groupStem ? `${currentAsset.groupStem} · ` : ''}
-              {formatAssetMetaLine(currentAsset)}
-            </Text>
+          <View style={styles.stageFooterBar}>
+            <View style={styles.stageMetaCol} pointerEvents="none">
+              <Text style={styles.metaIndex}>
+                {deckState.currentIndex + 1}/{total}
+              </Text>
+              <Text style={styles.metaDot}>·</Text>
+              <Text style={styles.metaDetail} numberOfLines={1} ellipsizeMode="middle">
+                {currentAsset.groupStem ? `${currentAsset.groupStem} · ` : ''}
+                {formatAssetMetaLine(currentAsset)}
+              </Text>
+            </View>
+
+            {lastHistoryEntry && (
+              <Animated.View style={undoPillAnimStyle}>
+                <Pressable
+                  onPress={handleUndo}
+                  hitSlop={{ top: 5, bottom: 5, left: 8, right: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`点此撤销：${lastActionSummary}`}
+                  style={({ pressed }) => [
+                    styles.undoPromptPill,
+                    pressed && { opacity: 0.78, transform: [{ scale: 0.97 }] },
+                  ]}
+                >
+                  <Ionicons name="return-up-back" size={14} color={AppTheme.accentWarm} />
+                  <Text
+                    style={styles.undoPromptAction}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                  >
+                    {compactUndoAction}
+                  </Text>
+                  <Text style={styles.undoPromptCta}>· 撤回</Text>
+                </Pressable>
+              </Animated.View>
+            )}
           </View>
         )}
 
@@ -2476,22 +2567,6 @@ export default function PhotoCullScreen() {
               />
             )}
 
-            {/* 单行轻提示（仅显示上一步状态，不重复占用多余 Undo 按钮行高） */}
-            {lastHistoryEntry && (
-              <Pressable
-                onPress={handleUndo}
-                accessibilityRole="button"
-                accessibilityLabel={`点此撤销：${lastActionSummary}`}
-                style={({ pressed }) => [styles.slimUndoToast, pressed && { opacity: 0.78 }]}
-              >
-                <Ionicons name="return-up-back" size={13} color={AppTheme.accentWarm} />
-                <Text style={styles.slimUndoToastText} numberOfLines={1} ellipsizeMode="tail">
-                  {lastActionSummary}
-                </Text>
-                <Text style={styles.slimUndoToastLink}>撤回</Text>
-              </Pressable>
-            )}
-
             <View style={styles.phoomToolbar}>
               <View style={styles.toolbarLeft}>
                 <Pressable
@@ -2499,6 +2574,7 @@ export default function PhotoCullScreen() {
                     if (Platform.OS !== 'web') void Haptics.selectionAsync();
                     setAlbumDockOpen((v) => !v);
                   }}
+                  hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                   accessibilityRole="button"
                   accessibilityLabel={isNasMode ? '展开或收起星标栏' : '展开或收起相册栏'}
                   style={styles.toolItem}
@@ -2531,6 +2607,7 @@ export default function PhotoCullScreen() {
                     <Animated.View style={favBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
                         style={styles.toolItem}
@@ -2549,6 +2626,7 @@ export default function PhotoCullScreen() {
                     <Animated.View style={trashBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('trash')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
                         style={styles.toolItem}
@@ -2569,6 +2647,7 @@ export default function PhotoCullScreen() {
                     <Animated.View style={trashBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('trash')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
                         style={styles.toolItem}
@@ -2583,6 +2662,7 @@ export default function PhotoCullScreen() {
                     <Animated.View style={skipBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('skip')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel="仅本轮跳过"
                         style={styles.toolItem}
@@ -2595,6 +2675,7 @@ export default function PhotoCullScreen() {
                     <Animated.View style={favBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '5★ 精选' : '精选'}
                         style={styles.toolItem}
@@ -2609,6 +2690,7 @@ export default function PhotoCullScreen() {
                     <Animated.View style={keepBtnAnim}>
                       <Pressable
                         onPress={() => topCardRef.current?.triggerSwipe('keep')}
+                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
                         style={styles.toolItem}
@@ -2625,6 +2707,7 @@ export default function PhotoCullScreen() {
                 <Pressable
                   onPress={handleUndo}
                   disabled={undoCount === 0}
+                  hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                   accessibilityRole="button"
                   accessibilityLabel={undoCount > 0 ? `撤销上一步：${lastActionSummary}` : '撤销'}
                   style={[styles.toolItem, undoCount === 0 && { opacity: 0.3 }]}
@@ -4689,29 +4772,53 @@ const styles = StyleSheet.create({
   },
   slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
   slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
-  deckStage: { flex: 1, marginHorizontal: 10, marginTop: 6, marginBottom: 4 },
+  deckStage: { flex: 1, marginHorizontal: 0, marginTop: 6, marginBottom: 0 },
   edgeFlashPill: {
     position: 'absolute',
-    top: '45%',
+    top: '36%',
     width: 38,
     height: 52,
     borderRadius: 14,
-    backgroundColor: 'rgba(8,10,14,0.72)',
+    backgroundColor: 'rgba(8,10,14,0.8)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.25)',
+    borderColor: 'rgba(255,255,255,0.32)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  edgeFlashLeft: { left: 10 },
-  edgeFlashRight: { right: 10 },
+  edgeFlashLeft: { left: 18 },
+  edgeFlashRight: { right: 18 },
+  boundaryNoticePill: {
+    position: 'absolute',
+    top: 52,
+    alignSelf: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(8,10,14,0.86)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.55)',
+  },
+  boundaryNoticeText: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '800',
+  },
 
-  metaStrip: {
+  stageFooterBar: {
+    height: 42,
+    marginTop: 6,
+    marginBottom: 6,
+    paddingHorizontal: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 5,
-    gap: 6,
+    gap: 10,
+  },
+  stageMetaCol: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   metaIndex: {
     color: AppTheme.accentWarm,
@@ -4727,9 +4834,36 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
     flexShrink: 1,
   },
+  undoPromptPill: {
+    height: 36,
+    minWidth: 148,
+    maxWidth: 220,
+    borderRadius: 18,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(255,179,71,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.62)',
+  },
+  undoPromptAction: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  undoPromptCta: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '800',
+    flexShrink: 0,
+  },
 
   emptyCard: {
     flex: 1,
+    marginHorizontal: 10,
     justifyContent: 'center',
     alignItems: 'center',
     padding: 24,
@@ -4770,28 +4904,12 @@ const styles = StyleSheet.create({
   emptyUndoBtnText: { color: AppTheme.accentWarm, fontSize: 15, fontWeight: '700' },
 
   bottomDeckBar: {
-    paddingTop: 2,
+    paddingTop: 6,
     paddingBottom: 4,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: 'rgba(255,255,255,0.08)',
     backgroundColor: '#0B0D12',
   },
-  slimUndoToast: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'center',
-    gap: 5,
-    maxWidth: '92%',
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    marginBottom: 4,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,179,71,0.12)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.38)',
-  },
-  slimUndoToastText: { color: AppTheme.textPrimary, fontSize: 11, fontWeight: '600', flexShrink: 1 },
-  slimUndoToastLink: { color: AppTheme.accentWarm, fontSize: 11, fontWeight: '800' },
 
   phoomToolbar: {
     flexDirection: 'row',
@@ -4810,7 +4928,14 @@ const styles = StyleSheet.create({
     gap: 2,
     minWidth: 0,
   },
-  toolItem: { alignItems: 'center', gap: 2, minWidth: 26, flexShrink: 1 },
+  toolItem: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    minWidth: 42,
+    minHeight: 44,
+    flexShrink: 1,
+  },
   toolLabel: { color: AppTheme.textSecondary, fontSize: 9, fontWeight: '700' },
   undoIconWrap: { position: 'relative' },
   undoMiniBadge: {

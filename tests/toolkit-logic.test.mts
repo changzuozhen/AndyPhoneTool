@@ -35,6 +35,7 @@ import {
   filterPendingByTab,
   formatAssetMetaLine,
   formatCompactSize,
+  formatCompactUndoAction,
   formatDurationSec,
   formatLastActionLabel,
   formatNasStarLabel,
@@ -46,6 +47,7 @@ import {
   reconcileLocalPersistedReviewedIds,
   reconcileNasCleanupCandidates,
   reconcileReviewedIds,
+  resolveAssetReviewBadge,
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   selectNasGridThumbSize,
@@ -68,14 +70,20 @@ import {
   type StorageLike,
 } from '../src/lib/photo-cull/cullPersistence.ts';
 import {
+  CARD_PAN_MIN_DISTANCE_PT,
   clampZoomPan,
   computeDoubleTapTransform,
   computeFittedImageSize,
   computeFocusPointTransform,
   computeMaxPanBounds,
   computePinchTransform,
+  DOUBLE_TAP_MAX_DELAY_MS,
   EDGE_TAP_ZONE_RATIO,
   evaluateEdgeTapNavigation,
+  isTapInEdgeZone,
+  shouldFailDoubleTapOnTouchDown,
+  SINGLE_EDGE_TAP_MAX_DISTANCE_PT,
+  SINGLE_EDGE_TAP_MAX_DURATION_MS,
 } from '../src/lib/photo-cull/zoomMath.ts';
 import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
@@ -1312,10 +1320,10 @@ test('PhotoCull P0-④: NAS 方案 A 手势（左1★淘汰/右3★入库/上5�
 });
 
 test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双击放大/拖拽仲裁与首尾边界安全', () => {
-  assert.equal(EDGE_TAP_ZONE_RATIO, 0.24);
+  assert.equal(EDGE_TAP_ZONE_RATIO, 0.26);
   const W = 400;
 
-  // ① 热区划分：[0, 96) 左翻页，[96, 304] 中立区不翻页，(304, 400] 右翻页
+  // ① 热区划分：[0, 104) 左翻页，[104, 296] 中立安全区不翻页，(296, 400] 右翻页
   assert.deepEqual(
     evaluateEdgeTapNavigation({
       isTop: true,
@@ -1332,7 +1340,7 @@ test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双
   assert.deepEqual(
     evaluateEdgeTapNavigation({
       isTop: true,
-      tapX: 95.9,
+      tapX: 103.9,
       viewportW: W,
       currentScale: 1,
       isPinching: false,
@@ -1342,8 +1350,8 @@ test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双
     }),
     { action: 'step', delta: -1, side: 'left' },
   );
-  // 24% 与 76% 边界值均属于中立安全区，防单手握持或双击误切
-  for (const safeX of [96, 200, 304]) {
+  // 26% 与 74% 边界值均属于中立安全区，防单手握持或双击误切
+  for (const safeX of [104, 200, 296]) {
     assert.deepEqual(
       evaluateEdgeTapNavigation({
         isTop: true,
@@ -1361,7 +1369,7 @@ test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双
   assert.deepEqual(
     evaluateEdgeTapNavigation({
       isTop: true,
-      tapX: 304.1,
+      tapX: 296.1,
       viewportW: W,
       currentScale: 1,
       isPinching: false,
@@ -1910,4 +1918,254 @@ test('Synology Photos: API 版本协商（避免 Browse.Item v1 触发 120）与
   assert.match(mapSynologyError(114, 'foto'), /114/);
   assert.match(mapSynologyError(160, 'foto'), /160/);
   assert.match(mapSynologyError(642, 'foto'), /642/);
+});
+
+test('PhotoCull P4-①..④: 贴边 26% 0ms 快翻空间分治双击仲裁、拇指容差、回看已审角标与紧凑撤回摘要', () => {
+  assert.equal(EDGE_TAP_ZONE_RATIO, 0.26);
+  assert.equal(DOUBLE_TAP_MAX_DELAY_MS, 220);
+  assert.equal(SINGLE_EDGE_TAP_MAX_DURATION_MS, 380);
+  assert.equal(SINGLE_EDGE_TAP_MAX_DISTANCE_PT, 20);
+  assert.equal(CARD_PAN_MIN_DISTANCE_PT, 14);
+
+  const W = 400;
+  assert.equal(isTapInEdgeZone(0, W), true);
+  assert.equal(isTapInEdgeZone(103.9, W), true);
+  assert.equal(isTapInEdgeZone(104, W), false);
+  assert.equal(isTapInEdgeZone(296, W), false);
+  assert.equal(isTapInEdgeZone(296.1, W), true);
+  assert.equal(isTapInEdgeZone(400, W), true);
+
+  // ① 1x 态贴边 26% 立即 fail 掉 doubleTap，确保 0ms 连点翻页不被劫持；中间 26%–74% 保留双击放大
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 360,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 200,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+    }),
+    false,
+  );
+
+  // ② 普通放大态或单人脸放大态全区域保留双击一键还原 1x（不 fail doubleTap）
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 2.5,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: false,
+      faceCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 1,
+    }),
+    false,
+  );
+
+  // ③ 多人脸巡检放大态（N >= 2）：贴边 26% 再次 fail 掉 doubleTap，支持 0ms 切上一张/下一张脸；中间区双击退出还原 1x
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 200,
+      viewportW: W,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    false,
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: false,
+      canStepNext: false,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'step_face', delta: -1, side: 'left' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      viewportW: W,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: false,
+      canStepNext: false,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'step_face', delta: 1, side: 'right' },
+  );
+
+  // ④ 回看已审角标（NAS 禁“待删”红线 + 本地状态 + 本轮跳过）与紧凑撤回动作文案
+  const localAsset: CullAsset = {
+    id: 'local-1',
+    source: 'local',
+    mediaType: 'photo',
+    filename: 'IMG_1001.HEIC',
+    uri: 'ph://1',
+    width: 1200,
+    height: 1600,
+    createdAt: 1000,
+    fileSize: 2_000_000,
+  };
+  const nasAsset: CullAsset = {
+    id: 'syno:shared:10:dsc0001:101',
+    source: 'synology',
+    mediaType: 'photo',
+    filename: 'DSC0001.JPG',
+    uri: 'https://nas/101',
+    width: 1600,
+    height: 1067,
+    createdAt: 1000,
+    fileSize: 10_000_000,
+    rating: 0,
+  };
+
+  assert.deepEqual(
+    resolveAssetReviewBadge({
+      asset: localAsset,
+      pending: {
+        assetId: localAsset.id,
+        asset: localAsset,
+        decision: 'trash',
+        createdAt: 1,
+      },
+    }),
+    { label: '已标待删', tone: 'danger' },
+  );
+  assert.deepEqual(
+    resolveAssetReviewBadge({
+      asset: localAsset,
+      pending: {
+        assetId: localAsset.id,
+        asset: localAsset,
+        decision: 'keep',
+        targetAlbumName: '旅行记忆',
+        createdAt: 1,
+      },
+    }),
+    { label: '已归「旅行记忆」', tone: 'accent' },
+  );
+  assert.deepEqual(
+    resolveAssetReviewBadge({
+      asset: localAsset,
+      isSessionSkipped: true,
+    }),
+    { label: '本轮已跳过', tone: 'accent' },
+  );
+  assert.deepEqual(
+    resolveAssetReviewBadge({
+      asset: nasAsset,
+      pending: {
+        assetId: nasAsset.id,
+        asset: nasAsset,
+        decision: 'trash',
+        starRating: 1,
+        createdAt: 1,
+      },
+    }),
+    { label: '已标 1★ 淘汰', tone: 'danger' },
+  );
+  assert.deepEqual(
+    resolveAssetReviewBadge({
+      asset: nasAsset,
+      pending: {
+        assetId: nasAsset.id,
+        asset: nasAsset,
+        decision: 'keep',
+        starRating: 3,
+        createdAt: 1,
+      },
+    }),
+    { label: '已标 3★ 入库', tone: 'success' },
+  );
+  assert.equal(resolveAssetReviewBadge({ asset: localAsset }), null);
+
+  assert.equal(
+    formatCompactUndoAction({
+      kind: 'decide',
+      source: 'synology',
+      assetId: nasAsset.id,
+      assetFilename: nasAsset.filename,
+      prevIndex: 0,
+      decision: 'trash',
+      starRating: 1,
+      capsuleLabel: '1★ 淘汰',
+      prevPending: null,
+      newPending: null,
+    }),
+    '1★ 淘汰',
+  );
+  assert.equal(
+    formatCompactUndoAction({
+      kind: 'rescue',
+      source: 'local',
+      assetId: localAsset.id,
+      assetFilename: localAsset.filename,
+      prevIndex: 0,
+      prevPending: null,
+      newPending: null,
+    }),
+    '已救回',
+  );
 });

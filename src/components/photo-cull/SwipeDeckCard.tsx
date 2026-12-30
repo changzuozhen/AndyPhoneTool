@@ -29,22 +29,28 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { AppTheme } from '@/constants/theme';
-import { formatDurationSec } from '@/lib/photo-cull/cullEngine';
+import { formatDurationSec, type AssetReviewBadge } from '@/lib/photo-cull/cullEngine';
 import type { CullAsset, CullDecision, CullGestureMode } from '@/lib/photo-cull/types';
 import {
+  CARD_PAN_MIN_DISTANCE_PT,
   clampZoomPan,
   computeDoubleTapTransform,
   computeFittedImageSize,
   computeFocusPointTransform,
   computePinchTransform,
   DEFAULT_DOUBLE_TAP_ZOOM,
+  DOUBLE_TAP_MAX_DELAY_MS,
   evaluateEdgeTapNavigation,
   MAX_ZOOM,
   MIN_ZOOM,
+  shouldFailDoubleTapOnTouchDown,
+  SINGLE_EDGE_TAP_MAX_DISTANCE_PT,
+  SINGLE_EDGE_TAP_MAX_DURATION_MS,
 } from '@/lib/photo-cull/zoomMath';
 
 const FLING_VELOCITY = 740;
 const VERTICAL_THRESHOLD = 88;
+const CARD_STAGE_SIDE_INSET = 10;
 
 export interface SwipeDeckCardHandle {
   triggerSwipe: (decision: CullDecision) => void;
@@ -60,6 +66,8 @@ export interface LockedViewportSnapshot {
 interface Props {
   asset: CullAsset;
   isTop: boolean;
+  deckRole?: 'prev' | 'current' | 'next';
+  reviewBadge?: AssetReviewBadge | null;
   zoomLocked: boolean;
   zoomScale: number;
   gestureMode?: CullGestureMode;
@@ -78,6 +86,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     {
       asset,
       isTop,
+      deckRole,
+      reviewBadge = null,
       zoomLocked,
       zoomScale,
       gestureMode = 'four_way',
@@ -95,6 +105,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const { width: screenWidth, height: screenHeight } = useWindowDimensions();
     const horizontalThreshold = Math.max(76, screenWidth * 0.24);
     const isPhoomUp = gestureMode === 'phoom_up';
+    const isPrevRole = deckRole === 'prev';
 
     const translateX = useSharedValue(0);
     const translateY = useSharedValue(0);
@@ -103,7 +114,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const panX = useSharedValue(0);
     const panY = useSharedValue(0);
 
-    const viewportW = useSharedValue(Math.max(1, screenWidth - 24));
+    const stageW = useSharedValue(Math.max(1, screenWidth));
+    const viewportW = useSharedValue(Math.max(1, screenWidth - CARD_STAGE_SIDE_INSET * 2));
     const viewportH = useSharedValue(Math.max(1, screenHeight * 0.56));
     const imgW = useSharedValue(asset.width || 1200);
     const imgH = useSharedValue(asset.height || 1600);
@@ -135,6 +147,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       h: asset.height || 0,
     });
     const prevAssetIdRef = useRef<string | null>(null);
+    const prevIsTopRef = useRef<boolean>(isTop);
     const isFlyingOutRef = useRef(false);
     const onSwipeDecisionRef = useRef(onSwipeDecision);
     onSwipeDecisionRef.current = onSwipeDecision;
@@ -193,9 +206,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     useEffect(() => {
       const assetChanged = prevAssetIdRef.current !== asset.id;
+      const becameTop = isTop && !prevIsTopRef.current;
       prevAssetIdRef.current = asset.id;
+      prevIsTopRef.current = isTop;
 
-      if (assetChanged) {
+      if (assetChanged || becameTop) {
         isFlyingOutRef.current = false;
         translateX.value = 0;
         translateY.value = 0;
@@ -205,12 +220,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         }
         panMode.value = 0;
         isPinching.value = false;
+        hadActiveDragOrPinchSV.value = false;
         imgW.value = asset.width || 1200;
         imgH.value = asset.height || 1600;
         setLoadedSize({ w: asset.width || 0, h: asset.height || 0 });
       }
 
-      if (zoomLocked) {
+      if (zoomLocked && isTop) {
         const savedSnap = lockedViewportRef?.current;
         const target =
           savedSnap && savedSnap.hasCustomPan && Math.abs(savedSnap.scale - zoomScale) < 0.05
@@ -235,7 +251,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 imageW: asset.width || imgW.value,
                 imageH: asset.height || imgH.value,
               });
-        if (assetChanged) {
+        if (assetChanged || becameTop) {
           scaleSV.value = target.scale;
           panX.value = target.panX;
           panY.value = target.panY;
@@ -247,7 +263,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         lastReportedZoomSV.value = target.scale;
         setDisplayZoom(target.scale);
       } else {
-        if (assetChanged) {
+        if (assetChanged || becameTop) {
           scaleSV.value = MIN_ZOOM;
           panX.value = 0;
           panY.value = 0;
@@ -267,6 +283,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       asset.width,
       dragX,
       dragY,
+      hadActiveDragOrPinchSV,
       imgH,
       imgW,
       isPinching,
@@ -436,7 +453,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       () =>
         Gesture.Pan()
           .enabled(isTop)
-          .minDistance(8)
+          .minDistance(CARD_PAN_MIN_DISTANCE_PT)
           .onStart((e) => {
             hadActiveDragOrPinchSV.value = true;
             if (isPinching.value || e.numberOfPointers > 1) {
@@ -591,13 +608,34 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         Gesture.Tap()
           .enabled(isTop)
           .numberOfTaps(2)
-          .maxDuration(250)
-          .maxDistance(24)
+          .maxDelay(DOUBLE_TAP_MAX_DELAY_MS)
+          .maxDuration(260)
+          .maxDistance(26)
+          .onTouchesDown((e, stateManager) => {
+            const touch = e.changedTouches[0] ?? e.allTouches[0];
+            if (!touch) return;
+            if (
+              shouldFailDoubleTapOnTouchDown({
+                isTop,
+                tapX: touch.x,
+                viewportW: stageW.value,
+                currentScale: scaleSV.value,
+                isPinching: isPinching.value,
+                panMode: panMode.value,
+              })
+            ) {
+              stateManager.fail();
+            }
+          })
           .onEnd((e) => {
+            const innerTapX = Math.max(
+              0,
+              Math.min(viewportW.value, e.x - CARD_STAGE_SIDE_INSET),
+            );
             const target = computeDoubleTapTransform({
               currentScale: scaleSV.value,
               targetZoomScale: zoomLocked ? Math.max(2, zoomScale) : DEFAULT_DOUBLE_TAP_ZOOM,
-              tapX: e.x,
+              tapX: innerTapX,
               tapY: e.y,
               viewportW: viewportW.value,
               viewportH: viewportH.value,
@@ -610,7 +648,22 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             lastReportedZoomSV.value = target.scale;
             runOnJS(setDisplayZoom)(Number(target.scale.toFixed(2)));
           }),
-      [imgH, imgW, isTop, lastReportedZoomSV, panX, panY, scaleSV, viewportH, viewportW, zoomLocked, zoomScale],
+      [
+        imgH,
+        imgW,
+        isPinching,
+        isTop,
+        lastReportedZoomSV,
+        panMode,
+        panX,
+        panY,
+        scaleSV,
+        stageW,
+        viewportH,
+        viewportW,
+        zoomLocked,
+        zoomScale,
+      ],
     );
 
     const singleEdgeTap = useMemo(
@@ -618,8 +671,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         Gesture.Tap()
           .enabled(isTop)
           .numberOfTaps(1)
-          .maxDuration(250)
-          .maxDistance(12)
+          .maxDuration(SINGLE_EDGE_TAP_MAX_DURATION_MS)
+          .maxDistance(SINGLE_EDGE_TAP_MAX_DISTANCE_PT)
           .onTouchesDown((e) => {
             if (e.numberOfTouches === 1 && !isPinching.value && panMode.value === 0) {
               hadActiveDragOrPinchSV.value = false;
@@ -631,7 +684,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             const verdict = evaluateEdgeTapNavigation({
               isTop,
               tapX: e.x,
-              viewportW: viewportW.value,
+              viewportW: stageW.value,
               currentScale: scaleSV.value,
               isPinching: isPinching.value,
               panMode: panMode.value,
@@ -655,7 +708,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         isTop,
         panMode,
         scaleSV,
-        viewportW,
+        stageW,
       ],
     );
 
@@ -670,6 +723,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     );
 
     const cardAnimStyle = useAnimatedStyle(() => {
+      if (isPrevRole) {
+        return { opacity: 0 };
+      }
       if (!isTop) {
         const dx = dragX ? Math.abs(dragX.value) : 0;
         const dy = dragY ? Math.abs(dragY.value) : 0;
@@ -757,161 +813,213 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const videoDurationText = asset.mediaType === 'video' ? formatDurationSec(asset.durationSec) : '';
 
+    const reviewBadgeColors = reviewBadge
+      ? reviewBadge.tone === 'danger'
+        ? {
+            bg: 'rgba(255, 107, 107, 0.2)',
+            border: 'rgba(255, 107, 107, 0.72)',
+            text: AppTheme.danger,
+          }
+        : reviewBadge.tone === 'success'
+          ? {
+              bg: 'rgba(74, 222, 128, 0.18)',
+              border: 'rgba(74, 222, 128, 0.68)',
+              text: AppTheme.success,
+            }
+          : reviewBadge.tone === 'accent'
+            ? {
+                bg: 'rgba(77, 163, 255, 0.2)',
+                border: 'rgba(77, 163, 255, 0.7)',
+                text: AppTheme.accent,
+              }
+            : {
+                bg: 'rgba(255, 179, 71, 0.22)',
+                border: 'rgba(255, 179, 71, 0.75)',
+                text: AppTheme.accentWarm,
+              }
+      : null;
+
     return (
       <GestureDetector gesture={composedGesture}>
         <Animated.View
+          pointerEvents={isTop ? 'auto' : 'none'}
           onLayout={(e) => {
-            const { width, height } = e.nativeEvent.layout;
-            if (width > 0 && height > 0) {
-              viewportW.value = width;
-              viewportH.value = height;
-              setViewportSize((prev) =>
-                Math.abs(prev.w - width) > 0.5 || Math.abs(prev.h - height) > 0.5
-                  ? { w: width, h: height }
-                  : prev,
-              );
+            const { width } = e.nativeEvent.layout;
+            if (width > 0) {
+              stageW.value = width;
             }
           }}
-          style={[styles.card, cardAnimStyle]}
+          style={[styles.cardStageWrap, cardAnimStyle]}
         >
-          <Animated.View style={[styles.viewport, viewportAnimStyle]}>
-            <Image
-              source={{ uri: asset.uri }}
-              style={styles.image}
-              contentFit="contain"
-              transition={110}
-              onLoad={(e) => {
-                const w = e.source?.width ?? 0;
-                const h = e.source?.height ?? 0;
-                if (w > 0 && h > 0) {
-                  imgW.value = w;
-                  imgH.value = h;
-                  setLoadedSize({ w, h });
-                  if (scaleSV.value > 1.02) {
-                    const clamped = clampZoomPan(
-                      panX.value,
-                      panY.value,
-                      scaleSV.value,
-                      viewportW.value,
-                      viewportH.value,
-                      w,
-                      h,
-                    );
-                    panX.value = clamped.panX;
-                    panY.value = clamped.panY;
-                  }
-                }
-              }}
-            />
-            {focusBoxStyle && (
-              <View pointerEvents="none" style={[styles.focusBox, focusBoxStyle]}>
-                <Text style={styles.focusTag}>AF</Text>
-              </View>
-            )}
-          </Animated.View>
-
-          {/* 极简角标：不遮挡摄影主体（Phoom 沉浸暗房原则） */}
-          <View style={styles.topOverlay} pointerEvents="box-none">
-            <View style={styles.badgeRow} pointerEvents="none">
-              {asset.mediaType === 'video' && (
-                <View style={styles.badgeDark}>
-                  <Ionicons name="videocam" size={11} color={AppTheme.accentWarm} />
-                  <Text style={styles.badgeDarkText}>
-                    {videoDurationText || '视频'}
-                  </Text>
-                </View>
-              )}
-              {asset.isScreenshot && (
-                <View style={styles.badgeDark}>
-                  <Ionicons name="crop" size={11} color={AppTheme.accentWarm} />
-                  <Text style={styles.badgeDarkText}>截图</Text>
-                </View>
-              )}
-              {asset.sidecarBadges?.map((b) => (
-                <View key={b} style={styles.badgeGoldOutline}>
-                  <Text style={styles.badgeGoldText}>{b}</Text>
-                </View>
-              ))}
-              {typeof asset.rating === 'number' && asset.rating > 0 && (
-                <View style={styles.badgeDark}>
-                  <Ionicons name="star" size={10} color={AppTheme.accentWarm} />
-                  <Text style={styles.badgeDarkText}>{asset.rating}</Text>
-                </View>
-              )}
-            </View>
-
-            <View style={styles.rightPills}>
-              {zoomLocked && (
-                <View style={styles.lockBadge}>
-                  <Ionicons name="lock-closed" size={10} color="#090D14" />
-                  <Text style={styles.lockBadgeText}>{zoomScale.toFixed(1)}x</Text>
-                </View>
-              )}
-              {displayZoom > 1.05 && (
-                <Pressable onPress={resetZoom} style={styles.resetZoomPill} hitSlop={8}>
-                  <Ionicons name="contract-outline" size={11} color="#090D14" />
-                  <Text style={styles.resetZoomText}>{displayZoom.toFixed(1)}x · 重置</Text>
-                </Pressable>
-              )}
-            </View>
-          </View>
-
-          {/* 拖拽实时浮标（Phoom 风格黑底高对比胶囊；NAS 模式严格遵循方案 A 星标语义，禁止误导性删除字样） */}
-          <Animated.View style={[styles.stampPill, styles.stampKeep, keepStampStyle]} pointerEvents="none">
-            <Ionicons
-              name={asset.source === 'synology' ? 'star' : 'checkmark-circle'}
-              size={18}
-              color={AppTheme.success}
-            />
-            <Text style={[styles.stampText, { color: AppTheme.success }]}>
-              {asset.source === 'synology' ? '3★ 入库' : '保留'}
-            </Text>
-          </Animated.View>
-
-          <Animated.View
-            style={[
-              styles.stampPill,
-              isPhoomUp ? styles.stampPhoomTrash : styles.stampTrash,
-              trashStampStyle,
-            ]}
-            pointerEvents="none"
+          <View
+            onLayout={(e) => {
+              const { width, height } = e.nativeEvent.layout;
+              if (width > 0 && height > 0) {
+                viewportW.value = width;
+                viewportH.value = height;
+                setViewportSize((prev) =>
+                  Math.abs(prev.w - width) > 0.5 || Math.abs(prev.h - height) > 0.5
+                    ? { w: width, h: height }
+                    : prev,
+                );
+              }
+            }}
+            style={styles.card}
           >
-            <Ionicons
-              name={asset.source === 'synology' ? 'star-outline' : 'trash'}
-              size={18}
-              color={isPhoomUp ? AppTheme.accentWarm : AppTheme.danger}
-            />
-            <Text
+            <Animated.View style={[styles.viewport, viewportAnimStyle]}>
+              <Image
+                source={{ uri: asset.uri }}
+                style={styles.image}
+                contentFit="contain"
+                transition={110}
+                onLoad={(e) => {
+                  const w = e.source?.width ?? 0;
+                  const h = e.source?.height ?? 0;
+                  if (w > 0 && h > 0) {
+                    imgW.value = w;
+                    imgH.value = h;
+                    setLoadedSize({ w, h });
+                    if (scaleSV.value > 1.02) {
+                      const clamped = clampZoomPan(
+                        panX.value,
+                        panY.value,
+                        scaleSV.value,
+                        viewportW.value,
+                        viewportH.value,
+                        w,
+                        h,
+                      );
+                      panX.value = clamped.panX;
+                      panY.value = clamped.panY;
+                    }
+                  }
+                }}
+              />
+              {focusBoxStyle && (
+                <View pointerEvents="none" style={[styles.focusBox, focusBoxStyle]}>
+                  <Text style={styles.focusTag}>AF</Text>
+                </View>
+              )}
+            </Animated.View>
+
+            {/* 极简角标：不遮挡摄影主体（Phoom 沉浸暗房原则） */}
+            <View style={styles.topOverlay} pointerEvents="box-none">
+              <View style={styles.badgeRow} pointerEvents="none">
+                {reviewBadge && reviewBadgeColors && (
+                  <View
+                    style={[
+                      styles.reviewStatusBadge,
+                      {
+                        backgroundColor: reviewBadgeColors.bg,
+                        borderColor: reviewBadgeColors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.reviewStatusBadgeText, { color: reviewBadgeColors.text }]}>
+                      {reviewBadge.label}
+                    </Text>
+                  </View>
+                )}
+                {asset.mediaType === 'video' && (
+                  <View style={styles.badgeDark}>
+                    <Ionicons name="videocam" size={11} color={AppTheme.accentWarm} />
+                    <Text style={styles.badgeDarkText}>
+                      {videoDurationText || '视频'}
+                    </Text>
+                  </View>
+                )}
+                {asset.isScreenshot && (
+                  <View style={styles.badgeDark}>
+                    <Ionicons name="crop" size={11} color={AppTheme.accentWarm} />
+                    <Text style={styles.badgeDarkText}>截图</Text>
+                  </View>
+                )}
+                {asset.sidecarBadges?.map((b) => (
+                  <View key={b} style={styles.badgeGoldOutline}>
+                    <Text style={styles.badgeGoldText}>{b}</Text>
+                  </View>
+                ))}
+                {!reviewBadge && typeof asset.rating === 'number' && asset.rating > 0 && (
+                  <View style={styles.badgeDark}>
+                    <Ionicons name="star" size={10} color={AppTheme.accentWarm} />
+                    <Text style={styles.badgeDarkText}>{asset.rating}</Text>
+                  </View>
+                )}
+              </View>
+
+              <View style={styles.rightPills}>
+                {zoomLocked && (
+                  <View style={styles.lockBadge}>
+                    <Ionicons name="lock-closed" size={10} color="#090D14" />
+                    <Text style={styles.lockBadgeText}>{zoomScale.toFixed(1)}x</Text>
+                  </View>
+                )}
+                {displayZoom > 1.05 && (
+                  <Pressable onPress={resetZoom} style={styles.resetZoomPill} hitSlop={8}>
+                    <Ionicons name="contract-outline" size={11} color="#090D14" />
+                    <Text style={styles.resetZoomText}>{displayZoom.toFixed(1)}x · 重置</Text>
+                  </Pressable>
+                )}
+              </View>
+            </View>
+
+            {/* 拖拽实时浮标（Phoom 风格黑底高对比胶囊；NAS 模式严格遵循方案 A 星标语义，禁止误导性删除字样） */}
+            <Animated.View style={[styles.stampPill, styles.stampKeep, keepStampStyle]} pointerEvents="none">
+              <Ionicons
+                name={asset.source === 'synology' ? 'star' : 'checkmark-circle'}
+                size={18}
+                color={AppTheme.success}
+              />
+              <Text style={[styles.stampText, { color: AppTheme.success }]}>
+                {asset.source === 'synology' ? '3★ 入库' : '保留'}
+              </Text>
+            </Animated.View>
+
+            <Animated.View
               style={[
-                styles.stampText,
-                { color: isPhoomUp ? AppTheme.accentWarm : AppTheme.danger },
+                styles.stampPill,
+                isPhoomUp ? styles.stampPhoomTrash : styles.stampTrash,
+                trashStampStyle,
               ]}
+              pointerEvents="none"
             >
-              {asset.source === 'synology' ? '1★ 淘汰' : isPhoomUp ? '移入待删' : '待删'}
-            </Text>
-          </Animated.View>
+              <Ionicons
+                name={asset.source === 'synology' ? 'star-outline' : 'trash'}
+                size={18}
+                color={isPhoomUp ? AppTheme.accentWarm : AppTheme.danger}
+              />
+              <Text
+                style={[
+                  styles.stampText,
+                  { color: isPhoomUp ? AppTheme.accentWarm : AppTheme.danger },
+                ]}
+              >
+                {asset.source === 'synology' ? '1★ 淘汰' : isPhoomUp ? '移入待删' : '待删'}
+              </Text>
+            </Animated.View>
 
-          <Animated.View style={[styles.stampPill, styles.stampFav, favStampStyle]} pointerEvents="none">
-            <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
-            <Text style={[styles.stampText, { color: AppTheme.accentWarm }]}>
-              {asset.source === 'synology' ? '5★ 精选' : '精选'}
-            </Text>
-          </Animated.View>
+            <Animated.View style={[styles.stampPill, styles.stampFav, favStampStyle]} pointerEvents="none">
+              <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
+              <Text style={[styles.stampText, { color: AppTheme.accentWarm }]}>
+                {asset.source === 'synology' ? '5★ 精选' : '精选'}
+              </Text>
+            </Animated.View>
 
-          <Animated.View style={[styles.stampPill, styles.stampSkip, skipStampStyle]} pointerEvents="none">
-            <Ionicons name="arrow-down-circle" size={18} color={AppTheme.accent} />
-            <Text style={[styles.stampText, { color: AppTheme.accent }]}>本轮跳过</Text>
-          </Animated.View>
+            <Animated.View style={[styles.stampPill, styles.stampSkip, skipStampStyle]} pointerEvents="none">
+              <Ionicons name="arrow-down-circle" size={18} color={AppTheme.accent} />
+              <Text style={[styles.stampText, { color: AppTheme.accent }]}>本轮跳过</Text>
+            </Animated.View>
 
-          <Animated.View style={[styles.stampPill, styles.stampBrowseLeft, browsePrevStyle]} pointerEvents="none">
-            <Ionicons name="chevron-back" size={17} color={AppTheme.textPrimary} />
-            <Text style={[styles.stampText, { color: AppTheme.textPrimary }]}>上一张</Text>
-          </Animated.View>
+            <Animated.View style={[styles.stampPill, styles.stampBrowseLeft, browsePrevStyle]} pointerEvents="none">
+              <Ionicons name="chevron-back" size={17} color={AppTheme.textPrimary} />
+              <Text style={[styles.stampText, { color: AppTheme.textPrimary }]}>上一张</Text>
+            </Animated.View>
 
-          <Animated.View style={[styles.stampPill, styles.stampBrowseRight, browseNextStyle]} pointerEvents="none">
-            <Text style={[styles.stampText, { color: AppTheme.textPrimary }]}>下一张</Text>
-            <Ionicons name="chevron-forward" size={17} color={AppTheme.textPrimary} />
-          </Animated.View>
+            <Animated.View style={[styles.stampPill, styles.stampBrowseRight, browseNextStyle]} pointerEvents="none">
+              <Text style={[styles.stampText, { color: AppTheme.textPrimary }]}>下一张</Text>
+              <Ionicons name="chevron-forward" size={17} color={AppTheme.textPrimary} />
+            </Animated.View>
+          </View>
         </Animated.View>
       </GestureDetector>
     );
@@ -919,15 +1027,30 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 );
 
 const styles = StyleSheet.create({
-  card: {
+  cardStageWrap: {
     position: 'absolute',
     width: '100%',
     height: '100%',
+    paddingHorizontal: CARD_STAGE_SIDE_INSET,
+  },
+  card: {
+    flex: 1,
     borderRadius: 18,
     overflow: 'hidden',
     backgroundColor: '#050608',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.12)',
+  },
+  reviewStatusBadge: {
+    backgroundColor: 'rgba(10,12,16,0.82)',
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+  },
+  reviewStatusBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
   },
   viewport: {
     flex: 1,

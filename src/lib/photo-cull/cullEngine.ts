@@ -946,6 +946,118 @@ const DECISION_LABELS: Record<CullDecision, string> = {
   skip: '跳过',
 };
 
+export interface AssetReviewBadge {
+  label: string;
+  tone: 'danger' | 'success' | 'warm' | 'accent';
+}
+
+function nasStarTone(starRating?: number): AssetReviewBadge['tone'] {
+  if (starRating === 1) return 'danger';
+  if (starRating === 3) return 'success';
+  if (starRating === 4) return 'accent';
+  return 'warm';
+}
+
+/**
+ * 计算回看已有暂存决策 / 本轮跳过 / 已审照片时卡片顶部展示的状态角标。
+ * 严格遵循 NAS 方案 A 文案红线（左滑 / 1★ 显示「已标 1★ 淘汰」，禁止出现「待删」）。
+ */
+export function resolveAssetReviewBadge(params: {
+  asset: CullAsset;
+  pending?: PendingMutation | null;
+  reviewedDecision?: CullDecision;
+  isSessionSkipped?: boolean;
+}): AssetReviewBadge | null {
+  const { asset, pending, reviewedDecision, isSessionSkipped } = params;
+
+  if (pending) {
+    if (asset.source === 'synology' || typeof pending.starRating === 'number') {
+      const rating =
+        typeof pending.starRating === 'number'
+          ? pending.starRating
+          : pending.decision === 'trash'
+            ? 1
+            : pending.decision === 'favorite'
+              ? 5
+              : 3;
+      return {
+        label: `已标 ${formatNasStarLabel(rating)}`,
+        tone: nasStarTone(rating),
+      };
+    }
+    if (pending.decision === 'trash') {
+      return { label: '已标待删', tone: 'danger' };
+    }
+    if (
+      pending.targetAlbumName &&
+      !(pending.decision === 'favorite' && pending.targetAlbumName === DEFAULT_FAVORITE_ALBUM)
+    ) {
+      return { label: `已归「${pending.targetAlbumName}」`, tone: 'accent' };
+    }
+    if (pending.decision === 'favorite') {
+      return { label: '已标精选', tone: 'warm' };
+    }
+    return { label: '已标保留', tone: 'success' };
+  }
+
+  if (isSessionSkipped || reviewedDecision === 'skip') {
+    return { label: '本轮已跳过', tone: 'accent' };
+  }
+
+  if (reviewedDecision) {
+    if (asset.source === 'synology') {
+      if ((asset.rating ?? 0) > 0) {
+        return {
+          label: `已标 ${formatNasStarLabel(asset.rating)}`,
+          tone: nasStarTone(asset.rating),
+        };
+      }
+      const mapped = NAS_SCHEME_A_STARS[reviewedDecision];
+      return {
+        label: `已标 ${mapped.label}`,
+        tone: nasStarTone(mapped.starRating),
+      };
+    }
+    if (reviewedDecision === 'trash') {
+      return { label: '已标待删', tone: 'danger' };
+    }
+    if (reviewedDecision === 'favorite') {
+      return { label: '已标精选', tone: 'warm' };
+    }
+    return { label: '已标保留', tone: 'success' };
+  }
+
+  if (asset.source === 'synology' && (asset.rating ?? 0) > 0) {
+    return {
+      label: `已标 ${formatNasStarLabel(asset.rating)}`,
+      tone: nasStarTone(asset.rating),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 为 StageFooterBar 右侧大热区撤回胶囊生成紧凑动作摘要（不含文件名，确保加粗「撤回」CTA 不被挤压）。
+ */
+export function formatCompactUndoAction(entry: HistoryEntry): string {
+  if (entry.kind === 'rescue') {
+    const isNas =
+      entry.source === 'synology' || typeof entry.prevPending?.starRating === 'number';
+    return isNas ? '已撤回星标' : '已救回';
+  }
+  if (entry.targetAlbumName) {
+    return `归入「${entry.targetAlbumName}」`;
+  }
+  if (typeof entry.starRating === 'number') {
+    return entry.capsuleLabel || formatNasStarLabel(entry.starRating);
+  }
+  if (entry.capsuleLabel) {
+    return entry.capsuleLabel;
+  }
+  return entry.decision ? DECISION_LABELS[entry.decision] : '已处理';
+}
+
 export function formatLastActionLabel(entry: HistoryEntry): string {
   const suffix = entry.assetFilename ? ` · ${entry.assetFilename}` : '';
   if (entry.kind === 'rescue') {
