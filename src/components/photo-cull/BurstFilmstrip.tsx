@@ -10,7 +10,7 @@ import React, { useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { AppTheme } from '@/constants/theme';
 import { computeNearbyAssets } from '@/lib/photo-cull/cullEngine';
-import type { CullAsset, CullDecision } from '@/lib/photo-cull/types';
+import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
 
 interface Props {
   currentAsset: CullAsset;
@@ -18,6 +18,7 @@ interface Props {
   deckAssets: CullAsset[];
   currentIndex: number;
   reviewedIds: Record<string, CullDecision>;
+  pendingMutations?: Record<string, PendingMutation>;
   sessionSkippedIds?: string[];
   showNearbyFallback?: boolean;
   onSelectAsset: (assetId: string, inDeck: boolean) => void;
@@ -39,6 +40,7 @@ export function BurstFilmstrip({
   deckAssets,
   currentIndex,
   reviewedIds,
+  pendingMutations,
   sessionSkippedIds = [],
   showNearbyFallback = true,
   onSelectAsset,
@@ -79,6 +81,19 @@ export function BurstFilmstrip({
       >
         {displayList.map(({ asset: peer, label, inDeck }) => {
           const active = peer.id === currentAsset.id;
+          const pending = pendingMutations?.[peer.id];
+          const effectiveStar =
+            peer.source === 'synology'
+              ? pending?.starRating ?? ((peer.rating ?? 0) > 0 ? peer.rating : undefined)
+              : undefined;
+          const starColor =
+            effectiveStar === 1
+              ? AppTheme.danger
+              : effectiveStar === 3
+                ? AppTheme.success
+                : effectiveStar === 4
+                  ? AppTheme.accent
+                  : AppTheme.accentWarm;
           const decision: CullDecision | undefined =
             reviewedIds[peer.id] ?? (skippedIdSet.has(peer.id) ? 'skip' : undefined);
           const decMeta = decision ? DECISION_META[decision] : null;
@@ -87,7 +102,13 @@ export function BurstFilmstrip({
               key={peer.id}
               onPress={() => onSelectAsset(peer.id, inDeck)}
               accessibilityRole="button"
-              accessibilityLabel={`${isBurst ? '连拍' : '照片'} ${label}${decision ? `，状态：${decision}` : ''}`}
+              accessibilityLabel={`${isBurst ? '连拍' : '照片'} ${label}${
+                typeof effectiveStar === 'number'
+                  ? `，星标：${effectiveStar}★`
+                  : decision
+                    ? `，状态：${decision}`
+                    : ''
+              }`}
               style={({ pressed }) => [
                 styles.thumbWrap,
                 isBurst ? styles.thumbBurst : styles.thumbNearby,
@@ -106,10 +127,16 @@ export function BurstFilmstrip({
                   <Ionicons name="videocam" size={9} color="#fff" />
                 </View>
               )}
-              {decMeta && (
-                <View style={[styles.decisionDot, { backgroundColor: decMeta.color }]}>
-                  <Ionicons name={decMeta.icon} size={8} color="#090D14" />
+              {typeof effectiveStar === 'number' && effectiveStar > 0 ? (
+                <View style={[styles.starPillDot, { backgroundColor: starColor }]}>
+                  <Text style={styles.starPillText}>{effectiveStar}★</Text>
                 </View>
+              ) : (
+                decMeta && (
+                  <View style={[styles.decisionDot, { backgroundColor: decMeta.color }]}>
+                    <Ionicons name={decMeta.icon} size={8} color="#090D14" />
+                  </View>
+                )
               )}
               <View style={styles.idxBadge}>
                 <Text style={styles.idxText}>{label}</Text>
@@ -189,6 +216,22 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  starPillDot: {
+    position: 'absolute',
+    top: 2,
+    right: 2,
+    borderRadius: 5,
+    paddingHorizontal: 3,
+    paddingVertical: 0.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  starPillText: {
+    color: '#090D14',
+    fontSize: 8,
+    fontWeight: '900',
+    fontVariant: ['tabular-nums'],
   },
   idxBadge: {
     position: 'absolute',

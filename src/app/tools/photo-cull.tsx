@@ -367,7 +367,6 @@ export default function PhotoCullScreen() {
   recentNasScopesRef.current = recentNasScopes;
   const [reviewReturnView, setReviewReturnView] = useState<'home' | 'deck'>('home');
   const [exitSheetOpen, setExitSheetOpen] = useState(false);
-  const [filmstripManualOpen, setFilmstripManualOpen] = useState(false);
   const [resumedBannerText, setResumedBannerText] = useState<string | null>(null);
   const bookmarkSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAutoRestoreRef = useRef<{
@@ -3849,7 +3848,7 @@ export default function PhotoCullScreen() {
           )}
         </View>
 
-        {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 按需胶片开关 + 右侧 >=46pt 防误触撤回胶囊 */}
+        {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 右侧 >=46pt 防误触撤回胶囊 */}
         {currentAsset && (
           <View style={styles.stageFooterBar}>
             <View style={styles.stageMetaCol} pointerEvents="none">
@@ -3862,45 +3861,6 @@ export default function PhotoCullScreen() {
                 {formatAssetMetaLine(currentAsset)}
               </Text>
             </View>
-
-            {allAssets.length > 1 && (
-              <Pressable
-                onPress={() => {
-                  if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                  setFilmstripManualOpen((v) => !v);
-                }}
-                hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  currentAsset.burstGroupId || filmstripManualOpen ? '收起胶片条' : '展开邻近胶片条'
-                }
-                style={[
-                  styles.filmstripTogglePill,
-                  (Boolean(currentAsset.burstGroupId) || filmstripManualOpen) &&
-                    styles.filmstripTogglePillActive,
-                ]}
-              >
-                <Ionicons
-                  name="film-outline"
-                  size={12}
-                  color={
-                    Boolean(currentAsset.burstGroupId) || filmstripManualOpen
-                      ? AppTheme.accentWarm
-                      : AppTheme.textSecondary
-                  }
-                />
-                <Text
-                  style={[
-                    styles.filmstripToggleText,
-                    (Boolean(currentAsset.burstGroupId) || filmstripManualOpen) && {
-                      color: AppTheme.accentWarm,
-                    },
-                  ]}
-                >
-                  {currentAsset.burstGroupId ? '连拍' : '胶片'}
-                </Text>
-              </Pressable>
-            )}
 
             {lastHistoryEntry && (
               <Animated.View style={undoPillAnimStyle}>
@@ -3929,14 +3889,15 @@ export default function PhotoCullScreen() {
           </View>
         )}
 
-        {/* 连拍优选自动展开；单张图默认收起释放画布空间，点「胶片」按需展开 */}
-        {currentAsset && (Boolean(currentAsset.burstGroupId) || filmstripManualOpen) && (
+        {/* Phoom 底部进度缩略图胶片条（连拍优选 / 邻近时间线，直观显示每张标注进度） */}
+        {currentAsset && (
           <BurstFilmstrip
             currentAsset={mapAssetUri(currentAsset)}
             allAssets={allAssets.map(mapAssetUri)}
             deckAssets={deckState.assets.map(mapAssetUri)}
             currentIndex={deckState.currentIndex}
             reviewedIds={deckState.reviewedIds}
+            pendingMutations={deckState.pendingMutations}
             sessionSkippedIds={deckState.sessionSkippedIds}
             showNearbyFallback={true}
             onSelectAsset={handleFilmstripSelect}
@@ -6756,27 +6717,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
     flexShrink: 1,
-  },
-  filmstripTogglePill: {
-    height: 28,
-    paddingHorizontal: 8,
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.16)',
-    backgroundColor: '#141720',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    flexShrink: 0,
-  },
-  filmstripTogglePillActive: {
-    borderColor: 'rgba(255,179,71,0.6)',
-    backgroundColor: 'rgba(255,179,71,0.12)',
-  },
-  filmstripToggleText: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
   },
   undoPromptPill: {
     height: 36,
