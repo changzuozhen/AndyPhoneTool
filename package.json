@@ -38,6 +38,7 @@
     "react-native-safe-area-context": "~5.7.0",
     "react-native-screens": "~4.26.0",
     "react-native-web": "~0.21.0",
+    "react-native-webview": "^13.16.1",
     "react-native-worklets": "0.10.0"
   },
   "devDependencies": {
@@ -60,6 +61,7 @@
     "start:cn": "EXPO_NO_TELEMETRY=1 EXPO_USE_METRO_WORKSPACE_ROOT=1 expo start",
     "android": "EXPO_NO_TELEMETRY=1 expo start --android",
     "ios": "EXPO_NO_TELEMETRY=1 expo start --ios",
+    "mac": "npm run tool -- dev run-mac",
     "web": "EXPO_NO_TELEMETRY=1 expo start --web",
     "prebuild:android": "EXPO_NO_TELEMETRY=1 expo prebuild --platform android --clean"
   },

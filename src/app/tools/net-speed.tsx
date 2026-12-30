@@ -16,10 +16,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { HeroBlock } from '@/components/HeroBlock';
 import { PrimaryButton } from '@/components/PrimaryButton';
+import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { StatusRow } from '@/components/StatusRow';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   appendSpeedHistory,
   computeSparklineSeries,
@@ -100,6 +102,7 @@ function getGradeColor(grade: LatencyGrade): string {
 export default function NetSpeedToolScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -313,6 +316,9 @@ export default function NetSpeedToolScreen() {
           { paddingBottom: insets.bottom + 32 },
         ]}
         showsVerticalScrollIndicator={false}>
+        <ResponsiveContainer
+          maxWidth={980}
+          style={[styles.responsiveBody, layout.isWide && styles.responsiveBodyWide]}>
         <HeroBlock
           icon={
             <Ionicons name="speedometer-outline" size={34} color={AppTheme.accentWarm} />
@@ -320,6 +326,15 @@ export default function NetSpeedToolScreen() {
           title="实时网速 · 悬浮监控"
           description={getHeroDescription()}
         />
+
+        {(layout.formFactor === 'mac' || layout.formFactor === 'web') && !state.supported ? (
+          <View style={styles.desktopHintCard}>
+            <Ionicons name="desktop-outline" size={16} color={AppTheme.accent} />
+            <Text style={styles.desktopHintText}>
+              当前{layout.formFactor === 'mac' ? ' Mac ' : ' Web '}环境不支持系统级全局网速悬浮窗，页内仍可使用多节点 HTTP 延迟与抖动诊断。
+            </Text>
+          </View>
+        ) : null}
 
         {/* 实时采样与 60 点双轨波形看板 */}
         <View style={styles.card}>
@@ -644,6 +659,7 @@ export default function NetSpeedToolScreen() {
         </View>
 
         <Text style={styles.note}>{getPlatformHint(state.running)}</Text>
+        </ResponsiveContainer>
       </ScrollView>
     </View>
   );
@@ -657,7 +673,30 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingTop: 8,
     paddingHorizontal: AppLayout.screenPaddingX,
+  },
+  responsiveBody: {
     gap: 18,
+  },
+  responsiveBodyWide: {
+    gap: 22,
+    paddingTop: 4,
+  },
+  desktopHintCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: AppLayout.cardRadius,
+    backgroundColor: 'rgba(77, 163, 255, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(77, 163, 255, 0.28)',
+  },
+  desktopHintText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 18,
   },
   centered: {
     flex: 1,

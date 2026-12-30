@@ -1,6 +1,6 @@
 # AndyPhoneTool
 
-跨端手机快捷工具箱，基于 [Expo](https://expo.dev) 构建，支持 iOS / Android（及 Web 预览）。
+跨端个人快捷工具箱与项目 Hub，基于 [Expo](https://expo.dev) 构建，支持 iOS / iPad / Android / Apple Silicon Mac 与 Web 预览。
 
 ## 新机器快速开始
 
@@ -14,13 +14,23 @@ source ~/.zshrc                 # 注入 zsh 后执行
 
 npm run tool                    # 交互式开发菜单
 npm run ios                     # 启动 iOS 调试
+npm run mac                     # Apple Silicon Mac（Designed for iPad）原生构建并启动
+npm run web                     # Web / 桌面浏览器预览
 ```
 
 完整配置说明见 **[`docs/setup.md`](docs/setup.md)**。
+平板与 Mac 适配规范见 **[`docs/responsive-and-hub-design.md`](docs/responsive-and-hub-design.md)**。
 
 ## 功能
 
-- **工具导航首页**：卡片式入口，便于扩展更多工具
+- **可扩展工具导航首页（Hub）**：
+  - 声明式多维工具注册表（随手工具 / 影像与 NAS / 系统与网络 / 兴趣实验室）
+  - 实时多词搜索（Web 端支持 `⌘K` / `Ctrl+K` / `/` 聚焦，`Esc` 清空）、分类计数胶囊、置顶收藏与最近使用持久化
+  - 响应式自适应布局：手机单列列表、平板 2 列网格、Mac/宽屏 3 列网格与居中限宽容器
+- **弹弓弹道实验室**（迁自 [`slingshot-aim-lab`](https://github.com/changzuozhen/slingshot-aim-lab)）：
+  - 100% 离线内嵌完整模拟器：RK4 外弹道、眼位视差、横/竖握、双平面 `Z−P` / `A−T`、A/B 对比、三维响应面与双正交切面、最大射距与 54 条术语表
+  - 预处理展开 `light-dark()` 为双主题 CSS 变量实现秒切深/浅色不重载；原生端通过 `postMessage` 桥接 Schema v4 JSON 配置导入/导出
+  - 同步脚本：`node scripts/sync-slingshot-lab.mjs [--source <path>]`
 - **手电筒相机**：
   - 进入即开启后置摄像头与闪光灯
   - 提供明确的手电筒开关，避免设备亮度档位差异造成误导
@@ -101,9 +111,19 @@ npm run setup:cn    # 仅刷新镜像配置（不必重装依赖）
 npm start           # 启动 Metro
 npm run ios         # iOS 调试
 npm run android     # Android 调试
+npm run mac         # Apple Silicon Mac（Designed for iPad）原生构建并启动（亦可用 aptool am）
+npm run web         # Web / 桌面浏览器预览
 ```
 
-> 相机与闪光灯需在真机测试。
+> 相机闪光灯与物理运动传感器需在真机测试；Mac 与平板会自动切换前置预览、动态网格列数与传感器降级提示。
+
+## 开屏图重新生成
+
+```bash
+node scripts/generate-splash-assets.mjs
+```
+
+使用 macOS CoreGraphics + `sips` 渲染与品牌蓝图 “A” 徽标一致的深空开屏图（严格居中于 Android 12+ 圆形安全区），并同步输出 `src/assets/images/splash-icon.png`、iOS `SplashScreenLogo.imageset` 与 Android `drawable-*/splashscreen_logo.png`。
 
 ## 项目结构
 
@@ -123,11 +143,12 @@ docs/
   photo-cull-design.md  # 相册滑卡整理交互与架构设计规格
 ```
 
-## 扩展新工具
+## 扩展新工具 / 个人项目（2 步）
 
-1. 在 `src/constants/tools.ts` 的 `TOOLS` 数组中注册工具
-2. 在 `src/app/tools/` 下新增页面
-3. 在 `src/app/_layout.tsx` 的 Stack 中注册路由
+1. 在 `src/constants/tools.ts` 的 `TOOLS` 数组中注册元信息（`category`、`kind`、`icon`、`accentColor`、`tags`、`keywords`、`platforms` 等）
+2. 在 `src/app/tools/` 下新增页面，并在 `src/app/_layout.tsx` 的 Stack 中注册路由
+
+首页搜索、分类筛选、置顶收藏、最近使用与多列响应式网格会自动生效。
 
 ## License
 

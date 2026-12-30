@@ -10,6 +10,16 @@ enum DeviceTelemetryCollector {
     let storage = collectStorage()
     let screen = collectScreenMetrics()
     let network = collectNetworkInterfaces()
+    let isIosAppOnMac = processInfo.isiOSAppOnMac
+    #if targetEnvironment(macCatalyst)
+    let isMacCatalyst = true
+    #else
+    let isMacCatalyst = false
+    #endif
+    let userInterfaceIdiom = resolveUserInterfaceIdiom(
+      isIosAppOnMac: isIosAppOnMac,
+      isMacCatalyst: isMacCatalyst
+    )
 
     var result: [String: Any] = [
       "platform": "ios",
@@ -21,6 +31,9 @@ enum DeviceTelemetryCollector {
       "cpuFrequenciesKhz": [Int](),
       "memoryTotalBytes": Int64(processInfo.physicalMemory),
       "thermalState": thermalStateLabel(processInfo.thermalState),
+      "isIosAppOnMac": isIosAppOnMac,
+      "isMacCatalyst": isMacCatalyst,
+      "userInterfaceIdiom": userInterfaceIdiom,
       "vpnActive": network.vpnActive,
       "interfaces": network.items,
     ]
@@ -139,6 +152,29 @@ enum DeviceTelemetryCollector {
     }
   }
 
+  private static func resolveUserInterfaceIdiom(
+    isIosAppOnMac: Bool,
+    isMacCatalyst: Bool
+  ) -> String {
+    if isIosAppOnMac || isMacCatalyst {
+      return "mac"
+    }
+    let block: () -> String = {
+      switch UIDevice.current.userInterfaceIdiom {
+      case .pad:
+        return "pad"
+      case .phone:
+        return "phone"
+      default:
+        return "unknown"
+      }
+    }
+    if Thread.isMainThread {
+      return block()
+    }
+    return DispatchQueue.main.sync(execute: block)
+  }
+
   private static func collectScreenMetrics() -> (
     widthPx: Int?,
     heightPx: Int?,
@@ -150,12 +186,19 @@ enum DeviceTelemetryCollector {
         .compactMap { $0 as? UIWindowScene }
         .first?.screen ?? UIScreen.main
       let nativeBounds = screen.nativeBounds
-      return (
-        Int(nativeBounds.width),
-        Int(nativeBounds.height),
-        Double(screen.scale),
-        screen.maximumFramesPerSecond
-      )
+      let widthPx = nativeBounds.width.isFinite && nativeBounds.width > 0
+        ? Int(nativeBounds.width)
+        : nil
+      let heightPx = nativeBounds.height.isFinite && nativeBounds.height > 0
+        ? Int(nativeBounds.height)
+        : nil
+      let scale = screen.scale.isFinite && screen.scale > 0
+        ? Double(screen.scale)
+        : nil
+      let maxFps = screen.maximumFramesPerSecond > 0
+        ? screen.maximumFramesPerSecond
+        : nil
+      return (widthPx, heightPx, scale, maxFps)
     }
 
     if Thread.isMainThread {

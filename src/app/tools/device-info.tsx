@@ -32,9 +32,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { DebugIconPreview } from '@/components/DebugIconPreview';
+import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { maskEndpointIp } from '@/lib/build-provenance/buildProvenance';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import {
@@ -132,6 +134,7 @@ function getToneColor(tone: 'success' | 'warn' | 'danger' | 'neutral'): string {
 export default function DeviceInfoScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
 
   const [category, setCategory] = useState<CategoryKey>('all');
   const [maskSensitive, setMaskSensitive] = useState(true);
@@ -143,6 +146,9 @@ export default function DeviceInfoScreen() {
 
   const [sensorPaused, setSensorPaused] = useState(false);
   const [sensorIntervalMs, setSensorIntervalMs] = useState<100 | 300>(100);
+  const [motionSensorStatus, setMotionSensorStatus] = useState<
+    'checking' | 'available' | 'partial' | 'unavailable'
+  >(() => (Platform.OS === 'web' ? 'unavailable' : 'checking'));
   const [accel, setAccel] = useState<Vector3>(ZERO_VECTOR);
   const [gyro, setGyro] = useState<Vector3>(ZERO_VECTOR);
   const [magnet, setMagnet] = useState<Vector3>(ZERO_VECTOR);
@@ -240,23 +246,50 @@ export default function DeviceInfoScreen() {
     };
   }, []);
 
-  // 传感器订阅（Web 端与暂停态安全跳过）
+  // 传感器订阅（Web 端、暂停态与无传感器桌面端安全降级）
   useEffect(() => {
-    if (Platform.OS === 'web' || sensorPaused) {
+    if (Platform.OS === 'web') {
+      setMotionSensorStatus('unavailable');
+      return;
+    }
+    if (sensorPaused) {
       return;
     }
 
-    Accelerometer.setUpdateInterval(sensorIntervalMs);
-    Gyroscope.setUpdateInterval(sensorIntervalMs);
-    Magnetometer.setUpdateInterval(sensorIntervalMs);
-
-    const subs: Array<{ remove: () => void }> = [
-      Accelerometer.addListener(setAccel),
-      Gyroscope.addListener(setGyro),
-      Magnetometer.addListener(setMagnet),
-    ];
-
+    const subs: Array<{ remove: () => void }> = [];
     let cancelled = false;
+
+    void (async () => {
+      const [accelOk, gyroOk, magnetOk] = await Promise.all([
+        Accelerometer.isAvailableAsync().catch(() => false),
+        Gyroscope.isAvailableAsync().catch(() => false),
+        Magnetometer.isAvailableAsync().catch(() => false),
+      ]);
+      if (cancelled) return;
+
+      const availableCount = Number(accelOk) + Number(gyroOk) + Number(magnetOk);
+      setMotionSensorStatus(
+        availableCount === 3
+          ? 'available'
+          : availableCount === 0
+            ? 'unavailable'
+            : 'partial',
+      );
+
+      if (accelOk) {
+        Accelerometer.setUpdateInterval(sensorIntervalMs);
+        subs.push(Accelerometer.addListener(setAccel));
+      }
+      if (gyroOk) {
+        Gyroscope.setUpdateInterval(sensorIntervalMs);
+        subs.push(Gyroscope.addListener(setGyro));
+      }
+      if (magnetOk) {
+        Magnetometer.setUpdateInterval(sensorIntervalMs);
+        subs.push(Magnetometer.addListener(setMagnet));
+      }
+    })();
+
     Barometer.isAvailableAsync()
       .then((ok) => {
         if (!ok || cancelled) return;
@@ -439,51 +472,53 @@ export default function DeviceInfoScreen() {
       <ScreenHeader title="设备信息中心" onBack={() => router.back()} />
 
       {/* 顶部工具栏 */}
-      <View style={styles.toolbar}>
-        <Pressable
-          style={[styles.toolChip, maskSensitive && styles.toolChipActive]}
-          onPress={() => setMaskSensitive((prev) => !prev)}>
-          <Ionicons
-            name={maskSensitive ? 'eye-off-outline' : 'eye-outline'}
-            size={14}
-            color={maskSensitive ? AppTheme.accent : AppTheme.textSecondary}
-          />
-          <Text
-            style={[
-              styles.toolChipText,
-              maskSensitive && styles.toolChipTextActive,
-            ]}>
-            {maskSensitive ? 'IP 已脱敏' : '显示完整 IP'}
-          </Text>
-        </Pressable>
-
-        <View style={styles.toolbarRight}>
+      <ResponsiveContainer maxWidth={1080}>
+        <View style={styles.toolbar}>
           <Pressable
-            style={styles.toolChip}
-            onPress={() => refreshStaticAndTelemetry().catch(() => {})}>
-            <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
-            <Text style={styles.toolChipText}>刷新</Text>
-          </Pressable>
-
-          <Pressable style={styles.toolChip} onPress={() => void handleExportLogs()}>
-            <Ionicons name="share-outline" size={14} color={AppTheme.accentWarm} />
-            <Text style={[styles.toolChipText, { color: AppTheme.accentWarm }]}>
-              {exportBusy ? '准备中' : '导出日志'}
+            style={[styles.toolChip, maskSensitive && styles.toolChipActive]}
+            onPress={() => setMaskSensitive((prev) => !prev)}>
+            <Ionicons
+              name={maskSensitive ? 'eye-off-outline' : 'eye-outline'}
+              size={14}
+              color={maskSensitive ? AppTheme.accent : AppTheme.textSecondary}
+            />
+            <Text
+              style={[
+                styles.toolChipText,
+                maskSensitive && styles.toolChipTextActive,
+              ]}>
+              {maskSensitive ? 'IP 已脱敏' : '显示完整 IP'}
             </Text>
           </Pressable>
 
-          <Pressable style={styles.reportButton} onPress={() => void handleCopyReport()}>
-            <Ionicons name="copy-outline" size={14} color={AppTheme.background} />
-            <Text style={styles.reportButtonText}>复制报告</Text>
-          </Pressable>
-        </View>
-      </View>
+          <View style={styles.toolbarRight}>
+            <Pressable
+              style={styles.toolChip}
+              onPress={() => refreshStaticAndTelemetry().catch(() => {})}>
+              <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
+              <Text style={styles.toolChipText}>刷新</Text>
+            </Pressable>
 
-      {copiedBanner ? (
-        <View style={styles.toastBanner}>
-          <Text style={styles.toastText}>{copiedBanner}</Text>
+            <Pressable style={styles.toolChip} onPress={() => void handleExportLogs()}>
+              <Ionicons name="share-outline" size={14} color={AppTheme.accentWarm} />
+              <Text style={[styles.toolChipText, { color: AppTheme.accentWarm }]}>
+                {exportBusy ? '准备中' : '导出日志'}
+              </Text>
+            </Pressable>
+
+            <Pressable style={styles.reportButton} onPress={() => void handleCopyReport()}>
+              <Ionicons name="copy-outline" size={14} color={AppTheme.background} />
+              <Text style={styles.reportButtonText}>复制报告</Text>
+            </Pressable>
+          </View>
         </View>
-      ) : null}
+
+        {copiedBanner ? (
+          <View style={styles.toastBanner}>
+            <Text style={styles.toastText}>{copiedBanner}</Text>
+          </View>
+        ) : null}
+      </ResponsiveContainer>
 
       <ScrollView
         contentContainerStyle={[
@@ -491,8 +526,9 @@ export default function DeviceInfoScreen() {
           { paddingBottom: insets.bottom + 32 },
         ]}
         showsVerticalScrollIndicator={false}>
+        <ResponsiveContainer maxWidth={1080} style={styles.responsiveBody}>
         {/* 四宫格实时概览仪表盘 */}
-        <View style={styles.dashboardGrid}>
+        <View style={[styles.dashboardGrid, layout.isExpanded && styles.dashboardGridExpanded]}>
           <DashTile
             title="运行内存"
             primary={
@@ -1083,6 +1119,15 @@ export default function DeviceInfoScreen() {
                 </View>
               </View>
 
+              {motionSensorStatus === 'unavailable' || motionSensorStatus === 'partial' ? (
+                <View style={styles.sensorFallbackNotice}>
+                  <Ionicons name="information-circle-outline" size={15} color={AppTheme.accentWarm} />
+                  <Text style={styles.sensorFallbackText}>
+                    当前设备（如 Mac / 桌面端）未配备部分运动传感器，以下读数保持静默
+                  </Text>
+                </View>
+              ) : null}
+
               <View style={styles.sensorGrid}>
                 <SensorTriAxisCard title="加速度计 (g)" vector={accel} unit="" />
                 <SensorTriAxisCard title="陀螺仪 (rad/s)" vector={gyro} unit="" />
@@ -1106,6 +1151,7 @@ export default function DeviceInfoScreen() {
             </View>
           </Section>
         ) : null}
+        </ResponsiveContainer>
       </ScrollView>
     </View>
   );
@@ -1276,6 +1322,8 @@ const styles = StyleSheet.create({
   content: {
     paddingTop: 4,
     paddingHorizontal: AppLayout.screenPaddingX,
+  },
+  responsiveBody: {
     gap: 18,
   },
   dashboardGrid: {
@@ -1283,8 +1331,13 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 10,
   },
+  dashboardGridExpanded: {
+    flexWrap: 'nowrap',
+  },
   dashTile: {
     width: '48.4%',
+    flexGrow: 1,
+    flexBasis: 190,
     padding: 13,
     borderRadius: AppLayout.cardRadius,
     backgroundColor: AppTheme.surface,
@@ -1496,6 +1549,25 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     marginTop: 2,
     fontVariant: ['tabular-nums'],
+  },
+  sensorFallbackNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 10,
+    marginBottom: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255, 179, 71, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 179, 71, 0.28)',
+  },
+  sensorFallbackText: {
+    flex: 1,
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    lineHeight: 17,
   },
   sensorGrid: {
     flexDirection: 'row',

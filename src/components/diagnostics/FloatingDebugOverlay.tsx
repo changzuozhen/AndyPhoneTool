@@ -161,7 +161,7 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
       bounciness: 4,
       speed: 18,
     }).start();
-  }, [bounds, pan, pathname, prefs.edge, prefs.yRatio]);
+  }, [bounds, insets.bottom, insets.top, pan, pathname, prefs.edge, prefs.yRatio, screenHeight, screenWidth]);
 
   useEffect(() => {
     const syncLogs = () => {
@@ -771,6 +771,9 @@ const styles = StyleSheet.create({
   },
   sheet: {
     height: '72%',
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
     backgroundColor: AppTheme.surface,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,

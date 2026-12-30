@@ -128,7 +128,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     ref,
   ) => {
     const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-    const horizontalThreshold = Math.max(76, screenWidth * 0.24);
+    const effectiveCardWidth = Math.min(screenWidth, 560);
+    const horizontalThreshold = Math.max(76, effectiveCardWidth * 0.24);
     const isPhoomUp = gestureMode === 'phoom_up';
     const isPrevRole = deckRole === 'prev';
 
@@ -139,8 +140,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const panX = useSharedValue(0);
     const panY = useSharedValue(0);
 
-    const stageW = useSharedValue(Math.max(1, screenWidth));
-    const viewportW = useSharedValue(Math.max(1, screenWidth - CARD_STAGE_SIDE_INSET * 2));
+    const stageW = useSharedValue(Math.max(1, effectiveCardWidth));
+    const viewportW = useSharedValue(Math.max(1, effectiveCardWidth - CARD_STAGE_SIDE_INSET * 2));
     const viewportH = useSharedValue(Math.max(1, screenHeight * 0.56));
     const imgW = useSharedValue(asset.width || 1200);
     const imgH = useSharedValue(asset.height || 1600);
@@ -448,7 +449,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           targetX = -18;
         } else {
           targetX =
-            decision === 'keep' ? screenWidth * 1.45 : decision === 'trash' ? -screenWidth * 1.45 : 0;
+            decision === 'keep'
+              ? effectiveCardWidth * 1.45
+              : decision === 'trash'
+                ? -effectiveCardWidth * 1.45
+                : 0;
           targetY =
             decision === 'favorite' ? -screenHeight * 0.72 : decision === 'skip' ? screenHeight * 0.72 : 0;
         }
@@ -463,7 +468,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           else runOnJS(cancelFlyOut)();
         });
       },
-      [cancelFlyOut, completeDecision, dragX, dragY, isPhoomUp, isTop, screenHeight, screenWidth, translateX, translateY],
+      [cancelFlyOut, completeDecision, dragX, dragY, effectiveCardWidth, isPhoomUp, isTop, screenHeight, translateX, translateY],
     );
 
     useImperativeHandle(ref, () => ({ triggerSwipe: flyOut }), [flyOut]);
@@ -683,7 +688,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               }
 
               const decision: CullDecision = e.translationX > 0 ? 'keep' : 'trash';
-              const outX = decision === 'keep' ? screenWidth * 1.45 : -screenWidth * 1.45;
+              const outX =
+                decision === 'keep'
+                  ? effectiveCardWidth * 1.45
+                  : -effectiveCardWidth * 1.45;
               if (dragX) dragX.value = withTiming(outX, { duration: 200 });
               translateX.value = withTiming(outX, { duration: 200 }, (ok) => {
                 if (ok) runOnJS(completeDecision)(decision);
@@ -735,7 +743,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         recordLockedViewport,
         scaleSV,
         screenHeight,
-        screenWidth,
+        effectiveCardWidth,
         translateX,
         translateY,
         viewportH,
@@ -926,7 +934,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
       const rotateDeg = isPhoomUp
         ? interpolate(translateY.value, [-screenHeight * 0.4, 0, screenHeight * 0.4], [-4, 0, 3], Extrapolation.CLAMP)
-        : interpolate(translateX.value, [-screenWidth, 0, screenWidth], [-13, 0, 13], Extrapolation.CLAMP);
+        : interpolate(translateX.value, [-effectiveCardWidth, 0, effectiveCardWidth], [-13, 0, 13], Extrapolation.CLAMP);
 
       return {
         opacity: 1,

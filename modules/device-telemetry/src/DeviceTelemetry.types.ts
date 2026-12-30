@@ -43,6 +43,9 @@ export type NativeDeviceTelemetrySnapshot = {
   batteryHealth?: string | null;
   batteryTechnology?: string | null;
   batteryPlugged?: string | null;
+  isIosAppOnMac?: boolean;
+  isMacCatalyst?: boolean;
+  userInterfaceIdiom?: 'phone' | 'pad' | 'mac' | 'unknown';
   vpnActive?: boolean;
   interfaces?: NativeNetworkInterface[];
 };

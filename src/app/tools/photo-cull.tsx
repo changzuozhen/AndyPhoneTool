@@ -66,6 +66,7 @@ import {
   type SwipeDeckCardHandle,
 } from '@/components/photo-cull/SwipeDeckCard';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   logActionEvent,
   logErrorEvent,
@@ -330,7 +331,13 @@ export default function PhotoCullScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width: screenWidth } = useWindowDimensions();
-  const reviewCellSize = Math.max(80, Math.floor((screenWidth - 12 - 6) / 3));
+  const layout = useResponsiveLayout();
+  const reviewColumns = layout.photoReviewColumns;
+  const reviewContainerWidth = Math.min(screenWidth, layout.contentMaxWidth);
+  const reviewCellSize = Math.max(
+    80,
+    Math.floor((reviewContainerWidth - 12 - (reviewColumns - 1) * 3) / reviewColumns),
+  );
   const topCardRef = useRef<SwipeDeckCardHandle>(null);
   const pendingCapsuleRef = useRef<QuickCapsule | null>(null);
   const lockedViewportRef = useRef<LockedViewportSnapshot | null>(null);
@@ -785,6 +792,65 @@ export default function PhotoCullScreen() {
     }
     dispatchDeck({ type: 'UNDO' });
   }, [deckState.history.length, dispatchDeck]);
+
+  // Web / 桌面浏览器滑卡快捷键（仅在滑卡台、无弹窗、非输入态下生效）
+  useEffect(() => {
+    if (Platform.OS !== 'web' || viewMode !== 'deck') return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+
+    const hasOpenOverlay =
+      Boolean(previewState) ||
+      exitSheetOpen ||
+      nasModalOpen ||
+      logoutModalOpen ||
+      cleanupModalOpen ||
+      presetModalState.open ||
+      scopeBrowserState.open ||
+      resetConfirmOpen;
+    if (hasOpenOverlay) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe('trash');
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe('keep');
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe('favorite');
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe('skip');
+      } else if (event.key === 'z' || event.key === 'Z') {
+        event.preventDefault();
+        handleUndo();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [
+    cleanupModalOpen,
+    exitSheetOpen,
+    handleUndo,
+    logoutModalOpen,
+    nasModalOpen,
+    presetModalState.open,
+    previewState,
+    resetConfirmOpen,
+    scopeBrowserState.open,
+    viewMode,
+  ]);
 
   const handleRescuePending = useCallback(
     (assetId: string) => {
@@ -3733,7 +3799,16 @@ export default function PhotoCullScreen() {
         )}
 
         {/* 最大化暗房摄影画布 */}
-        <View style={styles.deckStage}>
+        <View
+          style={[
+            styles.deckStage,
+            layout.isWide && {
+              maxWidth: layout.photoStageMaxWidth,
+              width: '100%',
+              alignSelf: 'center',
+            },
+          ]}
+        >
           {currentAsset ? (
             <>
               {prevAsset && (
@@ -4169,6 +4244,11 @@ export default function PhotoCullScreen() {
                 <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
               </Pressable>
             </View>
+            {Platform.OS === 'web' && (
+              <Text style={styles.webShortcutHint}>
+                快捷键：← 淘汰 · → 保留 · ↑ 精选 · ↓ 跳过 · Z 撤销
+              </Text>
+            )}
           </View>
         )}
 
@@ -4374,9 +4454,17 @@ export default function PhotoCullScreen() {
         )}
 
         <FlatList
+          key={`review-grid-${reviewColumns}`}
           data={filteredReviewItems}
           keyExtractor={(it) => it.assetId}
-          numColumns={3}
+          numColumns={reviewColumns}
+          style={[
+            layout.isWide && {
+              maxWidth: layout.contentMaxWidth,
+              width: '100%',
+              alignSelf: 'center',
+            },
+          ]}
           contentContainerStyle={styles.reviewGrid}
           columnWrapperStyle={filteredReviewItems.length > 0 ? { gap: 3 } : undefined}
           ListEmptyComponent={
@@ -6975,6 +7063,14 @@ const styles = StyleSheet.create({
   reviewTabCountActive: { color: AppTheme.accentWarm },
 
   reviewGrid: { paddingHorizontal: 6, paddingBottom: 12, gap: 3, flexGrow: 1 },
+  webShortcutHint: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    textAlign: 'center',
+    paddingTop: 4,
+    paddingBottom: 2,
+    opacity: 0.78,
+  },
   reviewCell: {
     borderRadius: 4,
     overflow: 'hidden',

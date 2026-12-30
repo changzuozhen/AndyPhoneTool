@@ -174,3 +174,58 @@ export function printIosTargetHint(resolution: IosTargetResolution): void {
 
 export const IOS_METRO_HINT =
   '若红屏 "No script URL"：等待终端出现 Bundled 后，在 App 内按 ⌘R 重载；真机请确认与 Mac 同网。';
+
+export type AppleSiliconMacDestination = {
+  supported: boolean;
+  destination: string;
+  reason?: string;
+};
+
+export const APPLE_SILICON_MAC_DESTINATION =
+  'platform=macOS,arch=arm64,variant=Designed for [iPad,iPhone]';
+
+/**
+ * 尝试通过 `xcodebuild -showdestinations` 解析本机 Apple Silicon Mac 的稳定 `id=<UDID>`。
+ * 部分 Xcode 版本直接传入含方括号和逗号的 `variant=Designed for [iPad,iPhone]` 会报参数解析错误（exit 64）。
+ */
+export function resolveMacDesignedDestination(workspacePath?: string): string {
+  if (workspacePath) {
+    try {
+      const output = execSync(
+        `xcodebuild -workspace "${workspacePath}" -scheme AndyPhoneTool -showdestinations`,
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      const match = output.match(
+        /platform:macOS,[^\n]*variant:Designed for \[iPad,iPhone\],[^\n]*id:([A-Za-z0-9-]+)/,
+      );
+      if (match?.[1]) {
+        return `id=${match[1]}`;
+      }
+    } catch {
+      // 忽略并回退到通用 destination 字符串
+    }
+  }
+  return APPLE_SILICON_MAC_DESTINATION;
+}
+
+/** 检测当前宿主机是否支持 Apple Silicon Mac（Designed for iPad/iPhone）直接运行 */
+export function detectAppleSiliconMacDestination(workspacePath?: string): AppleSiliconMacDestination {
+  if (process.platform !== 'darwin') {
+    return {
+      supported: false,
+      destination: APPLE_SILICON_MAC_DESTINATION,
+      reason: `当前系统为 ${process.platform}，仅 Apple Silicon macOS 支持原生运行 iOS/iPadOS 应用`,
+    };
+  }
+  if (process.arch !== 'arm64') {
+    return {
+      supported: false,
+      destination: APPLE_SILICON_MAC_DESTINATION,
+      reason: `当前 Mac 架构为 ${process.arch}，需 Apple Silicon（arm64）才能直接运行 Designed for [iPad,iPhone]`,
+    };
+  }
+  return {
+    supported: true,
+    destination: resolveMacDesignedDestination(workspacePath),
+  };
+}

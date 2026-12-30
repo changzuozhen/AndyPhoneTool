@@ -1,14 +1,17 @@
 import { Ionicons } from '@expo/vector-icons';
+import type { ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 
 type ScreenHeaderProps = {
   title: string;
   onBack: () => void;
-  rightSlot?: React.ReactNode;
+  rightSlot?: ReactNode;
   variant?: 'default' | 'overlay';
+  maxWidth?: number | 'full';
 };
 
 export function ScreenHeader({
@@ -16,45 +19,110 @@ export function ScreenHeader({
   onBack,
   rightSlot,
   variant = 'default',
+  maxWidth,
 }: ScreenHeaderProps) {
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
   const isOverlay = variant === 'overlay';
+  const resolvedMaxWidth =
+    maxWidth === 'full' ? undefined : (maxWidth ?? layout.contentMaxWidth);
 
   return (
-    <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
-      <Pressable
-        style={[styles.iconButton, isOverlay && styles.iconButtonOverlay]}
-        onPress={onBack}
-        hitSlop={8}>
-        <Ionicons
-          name="chevron-back"
-          size={24}
-          color={isOverlay ? '#fff' : AppTheme.textPrimary}
-        />
-      </Pressable>
-      {isOverlay ? (
-        <Text style={[styles.title, styles.titleOverlay]} numberOfLines={1}>
-          {title}
-        </Text>
-      ) : (
-        <View style={styles.titleCenter} pointerEvents="none">
-          <Text style={styles.title} numberOfLines={1}>
+    <View
+      style={[
+        styles.wrapper,
+        !isOverlay && styles.wrapperDefault,
+        { paddingTop: insets.top + 8 },
+      ]}
+    >
+      <View
+        style={[
+          styles.inner,
+          resolvedMaxWidth !== undefined && {
+            maxWidth: resolvedMaxWidth,
+            alignSelf: 'center',
+          },
+          isOverlay ? styles.innerOverlay : styles.innerDefault,
+        ]}
+      >
+        <View style={styles.leftSlot}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.iconButton,
+              isOverlay && styles.iconButtonOverlay,
+              pressed && styles.iconButtonPressed,
+            ]}
+            onPress={onBack}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="返回"
+          >
+            <Ionicons
+              name="chevron-back"
+              size={24}
+              color={isOverlay ? '#fff' : AppTheme.textPrimary}
+            />
+          </Pressable>
+        </View>
+
+        {isOverlay ? (
+          <Text style={[styles.title, styles.titleOverlay]} numberOfLines={1}>
             {title}
           </Text>
+        ) : (
+          <View style={styles.titleSlot}>
+            <Text
+              style={styles.title}
+              numberOfLines={1}
+              ellipsizeMode="tail"
+            >
+              {title}
+            </Text>
+          </View>
+        )}
+
+        <View style={styles.rightSlot}>
+          {rightSlot ?? <View style={styles.placeholder} />}
         </View>
-      )}
-      {rightSlot ?? <View style={styles.placeholder} />}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  header: {
+  wrapper: {
+    width: '100%',
+  },
+  wrapperDefault: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+  },
+  inner: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 12,
+    gap: 8,
+  },
+  innerDefault: {
+    paddingBottom: 10,
+  },
+  innerOverlay: {
     paddingBottom: 4,
+  },
+  leftSlot: {
+    minWidth: 40,
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  rightSlot: {
+    minWidth: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    flexShrink: 0,
   },
   iconButton: {
     width: 40,
@@ -67,15 +135,15 @@ const styles = StyleSheet.create({
   iconButtonOverlay: {
     backgroundColor: AppTheme.overlayButton,
   },
-  titleCenter: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 4,
-    height: 40,
+  iconButtonPressed: {
+    opacity: 0.78,
+  },
+  titleSlot: {
+    flex: 1,
+    minWidth: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 56,
+    paddingHorizontal: 6,
   },
   title: {
     color: AppTheme.textPrimary,
@@ -88,6 +156,7 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontWeight: '600',
     textAlign: 'left',
+    paddingHorizontal: 4,
   },
   placeholder: {
     width: 40,

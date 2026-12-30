@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { cancel, confirm, isCancel, select } from '@clack/prompts';
@@ -12,6 +13,7 @@ import { findProjectRoot } from '../lib/project.js';
 import {
   type IosTargetOptions,
   type IosTargetResolution,
+  detectAppleSiliconMacDestination,
   listPhysicalIosDevices,
   resolveIosRunTarget,
   printIosTargetHint,
@@ -72,6 +74,87 @@ export async function devAndroid(): Promise<void> {
 export async function devIos(): Promise<void> {
   const root = findProjectRoot();
   await runNpmScriptLongTask(root, 'ios', 'Expo Go · iOS');
+}
+
+export type DevRunMacOptions = {
+  release?: boolean;
+  skipLaunch?: boolean;
+};
+
+/** 在 Apple Silicon Mac 上通过 "Designed for [iPad,iPhone]" 直接构建并运行 */
+export async function devRunMac(options?: DevRunMacOptions): Promise<void> {
+  const precheck = detectAppleSiliconMacDestination();
+  if (!precheck.supported) {
+    console.log(`\n⚠️  不支持在当前机器上运行 Mac 版 AndyPhoneTool：${precheck.reason ?? '环境不满足'}`);
+    console.log('   建议改用浏览器模式调试：npm run web\n');
+    return;
+  }
+
+  const root = findProjectRoot();
+  const workspacePath = join(root, 'ios', 'AndyPhoneTool.xcworkspace');
+  if (!existsSync(workspacePath)) {
+    console.log(`\n⚠️  未找到 Xcode 工作空间：${workspacePath}`);
+    console.log('   请先执行 npx expo prebuild --platform ios 生成 iOS 原生工程后再重试。\n');
+    return;
+  }
+
+  const target = detectAppleSiliconMacDestination(workspacePath);
+  const configuration = options?.release ? 'Release' : 'Debug';
+  const derivedDataPath = join(root, 'ios', 'build-mac');
+  const appPath = join(
+    derivedDataPath,
+    'Build',
+    'Products',
+    `${configuration}-iphoneos`,
+    'AndyPhoneTool.app',
+  );
+
+  console.log(`\n🖥️  构建目标: Apple Silicon Mac（Designed for [iPad,iPhone] · ${configuration}）`);
+  console.log(`   目标参数: ${target.destination}`);
+  console.log(`   输出目录: ${derivedDataPath}`);
+
+  await runWithSteps({
+    cwd: root,
+    longTask: false,
+    taskTitle: `Mac ${configuration} 构建`,
+    steps: [
+      {
+        title: `xcodebuild (${configuration}) → Apple Silicon Mac`,
+        command: 'xcodebuild',
+        args: [
+          '-workspace',
+          workspacePath,
+          '-scheme',
+          'AndyPhoneTool',
+          '-configuration',
+          configuration,
+          '-destination',
+          target.destination,
+          '-derivedDataPath',
+          derivedDataPath,
+          'build',
+        ],
+      },
+    ],
+  });
+
+  if (!existsSync(appPath)) {
+    console.log(`\n⚠️  构建已完成，但未在预期路径找到应用包：${appPath}\n`);
+    return;
+  }
+
+  console.log(`\n📦 产物: ${appPath}`);
+
+  if (!options?.skipLaunch) {
+    await runCommand('open', [appPath], { cwd: root });
+    console.log('🚀 已启动 AndyPhoneTool.app');
+  } else {
+    console.log('ℹ️  已按 --skip-launch 跳过自动启动。');
+  }
+
+  if (!options?.release) {
+    console.log('\n💡 Debug 模式提示：请另开一个终端运行 npm start 启动 Metro 服务后再调试。');
+  }
 }
 
 export async function devRunAndroid(options?: DebugIconBuildOptions): Promise<void> {

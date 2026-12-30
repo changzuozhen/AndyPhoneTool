@@ -37,9 +37,11 @@ import {
 } from '@/components/NasLoginStatusCards';
 import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
+import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { logActionEvent } from '@/lib/diagnostics/appLogger';
 import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
 import { useFloatingDebugPreferences } from '@/lib/diagnostics/debugPreferences';
@@ -138,6 +140,7 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
 export default function NasDownloadScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
   const params = useLocalSearchParams<{ magnet?: string }>();
 
   const [mode, setMode] = useState<'nas' | 'demo'>('demo');
@@ -1129,6 +1132,7 @@ export default function NasDownloadScreen() {
       />
 
       <ScrollView contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 24 }]}>
+        <ResponsiveContainer maxWidth={1080} style={styles.responsiveBody}>
         {/* 数据源模式切换 */}
         <View style={styles.modeBar}>
           {[
@@ -1257,11 +1261,15 @@ export default function NasDownloadScreen() {
 
         <SectionHeader title={`任务列表 (${visibleTasks.length})`} />
 
+        <View style={[styles.taskList, layout.isExpanded && styles.taskGridExpanded]}>
         {visibleTasks.map((task) => {
           const meta = STATUS_META[task.status] ?? { label: task.status, color: AppTheme.textSecondary };
           const isPaused = task.status === 'paused';
           return (
-            <View key={task.id} style={styles.taskCard}>
+            <View
+              key={task.id}
+              style={[styles.taskCard, layout.isExpanded && styles.taskCardExpanded]}
+            >
               <View style={styles.taskTop}>
                 <View style={[styles.statusDot, { backgroundColor: meta.color }]} />
                 <Text style={styles.taskTitle} numberOfLines={2}>
@@ -1314,12 +1322,14 @@ export default function NasDownloadScreen() {
             </View>
           );
         })}
+        </View>
 
         {visibleTasks.length === 0 && (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyText}>当前筛选条件下暂无下载任务</Text>
           </View>
         )}
+        </ResponsiveContainer>
       </ScrollView>
 
       {/* NAS 登录弹窗 */}
@@ -1345,7 +1355,7 @@ export default function NasDownloadScreen() {
               ]}
               pointerEvents="box-none"
             >
-              <View style={styles.modalCard}>
+              <View style={[styles.modalCard, { maxWidth: layout.modalMaxWidth }]}>
                 <View style={styles.modalHeader}>
                   <Text style={styles.modalTitle}>连接群晖 NAS</Text>
                   <View style={styles.modalHeaderActions}>
@@ -1719,7 +1729,7 @@ export default function NasDownloadScreen() {
               ]}
               pointerEvents="box-none"
             >
-              <View style={styles.modalCard}>
+              <View style={[styles.modalCard, { maxWidth: layout.modalMaxWidth }]}>
                 <View style={styles.modalHeader}>
                   <Text style={styles.modalTitle}>新建下载任务</Text>
                   <View style={styles.modalHeaderActions}>
@@ -1939,6 +1949,8 @@ const styles = StyleSheet.create({
   scroll: {
     paddingHorizontal: AppLayout.screenPaddingX,
     paddingTop: 12,
+  },
+  responsiveBody: {
     gap: 14,
   },
   modeBar: {
@@ -2066,6 +2078,15 @@ const styles = StyleSheet.create({
   filterTextActive: {
     color: AppTheme.accent,
   },
+  taskList: {
+    gap: 12,
+  },
+  taskGridExpanded: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
   taskCard: {
     backgroundColor: AppTheme.surface,
     borderRadius: AppLayout.cardRadius,
@@ -2073,6 +2094,9 @@ const styles = StyleSheet.create({
     borderColor: AppTheme.border,
     padding: 14,
     gap: 8,
+  },
+  taskCardExpanded: {
+    width: '49%',
   },
   taskTop: {
     flexDirection: 'row',

@@ -201,6 +201,7 @@ export default function RootLayout() {
             options={{ headerShown: false, presentation: 'fullScreenModal' }}
           />
           <Stack.Screen name="tools/nas-download" options={{ headerShown: false }} />
+          <Stack.Screen name="tools/slingshot-lab" options={{ headerShown: false }} />
         </Stack>
         <FloatingDebugOverlay />
       </ThemeProvider>

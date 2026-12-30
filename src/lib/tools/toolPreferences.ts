@@ -1,0 +1,58 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+const STORAGE_KEY = 'andyphonetool:tool-hub-prefs:v1';
+
+export type ToolHubPreferences = {
+  pinnedIds: string[];
+  recentIds: string[];
+};
+
+const EMPTY_PREFERENCES: ToolHubPreferences = {
+  pinnedIds: [],
+  recentIds: [],
+};
+
+function sanitizeStringArray(value: unknown, maxLength: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || result.includes(trimmed)) continue;
+    result.push(trimmed);
+    if (result.length >= maxLength) break;
+  }
+  return result;
+}
+
+export async function loadToolHubPreferences(): Promise<ToolHubPreferences> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEY);
+    if (!raw) return { ...EMPTY_PREFERENCES, pinnedIds: [], recentIds: [] };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...EMPTY_PREFERENCES, pinnedIds: [], recentIds: [] };
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      pinnedIds: sanitizeStringArray(record.pinnedIds, 24),
+      recentIds: sanitizeStringArray(record.recentIds, 12),
+    };
+  } catch {
+    return { ...EMPTY_PREFERENCES, pinnedIds: [], recentIds: [] };
+  }
+}
+
+export async function saveToolHubPreferences(
+  prefs: ToolHubPreferences,
+): Promise<void> {
+  try {
+    const payload: ToolHubPreferences = {
+      pinnedIds: sanitizeStringArray(prefs.pinnedIds, 24),
+      recentIds: sanitizeStringArray(prefs.recentIds, 12),
+    };
+    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // 存储不可用时静默降级为内存状态，避免阻断首页浏览
+  }
+}

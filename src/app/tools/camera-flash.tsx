@@ -38,6 +38,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   buildPreviewFocusMargins,
   canSwitchCameraOrCaptureMode,
@@ -169,10 +170,19 @@ async function saveCaptureToLibrary(uri: string): Promise<SaveToLibraryResult> {
 export default function CameraFlashToolScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
   const [permission, requestPermission] = useCameraPermissions();
   const [micPermission, requestMicPermission] = useMicrophonePermissions();
 
-  const [cameraMode, setCameraMode] = useState<LensMode>('rear');
+  const [cameraMode, setCameraMode] = useState<LensMode>(() =>
+    layout.formFactor === 'mac' ? 'mirror' : 'rear',
+  );
+  const [macFallbackNotice, setMacFallbackNotice] = useState<string | null>(() =>
+    layout.formFactor === 'mac'
+      ? 'Mac 通常无后置闪光灯，已优先使用前置补光镜/预览（如设备有摄像头）'
+      : null,
+  );
+  const userPickedLensRef = useRef(false);
   const [captureMode, setCaptureMode] = useState<CaptureMode>('picture');
   const [zoom, setZoom] = useState(0);
   const [cameraReady, setCameraReady] = useState(false);
@@ -403,6 +413,7 @@ export default function CameraFlashToolScreen() {
         return;
       }
 
+      userPickedLensRef.current = true;
       resetFocusState();
       setTorchActive(false);
       setCameraReady(false);
@@ -607,9 +618,36 @@ export default function CameraFlashToolScreen() {
     setCameraError(event.message || '相机启动失败');
   }, []);
 
+  // Mac 运行环境检测完成后，若用户尚未手动选择镜头则自动降级至前置补光镜，避免强开后置 torch
+  useEffect(() => {
+    if (
+      layout.formFactor === 'mac' &&
+      !userPickedLensRef.current &&
+      !isRecordingRef.current &&
+      !isCapturingPhoto
+    ) {
+      setMacFallbackNotice(
+        'Mac 通常无后置闪光灯，已优先使用前置补光镜/预览（如设备有摄像头）',
+      );
+      if (cameraMode !== 'mirror') {
+        resetFocusState();
+        setTorchActive(false);
+        setRearTorchEnabled(false);
+        setCameraReady(false);
+        setCameraError(null);
+        setCameraMode('mirror');
+      }
+    }
+  }, [cameraMode, isCapturingPhoto, layout.formFactor, resetFocusState]);
+
   // 相机就绪或切换拍照/录像模式后延迟同步 torch（解决 expo-camera 首次及会话重配后 enableTorch 不生效）
   useEffect(() => {
-    if (isMirrorMode || !cameraReady || !rearTorchEnabled) {
+    if (
+      isMirrorMode ||
+      !cameraReady ||
+      !rearTorchEnabled ||
+      (layout.formFactor === 'mac' && !userPickedLensRef.current)
+    ) {
       if (cameraReady) {
         setTorchActive(false);
       }
@@ -619,7 +657,7 @@ export default function CameraFlashToolScreen() {
     setTorchActive(false);
     const timer = setTimeout(() => setTorchActive(true), 100);
     return () => clearTimeout(timer);
-  }, [cameraReady, captureMode, isMirrorMode, rearTorchEnabled]);
+  }, [cameraReady, captureMode, isMirrorMode, layout.formFactor, rearTorchEnabled]);
 
   const persistAndShowCapture = useCallback(
     async (uri: string, kind: CaptureKind, durationSec?: number, muted?: boolean) => {
@@ -1156,7 +1194,10 @@ export default function CameraFlashToolScreen() {
         {/* 悬浮反馈胶囊：保存中 / 最新拍照录像缩略图 / 可执行错误与设置跳转 */}
         {feedbackBanner ? (
           <View
-            style={[styles.feedbackWrapper, { bottom: bottomPanelHeight + 10 }]}
+            style={[
+              styles.feedbackWrapper,
+              { bottom: bottomPanelHeight + (layout.isWide ? 26 : 10) },
+            ]}
             pointerEvents="box-none">
             <View
               style={[
@@ -1261,12 +1302,39 @@ export default function CameraFlashToolScreen() {
 
         {/* 底部控制面板 */}
         <View
+          pointerEvents="box-none"
+          style={[
+            styles.bottomPanelHost,
+            layout.isWide && styles.bottomPanelHostWide,
+          ]}>
+        <View
           onLayout={handleBottomPanelLayout}
           style={[
             styles.bottomPanel,
+            layout.isWide && styles.bottomPanelWide,
             mirrorIlluminated && styles.mirrorLightPanel,
-            { paddingBottom: insets.bottom + 18 },
+            { paddingBottom: layout.isWide ? 18 : insets.bottom + 18 },
           ]}>
+          {macFallbackNotice ? (
+            <View
+              style={[
+                styles.macNoticeBanner,
+                mirrorIlluminated && styles.macNoticeBannerMirror,
+              ]}>
+              <Ionicons
+                name="laptop-outline"
+                size={14}
+                color={mirrorIlluminated ? '#334155' : AppTheme.accent}
+              />
+              <Text
+                style={[
+                  styles.macNoticeText,
+                  mirrorIlluminated && styles.mirrorLightHint,
+                ]}>
+                {macFallbackNotice}
+              </Text>
+            </View>
+          ) : null}
           {/* 镜头与补光场景切换：后置照明 / 前置化妆镜 */}
           <View
             style={[
@@ -1615,6 +1683,7 @@ export default function CameraFlashToolScreen() {
             <Text style={styles.errorText}>{screenLightError}</Text>
           ) : null}
         </View>
+        </View>
       </View>
     </View>
   );
@@ -1952,17 +2021,51 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
   },
-  bottomPanel: {
+  bottomPanelHost: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
+    alignItems: 'center',
+  },
+  bottomPanelHostWide: {
+    paddingHorizontal: 16,
+  },
+  bottomPanel: {
+    width: '100%',
     gap: 10,
     paddingHorizontal: 20,
     paddingTop: 14,
     backgroundColor: AppTheme.overlayScrim,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
+  },
+  bottomPanelWide: {
+    maxWidth: 520,
+    alignSelf: 'center',
+    borderRadius: 24,
+    marginBottom: 16,
+  },
+  macNoticeBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: 'rgba(56, 189, 248, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.3)',
+  },
+  macNoticeBannerMirror: {
+    backgroundColor: '#F1F5F9',
+    borderColor: 'rgba(15, 23, 42, 0.14)',
+  },
+  macNoticeText: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    lineHeight: 16,
   },
   mirrorLightPanel: {
     backgroundColor: '#fff',

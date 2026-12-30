@@ -16,6 +16,7 @@ import {
   devIos,
   devRunAndroid,
   devRunIos,
+  devRunMac,
   devStart,
   envSetupCn,
   promptBuildMenu,
@@ -86,6 +87,30 @@ export function createCli(): Command {
           noDebugIcon: opts.debugIcon === false,
           iconNote: opts.iconNote,
         }),
+    );
+
+  dev
+    .command('run-mac')
+    .description('在 Apple Silicon Mac 上一键构建并运行（Designed for [iPad,iPhone]）')
+    .option('--release', '使用 Release 配置构建（内置离线 JS Bundle）')
+    .option('--skip-launch', '仅构建不自动启动应用')
+    .action(async (opts: { release?: boolean; skipLaunch?: boolean }) =>
+      devRunMac({
+        release: opts.release,
+        skipLaunch: opts.skipLaunch,
+      }),
+    );
+
+  program
+    .command('am')
+    .description('快捷别名：等价于 dev run-mac')
+    .option('--release', '使用 Release 配置构建（内置离线 JS Bundle）')
+    .option('--skip-launch', '仅构建不自动启动应用')
+    .action(async (opts: { release?: boolean; skipLaunch?: boolean }) =>
+      devRunMac({
+        release: opts.release,
+        skipLaunch: opts.skipLaunch,
+      }),
     );
 
   const build = program.command('build').description('本地构建安装包');
