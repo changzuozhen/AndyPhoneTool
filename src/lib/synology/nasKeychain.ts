@@ -9,6 +9,15 @@ import { Image } from 'expo-image';
 import * as SecureStore from 'expo-secure-store';
 import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
+
+import {
+  logNetEvent,
+  recordNasThumbTransfer,
+} from '@/lib/diagnostics/appLogger';
+import {
+  maskAccountOrIdentifier,
+  sanitizeSynologyParamsForLog,
+} from '@/lib/diagnostics/logFormat';
 import {
   buildNasDeviceTrustKey,
   buildNasTrustKey,
@@ -191,11 +200,29 @@ export function buildNasBaseUrl(cfg: NasServerConfig): string {
   return `${normalized.scheme}://${normalized.host}:${normalized.port}`;
 }
 
+const endpointRouteHints = new Map<string, string>();
+
+function updateEndpointRouteHint(cfg: NasServerConfig): void {
+  const host = cfg.host.trim().toLowerCase();
+  if (!host) return;
+  const route =
+    cfg.connectionMode === 'quickconnect'
+      ? cfg.resolvedRoute || 'quickconnect'
+      : 'direct';
+  endpointRouteHints.set(`${host}:${cfg.port}`, route);
+}
+
+function getEndpointRouteHint(host: string, port: number): string {
+  return endpointRouteHints.get(`${host.trim().toLowerCase()}:${port}`) ?? 'direct';
+}
+
 export async function loadNasConfig(): Promise<NasServerConfig> {
   try {
     const raw = await AsyncStorage.getItem(CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_NAS_CONFIG;
-    return { ...DEFAULT_NAS_CONFIG, ...JSON.parse(raw) };
+    const merged = { ...DEFAULT_NAS_CONFIG, ...JSON.parse(raw) } as NasServerConfig;
+    updateEndpointRouteHint(merged);
+    return merged;
   } catch {
     return DEFAULT_NAS_CONFIG;
   }
@@ -203,6 +230,7 @@ export async function loadNasConfig(): Promise<NasServerConfig> {
 
 export async function saveNasConfig(cfg: NasServerConfig): Promise<void> {
   const { photosSpace: _legacySpace, photosFolder: _legacyFolder, ...cleanCfg } = cfg;
+  updateEndpointRouteHint(cleanCfg);
   await AsyncStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cleanCfg));
 }
 
@@ -322,7 +350,7 @@ export async function resolveQuickConnectConfig(
     onProgress,
     getPinnedCert: getPinnedCertFingerprint,
   });
-  return {
+  const nextCfg: NasServerConfig = {
     ...cfg,
     connectionMode: 'quickconnect',
     quickConnectId: resolved.quickConnectId,
@@ -331,6 +359,8 @@ export async function resolveQuickConnectConfig(
     port: resolved.port,
     resolvedRoute: resolved.routeKind,
   };
+  updateEndpointRouteHint(nextCfg);
+  return nextCfg;
 }
 
 export async function tryReconnectQuickConnect(
@@ -339,11 +369,25 @@ export async function tryReconnectQuickConnect(
   if (cfg.connectionMode !== 'quickconnect' || !cfg.quickConnectId.trim()) {
     return null;
   }
+  const start = Date.now();
   try {
     const nextCfg = await resolveQuickConnectConfig(cfg);
     await saveNasConfig(nextCfg);
+    logNetEvent('nas.qc.reconnect', `QuickConnect 重连成功（${nextCfg.resolvedRoute ?? 'unknown'}）`, {
+      durationMs: Date.now() - start,
+      meta: { quickConnectId: nextCfg.quickConnectId, routeKind: nextCfg.resolvedRoute },
+    });
     return nextCfg;
-  } catch {
+  } catch (err) {
+    logNetEvent(
+      'nas.qc.reconnect_fail',
+      `QuickConnect 重连失败：${err instanceof Error ? err.message : String(err)}`,
+      {
+        level: 'warn',
+        durationMs: Date.now() - start,
+        meta: { quickConnectId: cfg.quickConnectId },
+      },
+    );
     return null;
   }
 }
@@ -448,6 +492,43 @@ export async function postSynologyForm<T>(
   const fullUrl = `${baseUrl}${cgiPath}`;
   const body = encodeSynologyForm(params);
   const endpoint = parseEndpointFromUrl(baseUrl);
+  const startedAt = Date.now();
+  const routeKind = getEndpointRouteHint(endpoint.host, endpoint.port);
+  const apiName = params.api || 'unknown';
+  const methodName = params.method || 'unknown';
+  const safeParams = sanitizeSynologyParamsForLog(params);
+
+  const recordOutcome = (outcome: {
+    transport: 'native' | 'fetch';
+    status?: number;
+    success: boolean;
+    errorCode?: number | string;
+    errors?: unknown;
+    errorMessage?: string;
+  }) => {
+    const durationMs = Date.now() - startedAt;
+    const level = outcome.success ? 'info' : 'warn';
+    const summary = outcome.success
+      ? `${apiName}.${methodName} 成功`
+      : `${apiName}.${methodName} 失败${outcome.errorCode !== undefined ? ` (${outcome.errorCode})` : ''}${outcome.errorMessage ? `：${outcome.errorMessage}` : ''}`;
+    logNetEvent('nas.api.request', summary, {
+      level,
+      durationMs,
+      meta: {
+        api: apiName,
+        method: methodName,
+        cgiPath: cgiPath.split('?')[0],
+        scheme: endpoint.scheme,
+        routeKind,
+        transport: outcome.transport,
+        ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+        success: outcome.success,
+        ...(outcome.errorCode !== undefined ? { errorCode: outcome.errorCode } : {}),
+        ...(outcome.errors !== undefined ? { errors: outcome.errors } : {}),
+        params: safeParams,
+      },
+    });
+  };
 
   if (NasTlsClient.isSupported()) {
     const pinnedSha256 =
@@ -466,17 +547,44 @@ export async function postSynologyForm<T>(
     if (nativeRes) {
       if (!nativeRes.ok) {
         if (nativeRes.status >= 400) {
+          recordOutcome({
+            transport: 'native',
+            status: nativeRes.status,
+            success: false,
+            errorCode: `HTTP_${nativeRes.status}`,
+          });
           throw new Error(`HTTP ${nativeRes.status}`);
         }
+        recordOutcome({
+          transport: 'native',
+          status: nativeRes.status,
+          success: false,
+          errorCode: nativeRes.tlsUntrusted ? 'TLS_UNTRUSTED' : nativeRes.errorCode ?? 'NETWORK_ERROR',
+          errorMessage: nativeRes.errorMessage,
+        });
         handleNativeTlsFailure(fullUrl, endpoint, nativeRes, pinnedSha256);
       }
       try {
-        return JSON.parse(nativeRes.bodyText) as {
+        const parsed = JSON.parse(nativeRes.bodyText) as {
           success: boolean;
           data?: T;
           error?: { code?: number; errors?: unknown };
         };
+        recordOutcome({
+          transport: 'native',
+          status: nativeRes.status,
+          success: Boolean(parsed.success),
+          errorCode: parsed.error?.code,
+          errors: parsed.error?.errors,
+        });
+        return parsed;
       } catch {
+        recordOutcome({
+          transport: 'native',
+          status: nativeRes.status,
+          success: false,
+          errorCode: 'NON_JSON',
+        });
         throw new Error(
           `NAS 返回了非 JSON 响应（HTTP ${nativeRes.status}），请检查协议（HTTP/HTTPS）与端口是否为 DSM 端口`,
         );
@@ -499,6 +607,12 @@ export async function postSynologyForm<T>(
       errorMessage: rawMessage,
       scheme: endpoint.scheme,
     });
+    recordOutcome({
+      transport: 'fetch',
+      success: false,
+      errorCode: classified.kind.toUpperCase(),
+      errorMessage: rawMessage,
+    });
     throw new SynologyNetworkError({
       message: classified.message,
       endpointUrl: fullUrl,
@@ -509,15 +623,35 @@ export async function postSynologyForm<T>(
     });
   }
   if (!response.ok) {
+    recordOutcome({
+      transport: 'fetch',
+      status: response.status,
+      success: false,
+      errorCode: `HTTP_${response.status}`,
+    });
     throw new Error(`HTTP ${response.status}`);
   }
   try {
-    return (await response.json()) as {
+    const parsed = (await response.json()) as {
       success: boolean;
       data?: T;
       error?: { code?: number; errors?: unknown };
     };
+    recordOutcome({
+      transport: 'fetch',
+      status: response.status,
+      success: Boolean(parsed.success),
+      errorCode: parsed.error?.code,
+      errors: parsed.error?.errors,
+    });
+    return parsed;
   } catch {
+    recordOutcome({
+      transport: 'fetch',
+      status: response.status,
+      success: false,
+      errorCode: 'NON_JSON',
+    });
     throw new Error(
       `NAS 返回了非 JSON 响应（HTTP ${response.status}），请检查协议（HTTP/HTTPS）与端口是否为 DSM 端口`,
     );
@@ -539,6 +673,43 @@ export async function uploadSynologyMultipart(
 ): Promise<{ success: boolean; error?: { code?: number } }> {
   const fullUrl = `${baseUrl}${cgiPathWithQuery}`;
   const endpoint = parseEndpointFromUrl(baseUrl);
+  const startedAt = Date.now();
+  const routeKind = getEndpointRouteHint(endpoint.host, endpoint.port);
+  const safeParams = sanitizeSynologyParamsForLog(fields);
+  const apiName = String(safeParams.api ?? 'SYNO.DownloadStation2.Task');
+  const methodName = String(safeParams.method ?? 'create');
+
+  const recordMultipart = (outcome: {
+    transport: 'native' | 'fetch';
+    status?: number;
+    success: boolean;
+    errorCode?: number | string;
+    errorMessage?: string;
+  }) => {
+    logNetEvent(
+      'nas.api.multipart',
+      outcome.success
+        ? `${apiName}.${methodName} 上传成功`
+        : `${apiName}.${methodName} 上传失败${outcome.errorCode !== undefined ? ` (${outcome.errorCode})` : ''}`,
+      {
+        level: outcome.success ? 'info' : 'warn',
+        durationMs: Date.now() - startedAt,
+        meta: {
+          api: apiName,
+          method: methodName,
+          cgiPath: cgiPathWithQuery.split('?')[0],
+          scheme: endpoint.scheme,
+          routeKind,
+          transport: outcome.transport,
+          ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+          success: outcome.success,
+          ...(outcome.errorCode !== undefined ? { errorCode: outcome.errorCode } : {}),
+          ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+          params: safeParams,
+        },
+      },
+    );
+  };
 
   if (!file.file && NasTlsClient.isSupported()) {
     const pinnedSha256 =
@@ -558,13 +729,39 @@ export async function uploadSynologyMultipart(
     if (nativeRes) {
       if (!nativeRes.ok) {
         if (nativeRes.status >= 400) {
+          recordMultipart({
+            transport: 'native',
+            status: nativeRes.status,
+            success: false,
+            errorCode: `HTTP_${nativeRes.status}`,
+          });
           throw new Error(`HTTP ${nativeRes.status}`);
         }
+        recordMultipart({
+          transport: 'native',
+          status: nativeRes.status,
+          success: false,
+          errorCode: nativeRes.tlsUntrusted ? 'TLS_UNTRUSTED' : nativeRes.errorCode ?? 'NETWORK_ERROR',
+          errorMessage: nativeRes.errorMessage,
+        });
         handleNativeTlsFailure(fullUrl, endpoint, nativeRes, pinnedSha256);
       }
       try {
-        return JSON.parse(nativeRes.bodyText) as { success: boolean; error?: { code?: number } };
+        const parsed = JSON.parse(nativeRes.bodyText) as { success: boolean; error?: { code?: number } };
+        recordMultipart({
+          transport: 'native',
+          status: nativeRes.status,
+          success: Boolean(parsed.success),
+          errorCode: parsed.error?.code,
+        });
+        return parsed;
       } catch {
+        recordMultipart({
+          transport: 'native',
+          status: nativeRes.status,
+          success: false,
+          errorCode: 'NON_JSON',
+        });
         throw new Error(
           `NAS 返回了非 JSON 响应（HTTP ${nativeRes.status}），请检查协议（HTTP/HTTPS）与端口是否为 DSM 端口`,
         );
@@ -598,6 +795,12 @@ export async function uploadSynologyMultipart(
       errorMessage: rawMessage,
       scheme: endpoint.scheme,
     });
+    recordMultipart({
+      transport: 'fetch',
+      success: false,
+      errorCode: classified.kind.toUpperCase(),
+      errorMessage: rawMessage,
+    });
     throw new SynologyNetworkError({
       message: classified.message,
       endpointUrl: fullUrl,
@@ -608,9 +811,22 @@ export async function uploadSynologyMultipart(
     });
   }
   if (!response.ok) {
+    recordMultipart({
+      transport: 'fetch',
+      status: response.status,
+      success: false,
+      errorCode: `HTTP_${response.status}`,
+    });
     throw new Error(`HTTP ${response.status}`);
   }
-  return (await response.json()) as { success: boolean; error?: { code?: number } };
+  const parsed = (await response.json()) as { success: boolean; error?: { code?: number } };
+  recordMultipart({
+    transport: 'fetch',
+    status: response.status,
+    success: Boolean(parsed.success),
+    errorCode: parsed.error?.code,
+  });
+  return parsed;
 }
 
 export async function downloadSynologyThumbToCache(
@@ -626,13 +842,21 @@ export async function downloadSynologyThumbToCache(
   if (!pinnedSha256) {
     return null;
   }
+  const startedAt = Date.now();
   const res = await NasTlsClient.downloadToCacheAsync({
     url,
     cacheKey,
     pinnedSha256,
     timeoutMs: 20_000,
   });
-  return res?.ok && res.fileUri ? res.fileUri : null;
+  const ok = Boolean(res?.ok && res.fileUri);
+  recordNasThumbTransfer({
+    kind: 'thumb',
+    ok,
+    durationMs: Date.now() - startedAt,
+    statusOrCode: res?.errorCode || res?.status,
+  });
+  return ok ? res!.fileUri! : null;
 }
 
 /**
@@ -652,13 +876,21 @@ export async function downloadNasImageToCacheForVision(
     cfg.scheme === 'https' && normalized.host
       ? await getPinnedCertFingerprint(normalized.host, normalized.port)
       : null;
+  const startedAt = Date.now();
   const res = await NasTlsClient.downloadToCacheAsync({
     url,
     cacheKey,
     pinnedSha256: pinnedSha256 ?? undefined,
     timeoutMs: 15_000,
   });
-  return res?.ok && res.fileUri ? res.fileUri : null;
+  const ok = Boolean(res?.ok && res.fileUri);
+  recordNasThumbTransfer({
+    kind: 'vision',
+    ok,
+    durationMs: Date.now() - startedAt,
+    statusOrCode: res?.errorCode || res?.status,
+  });
+  return ok ? res!.fileUri! : null;
 }
 
 export interface LoginSynologyOptions {
@@ -729,6 +961,16 @@ export async function loginSynologySession(
   );
   if (!resp.success || !resp.data?.sid) {
     const code = resp.error?.code ?? -1;
+    logNetEvent('nas.auth.login_fail', `NAS 登录未通过 (${code})`, {
+      level: code === 403 ? 'info' : 'warn',
+      meta: {
+        session: sessionName,
+        account: maskAccountOrIdentifier(cleanAccount),
+        code,
+        usedOtp: Boolean(cleanOtp),
+        usedDeviceId: Boolean(usedDeviceId),
+      },
+    });
     if (code === 403) {
       if (usedDeviceId) {
         await clearStoredDeviceId(trustTarget.host, trustTarget.port, trustTarget.account);
@@ -761,6 +1003,15 @@ export async function loginSynologySession(
     host: normalized.host,
     port: normalized.port,
     account: cleanAccount,
+  });
+  logNetEvent('nas.auth.login_ok', `NAS 登录成功 (${sessionName})`, {
+    meta: {
+      session: sessionName,
+      account: maskAccountOrIdentifier(cleanAccount),
+      usedOtp: Boolean(cleanOtp),
+      deviceTrusted: Boolean(returnedDeviceId || usedDeviceId),
+      routeKind: cfg.resolvedRoute ?? 'direct',
+    },
   });
   return { sid: resp.data.sid, deviceTrusted: Boolean(returnedDeviceId || usedDeviceId) };
 }
@@ -819,6 +1070,15 @@ export async function logoutSynologySession(
   if (options?.clearImageCache !== false) {
     await clearLocalNasImageCaches();
   }
+  logNetEvent('nas.auth.logout', `已退出 NAS 会话 (${sessionName})`, {
+    meta: {
+      session: sessionName,
+      account: maskAccountOrIdentifier(cfg.account),
+      remoteLoggedOut,
+      clearedDeviceTrust: Boolean(options?.clearDeviceTrust),
+      clearedImageCache: options?.clearImageCache !== false,
+    },
+  });
   return { remoteLoggedOut };
 }
 

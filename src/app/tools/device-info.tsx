@@ -46,10 +46,21 @@ import {
   type DeviceTelemetrySnapshot,
   type Vector3,
 } from '@/lib/device-info/deviceDiagnostics';
+import {
+  clearAllAppLogs,
+  getMemoryLogEntries,
+  subscribeAppLogs,
+} from '@/lib/diagnostics/appLogger';
+import {
+  copyDiagnosticReportToClipboard,
+  exportDiagnosticLogFile,
+} from '@/lib/diagnostics/diagnosticExport';
+import type { AppLogEntry } from '@/lib/diagnostics/logFormat';
 import { formatTrafficTotal } from '@/lib/net-speed/speedMetrics';
 
 type CategoryKey =
   | 'all'
+  | 'logs'
   | 'build'
   | 'hardware'
   | 'memory'
@@ -58,8 +69,11 @@ type CategoryKey =
   | 'display'
   | 'sensors';
 
+type LogFilterKey = 'all' | 'net' | 'action' | 'nav' | 'errors';
+
 const CATEGORIES: Array<{ key: CategoryKey; label: string }> = [
   { key: 'all', label: '全部' },
+  { key: 'logs', label: '运行日志' },
   { key: 'build', label: '构建溯源' },
   { key: 'hardware', label: '硬件系统' },
   { key: 'memory', label: '内存存储' },
@@ -67,6 +81,14 @@ const CATEGORIES: Array<{ key: CategoryKey; label: string }> = [
   { key: 'network', label: '网络网卡' },
   { key: 'display', label: '屏幕显示' },
   { key: 'sensors', label: '传感器实验室' },
+];
+
+const LOG_FILTERS: Array<{ key: LogFilterKey; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'net', label: '网络' },
+  { key: 'action', label: '操作' },
+  { key: 'nav', label: '路由' },
+  { key: 'errors', label: '仅异常' },
 ];
 
 const ZERO_VECTOR: Vector3 = { x: 0, y: 0, z: 0 };
@@ -120,6 +142,9 @@ export default function DeviceInfoScreen() {
   const [magnet, setMagnet] = useState<Vector3>(ZERO_VECTOR);
   const [pressureHpa, setPressureHpa] = useState<number | null>(null);
   const [illuminanceLx, setIlluminanceLx] = useState<number | null>(null);
+  const [logEntries, setLogEntries] = useState<AppLogEntry[]>(() => getMemoryLogEntries());
+  const [logFilter, setLogFilter] = useState<LogFilterKey>('all');
+  const [exportBusy, setExportBusy] = useState(false);
 
   const batteryLevel = useBatteryLevel();
   const batteryState = useBatteryState();
@@ -164,6 +189,13 @@ export default function DeviceInfoScreen() {
     }, 3000);
     return () => clearInterval(timer);
   }, [refreshStaticAndTelemetry]);
+
+  useEffect(() => {
+    setLogEntries(getMemoryLogEntries());
+    return subscribeAppLogs(() => {
+      setLogEntries(getMemoryLogEntries());
+    });
+  }, []);
 
   // 实时渲染 FPS 计数器
   useEffect(() => {
@@ -285,33 +317,110 @@ export default function DeviceInfoScreen() {
       : buildProvenance.metroEndpoint
     : '离线独立包（无 Metro 依赖）';
 
-  const handleCopyReport = async () => {
-    const md = buildDiagnosticMarkdownReport(
-      {
-        brand,
-        modelName,
-        osLabel,
-        arch,
-        uptimeLabel: uptime,
-        batteryPercent,
-        batteryStateLabel,
-        lowPowerMode,
-        networkType: network.type ?? '未知',
-        isConnected: Boolean(network.isConnected),
-        isInternetReachable: Boolean(network.isInternetReachable),
-        ipAddress,
-        liveFps,
-        telemetry,
-        buildProvenance,
-      },
+  const buildCurrentHeaderMarkdown = useCallback(
+    () =>
+      buildDiagnosticMarkdownReport(
+        {
+          brand,
+          modelName,
+          osLabel,
+          arch,
+          uptimeLabel: uptime,
+          batteryPercent,
+          batteryStateLabel,
+          lowPowerMode,
+          networkType: network.type ?? '未知',
+          isConnected: Boolean(network.isConnected),
+          isInternetReachable: Boolean(network.isInternetReachable),
+          ipAddress,
+          liveFps,
+          telemetry,
+          buildProvenance,
+        },
+        maskSensitive,
+      ),
+    [
+      arch,
+      batteryPercent,
+      batteryStateLabel,
+      brand,
+      buildProvenance,
+      ipAddress,
+      liveFps,
+      lowPowerMode,
+      modelName,
       maskSensitive,
-    );
-    await Clipboard.setStringAsync(md);
+      network.isConnected,
+      network.isInternetReachable,
+      network.type,
+      osLabel,
+      telemetry,
+      uptime,
+    ],
+  );
+
+  const handleCopyReport = async () => {
+    const md = buildCurrentHeaderMarkdown();
+    const res = await copyDiagnosticReportToClipboard({
+      customHeaderMarkdown: md,
+      maskSensitive,
+    });
     if (Platform.OS !== 'web') {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     }
-    showToast('已复制完整 Markdown 诊断报告');
+    showToast(`已复制诊断报告（含 ${res.entryCount} 条运行日志）`);
   };
+
+  const handleExportLogs = async () => {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const md = buildCurrentHeaderMarkdown();
+      const res = await exportDiagnosticLogFile({
+        customHeaderMarkdown: md,
+        maskSensitive,
+      });
+      if (Platform.OS !== 'web') {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+      showToast(
+        res.shared
+          ? `已调起系统分享：${res.fileName}`
+          : `已准备诊断日志（${res.entryCount} 条）`,
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleClearLogs = async () => {
+    await clearAllAppLogs();
+    if (Platform.OS !== 'web') {
+      Haptics.selectionAsync().catch(() => {});
+    }
+    showToast('已清空本地运行日志');
+  };
+
+  const logStats = useMemo(() => {
+    let errorCount = 0;
+    let warnCount = 0;
+    for (const item of logEntries) {
+      if (item.level === 'error') errorCount += 1;
+      else if (item.level === 'warn') warnCount += 1;
+    }
+    return { total: logEntries.length, errorCount, warnCount };
+  }, [logEntries]);
+
+  const filteredLogEntries = useMemo(() => {
+    const reversed = [...logEntries].reverse();
+    const filtered = reversed.filter((entry) => {
+      if (logFilter === 'all') return true;
+      if (logFilter === 'errors') return entry.level === 'error' || entry.level === 'warn';
+      if (logFilter === 'nav') return entry.channel === 'nav' || entry.channel === 'lifecycle';
+      return entry.channel === logFilter;
+    });
+    return filtered.slice(0, 40);
+  }, [logEntries, logFilter]);
 
   const shouldShow = (key: Exclude<CategoryKey, 'all'>) =>
     category === 'all' || category === key;
@@ -348,7 +457,14 @@ export default function DeviceInfoScreen() {
             <Text style={styles.toolChipText}>刷新</Text>
           </Pressable>
 
-          <Pressable style={styles.reportButton} onPress={handleCopyReport}>
+          <Pressable style={styles.toolChip} onPress={() => void handleExportLogs()}>
+            <Ionicons name="share-outline" size={14} color={AppTheme.accentWarm} />
+            <Text style={[styles.toolChipText, { color: AppTheme.accentWarm }]}>
+              {exportBusy ? '准备中' : '导出日志'}
+            </Text>
+          </Pressable>
+
+          <Pressable style={styles.reportButton} onPress={() => void handleCopyReport()}>
             <Ionicons name="copy-outline" size={14} color={AppTheme.background} />
             <Text style={styles.reportButtonText}>复制报告</Text>
           </Pressable>
@@ -448,6 +564,117 @@ export default function DeviceInfoScreen() {
             );
           })}
         </ScrollView>
+
+        {shouldShow('logs') ? (
+          <Section title="运行诊断日志中心（全链路自动脱敏）">
+            <View style={styles.card}>
+              <View style={styles.logSummaryHeader}>
+                <View style={{ flex: 1, gap: 3 }}>
+                  <Text style={styles.logSummaryTitle}>
+                    已采集 {logStats.total} 条 · 异常 {logStats.errorCount} / 告警 {logStats.warnCount}
+                  </Text>
+                  <Text style={styles.logSummaryDesc}>
+                    涵盖脱敏后的 NAS 网络请求、关键操作、页面路由与前后台状态；密码、OTP、_sid、passphrase 绝不落盘。
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.logActionBar}>
+                <Pressable
+                  style={styles.logPrimaryBtn}
+                  onPress={() => void handleExportLogs()}
+                  disabled={exportBusy}
+                >
+                  <Ionicons name="share-outline" size={14} color={AppTheme.background} />
+                  <Text style={styles.logPrimaryBtnText}>
+                    {exportBusy ? '正在导出...' : '导出日志文件'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={styles.logSecondaryBtn}
+                  onPress={() => void handleCopyReport()}
+                >
+                  <Ionicons name="copy-outline" size={14} color={AppTheme.accent} />
+                  <Text style={styles.logSecondaryBtnText}>复制诊断报告</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.logDangerBtn}
+                  onPress={() => void handleClearLogs()}
+                >
+                  <Ionicons name="trash-outline" size={14} color={AppTheme.danger} />
+                  <Text style={styles.logDangerBtnText}>清空</Text>
+                </Pressable>
+              </View>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.logFilterRow}
+              >
+                {LOG_FILTERS.map((f) => {
+                  const active = logFilter === f.key;
+                  return (
+                    <Pressable
+                      key={f.key}
+                      onPress={() => setLogFilter(f.key)}
+                      style={[styles.logFilterChip, active && styles.logFilterChipActive]}
+                    >
+                      <Text
+                        style={[
+                          styles.logFilterText,
+                          active && styles.logFilterTextActive,
+                        ]}
+                      >
+                        {f.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+
+              {filteredLogEntries.length === 0 ? (
+                <View style={styles.logEmptyBox}>
+                  <Text style={styles.logEmptyText}>当前筛选条件下暂无运行日志</Text>
+                </View>
+              ) : (
+                <View style={styles.logListWrap}>
+                  {filteredLogEntries.map((item) => {
+                    const levelColor =
+                      item.level === 'error'
+                        ? AppTheme.danger
+                        : item.level === 'warn'
+                          ? AppTheme.accentWarm
+                          : AppTheme.success;
+                    return (
+                      <Pressable
+                        key={`${item.seq}-${item.ts}`}
+                        style={styles.logEntryCard}
+                        onPress={() => copyText(item.event, JSON.stringify(item, null, 2))}
+                      >
+                        <View style={styles.logEntryTop}>
+                          <Text style={[styles.logLevelBadge, { color: levelColor }]}>
+                            {item.level.toUpperCase()}
+                          </Text>
+                          <Text style={styles.logEventText} numberOfLines={1}>
+                            {item.channel} · {item.event}
+                          </Text>
+                          <Text style={styles.logTimeText}>
+                            {item.iso.slice(11, 19)}
+                            {item.durationMs !== undefined ? ` · ${item.durationMs}ms` : ''}
+                          </Text>
+                        </View>
+                        <Text style={styles.logMsgText} numberOfLines={2}>
+                          {item.message}
+                          {item.repeatCount && item.repeatCount > 1 ? ` (×${item.repeatCount})` : ''}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          </Section>
+        ) : null}
 
         {shouldShow('build') && buildProvenance ? (
           <Section title="构建溯源与调试图标">
@@ -1268,5 +1495,149 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
+  },
+  logSummaryHeader: {
+    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 6,
+  },
+  logSummaryTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  logSummaryDesc: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  logActionBar: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingBottom: 10,
+  },
+  logPrimaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: AppTheme.accentWarm,
+  },
+  logPrimaryBtnText: {
+    color: AppTheme.background,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  logSecondaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surfaceElevated,
+  },
+  logSecondaryBtnText: {
+    color: AppTheme.accent,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  logDangerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.45)',
+    backgroundColor: 'rgba(255,107,107,0.1)',
+  },
+  logDangerBtnText: {
+    color: AppTheme.danger,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  logFilterRow: {
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingBottom: 8,
+  },
+  logFilterChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+  },
+  logFilterChipActive: {
+    borderColor: AppTheme.accentWarm,
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  logFilterText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  logFilterTextActive: {
+    color: AppTheme.accentWarm,
+    fontWeight: '800',
+  },
+  logEmptyBox: {
+    paddingVertical: 20,
+    alignItems: 'center',
+  },
+  logEmptyText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+  },
+  logListWrap: {
+    paddingHorizontal: 10,
+    paddingBottom: 10,
+    gap: 6,
+  },
+  logEntryCard: {
+    padding: 9,
+    borderRadius: 10,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppTheme.border,
+    gap: 3,
+  },
+  logEntryTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  logLevelBadge: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  logEventText: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '700',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  logTimeText: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontVariant: ['tabular-nums'],
+  },
+  logMsgText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 15,
   },
 });

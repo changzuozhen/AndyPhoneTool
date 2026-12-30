@@ -1,0 +1,317 @@
+import { Directory, File, Paths } from 'expo-file-system';
+import { Platform } from 'react-native';
+
+import {
+  type AppLogEntry,
+  type LogChannel,
+  type LogEntryInput,
+  type LogLevel,
+  LogRingBuffer,
+  mergeAndDedupeLogEntries,
+  parseJsonlEntries,
+} from './logFormat';
+
+const MAX_LOG_FILE_BYTES = 512 * 1024;
+const FLUSH_DEBOUNCE_MS = 1_000;
+const THUMB_BATCH_FLUSH_COUNT = 30;
+
+const ringBuffer = new LogRingBuffer(600, 3_000);
+const listeners = new Set<() => void>();
+let pendingDiskLines: string[] = [];
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface ThumbStatsBucket {
+  okCount: number;
+  failCount: number;
+  totalDurationMs: number;
+}
+
+const thumbStats: Record<'thumb' | 'vision', ThumbStatsBucket> = {
+  thumb: { okCount: 0, failCount: 0, totalDurationMs: 0 },
+  vision: { okCount: 0, failCount: 0, totalDurationMs: 0 },
+};
+
+function notifyListeners(): void {
+  for (const fn of listeners) {
+    try {
+      fn();
+    } catch {
+      // 忽略订阅者异常
+    }
+  }
+}
+
+function getLogDirectory(): Directory {
+  const dir = new Directory(Paths.cache, 'app-logs');
+  if (!dir.exists) {
+    dir.create({ idempotent: true, intermediates: true });
+  }
+  return dir;
+}
+
+function writeBatchToDiskSync(lines: string[]): void {
+  if (Platform.OS === 'web' || lines.length === 0) return;
+  try {
+    const dir = getLogDirectory();
+    let currentFile = new File(dir, 'logs-current.jsonl');
+    const payload = `${lines.join('\n')}\n`;
+
+    if (currentFile.exists && currentFile.size + payload.length > MAX_LOG_FILE_BYTES) {
+      const prevFile = new File(dir, 'logs-prev.jsonl');
+      if (prevFile.exists) {
+        prevFile.delete();
+      }
+      currentFile.moveSync(prevFile);
+      currentFile = new File(dir, 'logs-current.jsonl');
+    }
+
+    if (!currentFile.exists) {
+      currentFile.create({ intermediates: true, overwrite: true });
+      currentFile.write(payload);
+    } else {
+      currentFile.write(payload, { append: true });
+    }
+  } catch {
+    // 日志落盘失败时静默降级，保证不影响业务主链路
+  }
+}
+
+export function flushAppLogsSync(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (pendingDiskLines.length === 0) return;
+  const batch = pendingDiskLines;
+  pendingDiskLines = [];
+  writeBatchToDiskSync(batch);
+}
+
+function scheduleDiskFlush(immediate: boolean): void {
+  if (Platform.OS === 'web') return;
+  if (immediate) {
+    flushAppLogsSync();
+    return;
+  }
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushAppLogsSync();
+  }, FLUSH_DEBOUNCE_MS);
+}
+
+export function logAppEvent(input: LogEntryInput): AppLogEntry {
+  const { entry, folded } = ringBuffer.append(input, { maskHost: true });
+  if (!folded) {
+    pendingDiskLines.push(JSON.stringify(entry));
+    scheduleDiskFlush(entry.level === 'error');
+  }
+  notifyListeners();
+  return entry;
+}
+
+export function logNetEvent(
+  event: string,
+  message: string,
+  options?: { level?: LogLevel; durationMs?: number; meta?: Record<string, unknown> },
+): AppLogEntry {
+  return logAppEvent({
+    channel: 'net',
+    level: options?.level ?? 'info',
+    event,
+    message,
+    durationMs: options?.durationMs,
+    meta: options?.meta,
+  });
+}
+
+export function logActionEvent(
+  event: string,
+  message: string,
+  options?: { level?: LogLevel; durationMs?: number; meta?: Record<string, unknown> },
+): AppLogEntry {
+  return logAppEvent({
+    channel: 'action',
+    level: options?.level ?? 'info',
+    event,
+    message,
+    durationMs: options?.durationMs,
+    meta: options?.meta,
+  });
+}
+
+export function logNavEvent(
+  event: string,
+  message: string,
+  options?: { level?: LogLevel; durationMs?: number; meta?: Record<string, unknown> },
+): AppLogEntry {
+  return logAppEvent({
+    channel: 'nav',
+    level: options?.level ?? 'info',
+    event,
+    message,
+    durationMs: options?.durationMs,
+    meta: options?.meta,
+  });
+}
+
+export function logLifecycleEvent(
+  event: string,
+  message: string,
+  options?: { level?: LogLevel; meta?: Record<string, unknown> },
+): AppLogEntry {
+  return logAppEvent({
+    channel: 'lifecycle',
+    level: options?.level ?? 'info',
+    event,
+    message,
+    meta: options?.meta,
+  });
+}
+
+export function logErrorEvent(
+  event: string,
+  message: string,
+  options?: { channel?: LogChannel; durationMs?: number; meta?: Record<string, unknown> },
+): AppLogEntry {
+  return logAppEvent({
+    channel: options?.channel ?? 'error',
+    level: 'error',
+    event,
+    message,
+    durationMs: options?.durationMs,
+    meta: options?.meta,
+  });
+}
+
+export function flushNasThumbStats(kind?: 'thumb' | 'vision'): void {
+  const targets: ('thumb' | 'vision')[] = kind ? [kind] : ['thumb', 'vision'];
+  for (const target of targets) {
+    const bucket = thumbStats[target];
+    const total = bucket.okCount + bucket.failCount;
+    if (total === 0) continue;
+    const avgMs = Math.round(bucket.totalDurationMs / total);
+    logNetEvent(
+      `nas.${target}.batch_stats`,
+      `NAS ${target === 'thumb' ? '缩略图' : '验脸大图'}缓存统计：成功 ${bucket.okCount}，失败 ${bucket.failCount}`,
+      {
+        level: bucket.failCount > 0 ? 'warn' : 'info',
+        durationMs: avgMs,
+        meta: {
+          kind: target,
+          okCount: bucket.okCount,
+          failCount: bucket.failCount,
+          avgMs,
+        },
+      },
+    );
+    bucket.okCount = 0;
+    bucket.failCount = 0;
+    bucket.totalDurationMs = 0;
+  }
+}
+
+export function recordNasThumbTransfer(params: {
+  kind: 'thumb' | 'vision';
+  ok: boolean;
+  durationMs: number;
+  statusOrCode?: string | number;
+}): void {
+  const bucket = thumbStats[params.kind];
+  if (params.ok) {
+    bucket.okCount += 1;
+  } else {
+    bucket.failCount += 1;
+    logNetEvent(
+      `nas.${params.kind}.fail`,
+      `NAS ${params.kind === 'thumb' ? '缩略图' : '验脸图'}下载失败`,
+      {
+        level: 'warn',
+        durationMs: params.durationMs,
+        meta: {
+          kind: params.kind,
+          statusOrCode: params.statusOrCode,
+        },
+      },
+    );
+  }
+  bucket.totalDurationMs += Math.max(0, params.durationMs);
+  if (bucket.okCount + bucket.failCount >= THUMB_BATCH_FLUSH_COUNT) {
+    flushNasThumbStats(params.kind);
+  }
+}
+
+export function getMemoryLogEntries(): AppLogEntry[] {
+  return ringBuffer.getAll();
+}
+
+export function getLogStats(): { total: number; errorCount: number; warnCount: number } {
+  const all = ringBuffer.getAll();
+  let errorCount = 0;
+  let warnCount = 0;
+  for (const it of all) {
+    if (it.level === 'error') errorCount += 1;
+    else if (it.level === 'warn') warnCount += 1;
+  }
+  return { total: all.length, errorCount, warnCount };
+}
+
+export function subscribeAppLogs(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export async function readPersistedAndMemoryLogs(): Promise<AppLogEntry[]> {
+  flushNasThumbStats();
+  flushAppLogsSync();
+  const memoryEntries = ringBuffer.getAll();
+  if (Platform.OS === 'web') {
+    return memoryEntries;
+  }
+
+  let diskEntries: AppLogEntry[] = [];
+  try {
+    const dir = getLogDirectory();
+    const prevFile = new File(dir, 'logs-prev.jsonl');
+    const currentFile = new File(dir, 'logs-current.jsonl');
+    const [prevText, curText] = await Promise.all([
+      prevFile.exists ? prevFile.text().catch(() => '') : Promise.resolve(''),
+      currentFile.exists ? currentFile.text().catch(() => '') : Promise.resolve(''),
+    ]);
+    diskEntries = [
+      ...parseJsonlEntries(prevText),
+      ...parseJsonlEntries(curText),
+    ];
+  } catch {
+    diskEntries = [];
+  }
+  return mergeAndDedupeLogEntries(diskEntries, memoryEntries);
+}
+
+export async function clearAllAppLogs(): Promise<void> {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  pendingDiskLines = [];
+  thumbStats.thumb = { okCount: 0, failCount: 0, totalDurationMs: 0 };
+  thumbStats.vision = { okCount: 0, failCount: 0, totalDurationMs: 0 };
+  ringBuffer.clear();
+
+  if (Platform.OS !== 'web') {
+    try {
+      const dir = getLogDirectory();
+      for (const name of ['logs-current.jsonl', 'logs-prev.jsonl']) {
+        const file = new File(dir, name);
+        if (file.exists) {
+          file.delete();
+        }
+      }
+    } catch {
+      // 忽略磁盘清理错误
+    }
+  }
+  notifyListeners();
+}

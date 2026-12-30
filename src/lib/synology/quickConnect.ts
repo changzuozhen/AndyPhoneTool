@@ -5,6 +5,7 @@
  * 3. 局域网 IP 探活复用 NasTlsClient 支持已固定自签名证书与 TOFU 退回。
  */
 import NasTlsClient from 'nas-tls-client';
+import { logNetEvent } from '@/lib/diagnostics/appLogger';
 import {
   buildQuickConnectCandidates,
   normalizeQuickConnectId,
@@ -246,9 +247,38 @@ export async function resolveQuickConnectEndpoint(
   if (!qcId) {
     throw new Error('QuickConnect ID 格式无效，请仅输入字母、数字、连字符或下划线');
   }
+  const startedAt = Date.now();
+  const returnResolved = (res: QuickConnectResolvedEndpoint): QuickConnectResolvedEndpoint => {
+    logNetEvent('nas.qc.resolve', `QuickConnect 解析命中 ${res.routeKind}`, {
+      durationMs: Date.now() - startedAt,
+      meta: {
+        quickConnectId: qcId,
+        routeKind: res.routeKind,
+        scheme: res.scheme,
+        port: res.port,
+        requiresCertTrust: Boolean(res.requiresCertTrust),
+      },
+    });
+    return res;
+  };
 
   options?.onProgress?.('正在查询 QuickConnect 目录服务器...');
-  const { httpsInfo, httpInfo, controlHost } = await queryServerInfo(qcId);
+  let infoResult: Awaited<ReturnType<typeof queryServerInfo>>;
+  try {
+    infoResult = await queryServerInfo(qcId);
+  } catch (err) {
+    logNetEvent(
+      'nas.qc.resolve_fail',
+      `QuickConnect 目录查询失败：${err instanceof Error ? err.message : String(err)}`,
+      {
+        level: 'warn',
+        durationMs: Date.now() - startedAt,
+        meta: { quickConnectId: qcId },
+      },
+    );
+    throw err;
+  }
+  const { httpsInfo, httpInfo, controlHost } = infoResult;
   const candidates = buildQuickConnectCandidates(qcId, httpsInfo, httpInfo);
 
   const primary = httpsInfo?.errno === 0 ? httpsInfo : httpInfo;
@@ -269,13 +299,13 @@ export async function resolveQuickConnectEndpoint(
     const picked = pickPreferred(lanResults, ['lan_smartdns', 'lan_ip']);
     tlsUntrustedLan = picked.tlsUntrustedLan;
     if (picked.ok) {
-      return {
+      return returnResolved({
         quickConnectId: qcId,
         scheme: picked.ok.scheme,
         host: picked.ok.host,
         port: picked.ok.port,
         routeKind: picked.ok.routeKind,
-      };
+      });
     }
   }
 
@@ -288,13 +318,13 @@ export async function resolveQuickConnectEndpoint(
     );
     const picked = pickPreferred(wanResults, ['wan_direct']);
     if (picked.ok) {
-      return {
+      return returnResolved({
         quickConnectId: qcId,
         scheme: picked.ok.scheme,
         host: picked.ok.host,
         port: picked.ok.port,
         routeKind: 'wan_direct',
-      };
+      });
     }
   }
 
@@ -307,13 +337,13 @@ export async function resolveQuickConnectEndpoint(
     );
     const picked = pickPreferred(relayResults, ['relay']);
     if (picked.ok) {
-      return {
+      return returnResolved({
         quickConnectId: qcId,
         scheme: picked.ok.scheme,
         host: picked.ok.host,
         port: picked.ok.port,
         routeKind: 'relay',
-      };
+      });
     }
   }
 
@@ -337,13 +367,13 @@ export async function resolveQuickConnectEndpoint(
         );
         const picked = pickPreferred(tunnelResults, ['relay']);
         if (picked.ok) {
-          return {
+          return returnResolved({
             quickConnectId: qcId,
             scheme: picked.ok.scheme,
             host: picked.ok.host,
             port: picked.ok.port,
             routeKind: 'relay',
-          };
+          });
         }
       }
     }
@@ -351,16 +381,21 @@ export async function resolveQuickConnectEndpoint(
 
   // 若局域网 IP 可达但仅因未信任自签名证书被拒，交给登录阶段弹出证书指纹确认卡
   if (tlsUntrustedLan) {
-    return {
+    return returnResolved({
       quickConnectId: qcId,
       scheme: tlsUntrustedLan.scheme,
       host: tlsUntrustedLan.host,
       port: tlsUntrustedLan.port,
       routeKind: tlsUntrustedLan.routeKind,
       requiresCertTrust: true,
-    };
+    });
   }
 
+  logNetEvent('nas.qc.resolve_fail', `QuickConnect 全部线路探测失败 (${qcId})`, {
+    level: 'warn',
+    durationMs: Date.now() - startedAt,
+    meta: { quickConnectId: qcId, candidateCount: candidates.length },
+  });
   throw new Error(
     `未能通过 QuickConnect 连接到「${qcId}」，请确认 NAS 在线且已允许访问对应服务，或改用局域网 IP 直连`,
   );

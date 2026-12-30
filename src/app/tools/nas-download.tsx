@@ -40,6 +40,11 @@ import { PrimaryButton } from '@/components/PrimaryButton';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
+import { logActionEvent } from '@/lib/diagnostics/appLogger';
+import {
+  copyDiagnosticReportToClipboard,
+  exportDiagnosticLogFile,
+} from '@/lib/diagnostics/diagnosticExport';
 import {
   createTaskFromTorrentFile,
   createTaskFromUri,
@@ -310,6 +315,7 @@ export default function NasDownloadScreen() {
               setOtpInput(evaluated.otpCode);
               clearLoginErrors();
               setClipboardNotice('已自动读取新增的 6 位验证码，正在自动登录…');
+              logActionEvent('nas.auth.otp_auto_clipboard', '下载器切回前台识别新增 6 位 OTP 并自动提交');
               if (handleLoginSubmitRef.current) {
                 void handleLoginSubmitRef.current({ otpCode: evaluated.otpCode, skipResolve: true });
               }
@@ -560,6 +566,9 @@ export default function NasDownloadScreen() {
   const handleOpenSecureSignIn = async () => {
     setSecureSignInNotice(null);
     await snapshotClipboardBaseline();
+    logActionEvent('nas.auth.launch_secure_signin', '从下载器点击拉起 Secure SignIn', {
+      meta: { platform: Platform.OS, module: 'DownloadStation' },
+    });
     const res = await launchSynologySecureSignIn();
     if (!res.ok) {
       setSecureSignInNotice(res.message ?? '未能自动拉起 Secure SignIn，请手动打开并复制 6 位动态码');
@@ -907,6 +916,9 @@ export default function NasDownloadScreen() {
       return;
     }
     if (!sid) return;
+    logActionEvent('ds.task.action', `执行下载任务操作：${action}`, {
+      meta: { action, taskId: task.id, status: task.status },
+    });
     try {
       if (action === 'pause') await pauseDownloadTasks(config, sid, [task.id]);
       else if (action === 'resume') await resumeDownloadTasks(config, sid, [task.id]);
@@ -1022,6 +1034,9 @@ export default function NasDownloadScreen() {
     setErrorMsg(null);
     try {
       if (pickedFile) {
+        logActionEvent('ds.task.create', '提交 .torrent 文件创建下载任务', {
+          meta: { kind: 'torrent', hasDestination: Boolean(destInput.trim()) },
+        });
         await createTaskFromTorrentFile(
           config,
           sid,
@@ -1034,6 +1049,13 @@ export default function NasDownloadScreen() {
           destInput,
         );
       } else {
+        logActionEvent('ds.task.create', '提交链接创建下载任务', {
+          meta: {
+            kind: uriInput.trim().toLowerCase().startsWith('magnet:') ? 'magnet' : 'uri',
+            uriLength: uriInput.trim().length,
+            hasDestination: Boolean(destInput.trim()),
+          },
+        });
         await createTaskFromUri(config, sid, uriInput.trim(), destInput);
       }
       setAddError(null);
@@ -1089,6 +1111,9 @@ export default function NasDownloadScreen() {
             <Pressable
               key={m.id}
               onPress={() => {
+                logActionEvent('ds.mode.switch', `切换下载器模式：${mode} -> ${m.id}`, {
+                  meta: { from: mode, to: m.id },
+                });
                 setMode(m.id);
               }}
               style={[styles.modeBtn, mode === m.id && styles.modeBtnActive]}
@@ -1126,6 +1151,20 @@ export default function NasDownloadScreen() {
           <View style={styles.errorBanner}>
             <Ionicons name="alert-circle" size={16} color={AppTheme.danger} />
             <Text style={styles.errorText}>{errorMsg}</Text>
+            <Pressable
+              onPress={() => void copyDiagnosticReportToClipboard()}
+              hitSlop={6}
+              style={styles.diagGhostBtn}
+            >
+              <Text style={styles.diagGhostText}>复制诊断</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void exportDiagnosticLogFile()}
+              hitSlop={6}
+              style={styles.diagExportBtn}
+            >
+              <Text style={styles.diagExportText}>导出日志</Text>
+            </Pressable>
           </View>
         )}
 
@@ -1745,9 +1784,25 @@ export default function NasDownloadScreen() {
                   </View>
 
                   {addError && (
-                    <View style={styles.modalErrorBox}>
-                      <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
-                      <Text style={styles.modalErrorText}>{addError}</Text>
+                    <View style={styles.modalErrorBoxCol}>
+                      <View style={styles.modalErrorRow}>
+                        <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
+                        <Text style={styles.modalErrorText}>{addError}</Text>
+                      </View>
+                      <View style={{ flexDirection: 'row', gap: 6 }}>
+                        <Pressable
+                          onPress={() => void copyDiagnosticReportToClipboard()}
+                          style={styles.diagGhostBtn}
+                        >
+                          <Text style={styles.diagGhostText}>复制诊断</Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void exportDiagnosticLogFile()}
+                          style={styles.diagExportBtn}
+                        >
+                          <Text style={styles.diagExportText}>导出日志</Text>
+                        </Pressable>
+                      </View>
                     </View>
                   )}
 
@@ -1893,6 +1948,32 @@ const styles = StyleSheet.create({
     flex: 1,
     color: AppTheme.danger,
     fontSize: 12,
+  },
+  diagGhostBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.35)',
+    backgroundColor: 'rgba(255,255,255,0.06)',
+  },
+  diagGhostText: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  diagExportBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.55)',
+    backgroundColor: 'rgba(255,107,107,0.16)',
+  },
+  diagExportText: {
+    color: AppTheme.danger,
+    fontSize: 11,
+    fontWeight: '800',
   },
   heroCard: {
     backgroundColor: AppTheme.surface,

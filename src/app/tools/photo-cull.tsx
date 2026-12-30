@@ -64,6 +64,14 @@ import {
 } from '@/components/photo-cull/SwipeDeckCard';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import {
+  logActionEvent,
+  logErrorEvent,
+} from '@/lib/diagnostics/appLogger';
+import {
+  copyDiagnosticReportToClipboard,
+  exportDiagnosticLogFile,
+} from '@/lib/diagnostics/diagnosticExport';
+import {
   buildEffectiveReviewedMap,
   computeLocalCommitMutations,
   computeMonthSlices,
@@ -613,6 +621,7 @@ export default function PhotoCullScreen() {
               setOtpInput(evaluated.otpCode);
               clearNasModalErrors();
               setClipboardNotice('已自动读取新增的 6 位验证码，正在自动登录…');
+              logActionEvent('nas.auth.otp_auto_clipboard', '切回前台识别新增 6 位 OTP 并自动提交');
               if (handleNasLoginRef.current) {
                 void handleNasLoginRef.current({ otpCode: evaluated.otpCode, skipResolve: true });
               }
@@ -766,12 +775,19 @@ export default function PhotoCullScreen() {
         return null;
       }
       if (rawAsset.source === 'local') {
-        return VisionFaceDetector.detectFacesAsync({
-          assetId: rawAsset.id,
-          fileUri: rawAsset.previewUri || rawAsset.uri,
-          localIdentifier: rawAsset.id,
-          maxDimension: 1280,
-        });
+        try {
+          return await VisionFaceDetector.detectFacesAsync({
+            assetId: rawAsset.id,
+            fileUri: rawAsset.previewUri || rawAsset.uri,
+            localIdentifier: rawAsset.id,
+            maxDimension: 1280,
+          });
+        } catch (err) {
+          logErrorEvent('cull.face.detect_error', `本机端侧验脸异常：${err instanceof Error ? err.message : String(err)}`, {
+            meta: { source: 'local' },
+          });
+          throw err;
+        }
       }
       if (rawAsset.source === 'synology') {
         const cachedLocal =
@@ -795,11 +811,18 @@ export default function PhotoCullScreen() {
               : { ...prev, [`${rawAsset.id}:preview`]: localFileUri },
           );
         }
-        return VisionFaceDetector.detectFacesAsync({
-          assetId: rawAsset.id,
-          fileUri: localFileUri,
-          maxDimension: 1280,
-        });
+        try {
+          return await VisionFaceDetector.detectFacesAsync({
+            assetId: rawAsset.id,
+            fileUri: localFileUri,
+            maxDimension: 1280,
+          });
+        } catch (err) {
+          logErrorEvent('cull.face.detect_error', `NAS 端侧验脸异常：${err instanceof Error ? err.message : String(err)}`, {
+            meta: { source: 'synology' },
+          });
+          throw err;
+        }
       }
       return null;
     },
@@ -1111,6 +1134,7 @@ export default function PhotoCullScreen() {
     ) => {
       requestEpochRef.current += 1;
       const reqEpoch = requestEpochRef.current;
+      const refreshStartedAt = Date.now();
 
       const active = targetSource ?? source;
       const effectiveCfg = nasOverrides?.cfg ?? nasCfg;
@@ -1145,6 +1169,26 @@ export default function PhotoCullScreen() {
       const rootScope: CullScopeId = active === 'synology' ? 'nas_folder' : 'all';
       const shouldResetScope = targetSource !== undefined || Boolean(nasOverrides?.resetScopeToRoot);
       const targetScope: CullScopeId = shouldResetScope ? rootScope : scope;
+
+      logActionEvent('cull.refresh.start', `开始加载评审范围 (${active})`, {
+        meta: {
+          reqEpoch,
+          source: active,
+          ...(active === 'synology'
+            ? {
+                space: effectiveSpace,
+                browseMode: effectiveBrowseMode,
+                folderPath: effectiveFolderPath || '/',
+                folderId: effectiveFolderId,
+                albumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+                hasPassphrase:
+                  effectiveBrowseMode === 'album' && Boolean(effectiveAlbum?.passphrase?.trim()),
+                ratingFilter: effectiveRatingFilter,
+                presetName: effectivePreset?.name,
+              }
+            : {}),
+        },
+      });
 
       if (shouldResetScope) {
         setScope(targetScope);
@@ -1222,7 +1266,12 @@ export default function PhotoCullScreen() {
             limit: NAS_PAGE_SIZE,
             enableStemGrouping: effectiveStemGrouping,
           });
-          if (reqEpoch !== requestEpochRef.current) return;
+          if (reqEpoch !== requestEpochRef.current) {
+            logActionEvent('cull.refresh.stale_dropped', '丢弃过期的 NAS 评审范围请求结果', {
+              meta: { staleEpoch: reqEpoch, currentEpoch: requestEpochRef.current },
+            });
+            return;
+          }
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
@@ -1233,7 +1282,12 @@ export default function PhotoCullScreen() {
           }
         }
 
-        if (reqEpoch !== requestEpochRef.current) return;
+        if (reqEpoch !== requestEpochRef.current) {
+          logActionEvent('cull.refresh.stale_dropped', '丢弃过期的评审范围请求结果', {
+            meta: { staleEpoch: reqEpoch, currentEpoch: requestEpochRef.current },
+          });
+          return;
+        }
         setAllAssets(loaded);
         setNextPageOffset(nextOffset);
         setHasMoreAssets(more);
@@ -1247,6 +1301,16 @@ export default function PhotoCullScreen() {
           null,
           effectiveRatingFilter,
         );
+        logActionEvent('cull.refresh.done', `评审范围加载完成：共 ${loaded.length} 组，当前待筛 ${filteredDeck.length}`, {
+          durationMs: Date.now() - refreshStartedAt,
+          meta: {
+            reqEpoch,
+            source: active,
+            loadedCount: loaded.length,
+            deckCount: filteredDeck.length,
+            hasMore: more,
+          },
+        });
         if (autoSelectedNotice) {
           setCommitNotice(autoSelectedNotice);
         }
@@ -1320,7 +1384,18 @@ export default function PhotoCullScreen() {
             message: `未找到目录「${effectivePreset.folderPath}」，点击编辑预设或浏览目录树重选（NAS 登录态不受影响）`,
           });
         } else {
-          setErrorMsg(err instanceof Error ? err.message : String(err));
+          const errText = err instanceof Error ? err.message : String(err);
+          setErrorMsg(errText);
+          logErrorEvent('cull.refresh.error', `评审范围加载失败：${errText}`, {
+            durationMs: Date.now() - refreshStartedAt,
+            meta: {
+              reqEpoch,
+              source: active,
+              space: effectiveSpace,
+              browseMode: effectiveBrowseMode,
+              errorCode: err instanceof SynologyApiError ? err.code : undefined,
+            },
+          });
         }
       } finally {
         if (reqEpoch === requestEpochRef.current) {
@@ -1483,6 +1558,9 @@ export default function PhotoCullScreen() {
   ]);
 
   const handleSourceSwitch = (next: PhotoSourceKind) => {
+    logActionEvent('cull.source.switch', `切换数据源：${source} -> ${next}`, {
+      meta: { from: source, to: next },
+    });
     setSource(next);
     const nextScope: CullScopeId = next === 'synology' ? 'nas_folder' : 'all';
     setScope(nextScope);
@@ -1501,6 +1579,9 @@ export default function PhotoCullScreen() {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
     }
+    logActionEvent('cull.nas.space_switch', `切换 NAS 空间 -> ${nextSpace}`, {
+      meta: { space: nextSpace },
+    });
     setNasSpace(nextSpace);
     setActivePresetId(null);
     setNasBrowseMode('timeline');
@@ -1524,6 +1605,9 @@ export default function PhotoCullScreen() {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
     }
+    logActionEvent('cull.nas.filter_change', `切换 NAS 星级筛选 -> ${nextFilter}`, {
+      meta: { filter: nextFilter },
+    });
     setNasRatingFilter(nextFilter);
     rebuildDeckForSource(
       'synology',
@@ -1851,6 +1935,9 @@ export default function PhotoCullScreen() {
   const handleOpenSecureSignIn = async () => {
     setSecureSignInNotice(null);
     await snapshotClipboardBaseline();
+    logActionEvent('nas.auth.launch_secure_signin', '从相册模块点击拉起 Secure SignIn', {
+      meta: { platform: Platform.OS, module: 'Foto' },
+    });
     const res = await launchSynologySecureSignIn();
     if (!res.ok) {
       setSecureSignInNotice(res.message ?? '未能自动拉起 Secure SignIn，请手动打开并复制 6 位动态码');
@@ -2473,6 +2560,16 @@ export default function PhotoCullScreen() {
 
       const okSummary = successNotes.join('；');
       const failSummary = failureNotes.join('；');
+      logActionEvent('cull.commit.batch', `批量结算完成：${okSummary || '无成功'}`, {
+        level: failSummary ? 'warn' : 'info',
+        meta: {
+          source,
+          committedCount: committedIds.length,
+          nasFailedCount: synoItems.length > 0 ? nasCommitFailedCount : 0,
+          okSummary,
+          failSummary,
+        },
+      });
       if (okSummary) setCommitNotice(okSummary);
       if (failSummary) setErrorMsg(failSummary);
       if (Platform.OS !== 'web') {
@@ -2575,6 +2672,15 @@ export default function PhotoCullScreen() {
             `已清理 ${res.succeededCount} 组（${res.succeededFileCount} 个文件），释放 ${formatBytes(res.freedBytes)}`,
           );
         }
+        logActionEvent('cull.nas.cleanup_done', `1★ 淘汰清理完成：成功 ${res.succeededCount} 组，失败 ${res.failedCount} 组`, {
+          level: res.failedCount > 0 ? 'warn' : 'info',
+          meta: {
+            succeededCount: res.succeededCount,
+            succeededFileCount: res.succeededFileCount,
+            freedBytes: res.freedBytes,
+            failedCount: res.failedCount,
+          },
+        });
 
         if (Platform.OS !== 'web') {
           void Haptics.notificationAsync(
@@ -2795,6 +2901,39 @@ export default function PhotoCullScreen() {
     if (nasBrowseMode === 'folder' && nasSelectedFolder) return `${spaceLabel} · ${nasSelectedFolder.path}`;
     return `${spaceLabel} · 全库时间线`;
   }, [activePreset, nasBrowseMode, nasSelectedAlbum, nasSelectedFolder, nasSpace]);
+
+  const prevViewModeRef = useRef<'home' | 'deck' | 'review'>(viewMode);
+  useEffect(() => {
+    const prev = prevViewModeRef.current;
+    if (prev !== viewMode) {
+      logActionEvent('cull.view.switch', `相册整理视图切换：${prev} -> ${viewMode}`, {
+        meta: {
+          from: prev,
+          to: viewMode,
+          source,
+          ...(prev === 'deck'
+            ? {
+                historySteps: deckState.history.length,
+                pendingCount: Object.keys(deckState.pendingMutations).length,
+              }
+            : {}),
+        },
+      });
+      prevViewModeRef.current = viewMode;
+    }
+  }, [deckState.history.length, deckState.pendingMutations, source, viewMode]);
+
+  const handleCopyInlineDiagnostics = useCallback(() => {
+    void copyDiagnosticReportToClipboard()
+      .then(({ entryCount }) => {
+        setCommitNotice(`已复制运行诊断报告（共 ${entryCount} 条脱敏事件）`);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleExportInlineDiagnostics = useCallback(() => {
+    void exportDiagnosticLogFile().catch(() => {});
+  }, []);
 
   // === 视图 2：全屏 Phoom 沉浸滑卡台 ===
   if (viewMode === 'deck') {
@@ -3484,6 +3623,20 @@ export default function PhotoCullScreen() {
               <View style={styles.dangerBanner}>
                 <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
                 <Text style={styles.dangerBannerText}>{errorMsg}</Text>
+                <Pressable
+                  onPress={handleCopyInlineDiagnostics}
+                  hitSlop={6}
+                  style={styles.dangerGhostBtn}
+                >
+                  <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleExportInlineDiagnostics}
+                  hitSlop={6}
+                  style={styles.dangerRetryBtn}
+                >
+                  <Text style={styles.dangerRetryBtnText}>导出日志</Text>
+                </Pressable>
               </View>
             )}
           </View>
@@ -4196,6 +4349,30 @@ export default function PhotoCullScreen() {
           <View style={styles.dangerBanner}>
             <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
             <Text style={styles.dangerBannerText}>{errorMsg}</Text>
+            <Pressable
+              onPress={handleCopyInlineDiagnostics}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="复制运行诊断报告"
+              style={({ pressed }) => [
+                styles.dangerGhostBtn,
+                pressed && { opacity: 0.75 },
+              ]}
+            >
+              <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
+            </Pressable>
+            <Pressable
+              onPress={handleExportInlineDiagnostics}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="导出运行诊断日志"
+              style={({ pressed }) => [
+                styles.dangerGhostBtn,
+                pressed && { opacity: 0.75 },
+              ]}
+            >
+              <Text style={styles.dangerGhostBtnText}>导出日志</Text>
+            </Pressable>
             <Pressable
               onPress={() =>
                 void refreshSource(undefined, {
@@ -5200,6 +5377,19 @@ const styles = StyleSheet.create({
     color: AppTheme.danger,
     fontSize: 11,
     fontWeight: '800',
+  },
+  dangerGhostBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,107,107,0.35)',
+  },
+  dangerGhostBtnText: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '700',
   },
   nasInlineRefreshBtn: {
     width: 34,

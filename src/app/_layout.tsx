@@ -1,13 +1,20 @@
 import 'react-native-gesture-handler';
 import { useFonts } from 'expo-font';
 import * as Linking from 'expo-linking';
-import { DarkTheme, type Href, Stack, ThemeProvider, useRouter } from 'expo-router';
+import { DarkTheme, type Href, Stack, ThemeProvider, usePathname, useRouter } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { AppState } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import 'react-native-reanimated';
 
 import { AppTheme } from '@/constants/theme';
+import {
+  flushAppLogsSync,
+  logErrorEvent,
+  logLifecycleEvent,
+  logNavEvent,
+} from '@/lib/diagnostics/appLogger';
 
 export { ErrorBoundary } from 'expo-router';
 
@@ -28,6 +35,79 @@ const navigationTheme = {
     primary: AppTheme.accent,
   },
 };
+
+function AppDiagnosticsObserver() {
+  const pathname = usePathname();
+  const prevPathRef = useRef<string | null>(null);
+  const enteredAtRef = useRef<number>(Date.now());
+  const prevAppStateRef = useRef(AppState.currentState);
+
+  useEffect(() => {
+    const now = Date.now();
+    const prev = prevPathRef.current;
+    if (prev !== pathname) {
+      const dwellMs = prev ? Math.max(0, now - enteredAtRef.current) : undefined;
+      logNavEvent('nav.route_change', prev ? `页面切换：${prev} -> ${pathname}` : `进入首页：${pathname}`, {
+        durationMs: dwellMs,
+        meta: {
+          from: prev ?? null,
+          to: pathname,
+          ...(dwellMs !== undefined ? { dwellMs } : {}),
+        },
+      });
+      prevPathRef.current = pathname;
+      enteredAtRef.current = now;
+    }
+  }, [pathname]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const prevState = prevAppStateRef.current;
+      prevAppStateRef.current = nextState;
+      logLifecycleEvent('lifecycle.app_state', `应用状态变更：${prevState} -> ${nextState}`, {
+        meta: { from: prevState, to: nextState, path: prevPathRef.current },
+      });
+      if (nextState === 'background' || nextState === 'inactive') {
+        flushAppLogsSync();
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    type GlobalErrorUtils = {
+      getGlobalHandler?: () => (error: unknown, isFatal?: boolean) => void;
+      setGlobalHandler?: (handler: (error: unknown, isFatal?: boolean) => void) => void;
+    };
+    const errorUtils = (globalThis as { ErrorUtils?: GlobalErrorUtils }).ErrorUtils;
+    if (!errorUtils?.getGlobalHandler || !errorUtils?.setGlobalHandler) return;
+    const prevHandler = errorUtils.getGlobalHandler();
+    const wrappedHandler = (err: unknown, isFatal?: boolean) => {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      const msg = err instanceof Error ? err.message : String(err);
+      const stack =
+        err instanceof Error && err.stack
+          ? err.stack.split('\n').slice(0, 6).join('\n')
+          : undefined;
+      logErrorEvent('error.unhandled_js', `全局未捕获异常 (${name}): ${msg}`, {
+        meta: {
+          isFatal: Boolean(isFatal),
+          name,
+          path: prevPathRef.current,
+          ...(stack ? { stack } : {}),
+        },
+      });
+      flushAppLogsSync();
+      prevHandler?.(err, isFatal);
+    };
+    errorUtils.setGlobalHandler(wrappedHandler);
+    return () => {
+      errorUtils.setGlobalHandler?.(prevHandler);
+    };
+  }, []);
+
+  return null;
+}
 
 export default function RootLayout() {
   const [loaded, error] = useFonts({
@@ -50,6 +130,9 @@ export default function RootLayout() {
     const handleIncomingUrl = (rawUrl: string | null) => {
       if (!rawUrl) return;
       if (rawUrl.toLowerCase().startsWith('magnet:')) {
+        logNavEvent('nav.deep_link', '收到磁力链深链唤醒并跳转下载器', {
+          meta: { scheme: 'magnet', length: rawUrl.length },
+        });
         router.push({ pathname: '/tools/nas-download', params: { magnet: rawUrl } } as unknown as Href);
       }
     };
@@ -66,6 +149,7 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <ThemeProvider value={navigationTheme}>
+        <AppDiagnosticsObserver />
         <Stack>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           <Stack.Screen

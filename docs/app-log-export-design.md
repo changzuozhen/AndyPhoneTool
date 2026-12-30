@@ -1,6 +1,6 @@
 # AndyPhoneTool 全局运行日志采集与诊断导出方案
 
-> 状态：架构规划完成（待用户确认后分阶段落地） · 适用基线：Expo SDK 57 (`expo-file-system` `File`/`Directory`/`Paths`) + React Native 0.86
+> 状态：已落地（P1–P3 全链路日志采集、脱敏门禁、设备信息中心与报错条导出） · 适用基线：Expo SDK 57 (`expo-file-system` `File`/`Directory`/`Paths`) + React Native 0.86
 
 ## 1. 现状盘点与对问题排查的实际影响
 

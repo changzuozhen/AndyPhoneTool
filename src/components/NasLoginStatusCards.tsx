@@ -14,6 +14,10 @@ import {
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme } from '@/constants/theme';
 import {
+  copyDiagnosticReportToClipboard,
+  exportDiagnosticLogFile,
+} from '@/lib/diagnostics/diagnosticExport';
+import {
   SECURE_SIGNIN_ANDROID_PACKAGE,
   SECURE_SIGNIN_IOS_SHORTCUT_NAME,
 } from '@/lib/synology/formEncoding';
@@ -106,6 +110,21 @@ export function NasLoginErrorBox({
   busy = false,
   onSwitchHttp,
 }: NasLoginErrorBoxProps) {
+  const [diagStatus, setDiagStatus] = React.useState<'idle' | 'copied' | 'exported'>('idle');
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const flashStatus = (next: 'copied' | 'exported') => {
+    setDiagStatus(next);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setDiagStatus('idle'), 1800);
+  };
+
   return (
     <View style={styles.errorBox}>
       <View style={styles.errorRow}>
@@ -117,17 +136,39 @@ export function NasLoginErrorBox({
           {diagnosticDetail}
         </Text>
       ) : null}
-      {showSwitchHttp && onSwitchHttp ? (
+      <View style={styles.errorActionsRow}>
+        {showSwitchHttp && onSwitchHttp ? (
+          <Pressable
+            onPress={onSwitchHttp}
+            disabled={busy}
+            style={[styles.inlineActionBtn, busy && { opacity: 0.6 }]}
+          >
+            <Text style={[styles.inlineActionBtnText, { color: accentColor }]}>
+              切换 HTTP（5000）重试
+            </Text>
+          </Pressable>
+        ) : null}
         <Pressable
-          onPress={onSwitchHttp}
-          disabled={busy}
-          style={[styles.inlineActionBtn, busy && { opacity: 0.6 }]}
+          onPress={() => {
+            void copyDiagnosticReportToClipboard().then(() => flashStatus('copied'));
+          }}
+          style={styles.inlineActionBtn}
         >
-          <Text style={[styles.inlineActionBtnText, { color: accentColor }]}>
-            切换 HTTP（5000）重试
+          <Text style={[styles.inlineActionBtnText, { color: AppTheme.textSecondary }]}>
+            {diagStatus === 'copied' ? '已复制诊断' : '复制诊断'}
           </Text>
         </Pressable>
-      ) : null}
+        <Pressable
+          onPress={() => {
+            void exportDiagnosticLogFile().then(() => flashStatus('exported'));
+          }}
+          style={styles.inlineActionBtn}
+        >
+          <Text style={[styles.inlineActionBtnText, { color: accentColor }]}>
+            {diagStatus === 'exported' ? '已调起分享' : '导出日志'}
+          </Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -694,6 +735,11 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     lineHeight: 14,
+  },
+  errorActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
   },
   inlineActionBtn: {
     alignSelf: 'flex-start',
