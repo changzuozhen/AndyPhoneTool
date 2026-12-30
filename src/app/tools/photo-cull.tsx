@@ -117,6 +117,7 @@ import {
   fetchNasPhotoAssetsPage,
   NAS_PAGE_SIZE,
   NasFolderNotFoundError,
+  NasSharedSpaceRestrictedError,
   resolveNasThumbnailUriIfPinned,
   updateNasPhotoRatings,
 } from '@/lib/photo-cull/nasPhotosProvider';
@@ -872,6 +873,7 @@ export default function PhotoCullScreen() {
         let loaded: CullAsset[] = [];
         let nextOffset = 0;
         let more = false;
+        let autoSelectedNotice: string | null = null;
 
         if (active === 'demo') {
           loaded = loadDemoAssets();
@@ -925,6 +927,11 @@ export default function PhotoCullScreen() {
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
+          if (page.autoSelectedFolder) {
+            setNasBrowseMode('folder');
+            setNasSelectedFolder(page.autoSelectedFolder);
+            autoSelectedNotice = `当前账号无共享空间全库管理权限，已自动进入共享目录「${page.autoSelectedFolder.path}」`;
+          }
         }
 
         setAllAssets(loaded);
@@ -940,10 +947,56 @@ export default function PhotoCullScreen() {
           null,
           effectiveRatingFilter,
         );
+        if (autoSelectedNotice) {
+          setCommitNotice(autoSelectedNotice);
+        }
         if (nasOverrides?.enterDeckIfNonEmpty && filteredDeck.length > 0) {
           setViewMode('deck');
         }
       } catch (err) {
+        if (
+          err instanceof NasSharedSpaceRestrictedError &&
+          effectiveSpace === 'shared' &&
+          !effectivePreset
+        ) {
+          setNasSpace('personal');
+          setNasBrowseMode('timeline');
+          setNasSelectedFolder(null);
+          try {
+            const personalPage = await executeNasPageFetchWithRecovery(
+              effectiveCfg,
+              effectiveSid!,
+              {
+                space: 'personal',
+                browseMode: 'timeline',
+                sortOrder,
+                offset: 0,
+                limit: NAS_PAGE_SIZE,
+                enableStemGrouping: effectiveStemGrouping,
+              },
+            );
+            setAllAssets(personalPage.assets);
+            setNextPageOffset(personalPage.nextOffset);
+            setHasMoreAssets(personalPage.hasMore);
+            setActiveMonthKey(null);
+            rebuildDeckForSource(
+              'synology',
+              targetServerKey,
+              personalPage.assets,
+              targetScope,
+              sortOrder,
+              null,
+              effectiveRatingFilter,
+            );
+            setCommitNotice('当前账号未分配共享空间目录，已自动切换至「个人空间」');
+            return;
+          } catch (fallbackErr) {
+            setErrorMsg(
+              fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+            );
+            return;
+          }
+        }
         if (err instanceof NasFolderNotFoundError && effectivePreset) {
           setAllAssets([]);
           setNextPageOffset(0);

@@ -41,6 +41,7 @@ import {
   getCapsuleMonogram,
   groupSynologyStemAssets,
   mergePaginatedAssets,
+  negotiateSynologyApiVersion,
   normalizePhotoStem,
   reconcileLocalPersistedReviewedIds,
   reconcileNasCleanupCandidates,
@@ -84,6 +85,7 @@ import {
   detectSuspiciousNasHost,
   encodeSynologyForm,
   extractOtpFromClipboard,
+  extractSynologyErrorReason,
   formatNasDiagnosticDetail,
   isSynologySessionExpiredCode,
   mapSynologyError,
@@ -1841,4 +1843,71 @@ test('PhotoCull P3-①..④: 阶段二 1★ 专门清理（starOnlyGuard 护栏�
     reconciled.remainingCandidates[0].synologyFiles?.map((f) => f.filename),
     ['DSC09001.JPG', 'DSC09001.ARW'],
   );
+});
+
+test('Synology Photos: API 版本协商（避免 Browse.Item v1 触发 120）与 error.errors 细化映射', () => {
+  const liveApiInfo = {
+    'SYNO.FotoTeam.Browse.Item': { minVersion: 1, maxVersion: 7 },
+    'SYNO.Foto.Browse.Item': { minVersion: 1, maxVersion: 7 },
+    'SYNO.FotoTeam.Browse.Folder': { minVersion: 1, maxVersion: 2 },
+    'SYNO.Foto.Browse.Album': { minVersion: 1, maxVersion: 5 },
+  };
+  assert.equal(
+    negotiateSynologyApiVersion(liveApiInfo, 'SYNO.FotoTeam.Browse.Item', 4, 4),
+    '4',
+  );
+  assert.equal(
+    negotiateSynologyApiVersion(
+      { 'SYNO.FotoTeam.Browse.Item': { minVersion: 1, maxVersion: 2 } },
+      'SYNO.FotoTeam.Browse.Item',
+      4,
+      4,
+    ),
+    '2',
+  );
+  assert.equal(
+    negotiateSynologyApiVersion(
+      { 'SYNO.FotoTeam.Browse.Item': { minVersion: 1, maxVersion: 1 } },
+      'SYNO.FotoTeam.Browse.Item',
+      4,
+      4,
+    ),
+    '1',
+  );
+  assert.equal(
+    negotiateSynologyApiVersion(null, 'SYNO.FotoTeam.Browse.Item', 4, 4),
+    '4',
+  );
+  assert.equal(
+    negotiateSynologyApiVersion(liveApiInfo, 'SYNO.FotoTeam.Browse.Folder', 2, 1),
+    '2',
+  );
+
+  // error.errors 提取与 120 / 114 / 160 / 642 映射
+  assert.deepEqual(
+    extractSynologyErrorReason({ name: 'additional', reason: 'condition' }),
+    { name: 'additional', reason: 'condition', summary: 'additional: condition' },
+  );
+  assert.deepEqual(
+    extractSynologyErrorReason([{ reason: 'id_folder required for non management user' }]),
+    {
+      name: undefined,
+      reason: 'id_folder required for non management user',
+      summary: 'id_folder required for non management user',
+    },
+  );
+  assert.equal(extractSynologyErrorReason(undefined), null);
+
+  assert.match(
+    mapSynologyError(120, 'foto', { name: 'additional', reason: 'condition' }),
+    /120: additional: condition/,
+  );
+  assert.match(
+    mapSynologyError(120, 'foto', { reason: 'id_folder required for non management user' }),
+    /目录树.*个人空间/,
+  );
+  assert.match(mapSynologyError(120, 'foto'), /120/);
+  assert.match(mapSynologyError(114, 'foto'), /114/);
+  assert.match(mapSynologyError(160, 'foto'), /160/);
+  assert.match(mapSynologyError(642, 'foto'), /642/);
 });

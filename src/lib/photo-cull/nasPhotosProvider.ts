@@ -4,7 +4,11 @@
  * - 支持全库时间线（Browse.Item / Browse.Timeline）、文件夹目录树逐级下钻（Browse.Folder）与个人空间相册（Browse.Album）；
  * - 支持 offset+limit 增量分页（移除 160 硬截断）、sm/m/xl 缩略图分级（兼容 Relay 中继降流）与同目录同词干成组写回星标。
  */
-import { isSynologySessionExpiredCode, mapSynologyError } from '@/lib/synology/formEncoding';
+import {
+  extractSynologyErrorReason,
+  isSynologySessionExpiredCode,
+  mapSynologyError,
+} from '@/lib/synology/formEncoding';
 import {
   buildNasBaseUrl,
   downloadSynologyThumbToCache,
@@ -15,7 +19,9 @@ import {
 import {
   buildSynologyThumbnailUrl,
   groupSynologyStemAssets,
+  negotiateSynologyApiVersion,
   selectNasGridThumbSize,
+  type SynologyApiVersionEntry,
 } from './cullEngine';
 import type {
   CullAsset,
@@ -29,6 +35,66 @@ import type {
 } from './types';
 
 export const NAS_PAGE_SIZE = 80;
+
+const FOTO_API_INFO_QUERY = [
+  'SYNO.Foto.Browse.Item',
+  'SYNO.FotoTeam.Browse.Item',
+  'SYNO.Foto.Browse.Folder',
+  'SYNO.FotoTeam.Browse.Folder',
+  'SYNO.Foto.Browse.Album',
+  'SYNO.Foto.UserInfo',
+].join(',');
+
+const apiInfoCacheByBaseUrl = new Map<string, Record<string, SynologyApiVersionEntry>>();
+const apiInfoInFlightByBaseUrl = new Map<
+  string,
+  Promise<Record<string, SynologyApiVersionEntry> | null>
+>();
+
+async function getFotoApiInfoMap(
+  baseUrl: string,
+): Promise<Record<string, SynologyApiVersionEntry> | null> {
+  const cached = apiInfoCacheByBaseUrl.get(baseUrl);
+  if (cached) return cached;
+  const inflight = apiInfoInFlightByBaseUrl.get(baseUrl);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    try {
+      const resp = await postSynologyForm<Record<string, SynologyApiVersionEntry>>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        {
+          api: 'SYNO.API.Info',
+          version: '1',
+          method: 'query',
+          query: FOTO_API_INFO_QUERY,
+        },
+      );
+      if (resp.success && resp.data && typeof resp.data === 'object') {
+        apiInfoCacheByBaseUrl.set(baseUrl, resp.data);
+        return resp.data;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      apiInfoInFlightByBaseUrl.delete(baseUrl);
+    }
+  })();
+
+  apiInfoInFlightByBaseUrl.set(baseUrl, task);
+  return task;
+}
+
+export class NasSharedSpaceRestrictedError extends Error {
+  constructor(
+    message = '当前账号在共享空间未开放全库或目录权限，已自动回退至「个人空间」',
+  ) {
+    super(message);
+    this.name = 'NasSharedSpaceRestrictedError';
+  }
+}
 
 interface SynoFolderNodeRaw {
   id: number;
@@ -84,11 +150,13 @@ export async function listNasPhotoFolders(
   const baseUrl = buildNasBaseUrl(cfg);
   const api =
     options.space === 'shared' ? 'SYNO.FotoTeam.Browse.Folder' : 'SYNO.Foto.Browse.Folder';
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const version = negotiateSynologyApiVersion(apiInfo, api, 2, 1);
   const parentId = options.parentId ?? 0;
 
   const params: Record<string, string> = {
     api,
-    version: '1',
+    version,
     method: 'list',
     offset: String(options.offset ?? 0),
     limit: String(options.limit ?? 200),
@@ -121,7 +189,11 @@ export async function listNasPhotoFolders(
 
   if (!resp.success) {
     const code = resp.error?.code ?? -1;
-    throw new SynologyApiError(code, mapSynologyError(code, 'foto'));
+    throw new SynologyApiError(
+      code,
+      mapSynologyError(code, 'foto', resp.error?.errors),
+      resp.error?.errors,
+    );
   }
 
   return (resp.data?.list ?? [])
@@ -139,12 +211,15 @@ export async function listNasPersonalAlbums(
   options: { offset?: number; limit?: number } = {},
 ): Promise<NasAlbumEntry[]> {
   const baseUrl = buildNasBaseUrl(cfg);
+  const api = 'SYNO.Foto.Browse.Album';
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const version = negotiateSynologyApiVersion(apiInfo, api, 4, 1);
   const resp = await postSynologyForm<{ list?: SynoAlbumNodeRaw[] }>(
     baseUrl,
     '/webapi/entry.cgi',
     {
-      api: 'SYNO.Foto.Browse.Album',
-      version: '1',
+      api,
+      version,
       method: 'list',
       offset: String(options.offset ?? 0),
       limit: String(options.limit ?? 100),
@@ -153,7 +228,11 @@ export async function listNasPersonalAlbums(
   );
   if (!resp.success) {
     const code = resp.error?.code ?? -1;
-    throw new SynologyApiError(code, mapSynologyError(code, 'foto'));
+    throw new SynologyApiError(
+      code,
+      mapSynologyError(code, 'foto', resp.error?.errors),
+      resp.error?.errors,
+    );
   }
 
   return (resp.data?.list ?? []).map((al) => ({
@@ -214,6 +293,7 @@ export interface NasPhotosPageResult {
   nextOffset: number;
   hasMore: boolean;
   resolvedFolderId?: number;
+  autoSelectedFolder?: { id: number; path: string };
 }
 
 export async function fetchNasPhotoAssetsPage(
@@ -229,6 +309,7 @@ export async function fetchNasPhotoAssetsPage(
 
   const baseUrl = buildNasBaseUrl(cfg);
   let resolvedFolderId: number | undefined = options.folderId;
+  let autoSelectedFolder: { id: number; path: string } | undefined;
   if (
     options.browseMode !== 'album' &&
     resolvedFolderId === undefined &&
@@ -239,50 +320,123 @@ export async function fetchNasPhotoAssetsPage(
   }
 
   const itemApi = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
-  const params: Record<string, string> = {
-    api: itemApi,
-    version: '1',
-    method: 'list',
-    offset: String(offset),
-    limit: String(limit),
-    sort_by: 'takentime',
-    sort_direction: options.sortOrder === 'oldest' ? 'asc' : 'desc',
-    additional: '["resolution","rating","thumbnail"]',
-    _sid: sid,
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const version = negotiateSynologyApiVersion(apiInfo, itemApi, 4, 4);
+
+  const buildBrowseParams = (folderOverride?: number): Record<string, string> => {
+    const p: Record<string, string> = {
+      api: itemApi,
+      version,
+      method: 'list',
+      offset: String(offset),
+      limit: String(limit),
+      sort_by: 'takentime',
+      sort_direction: options.sortOrder === 'oldest' ? 'asc' : 'desc',
+      additional: '["resolution","rating","thumbnail"]',
+      _sid: sid,
+    };
+    const effectiveFolder = folderOverride ?? resolvedFolderId;
+    if (options.browseMode === 'album' && options.albumId !== undefined) {
+      p.album_id = String(options.albumId);
+      if (options.albumPassphrase) {
+        p.passphrase = options.albumPassphrase;
+      }
+    } else if (effectiveFolder !== undefined && effectiveFolder > 0) {
+      p.folder_id = String(effectiveFolder);
+    }
+    return p;
   };
 
-  if (options.browseMode === 'album' && options.albumId !== undefined) {
-    params.album_id = String(options.albumId);
-    if (options.albumPassphrase) {
-      params.passphrase = options.albumPassphrase;
-    }
-  } else if (resolvedFolderId !== undefined && resolvedFolderId > 0) {
-    params.folder_id = String(resolvedFolderId);
-  }
-
-  let resp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
-    baseUrl,
-    '/webapi/entry.cgi',
-    params,
-  );
-  // 兼容部分 DSM 7 版本全库或条件相册不支持显式 sort_by 参数的情况
-  if (!resp.success && params.sort_by) {
-    const fallbackParams = { ...params };
-    delete fallbackParams.sort_by;
-    delete fallbackParams.sort_direction;
-    const retryResp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+  const executeItemList = async (params: Record<string, string>) => {
+    let r = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
       baseUrl,
       '/webapi/entry.cgi',
-      fallbackParams,
+      params,
     );
-    if (retryResp.success) {
-      resp = retryResp;
+    // 兼容部分 DSM 7 版本全库或条件相册不支持显式 sort_by 参数的情况
+    if (!r.success && params.sort_by && r.error?.code !== 120) {
+      const noSortParams = { ...params };
+      delete noSortParams.sort_by;
+      delete noSortParams.sort_direction;
+      const retryResp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        noSortParams,
+      );
+      if (retryResp.success) {
+        r = retryResp;
+      }
+    }
+    // 兼容极旧版 DSM（仅支持 v1 Browse.Item 且 additional 不允许带 rating）
+    if (
+      !r.success &&
+      r.error?.code === 120 &&
+      extractSynologyErrorReason(r.error?.errors)?.name === 'additional'
+    ) {
+      const legacyParams = {
+        ...params,
+        additional: '["resolution","thumbnail"]',
+      };
+      const legacyResp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        legacyParams,
+      );
+      if (legacyResp.success) {
+        r = legacyResp;
+      }
+    }
+    return r;
+  };
+
+  let resp = await executeItemList(buildBrowseParams());
+
+  // 共享空间无 folder_id 报 120 (id_folder required for non management user) 时，区分「会话过期伪装 Guest」与「仅子目录授权」
+  if (
+    !resp.success &&
+    resp.error?.code === 120 &&
+    space === 'shared' &&
+    (resolvedFolderId === undefined || resolvedFolderId <= 0) &&
+    extractSynologyErrorReason(resp.error?.errors)?.reason
+      ?.toLowerCase()
+      .includes('id_folder required')
+  ) {
+    const userResp = await postSynologyForm<unknown>(baseUrl, '/webapi/entry.cgi', {
+      api: 'SYNO.Foto.UserInfo',
+      version: '1',
+      method: 'get',
+      _sid: sid,
+    });
+    if (!userResp.success && isSynologySessionExpiredCode(userResp.error?.code ?? -1)) {
+      const expiredCode = userResp.error?.code ?? 119;
+      throw new SynologyApiError(
+        expiredCode,
+        mapSynologyError(expiredCode, 'foto', userResp.error?.errors),
+        userResp.error?.errors,
+      );
+    }
+    const topFolders = await listNasPhotoFolders(cfg, sid, {
+      space: 'shared',
+      parentId: 0,
+      limit: 50,
+    });
+    if (topFolders.length > 0) {
+      const first = topFolders[0];
+      resolvedFolderId = first.id;
+      autoSelectedFolder = { id: first.id, path: `/${first.name}` };
+      resp = await executeItemList(buildBrowseParams(first.id));
+    } else {
+      throw new NasSharedSpaceRestrictedError();
     }
   }
 
   if (!resp.success) {
     const code = resp.error?.code ?? -1;
-    throw new SynologyApiError(code, mapSynologyError(code, 'foto'));
+    throw new SynologyApiError(
+      code,
+      mapSynologyError(code, 'foto', resp.error?.errors),
+      resp.error?.errors,
+    );
   }
 
   const rawList = resp.data?.list ?? [];
@@ -290,7 +444,7 @@ export async function fetchNasPhotoAssetsPage(
   const subtitleLabel =
     options.browseMode === 'album' && options.albumName
       ? `相册 · ${options.albumName}`
-      : cleanFolderPath || undefined;
+      : autoSelectedFolder?.path || cleanFolderPath || undefined;
 
   const rawItems: SynologyRawItem[] = rawList.map((it) => {
     const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
@@ -337,6 +491,7 @@ export async function fetchNasPhotoAssetsPage(
     nextOffset: offset + rawList.length,
     hasMore: rawList.length >= limit,
     resolvedFolderId,
+    autoSelectedFolder,
   };
 }
 

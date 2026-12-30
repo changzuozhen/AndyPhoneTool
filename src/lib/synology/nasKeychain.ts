@@ -43,12 +43,14 @@ export interface NasServerConfig {
 export class SynologyApiError extends Error {
   readonly code: number;
   readonly isSessionExpired: boolean;
+  readonly details?: unknown;
 
-  constructor(code: number, message: string) {
+  constructor(code: number, message: string, details?: unknown) {
     super(message);
     this.name = 'SynologyApiError';
     this.code = code;
     this.isSessionExpired = isSynologySessionExpiredCode(code);
+    this.details = details;
   }
 }
 
@@ -440,7 +442,7 @@ export async function postSynologyForm<T>(
   baseUrl: string,
   cgiPath: string,
   params: Record<string, string>,
-): Promise<{ success: boolean; data?: T; error?: { code?: number } }> {
+): Promise<{ success: boolean; data?: T; error?: { code?: number; errors?: unknown } }> {
   const fullUrl = `${baseUrl}${cgiPath}`;
   const body = encodeSynologyForm(params);
   const endpoint = parseEndpointFromUrl(baseUrl);
@@ -470,7 +472,7 @@ export async function postSynologyForm<T>(
         return JSON.parse(nativeRes.bodyText) as {
           success: boolean;
           data?: T;
-          error?: { code?: number };
+          error?: { code?: number; errors?: unknown };
         };
       } catch {
         throw new Error(
@@ -511,7 +513,7 @@ export async function postSynologyForm<T>(
     return (await response.json()) as {
       success: boolean;
       data?: T;
-      error?: { code?: number };
+      error?: { code?: number; errors?: unknown };
     };
   } catch {
     throw new Error(

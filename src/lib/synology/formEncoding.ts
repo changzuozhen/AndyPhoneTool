@@ -27,7 +27,38 @@ export function sanitizeTorrentFilename(filename: string): string {
   return cleaned.toLowerCase().endsWith('.torrent') ? cleaned : `${cleaned}.torrent`;
 }
 
-export function mapSynologyError(code: number, scope: 'auth' | 'ds' | 'foto' = 'auth'): string {
+export interface SynologyErrorReasonDetail {
+  name?: string;
+  reason?: string;
+  summary: string;
+}
+
+export function extractSynologyErrorReason(errors?: unknown): SynologyErrorReasonDetail | null {
+  if (!errors) return null;
+  let item: Record<string, unknown> | null = null;
+  if (Array.isArray(errors)) {
+    const first = errors.find((entry) => entry && typeof entry === 'object' && !Array.isArray(entry));
+    if (first && typeof first === 'object') {
+      item = first as Record<string, unknown>;
+    }
+  } else if (typeof errors === 'object') {
+    item = errors as Record<string, unknown>;
+  }
+  if (!item) return null;
+
+  const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined;
+  const reason =
+    typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim() : undefined;
+  if (!name && !reason) return null;
+  const summary = name && reason ? `${name}: ${reason}` : reason || name || '';
+  return { name, reason, summary };
+}
+
+export function mapSynologyError(
+  code: number,
+  scope: 'auth' | 'ds' | 'foto' = 'auth',
+  errors?: unknown,
+): string {
   switch (code) {
     case 101:
       return '请求参数无效（错误码 101）';
@@ -39,6 +70,22 @@ export function mapSynologyError(code: number, scope: 'auth' | 'ds' | 'foto' = '
     case 107:
     case 119:
       return `登录会话已过期（错误码 ${code}），请重新验证`;
+    case 114:
+      return '请求缺少必要参数（错误码 114）';
+    case 120: {
+      const detail = extractSynologyErrorReason(errors);
+      if (detail?.reason && detail.reason.toLowerCase().includes('id_folder required')) {
+        return '当前账号在共享空间需指定具体目录，请从「目录树」选择授权文件夹或切换至「个人空间」（120）';
+      }
+      if (detail?.summary) {
+        return `群晖接口参数校验未通过（120: ${detail.summary}）`;
+      }
+      return '群晖接口参数无效或当前空间未开放此操作（错误码 120）';
+    }
+    case 160:
+      return '当前账号缺少 Synology Photos 应用访问权限（160）';
+    case 642:
+      return '目标相册目录不存在或无访问权限（642）';
     case 400:
       return '账号或密码错误（400）';
     case 401:

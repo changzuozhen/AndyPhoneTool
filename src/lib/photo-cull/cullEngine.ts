@@ -481,6 +481,34 @@ export function resolveNasThumbConcurrency(resolvedRoute?: string): number {
   return resolvedRoute === 'relay' ? 3 : 8;
 }
 
+export interface SynologyApiVersionEntry {
+  minVersion?: number;
+  maxVersion?: number;
+}
+
+/**
+ * 依据 `SYNO.API.Info` 返回协商接口版本，避免 DSM 7.2+ 下对 `Browse.Item` 传 `version=1`
+ * 导致 `additional: ["rating"]` 触发参数校验失败（错误码 120）。
+ */
+export function negotiateSynologyApiVersion(
+  apiInfoMap: Record<string, SynologyApiVersionEntry> | null | undefined,
+  apiName: string,
+  preferredVersion: number,
+  fallbackVersion: number,
+): string {
+  const entry = apiInfoMap?.[apiName];
+  if (!entry || typeof entry.maxVersion !== 'number' || !Number.isFinite(entry.maxVersion)) {
+    return String(fallbackVersion);
+  }
+  const minV =
+    typeof entry.minVersion === 'number' && Number.isFinite(entry.minVersion)
+      ? Math.max(1, Math.floor(entry.minVersion))
+      : 1;
+  const maxV = Math.max(minV, Math.floor(entry.maxVersion));
+  const clamped = Math.min(maxV, Math.max(minV, Math.floor(preferredVersion)));
+  return String(clamped);
+}
+
 export function buildSynologyThumbnailUrl(params: {
   baseUrl: string;
   space: SynologyPhotosSpace;
