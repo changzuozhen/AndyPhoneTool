@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { cancel, confirm, isCancel, select } from '@clack/prompts';
@@ -113,30 +113,45 @@ export async function devRunMac(options?: DevRunMacOptions): Promise<void> {
   console.log(`   目标参数: ${target.destination}`);
   console.log(`   输出目录: ${derivedDataPath}`);
 
-  await runWithSteps({
-    cwd: root,
-    longTask: false,
-    taskTitle: `Mac ${configuration} 构建`,
-    steps: [
-      {
-        title: `xcodebuild (${configuration}) → Apple Silicon Mac`,
-        command: 'xcodebuild',
-        args: [
-          '-workspace',
-          workspacePath,
-          '-scheme',
-          'AndyPhoneTool',
-          '-configuration',
-          configuration,
-          '-destination',
-          target.destination,
-          '-derivedDataPath',
-          derivedDataPath,
-          'build',
-        ],
-      },
-    ],
-  });
+  try {
+    await runWithSteps({
+      cwd: root,
+      longTask: false,
+      taskTitle: `Mac ${configuration} 构建`,
+      steps: [
+        {
+          title: `xcodebuild (${configuration}) → Apple Silicon Mac`,
+          command: 'xcodebuild',
+          args: [
+            '-workspace',
+            workspacePath,
+            '-scheme',
+            'AndyPhoneTool',
+            '-configuration',
+            configuration,
+            '-destination',
+            target.destination,
+            '-derivedDataPath',
+            derivedDataPath,
+            '-allowProvisioningUpdates',
+            '-allowProvisioningDeviceRegistration',
+            'build',
+          ],
+        },
+      ],
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/provisioning profile|code signing|signing certificates/i.test(msg)) {
+      console.log(`
+⚠️  Apple Silicon Mac 首次签名需要将本机 Mac 注册到开发团队的 Provisioning Profile：
+   1. 用 Xcode 打开 ios/AndyPhoneTool.xcworkspace
+   2. 顶部运行目标选择 My Mac (Designed for iPad)
+   3. 按 ⌘R 运行一次完成首次设备自动注册，后续即可直接运行 npm run mac
+`);
+    }
+    throw error;
+  }
 
   if (!existsSync(appPath)) {
     console.log(`\n⚠️  构建已完成，但未在预期路径找到应用包：${appPath}\n`);
@@ -146,14 +161,21 @@ export async function devRunMac(options?: DevRunMacOptions): Promise<void> {
   console.log(`\n📦 产物: ${appPath}`);
 
   if (!options?.skipLaunch) {
-    await runCommand('open', [appPath], { cwd: root });
-    console.log('🚀 已启动 AndyPhoneTool.app');
+    // macOS LaunchServices 启动 Designed for [iPad,iPhone] 包需要标准 Wrapper/ 目录结构
+    const wrappedAppPath = join(derivedDataPath, 'AndyPhoneToolMac.app');
+    const wrappedInnerPath = join(wrappedAppPath, 'Wrapper', 'AndyPhoneTool.app');
+    rmSync(wrappedAppPath, { recursive: true, force: true });
+    mkdirSync(join(wrappedAppPath, 'Wrapper'), { recursive: true });
+    cpSync(appPath, wrappedInnerPath, { recursive: true, verbatimSymlinks: true });
+    symlinkSync('Wrapper/AndyPhoneTool.app', join(wrappedAppPath, 'WrappedBundle'));
+    await runCommand('open', [wrappedAppPath], { cwd: root });
+    console.log(`🚀 已封装并启动 Mac 版: ${wrappedAppPath}`);
   } else {
     console.log('ℹ️  已按 --skip-launch 跳过自动启动。');
   }
 
   if (!options?.release) {
-    console.log('\n💡 Debug 模式提示：请另开一个终端运行 npm start 启动 Metro 服务后再调试。');
+    console.log('\n💡 Debug 模式提示：请另开一个终端运行 npm start（LAN 模式）启动 Metro 服务后再调试。');
   }
 }
 
