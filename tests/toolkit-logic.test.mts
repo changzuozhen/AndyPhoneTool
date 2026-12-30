@@ -19,6 +19,7 @@ import {
   buildEffectiveReviewedMap,
   buildNasCleanupManifest,
   buildSynologyAlbumBrowseKeyParams,
+  buildSynologyFolderListParams,
   buildSynologyThumbnailUrl,
   canConfirmNasCleanup,
   clusterBurstAssets,
@@ -54,6 +55,7 @@ import {
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   selectNasGridThumbSize,
+  shouldFallbackSynologyRootFolderList,
   shouldOfferPostCommitCleanup,
   shouldRetrySynologyBrowseWithoutSort,
 } from '../src/lib/photo-cull/cullEngine.ts';
@@ -2592,26 +2594,30 @@ test('PhotoCull P5b-①..④: 悬浮验脸胶囊三态与闭眼警示、多人�
   assert.equal(trackedNext?.index, 2);
 });
 
-test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、混合空间缩略图路由与评分筛选', () => {
-  // 1. album_id 与 passphrase 互斥：同时传入时默认仅发 passphrase，回退时仅发 album_id
+test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、根目录 id=0 兼容、混合空间缩略图路由与评分筛选', () => {
+  // 1. album_id 与 passphrase 互斥：个人拥有者相册仅发 album_id；仅口令共享相册或显式回退时仅发 passphrase
   assert.deepEqual(
     buildSynologyAlbumBrowseKeyParams({ albumId: 18, albumPassphrase: 'shared_token' }),
-    { passphrase: 'shared_token' },
+    { album_id: '18' },
   );
   assert.deepEqual(
     buildSynologyAlbumBrowseKeyParams({
       albumId: 18,
       albumPassphrase: 'shared_token',
-      preferAlbumIdOnly: true,
+      preferPassphraseOnly: true,
     }),
-    { album_id: '18' },
+    { passphrase: 'shared_token' },
+  );
+  assert.deepEqual(
+    buildSynologyAlbumBrowseKeyParams({ albumPassphrase: 'shared_token' }),
+    { passphrase: 'shared_token' },
   );
   assert.deepEqual(
     buildSynologyAlbumBrowseKeyParams({ albumId: 18 }),
     { album_id: '18' },
   );
 
-  // 2. sort_by 降级重试判定：普通 120（如条件/共享相册拒绝 sort_by）允许降级，而 id_folder required / both set are not allowed 不重复无效降级
+  // 2. sort_by 降级重试判定：普通 120（如条件/共享相册拒绝 sort_by）允许降级；会话过期(105/106/107/119)与 additional/id_folder/both set 不降级
   assert.equal(
     shouldRetrySynologyBrowseWithoutSort({
       hasSortBy: true,
@@ -2620,6 +2626,13 @@ test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、混合空�
       errorReason: 'unsupported',
     }),
     true,
+  );
+  assert.equal(
+    shouldRetrySynologyBrowseWithoutSort({
+      hasSortBy: true,
+      errorCode: 119,
+    }),
+    false,
   );
   assert.equal(
     shouldRetrySynologyBrowseWithoutSort({
@@ -2643,6 +2656,40 @@ test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、混合空�
       errorCode: 120,
       errorReason: 'album id and passphrase both set are not allowed.',
     }),
+    false,
+  );
+
+  // 2.5 根目录 Browse.Folder 兼容：parentId=0 默认不传 id，空列表或失败时回退传 id='0'，会话过期不重试
+  const rootParamsDefault = buildSynologyFolderListParams({
+    api: 'SYNO.FotoTeam.Browse.Folder',
+    version: '2',
+    sid: 'SID_X',
+    parentId: 0,
+  });
+  assert.equal('id' in rootParamsDefault, false);
+  const rootParamsFallback = buildSynologyFolderListParams({
+    api: 'SYNO.FotoTeam.Browse.Folder',
+    version: '2',
+    sid: 'SID_X',
+    parentId: 0,
+    forceRootIdZero: true,
+  });
+  assert.equal(rootParamsFallback.id, '0');
+  assert.equal(
+    shouldFallbackSynologyRootFolderList({ parentId: 0, success: true, listLength: 0 }),
+    true,
+  );
+  assert.equal(
+    shouldFallbackSynologyRootFolderList({
+      parentId: 0,
+      success: false,
+      listLength: 0,
+      errorCode: 119,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFallbackSynologyRootFolderList({ parentId: 12, success: true, listLength: 0 }),
     false,
   );
 

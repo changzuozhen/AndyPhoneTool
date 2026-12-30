@@ -354,7 +354,7 @@ export default function PhotoCullScreen() {
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadingMoreRef = useRef(false);
-  const sourceEpochRef = useRef(0);
+  const requestEpochRef = useRef(0);
   const inFlightThumbKeysRef = useRef<Set<string>>(new Set());
   const [nasCommitFailedCount, setNasCommitFailedCount] = useState(0);
   // Layer 6 阶段二专门清理状态
@@ -931,6 +931,33 @@ export default function PhotoCullScreen() {
     [activeMonthKey, getSourceStores, nasRatingFilter, sortOrder],
   );
 
+  const clearCandidatePool = useCallback(
+    (
+      targetSource: PhotoSourceKind,
+      targetServerKey: string,
+      targetScope: CullScopeId,
+      nextMonthKey: string | null,
+      nextNasRatingFilter: NasRatingFilter,
+    ) => {
+      setAllAssets([]);
+      setNextPageOffset(0);
+      setHasMoreAssets(false);
+      setFaceDetectionMap({});
+      faceQueueRef.current?.clear();
+      inFlightThumbKeysRef.current.clear();
+      rebuildDeckForSource(
+        targetSource,
+        targetServerKey,
+        [],
+        targetScope,
+        sortOrder,
+        nextMonthKey,
+        nextNasRatingFilter,
+      );
+    },
+    [rebuildDeckForSource, sortOrder],
+  );
+
   const executeNasPageFetchWithRecovery = useCallback(
     async (
       effectiveCfg: NasServerConfig,
@@ -1007,8 +1034,8 @@ export default function PhotoCullScreen() {
         resetScopeToRoot?: boolean;
       },
     ) => {
-      sourceEpochRef.current += 1;
-      const reqEpoch = sourceEpochRef.current;
+      requestEpochRef.current += 1;
+      const reqEpoch = requestEpochRef.current;
 
       const active = targetSource ?? source;
       const effectiveCfg = nasOverrides?.cfg ?? nasCfg;
@@ -1059,16 +1086,10 @@ export default function PhotoCullScreen() {
       setLoadingMore(false);
 
       if (nasOverrides?.resetPoolBeforeFetch || targetSource !== undefined) {
-        setAllAssets([]);
-        setNextPageOffset(0);
-        setHasMoreAssets(false);
-        setFaceDetectionMap({});
-        rebuildDeckForSource(
+        clearCandidatePool(
           active,
           targetServerKey,
-          [],
           targetScope,
-          sortOrder,
           shouldResetScope ? null : activeMonthKey,
           effectiveRatingFilter,
         );
@@ -1086,7 +1107,7 @@ export default function PhotoCullScreen() {
           more = false;
         } else if (active === 'local') {
           const perm = await requestLocalPhotoPermission();
-          if (reqEpoch !== sourceEpochRef.current) return;
+          if (reqEpoch !== requestEpochRef.current) return;
           setLocalPerm(
             perm.granted ? (perm.accessPrivileges === 'limited' ? 'limited' : 'all') : 'denied',
           );
@@ -1096,22 +1117,17 @@ export default function PhotoCullScreen() {
             limit: LOCAL_PAGE_SIZE,
             ascending: sortOrder === 'oldest',
           });
-          if (reqEpoch !== sourceEpochRef.current) return;
+          if (reqEpoch !== requestEpochRef.current) return;
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
         } else if (active === 'synology') {
           if (!effectiveCfg.host || !effectiveSid) {
             openNasModal();
-            setAllAssets([]);
-            setNextPageOffset(0);
-            setHasMoreAssets(false);
-            rebuildDeckForSource(
+            clearCandidatePool(
               'synology',
               targetServerKey,
-              [],
               targetScope,
-              sortOrder,
               null,
               effectiveRatingFilter,
             );
@@ -1131,7 +1147,7 @@ export default function PhotoCullScreen() {
             limit: NAS_PAGE_SIZE,
             enableStemGrouping: effectiveStemGrouping,
           });
-          if (reqEpoch !== sourceEpochRef.current) return;
+          if (reqEpoch !== requestEpochRef.current) return;
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
@@ -1142,7 +1158,7 @@ export default function PhotoCullScreen() {
           }
         }
 
-        if (reqEpoch !== sourceEpochRef.current) return;
+        if (reqEpoch !== requestEpochRef.current) return;
         setAllAssets(loaded);
         setNextPageOffset(nextOffset);
         setHasMoreAssets(more);
@@ -1163,7 +1179,7 @@ export default function PhotoCullScreen() {
           setViewMode('deck');
         }
       } catch (err) {
-        if (reqEpoch !== sourceEpochRef.current) return;
+        if (reqEpoch !== requestEpochRef.current) return;
         if (
           err instanceof NasSharedSpaceRestrictedError &&
           effectiveSpace === 'shared' &&
@@ -1185,7 +1201,7 @@ export default function PhotoCullScreen() {
                 enableStemGrouping: effectiveStemGrouping,
               },
             );
-            if (reqEpoch !== sourceEpochRef.current) return;
+            if (reqEpoch !== requestEpochRef.current) return;
             setAllAssets(personalPage.assets);
             setNextPageOffset(personalPage.nextOffset);
             setHasMoreAssets(personalPage.hasMore);
@@ -1202,26 +1218,28 @@ export default function PhotoCullScreen() {
             setCommitNotice('当前账号未分配共享空间目录，已自动切换至「个人空间」');
             return;
           } catch (fallbackErr) {
-            if (reqEpoch !== sourceEpochRef.current) return;
+            if (reqEpoch !== requestEpochRef.current) return;
+            clearCandidatePool(
+              active,
+              targetServerKey,
+              targetScope,
+              null,
+              effectiveRatingFilter,
+            );
             setErrorMsg(
               fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
             );
             return;
           }
         }
+        clearCandidatePool(
+          active,
+          targetServerKey,
+          targetScope,
+          null,
+          effectiveRatingFilter,
+        );
         if (err instanceof NasFolderNotFoundError && effectivePreset) {
-          setAllAssets([]);
-          setNextPageOffset(0);
-          setHasMoreAssets(false);
-          rebuildDeckForSource(
-            'synology',
-            targetServerKey,
-            [],
-            targetScope,
-            sortOrder,
-            null,
-            effectiveRatingFilter,
-          );
           setMissingPresetInfo({
             preset: effectivePreset,
             message: `未找到目录「${effectivePreset.folderPath}」，点击编辑预设或浏览目录树重选（NAS 登录态不受影响）`,
@@ -1230,7 +1248,7 @@ export default function PhotoCullScreen() {
           setErrorMsg(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (reqEpoch === sourceEpochRef.current) {
+        if (reqEpoch === requestEpochRef.current) {
           setLoading(false);
         }
       }
@@ -1238,6 +1256,7 @@ export default function PhotoCullScreen() {
     [
       activeMonthKey,
       activePreset,
+      clearCandidatePool,
       executeNasPageFetchWithRecovery,
       fotoSid,
       nasBrowseMode,
@@ -1259,7 +1278,7 @@ export default function PhotoCullScreen() {
     if (!hasMoreAssets || loading || loadingMoreRef.current) return;
     if (source === 'demo') return;
 
-    const loadEpoch = sourceEpochRef.current;
+    const loadEpoch = requestEpochRef.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setErrorMsg(null);
@@ -1274,7 +1293,7 @@ export default function PhotoCullScreen() {
           limit: LOCAL_PAGE_SIZE,
           ascending: sortOrder === 'oldest',
         });
-        if (loadEpoch !== sourceEpochRef.current) return;
+        if (loadEpoch !== requestEpochRef.current) return;
         incoming = page.assets;
         updatedOffset = page.nextOffset;
         updatedHasMore = page.hasMore;
@@ -1302,13 +1321,13 @@ export default function PhotoCullScreen() {
           limit: NAS_PAGE_SIZE,
           enableStemGrouping: activePreset?.enableStemGrouping ?? true,
         });
-        if (loadEpoch !== sourceEpochRef.current) return;
+        if (loadEpoch !== requestEpochRef.current) return;
         incoming = page.assets;
         updatedOffset = page.nextOffset;
         updatedHasMore = page.hasMore;
       }
 
-      if (loadEpoch !== sourceEpochRef.current) return;
+      if (loadEpoch !== requestEpochRef.current) return;
       setNextPageOffset(updatedOffset);
       setHasMoreAssets(updatedHasMore);
 
@@ -1337,10 +1356,10 @@ export default function PhotoCullScreen() {
         }
       }
     } catch (err) {
-      if (loadEpoch !== sourceEpochRef.current) return;
+      if (loadEpoch !== requestEpochRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (loadEpoch === sourceEpochRef.current) {
+      if (loadEpoch === requestEpochRef.current) {
         loadingMoreRef.current = false;
         setLoadingMore(false);
       }
@@ -1796,9 +1815,11 @@ export default function PhotoCullScreen() {
       });
       if (pending.length === 0) return;
 
+      const reqEpoch = requestEpochRef.current;
       const concurrency = resolveNasThumbConcurrency(nasCfg.resolvedRoute);
       const updates: Record<string, string> = {};
       await runWithConcurrencyLimit(pending, concurrency, async (it) => {
+        if (reqEpoch !== requestEpochRef.current) return;
         const key = `${it.id}:${variant}`;
         inFlightThumbKeysRef.current.add(key);
         try {
@@ -1811,13 +1832,15 @@ export default function PhotoCullScreen() {
             targetUrl,
             `${it.id}_${variant}`,
           );
-          if (localUri) updates[key] = localUri;
+          if (localUri && reqEpoch === requestEpochRef.current) {
+            updates[key] = localUri;
+          }
         } finally {
           inFlightThumbKeysRef.current.delete(key);
         }
       });
 
-      if (Object.keys(updates).length > 0) {
+      if (reqEpoch === requestEpochRef.current && Object.keys(updates).length > 0) {
         setResolvedNasUris((prev) => ({ ...prev, ...updates }));
       }
     },
@@ -3514,7 +3537,11 @@ export default function PhotoCullScreen() {
               />
             </Pressable>
             <Pressable
-              onPress={() => void refreshSource()}
+              onPress={() =>
+                void refreshSource(undefined, {
+                  resetPoolBeforeFetch: true,
+                })
+              }
               accessibilityRole="button"
               accessibilityLabel="刷新相册"
               style={styles.slimIconBtn}

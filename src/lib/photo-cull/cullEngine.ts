@@ -530,19 +530,24 @@ export function negotiateSynologyApiVersion(
 
 /**
  * DSM 7 `SYNO.Foto.Browse.Item` 规定 `album_id` 与 `passphrase` 严格互斥（同传会触发 120）；
- * 当相册已开启分享并携带 `passphrase` 时默认仅传 `passphrase`，支持回退时切换仅传 `album_id`。
+ * 个人/拥有者相册（有效 `albumId > 0`）默认仅传 `album_id`；
+ * 仅靠口令访问的共享相册（无有效 `albumId`）或显式 `preferPassphraseOnly` 回退时才单独传 `passphrase`。
  */
 export function buildSynologyAlbumBrowseKeyParams(options: {
   albumId?: number;
   albumPassphrase?: string;
-  preferAlbumIdOnly?: boolean;
+  preferPassphraseOnly?: boolean;
 }): Record<string, string> {
   const cleanPassphrase = (options.albumPassphrase ?? '').trim();
-  if (cleanPassphrase && !options.preferAlbumIdOnly) {
+  const hasValidAlbumId =
+    typeof options.albumId === 'number' &&
+    Number.isFinite(options.albumId) &&
+    options.albumId > 0;
+  if (options.preferPassphraseOnly && cleanPassphrase) {
     return { passphrase: cleanPassphrase };
   }
-  if (options.albumId !== undefined) {
-    return { album_id: String(options.albumId) };
+  if (hasValidAlbumId) {
+    return { album_id: String(Math.floor(options.albumId!)) };
   }
   if (cleanPassphrase) {
     return { passphrase: cleanPassphrase };
@@ -557,6 +562,17 @@ export function shouldRetrySynologyBrowseWithoutSort(params: {
   errorReason?: string;
 }): boolean {
   if (!params.hasSortBy) return false;
+  if (
+    params.errorCode === 105 ||
+    params.errorCode === 106 ||
+    params.errorCode === 107 ||
+    params.errorCode === 119 ||
+    params.errorCode === 160 ||
+    params.errorCode === 642 ||
+    params.errorCode === 402
+  ) {
+    return false;
+  }
   if (params.errorCode !== 120) return true;
   const lowerName = (params.errorName ?? '').toLowerCase();
   const lowerReason = (params.errorReason ?? '').toLowerCase();
@@ -564,6 +580,55 @@ export function shouldRetrySynologyBrowseWithoutSort(params: {
   if (lowerReason.includes('id_folder required')) return false;
   if (lowerReason.includes('both set are not allowed')) return false;
   return true;
+}
+
+/**
+ * DSM 7 `Browse.Folder` 根目录兼容策略：
+ * - `parentId <= 0` 时默认不传 `id`（适配新版本 DSM 7 根目录列出）；
+ * - 若返回失败或空列表（非会话过期码），需回退补传 `id='0'` 再试一次（适配旧版或特定机型 DSM 7）。
+ */
+export function buildSynologyFolderListParams(options: {
+  api: string;
+  version: string;
+  sid: string;
+  parentId?: number;
+  offset?: number;
+  limit?: number;
+  forceRootIdZero?: boolean;
+}): Record<string, string> {
+  const parentId = options.parentId ?? 0;
+  const params: Record<string, string> = {
+    api: options.api,
+    version: options.version,
+    method: 'list',
+    offset: String(options.offset ?? 0),
+    limit: String(options.limit ?? 200),
+    _sid: options.sid,
+  };
+  if (parentId > 0) {
+    params.id = String(parentId);
+  } else if (options.forceRootIdZero) {
+    params.id = '0';
+  }
+  return params;
+}
+
+export function shouldFallbackSynologyRootFolderList(params: {
+  parentId: number;
+  success: boolean;
+  listLength: number;
+  errorCode?: number;
+}): boolean {
+  if (params.parentId > 0) return false;
+  if (
+    params.errorCode === 105 ||
+    params.errorCode === 106 ||
+    params.errorCode === 107 ||
+    params.errorCode === 119
+  ) {
+    return false;
+  }
+  return !params.success || params.listLength === 0;
 }
 
 export function buildSynologyThumbnailUrl(params: {
