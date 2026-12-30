@@ -34,6 +34,8 @@ import Animated, {
   interpolate,
   useAnimatedStyle,
   useSharedValue,
+  withSequence,
+  withTiming,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -49,7 +51,11 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
-import { SwipeDeckCard, type SwipeDeckCardHandle } from '@/components/photo-cull/SwipeDeckCard';
+import {
+  SwipeDeckCard,
+  type LockedViewportSnapshot,
+  type SwipeDeckCardHandle,
+} from '@/components/photo-cull/SwipeDeckCard';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import {
   buildEffectiveReviewedMap,
@@ -261,6 +267,7 @@ export default function PhotoCullScreen() {
   const reviewCellSize = Math.max(80, Math.floor((screenWidth - 12 - 6) / 3));
   const topCardRef = useRef<SwipeDeckCardHandle>(null);
   const pendingCapsuleRef = useRef<QuickCapsule | null>(null);
+  const lockedViewportRef = useRef<LockedViewportSnapshot | null>(null);
 
   const [viewMode, setViewMode] = useState<'home' | 'deck' | 'review'>('home');
   const [source, setSource] = useState<PhotoSourceKind>('demo');
@@ -341,9 +348,50 @@ export default function PhotoCullScreen() {
   const otpInputRef = useRef<TextInput>(null);
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
-  // 拖拽进度共享值：在 UI 线程同步驱动下一张卡片放大与底栏按钮高亮
+  // 拖拽进度共享值与左右边缘轻点 ~160ms 微闪浮标共享值（UI 线程）
   const dragX = useSharedValue(0);
   const dragY = useSharedValue(0);
+  const leftEdgeFlashOpacity = useSharedValue(0);
+  const rightEdgeFlashOpacity = useSharedValue(0);
+
+  const triggerEdgeTapFeedback = useCallback(
+    (side: 'left' | 'right', kind: 'step' | 'boundary') => {
+      const targetSV = side === 'left' ? leftEdgeFlashOpacity : rightEdgeFlashOpacity;
+      const peak = kind === 'step' ? 0.88 : 0.32;
+      targetSV.value = withSequence(
+        withTiming(peak, { duration: 36 }),
+        withTiming(0, { duration: 130 }),
+      );
+    },
+    [leftEdgeFlashOpacity, rightEdgeFlashOpacity],
+  );
+
+  const leftEdgeFlashAnim = useAnimatedStyle(() => ({
+    opacity: leftEdgeFlashOpacity.value,
+    transform: [
+      {
+        scale: interpolate(
+          leftEdgeFlashOpacity.value,
+          [0, 0.88],
+          [0.9, 1],
+          Extrapolation.CLAMP,
+        ),
+      },
+    ],
+  }));
+  const rightEdgeFlashAnim = useAnimatedStyle(() => ({
+    opacity: rightEdgeFlashOpacity.value,
+    transform: [
+      {
+        scale: interpolate(
+          rightEdgeFlashOpacity.value,
+          [0, 0.88],
+          [0.9, 1],
+          Extrapolation.CLAMP,
+        ),
+      },
+    ],
+  }));
 
   const clearNasModalErrors = useCallback(() => {
     setNasModalError(null);
@@ -817,6 +865,7 @@ export default function PhotoCullScreen() {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
     }
+    lockedViewportRef.current = null;
     if (!deckState.zoomLocked) {
       dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 2.5 });
     } else if (deckState.zoomScale < 3.2) {
@@ -1689,11 +1738,28 @@ export default function PhotoCullScreen() {
                 zoomLocked={deckState.zoomLocked}
                 zoomScale={deckState.zoomScale}
                 gestureMode={gestureMode}
+                canStepPrev={canStepPrev}
+                canStepNext={canStepNext}
+                lockedViewportRef={lockedViewportRef}
                 dragX={dragX}
                 dragY={dragY}
                 onSwipeDecision={handleCardSwipeDecision}
                 onStepRelative={(delta) => dispatchDeck({ type: 'STEP_RELATIVE', delta })}
+                onEdgeTapFeedback={triggerEdgeTapFeedback}
               />
+              {/* 左右边缘轻点 ~160ms 微闪方向浮标（跨切卡挂载保留，放大态不触发） */}
+              <Animated.View
+                pointerEvents="none"
+                style={[styles.edgeFlashPill, styles.edgeFlashLeft, leftEdgeFlashAnim]}
+              >
+                <Ionicons name="chevron-back" size={20} color={AppTheme.textPrimary} />
+              </Animated.View>
+              <Animated.View
+                pointerEvents="none"
+                style={[styles.edgeFlashPill, styles.edgeFlashRight, rightEdgeFlashAnim]}
+              >
+                <Ionicons name="chevron-forward" size={20} color={AppTheme.textPrimary} />
+              </Animated.View>
             </>
           ) : (
             <View style={styles.emptyCard}>
@@ -3370,6 +3436,20 @@ const styles = StyleSheet.create({
   slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
   slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
   deckStage: { flex: 1, marginHorizontal: 10, marginTop: 6, marginBottom: 4 },
+  edgeFlashPill: {
+    position: 'absolute',
+    top: '45%',
+    width: 38,
+    height: 52,
+    borderRadius: 14,
+    backgroundColor: 'rgba(8,10,14,0.72)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.25)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  edgeFlashLeft: { left: 10 },
+  edgeFlashRight: { right: 10 },
 
   metaStrip: {
     flexDirection: 'row',

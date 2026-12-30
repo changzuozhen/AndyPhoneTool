@@ -38,6 +38,7 @@ import {
   computeFocusPointTransform,
   computePinchTransform,
   DEFAULT_DOUBLE_TAP_ZOOM,
+  evaluateEdgeTapNavigation,
   MAX_ZOOM,
   MIN_ZOOM,
 } from '@/lib/photo-cull/zoomMath';
@@ -49,16 +50,27 @@ export interface SwipeDeckCardHandle {
   triggerSwipe: (decision: CullDecision) => void;
 }
 
+export interface LockedViewportSnapshot {
+  scale: number;
+  panX: number;
+  panY: number;
+  hasCustomPan: boolean;
+}
+
 interface Props {
   asset: CullAsset;
   isTop: boolean;
   zoomLocked: boolean;
   zoomScale: number;
   gestureMode?: CullGestureMode;
+  canStepPrev?: boolean;
+  canStepNext?: boolean;
+  lockedViewportRef?: React.MutableRefObject<LockedViewportSnapshot | null>;
   dragX?: SharedValue<number>;
   dragY?: SharedValue<number>;
   onSwipeDecision: (decision: CullDecision) => void;
   onStepRelative?: (delta: -1 | 1) => void;
+  onEdgeTapFeedback?: (side: 'left' | 'right', kind: 'step' | 'boundary') => void;
 }
 
 export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
@@ -69,10 +81,14 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       zoomLocked,
       zoomScale,
       gestureMode = 'four_way',
+      canStepPrev = false,
+      canStepNext = false,
+      lockedViewportRef,
       dragX,
       dragY,
       onSwipeDecision,
       onStepRelative,
+      onEdgeTapFeedback,
     },
     ref,
   ) => {
@@ -104,6 +120,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const panMode = useSharedValue<0 | 1 | 2 | 3>(0);
     const panStartX = useSharedValue(0);
     const panStartY = useSharedValue(0);
+    const hadActiveDragOrPinchSV = useSharedValue(false);
+    const canStepPrevSV = useSharedValue(canStepPrev);
+    const canStepNextSV = useSharedValue(canStepNext);
+    useEffect(() => {
+      canStepPrevSV.value = canStepPrev;
+      canStepNextSV.value = canStepNext;
+    }, [canStepNext, canStepNextSV, canStepPrev, canStepPrevSV]);
 
     const [displayZoom, setDisplayZoom] = useState(MIN_ZOOM);
     const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -117,6 +140,21 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     onSwipeDecisionRef.current = onSwipeDecision;
     const onStepRelativeRef = useRef(onStepRelative);
     onStepRelativeRef.current = onStepRelative;
+    const onEdgeTapFeedbackRef = useRef(onEdgeTapFeedback);
+    onEdgeTapFeedbackRef.current = onEdgeTapFeedback;
+
+    const recordLockedViewport = useCallback(
+      (scale: number, nextPanX: number, nextPanY: number) => {
+        if (!zoomLocked || !lockedViewportRef) return;
+        lockedViewportRef.current = {
+          scale,
+          panX: nextPanX,
+          panY: nextPanY,
+          hasCustomPan: true,
+        };
+      },
+      [lockedViewportRef, zoomLocked],
+    );
 
     const cancelFlyOut = useCallback(() => {
       isFlyingOutRef.current = false;
@@ -136,11 +174,21 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onSwipeDecisionRef.current(decision);
     }, []);
 
-    const completeStep = useCallback((delta: -1 | 1) => {
+    const completeStep = useCallback((delta: -1 | 1, edgeSide?: 'left' | 'right') => {
       if (Platform.OS !== 'web') {
         void Haptics.selectionAsync();
       }
+      if (edgeSide) {
+        onEdgeTapFeedbackRef.current?.(edgeSide, 'step');
+      }
       onStepRelativeRef.current?.(delta);
+    }, []);
+
+    const completeBoundaryTap = useCallback((edgeSide: 'left' | 'right') => {
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      onEdgeTapFeedbackRef.current?.(edgeSide, 'boundary');
     }, []);
 
     useEffect(() => {
@@ -163,15 +211,30 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       }
 
       if (zoomLocked) {
-        const target = computeFocusPointTransform({
-          targetZoomScale: zoomScale,
-          focusX: asset.focusPoint?.x,
-          focusY: asset.focusPoint?.y,
-          viewportW: viewportW.value,
-          viewportH: viewportH.value,
-          imageW: asset.width || imgW.value,
-          imageH: asset.height || imgH.value,
-        });
+        const savedSnap = lockedViewportRef?.current;
+        const target =
+          savedSnap && savedSnap.hasCustomPan && Math.abs(savedSnap.scale - zoomScale) < 0.05
+            ? (() => {
+                const clamped = clampZoomPan(
+                  savedSnap.panX,
+                  savedSnap.panY,
+                  zoomScale,
+                  viewportW.value,
+                  viewportH.value,
+                  asset.width || imgW.value,
+                  asset.height || imgH.value,
+                );
+                return { scale: zoomScale, panX: clamped.panX, panY: clamped.panY };
+              })()
+            : computeFocusPointTransform({
+                targetZoomScale: zoomScale,
+                focusX: asset.focusPoint?.x,
+                focusY: asset.focusPoint?.y,
+                viewportW: viewportW.value,
+                viewportH: viewportH.value,
+                imageW: asset.width || imgW.value,
+                imageH: asset.height || imgH.value,
+              });
         if (assetChanged) {
           scaleSV.value = target.scale;
           panX.value = target.panX;
@@ -209,6 +272,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       isPinching,
       isTop,
       lastReportedZoomSV,
+      lockedViewportRef,
       panMode,
       panX,
       panY,
@@ -257,12 +321,15 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       if (Platform.OS !== 'web') {
         void Haptics.selectionAsync();
       }
+      if (lockedViewportRef) {
+        lockedViewportRef.current = null;
+      }
       scaleSV.value = withTiming(MIN_ZOOM, { duration: 180 });
       panX.value = withTiming(0, { duration: 180 });
       panY.value = withTiming(0, { duration: 180 });
       lastReportedZoomSV.value = MIN_ZOOM;
       setDisplayZoom(MIN_ZOOM);
-    }, [lastReportedZoomSV, panX, panY, scaleSV]);
+    }, [lastReportedZoomSV, lockedViewportRef, panX, panY, scaleSV]);
 
     const pinchGesture = useMemo(
       () =>
@@ -270,6 +337,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           .enabled(isTop)
           .onStart((e) => {
             isPinching.value = true;
+            hadActiveDragOrPinchSV.value = true;
             if (panMode.value === 1) {
               translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
               translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
@@ -336,10 +404,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             panY.value = withTiming(clamped.panY, { duration: 150 });
             lastReportedZoomSV.value = clampedScale;
             runOnJS(setDisplayZoom)(Number(clampedScale.toFixed(2)));
+            runOnJS(recordLockedViewport)(clampedScale, clamped.panX, clamped.panY);
           }),
       [
         dragX,
         dragY,
+        hadActiveDragOrPinchSV,
         imgH,
         imgW,
         isPinching,
@@ -353,6 +423,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         pinchStartPanX,
         pinchStartPanY,
         pinchStartScale,
+        recordLockedViewport,
         scaleSV,
         translateX,
         translateY,
@@ -367,6 +438,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           .enabled(isTop)
           .minDistance(8)
           .onStart((e) => {
+            hadActiveDragOrPinchSV.value = true;
             if (isPinching.value || e.numberOfPointers > 1) {
               panMode.value = 3;
               return;
@@ -418,6 +490,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             }
           })
           .onEnd((e) => {
+            if (panMode.value === 2 && scaleSV.value > 1.02) {
+              runOnJS(recordLockedViewport)(scaleSV.value, panX.value, panY.value);
+            }
             if (panMode.value !== 1 || isPinching.value || scaleSV.value > 1.02) {
               if (translateX.value !== 0 || translateY.value !== 0) {
                 translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
@@ -488,6 +563,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         completeStep,
         dragX,
         dragY,
+        hadActiveDragOrPinchSV,
         horizontalThreshold,
         imgH,
         imgW,
@@ -499,6 +575,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         panStartY,
         panX,
         panY,
+        recordLockedViewport,
         scaleSV,
         screenHeight,
         screenWidth,
@@ -536,9 +613,60 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       [imgH, imgW, isTop, lastReportedZoomSV, panX, panY, scaleSV, viewportH, viewportW, zoomLocked, zoomScale],
     );
 
+    const singleEdgeTap = useMemo(
+      () =>
+        Gesture.Tap()
+          .enabled(isTop)
+          .numberOfTaps(1)
+          .maxDuration(250)
+          .maxDistance(12)
+          .onTouchesDown((e) => {
+            if (e.numberOfTouches === 1 && !isPinching.value && panMode.value === 0) {
+              hadActiveDragOrPinchSV.value = false;
+            } else if (e.numberOfTouches > 1) {
+              hadActiveDragOrPinchSV.value = true;
+            }
+          })
+          .onEnd((e) => {
+            const verdict = evaluateEdgeTapNavigation({
+              isTop,
+              tapX: e.x,
+              viewportW: viewportW.value,
+              currentScale: scaleSV.value,
+              isPinching: isPinching.value,
+              panMode: panMode.value,
+              hadActiveDragOrPinch: hadActiveDragOrPinchSV.value,
+              canStepPrev: canStepPrevSV.value,
+              canStepNext: canStepNextSV.value,
+            });
+            if (verdict.action === 'step') {
+              runOnJS(completeStep)(verdict.delta, verdict.side);
+            } else if (verdict.action === 'boundary') {
+              runOnJS(completeBoundaryTap)(verdict.side);
+            }
+          }),
+      [
+        canStepNextSV,
+        canStepPrevSV,
+        completeBoundaryTap,
+        completeStep,
+        hadActiveDragOrPinchSV,
+        isPinching,
+        isTop,
+        panMode,
+        scaleSV,
+        viewportW,
+      ],
+    );
+
+    const tapGestures = useMemo(
+      () => Gesture.Exclusive(doubleTap, singleEdgeTap),
+      [doubleTap, singleEdgeTap],
+    );
+
     const composedGesture = useMemo(
-      () => Gesture.Simultaneous(pinchGesture, panGesture, doubleTap),
-      [doubleTap, panGesture, pinchGesture],
+      () => Gesture.Simultaneous(pinchGesture, panGesture, tapGestures),
+      [panGesture, pinchGesture, tapGestures],
     );
 
     const cardAnimStyle = useAnimatedStyle(() => {

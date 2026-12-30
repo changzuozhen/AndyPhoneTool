@@ -59,6 +59,8 @@ import {
   computeFocusPointTransform,
   computeMaxPanBounds,
   computePinchTransform,
+  EDGE_TAP_ZONE_RATIO,
+  evaluateEdgeTapNavigation,
 } from '../src/lib/photo-cull/zoomMath.ts';
 import type { CullAsset, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
@@ -1291,4 +1293,214 @@ test('PhotoCull P0-④: NAS 方案 A 手势（左1★淘汰/右3★入库/上5�
   const effectiveMap = buildEffectiveReviewedMap([mkNas(8, 0), serverRatedAsset], {}, {});
   assert.equal(effectiveMap[mkNas(8, 0).id], undefined);
   assert.equal(effectiveMap[serverRatedAsset.id], 'keep');
+});
+
+test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双击放大/拖拽仲裁与首尾边界安全', () => {
+  assert.equal(EDGE_TAP_ZONE_RATIO, 0.24);
+  const W = 400;
+
+  // ① 热区划分：[0, 96) 左翻页，[96, 304] 中立区不翻页，(304, 400] 右翻页
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 0,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'step', delta: -1, side: 'left' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 95.9,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'step', delta: -1, side: 'left' },
+  );
+  // 24% 与 76% 边界值均属于中立安全区，防单手握持或双击误切
+  for (const safeX of [96, 200, 304]) {
+    assert.deepEqual(
+      evaluateEdgeTapNavigation({
+        isTop: true,
+        tapX: safeX,
+        viewportW: W,
+        currentScale: 1,
+        isPinching: false,
+        panMode: 0,
+        canStepPrev: true,
+        canStepNext: true,
+      }),
+      { action: 'ignore' },
+    );
+  }
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 304.1,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'step', delta: 1, side: 'right' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 400,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'step', delta: 1, side: 'right' },
+  );
+
+  // ② & ③ 边缘双击放大后（currentScale > 1.02）、视口锁定态、捏合态、拖拽态与底层卡严格禁用边缘单击切图
+  const edgeDoubleTapZoom = computeDoubleTapTransform({
+    currentScale: 1,
+    targetZoomScale: 2.4,
+    tapX: 36,
+    tapY: 200,
+    viewportW: W,
+    viewportH: 520,
+    imageW: 1200,
+    imageH: 1600,
+  });
+  assert.equal(edgeDoubleTapZoom.scale, 2.4);
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 36,
+      viewportW: W,
+      currentScale: edgeDoubleTapZoom.scale,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'ignore' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 380,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: true,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'ignore' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 380,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 1,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'ignore' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 380,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      hadActiveDragOrPinch: true,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'ignore' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: false,
+      tapX: 20,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+    }),
+    { action: 'ignore' },
+  );
+
+  // ④ 首尾边界反馈与纯浏览状态机不变性（零修改 pending / reviewed / sessionSkipped / history）
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 20,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: false,
+      canStepNext: true,
+    }),
+    { action: 'boundary', side: 'left' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 380,
+      viewportW: W,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: false,
+    }),
+    { action: 'boundary', side: 'right' },
+  );
+
+  const cards: CullAsset[] = [
+    { id: 'c1', source: 'local', mediaType: 'photo', filename: 'c1.jpg', uri: '1', width: 10, height: 10, createdAt: 3, fileSize: 100 },
+    { id: 'c2', source: 'local', mediaType: 'photo', filename: 'c2.jpg', uri: '2', width: 10, height: 10, createdAt: 2, fileSize: 100 },
+    { id: 'c3', source: 'local', mediaType: 'photo', filename: 'c3.jpg', uri: '3', width: 10, height: 10, createdAt: 1, fileSize: 100 },
+  ];
+  let deck = createInitialDeckState(cards);
+  deck = cullDeckReducer(deck, { type: 'DECIDE_CURRENT', decision: 'trash', now: 10 }); // c1 -> trash, idx=1 (c2)
+  const snapshotReviewed = { ...deck.reviewedIds };
+  const snapshotPending = { ...deck.pendingMutations };
+  const snapshotSkipped = [...deck.sessionSkippedIds];
+  const snapshotHistoryLen = deck.history.length;
+
+  // 轻点右边缘切到 c3，再轻点右边缘（末张边界无越界），再连续轻点左边缘回到 c1（首张边界无越界）
+  deck = cullDeckReducer(deck, { type: 'STEP_RELATIVE', delta: 1 });
+  assert.equal(deck.currentIndex, 2);
+  const atEnd = cullDeckReducer(deck, { type: 'STEP_RELATIVE', delta: 1 });
+  assert.equal(atEnd, deck);
+  deck = cullDeckReducer(deck, { type: 'STEP_RELATIVE', delta: -1 });
+  deck = cullDeckReducer(deck, { type: 'STEP_RELATIVE', delta: -1 });
+  assert.equal(deck.currentIndex, 0);
+  const atStart = cullDeckReducer(deck, { type: 'STEP_RELATIVE', delta: -1 });
+  assert.equal(atStart, deck);
+
+  assert.deepEqual(deck.reviewedIds, snapshotReviewed);
+  assert.deepEqual(deck.pendingMutations, snapshotPending);
+  assert.deepEqual(deck.sessionSkippedIds, snapshotSkipped);
+  assert.equal(deck.history.length, snapshotHistoryLen);
 });

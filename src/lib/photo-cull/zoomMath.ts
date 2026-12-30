@@ -6,6 +6,58 @@
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 5;
 export const DEFAULT_DOUBLE_TAP_ZOOM = 2.5;
+export const EDGE_TAP_ZONE_RATIO = 0.24;
+
+export type EdgeTapResolution =
+  | { action: 'ignore' }
+  | { action: 'step'; delta: -1 | 1; side: 'left' | 'right' }
+  | { action: 'boundary'; side: 'left' | 'right' };
+
+/**
+ * 评估主卡左右边缘单击快速翻看（无标记纯浏览）热区与手势冲突仲裁：
+ * - 左边缘 [0, 24%) -> 上一张 (-1)；右边缘 (76%, 100%] -> 下一张 (+1)；中间 [24%, 76%] -> 忽略；
+ * - 放大查看细节态（currentScale > 1.02，含双击放大、捏合放大与视口锁定态）、多指捏合或拖拽中自动禁用。
+ */
+export function evaluateEdgeTapNavigation(params: {
+  isTop: boolean;
+  tapX: number;
+  viewportW: number;
+  currentScale: number;
+  isPinching: boolean;
+  panMode: number;
+  hadActiveDragOrPinch?: boolean;
+  canStepPrev: boolean;
+  canStepNext: boolean;
+}): EdgeTapResolution {
+  'worklet';
+  if (
+    !params.isTop ||
+    params.viewportW <= 0 ||
+    params.currentScale > 1.02 ||
+    params.isPinching ||
+    params.panMode !== 0 ||
+    params.hadActiveDragOrPinch
+  ) {
+    return { action: 'ignore' };
+  }
+  if (params.tapX < 0 || params.tapX > params.viewportW) {
+    return { action: 'ignore' };
+  }
+  const leftBoundary = params.viewportW * EDGE_TAP_ZONE_RATIO;
+  const rightBoundary = params.viewportW * (1 - EDGE_TAP_ZONE_RATIO);
+
+  if (params.tapX < leftBoundary) {
+    return params.canStepPrev
+      ? { action: 'step', delta: -1, side: 'left' }
+      : { action: 'boundary', side: 'left' };
+  }
+  if (params.tapX > rightBoundary) {
+    return params.canStepNext
+      ? { action: 'step', delta: 1, side: 'right' }
+      : { action: 'boundary', side: 'right' };
+  }
+  return { action: 'ignore' };
+}
 
 export function clampValue(value: number, min: number, max: number): number {
   'worklet';
