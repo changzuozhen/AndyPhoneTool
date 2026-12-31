@@ -1,6 +1,8 @@
 # AndyPhoneTool 全局运行日志采集与诊断导出方案
 
-> 状态：已落地（P1–P3 全链路日志采集、脱敏门禁、设备信息中心与报错条导出） · 适用基线：Expo SDK 57 (`expo-file-system` `File`/`Directory`/`Paths`) + React Native 0.86
+> 状态：已落地（P1–P3 全链路日志采集、脱敏门禁、设备信息中心与报错条导出，并已演进为全局悬浮调试台与 `aptool diag` 零人工桥接） · 适用基线：Expo SDK 58 (`expo-file-system` `File`/`Directory`/`Paths`) + React Native 0.88
+
+> 后续演进说明：本文档聚焦日志内核、脱敏规则与基础导出；关于常驻悬浮调试胶囊（`FloatingDebugOverlay`）、统一动作注册表（`DebugRegistry`）及电脑↔手机 L1/L2 零人工诊断桥接（`aptool diag`），请见 [`floating-debug-bridge-design.md`](floating-debug-bridge-design.md)。
 
 ## 1. 现状盘点与对问题排查的实际影响
 
@@ -8,9 +10,9 @@
 
 目前全应用**尚无运行时事件流日志采集与文件导出能力**，仅有以下局部静态诊断入口：
 
-1. **设备信息中心静态快照（[deviceDiagnostics.ts](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/lib/device-info/deviceDiagnostics.ts) / [device-info.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/tools/device-info.tsx)）**：
+1. **设备信息中心静态快照（[deviceDiagnostics.ts](../src/lib/device-info/deviceDiagnostics.ts) / [device-info.tsx](../src/app/tools/device-info.tsx)）**：
    通过 `buildDiagnosticMarkdownReport()` + `getRuntimeBuildProvenance()` 一次性采集硬件型号、内存/磁盘、热状态、脱敏 IP、构建溯源指纹等静态指标并复制 Markdown 文本到剪贴板，**不包含任何运行过程事件**。
-2. **网络单步报错行摘要（[formEncoding.ts](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/lib/synology/formEncoding.ts) / [nasKeychain.ts](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/lib/synology/nasKeychain.ts)）**：
+2. **网络单步报错行摘要（[formEncoding.ts](../src/lib/synology/formEncoding.ts) / [nasKeychain.ts](../src/lib/synology/nasKeychain.ts)）**：
    仅在 `SynologyNetworkError` 等部分异常发生时保留当前这一条请求的单行摘要（且不留存历史轨迹，切换范围或切页即丢失）。
 
 ### 1.2 对真机排查的实际影响（结合真实线上 Case）
@@ -48,7 +50,7 @@ export interface AppLogEntry {
 
 ### 2.1 通道一：网络请求日志（`net`）
 
-不额外劫持全局 `fetch` 污染第三方库，而是精准收口到现有群晖统一传输网关与关键外部请求点（[nasKeychain.ts](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/lib/synology/nasKeychain.ts)）：
+不额外劫持全局 `fetch` 污染第三方库，而是精准收口到现有群晖统一传输网关与关键外部请求点（[nasKeychain.ts](../src/lib/synology/nasKeychain.ts)）：
 
 1. **`postSynologyForm` / `uploadSynologyMultipart`**：
    - 记录 `reqId`、`api`（如 `SYNO.Foto.Browse.Item`、`SYNO.DownloadStation2.Task`）、`version`、`method`、`resolvedRoute`（`lan` / `wan` / `relay` / `direct`）、`transport`（`native` / `fetch`）、HTTP 状态码、`durationMs`、`success`、DSM `error.code` 与 `error.errors` 原始明细、**脱敏后的参数键清单与安全枚举值**（例如 `space`、`browseMode`、`offset`、`limit`、`hasPassphrase: boolean`、`hasSid: boolean`，绝不记录值本身）。
@@ -61,19 +63,19 @@ export interface AppLogEntry {
 
 围绕关键状态机与跨屏动作埋点，不侵入高频渲染帧：
 
-- **NAS 相册整理（[photo-cull.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/tools/photo-cull.tsx)）**：
+- **NAS 相册整理（[photo-cull.tsx](../src/app/tools/photo-cull.tsx)）**：
   - 数据源切换（`本机` / `NAS` / `演示`）、空间切换（`共享空间` / `个人空间`）、目录树选中（路径深度与 `folderId`）、个人相册选中（相册 ID、是否条件相册、是否携带 `passphrase` 布尔标记）、状态筛选器切换（`0★` / `全部` / `1★`）、相机预设激活。
   - `refreshSource` 开始与完成事件：记录 `reqEpoch` 代次、是否因过期代次被丢弃（`stale_epoch_dropped`）、加载耗时、返回 `rawCount` 与 `groupedCount`。
   - 结算动作：批量提交星标写入成功/失败组数、1★ 淘汰二次确认清理成功/失败组数与释放字节数。
   - 端侧验脸队列异常与超时（`VisionFaceDetector.detectFacesAsync` 错误码及单卡首检耗时）。
-- **NAS 下载管理（[nas-download.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/tools/nas-download.tsx)）**：
+- **NAS 下载管理（[nas-download.tsx](../src/app/tools/nas-download.tsx)）**：
   - 登录/2FA/可信设备注册流程关键节点；新建下载任务（`magnet` 类型前缀 / `.torrent` 文件名清洗结果 / 接口返回码）、暂停/继续/删除操作与轮询异常。
 - **120fps 滑卡性能红线**：
   - Reanimated UI 线程 worklet（跟手拖拽、`SwipeDeckCard` 缩放位移）**零日志**；单卡左右滑动判片不在每次滑动都落盘 IO，仅在内存维护计数器，退出滑卡台或发起提交时记一条摘要日志。
 
 ### 2.3 通道三：页面路由与生命周期日志（`nav` / `lifecycle` / `error`）
 
-在根布局 [src/app/_layout.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/_layout.tsx) 挂载轻量化监听器组件 `<AppDiagnosticsObserver />`：
+在根布局 [src/app/_layout.tsx](../src/app/_layout.tsx) 挂载轻量化监听器组件 `<AppDiagnosticsObserver />`：
 
 1. **页面与路由变更（`nav`）**：
    - 基于 `expo-router` 的 `usePathname()` + `useSegments()` 监听路由切换，记录 `fromPath -> toPath` 与停留时长（`dwellMs`）。
@@ -91,8 +93,8 @@ export interface AppLogEntry {
 
 1. **内存环形缓冲区（In-Memory Ring Buffer）**：
    - 默认保留最近 **`600` 条** `AppLogEntry`（估算约 `180 KB ~ 300 KB` 内存），支持随时 O(1) 追加与 UI 秒级筛选。
-2. **磁盘持久化（Expo SDK 57 OOP API）**：
-   - 使用 `expo-file-system` v57 标准类（`Paths.cache`、`Directory`、`File`），**不使用旧版已废弃的 `FileSystem.documentDirectory` / `writeAsStringAsync`**：
+2. **磁盘持久化（Expo SDK 58 OOP API）**：
+   - 使用 `expo-file-system` v58 标准类（`Paths.cache`、`Directory`、`File`），**不使用旧版已废弃的 `FileSystem.documentDirectory` / `writeAsStringAsync`**：
      - 日志目录：`new Directory(Paths.cache, 'app-logs')`
      - 双文件滚动：`logs-current.jsonl`（活跃写入，上限 **`512 KB`**）与 `logs-prev.jsonl`（超限后轮转替换），总磁盘占用恒定 **`<= 1 MB`**，系统存储紧张时 `Paths.cache` 也可被 iOS/Android 安全回收。
 3. **节流批量刷盘（Zero-Jank Flush）**：
@@ -104,7 +106,7 @@ export interface AppLogEntry {
 
 ## 4. 隐私与凭据脱敏硬红线（Redaction Gate）
 
-所有日志在**进入内存缓冲区的瞬间**（写入前）必须经由纯函数脱敏器 `redactLogMeta()` 处理，并复用已有 `maskIpAddress()`（[deviceDiagnostics.ts](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/lib/device-info/deviceDiagnostics.ts)）与 `maskEndpointIp()`（[buildProvenance.ts](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/lib/build-provenance/buildProvenance.ts)）：
+所有日志在**进入内存缓冲区的瞬间**（写入前）必须经由纯函数脱敏器 `redactLogMeta()` 处理，并复用已有 `maskIpAddress()`（[deviceDiagnostics.ts](../src/lib/device-info/deviceDiagnostics.ts)）与 `maskEndpointIp()`（[buildProvenance.ts](../src/lib/build-provenance/buildProvenance.ts)）：
 
 | 字段类别 | 脱敏规则 | 说明 |
 |---|---|---|
@@ -127,12 +129,12 @@ export interface AppLogEntry {
 
 ### 5.2 两处核心导出入口
 
-1. **主入口 — 设备信息中心（[device-info.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/tools/device-info.tsx)）**：
+1. **主入口 — 设备信息中心（[device-info.tsx](../src/app/tools/device-info.tsx)）**：
    - 在顶部诊断卡中并列提供：
      - 「导出运行诊断包」：将合成后的诊断文件写入 `Paths.cache`，调用 React Native 原生 `Share.share({ url, message, title })`（iOS 弹出系统分享菜单支持 AirDrop / 隔空投送至 Mac / 微信 / 飞书 / 存储到“文件”；Android 支持文件分享）。
      - 「复制最近异常摘要」：通过 `expo-clipboard` 一键复制最近 50 条关键路径与报错摘要。
      - 「运行日志预览与清空」：内置轻量列表支持按 `全部 / 网络 / 操作 / 页面 / 仅错误` 筛选查看及一键清空。
-2. **现场快捷入口 — 报错横幅就地导出（[photo-cull.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/tools/photo-cull.tsx) / [nas-download.tsx](file:///Users/changzuozhen/dev/github/AndyPhoneTool/src/app/tools/nas-download.tsx)）**：
+2. **现场快捷入口 — 报错横幅就地导出（[photo-cull.tsx](../src/app/tools/photo-cull.tsx) / [nas-download.tsx](../src/app/tools/nas-download.tsx)）**：
    - 当页内红色 `dangerBanner` 或 NAS 登录错误框出现时，在「重试」按钮旁提供轻胶囊按钮 `导出日志`——用户报错瞬间**无需退出当前页面找设置**，1 次点击即可把刚刚触发失败前的网络参数、页面路由与动作轨迹分享给开发者。
 
 ---
@@ -141,6 +143,6 @@ export interface AppLogEntry {
 
 | 阶段 | 交付内容 | 核心文件 | 验收标准 |
 |---|---|---|---|
-| **P1：日志内核 + 网络/导航自动采集** | 1. 新增纯 TS `src/lib/diagnostics/logFormat.ts`（脱敏器、事件模型、摘要格式化，无 RN 依赖）；<br>2. 新增 `src/lib/diagnostics/appLogger.ts`（内存环形缓冲 + `expo-file-system` v57 双文件轮转落盘）；<br>3. 接入 `_layout.tsx` 路由/前后台/全局异常监听，接入 `nasKeychain.ts` 网关与 QC 解析埋点 | `logFormat.ts`<br>`appLogger.ts`<br>`src/app/_layout.tsx`<br>`nasKeychain.ts` | `npm run verify` 单测全覆盖脱敏门禁与轮转上限；操作后可在缓存目录生成可读 JSONL，且零出现明文 `_sid`/`passwd` |
+| **P1：日志内核 + 网络/导航自动采集** | 1. 新增纯 TS `src/lib/diagnostics/logFormat.ts`（脱敏器、事件模型、摘要格式化，无 RN 依赖）；<br>2. 新增 `src/lib/diagnostics/appLogger.ts`（内存环形缓冲 + `expo-file-system` v58 双文件轮转落盘）；<br>3. 接入 `_layout.tsx` 路由/前后台/全局异常监听，接入 `nasKeychain.ts` 网关与 QC 解析埋点 | `logFormat.ts`<br>`appLogger.ts`<br>`src/app/_layout.tsx`<br>`nasKeychain.ts` | `npm run verify` 单测全覆盖脱敏门禁与轮转上限；操作后可在缓存目录生成可读 JSONL，且零出现明文 `_sid`/`passwd` |
 | **P2：业务动作埋点 + 双入口一键导出** | 1. 接入 `photo-cull.tsx` 与 `nas-download.tsx` 范围切换、Epoch 竞态丢失、写回/清理统计与验脸异常埋点；<br>2. 在 `device-info.tsx` 增加「导出运行诊断包」系统分享；<br>3. 在红色报错横幅新增「导出日志」现场快捷按钮 | `photo-cull.tsx`<br>`nas-download.tsx`<br>`device-info.tsx` | 真机 Release 包触发 NAS 请求或切换范围后，从 `device-info` 或报错条直接 AirDrop 导出文件，完整包含 `nav -> action -> net` 上下文 |
 | **P3：内置轻量日志查看器** | 在 `device-info.tsx` 增设日志筛选抽屉（`全部 / 网络 / 操作 / 页面 / 仅错误` + 关键词搜索 + 一键清空） | `src/components/diagnostics/LogViewerModal.tsx`<br>`device-info.tsx` | 真机可直接查看最近 600 条结构化事件并清空重置 |

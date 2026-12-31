@@ -1,8 +1,8 @@
 # 相册滑卡整理（光筛 / Photo Cull）· 交互与架构设计规格
 
-> **状态**：P0–P6 已分阶段重构落地 · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
+> **状态**：P0–P11 已分阶段全部落地（Expo SDK 58 / React Native 0.88） · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
 >
-> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`DeckExitConfirmSheet.tsx`、`AssetPreviewModal.tsx`、`FaceInspectFloatingPill.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`）、`src/lib/synology/nasKeychain.ts`、`modules/vision-face-detector`。
+> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`cullProgressMetrics.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`、`gestureGuideModel.ts`、`photoMetadata.ts`、`photoMetadataFetcher.ts`、`slidingWindowPrefetch.ts`、`imageCacheManager.ts`、`progressGridModel.ts`、`faceIndexPolicy.ts`、`faceIndexStore.ts`、`faceDetectionQueue.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`DeckExitConfirmSheet.tsx`、`AssetPreviewModal.tsx`、`FaceInspectFloatingPill.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`、`CullGestureGuideOverlay.tsx`、`PhotoInfoOverlay.tsx`、`DeckProgressGridModal.tsx`）、`src/components/NasLoginStatusCards.tsx`、`src/lib/synology/nasKeychain.ts`、`src/lib/synology/secureSignInLauncher.ts`、`src/lib/storage/storagePolicy.ts`、`modules/vision-face-detector`。
 
 ## 1. 文档定位与核心设计原则
 
@@ -26,8 +26,8 @@
 | **D2** | **NAS 默认手势语义** | **方案 A** | 左滑 = `1★ 淘汰`；右滑 = `3★ 入库`；上滑 = `5★ 精选`；底部快捷胶囊提供 `4★ 优选` 与直达 `1★/3★/4★/5★`；下滑 = 仅本轮跳过（不写库）。 |
 | **D3** | **NAS 范围双场景拆分** | **全库/目录评审 + 相机评审预设** | 场景一：全库时间线、目录树下钻、相册（个人空间）及状态筛选（`0★ 未标星` / `全部` / `1★ 待清理`）；场景二：可配置的「相机评审预设」（如 `/camera-inbox`），一键进入并默认启用同词干成组与仅标星保护。 |
 | **D4** | **下滑「跳过」语义** | **仅在当前这轮滑卡内跳过** | 仅写入内存 `sessionSkippedIds` 并推进当前索引，不落盘 `reviewedIds`，支持当前轮内立即 Undo，下次重新打开该范围时照片自然重现。 |
-| **D5** | **左右边缘单击快速翻看** | **无标记纯浏览切图** | 未放大态下舞台左右贴边 `26%` 单击 `0ms` 瞬时翻页（边缘区不等待双击超时，支持高频连点连翻且绝不误触发放大）；`1x` 双击放大仅限中间 `48%` 安全区，放大态下全区域双击一键还原且自动禁用边缘翻页。 |
-| **D6** | **端侧智能验脸与闭眼巡检** | **端侧双源检测 + 从左到右巡检 + 巡检态边缘切脸 + 右下角悬浮胶囊 + 闭眼提示** | ① 多人合照严格按画面从左到右（`centerX` 升序）巡检，对齐双眼中心并自适应 `[2.0x, 4.8x]` 倍率；② 多人脸巡检态（`N >= 2`）下轻点屏幕左/右贴边 `26%` 直接 `0ms` 切上一张脸/下一张脸（Web 左右键体感），退回 `1x` 后恢复切照片；③ 画布右下角内侧悬浮胶囊挂载于卡片 `GestureDetector` 上层兄弟容器防穿透误触；④ 基于眼部开合度（EAR / 睁眼概率）展示非破坏性「疑似闭眼」提示。 |
+| **D5** | **左右边缘单击快速翻看** | **无标记纯浏览切图（全缩放态可用）** | `1x` 未放大态下舞台左右贴边 `26%` 全高单击 `0ms` 瞬时翻页；**手动放大态（`scale > 1.05`，非验脸巡检）不再禁用边缘翻页**，同样支持左右贴边 `26%` 全高 `0ms` 切图，并通过 `evaluateManualZoomCarryOver` 在相邻照片尺寸/画幅/体积相近（或同连拍/已锁同位）时延续归一化视口位置（`智能同位 / 已锁同位 \| Nx · 还原`），规格差异过大时自动还原 `1x` 并轻提示；边缘区在 `onTouchesDown` 主动 fail 双击，支持高频连点且绝不误放大/误退出；`1x` 双击放大与已放大态双击还原仅限中间 `48%` 安全区。 |
+| **D6** | **端侧智能验脸与闭眼巡检** | **端侧两阶段检测 + 从左到右巡检 + 多脸上下分治切脸/切图 + 右下角悬浮胶囊 + 闭眼提示** | ① 多人合照严格按画面从左到右（`centerX` 升序）巡检，对齐双眼中心并自适应 `[2.0x, 4.8x]` 倍率；② 多人脸巡检态（`N >= 2`）下左右贴边 `26%` 按垂直 `50%` 上下分治：**上半 `50%`** `0ms` 切上一张脸/下一张脸，**下半 `50%`** `0ms` 切上一张/下一张照片并保持追焦；**单人脸巡检态（`N === 1`）** 全高贴边均直接切图并保持追焦；顶栏 `?` 打开三页签 `CullGestureGuideOverlay`（`🙂 验脸连拍模式` / `🔍 缩放同位对比` / `🖐️ 1x 滑卡快筛`）；③ 画布右下角内侧悬浮胶囊挂载于卡片 `GestureDetector` 上层兄弟容器防穿透误触；④ 基于眼部开合度（EAR / 睁眼概率）展示非破坏性「疑似闭眼」提示。 |
 
 ---
 
@@ -72,9 +72,13 @@ flowchart TB
   L2B -->|"筛选 1★ 待清理"| L6
 ```
 
-### 4.2 Layer 1：连接与认证解耦
+### 4.2 Layer 1：连接与认证解耦、会话自愈与 2FA 闭环
 
-- **复用共享凭据**：完全复用 `src/lib/synology/nasKeychain.ts`，统一支持 QuickConnect 自动解析择优、直连（`nas.local` / `<NAS_HOST>` / `my-nas.example.com`）、自签名 HTTPS 证书 SHA-256 指纹固定（TOFU Pinning）、两段式 2FA 动态码、Keychain 可信设备 `device_id` 长期免码与剪贴板 6 位验证码自动识别填入。
+- **复用共享凭据与可见会话状态条**：完全复用 `src/lib/synology/nasKeychain.ts`，统一支持 QuickConnect 自动解析择优、直连（`nas.local` / `<NAS_HOST>` / `my-nas.example.com`）、自签名 HTTPS 证书 SHA-256 指纹固定（TOFU Pinning）、两段式 2FA 动态码与 Keychain 可信设备 `device_id` 长期免码。页内挂载可见 `NasSessionStatusBar`（`src/components/NasLoginStatusCards.tsx`），清晰展示当前连接状态并提供**一键退出登录 + 同步清理缓存**入口。
+- **Secure SignIn 直拉与剪贴板 OTP 自动登录**：通过 `src/lib/synology/secureSignInLauncher.ts` 直拉 Synology Secure SignIn（iOS 直接调用 `synology-securesignin://` 不做 `canOpenURL` 前置阻断；Android 按包名 `com.synology.securesignin` 拉起）。跳出前记录剪贴板基线快照，`AppState` 切回 `active` 时经 `evaluateAutoClipboardOtp` 识别新增 6 位数字验证码，自动填入并提交登录。
+- **双写 Keychain 备份与三级自愈恢复**：连接配置主存于 `andy_nas_server_config_v1` 并双写备份至 Keychain（`CONFIG_SECRET_BACKUP_KEY = 'andy_nas_server_config_backup_v1'`）；启动或重装后经 `resolveSelfHealingNasConfig` 按 `primary` → `keychain_backup` → `device_tokens` → `default` 三级自愈恢复配置并回填缺失槽位，防止重装丢失登录态与账号 ID。
+- **个人相册互斥参数与共享目录根回退（DSM `120` 修复）**：`buildSynologyAlbumBrowseKeyParams`（`src/lib/photo-cull/cullEngine.ts`）确保 `album_id` 与 `passphrase` 严格互斥（个人/拥有者相册默认仅传 `album_id`，仅在非会话过期失败且存在口令时回退单独传 `passphrase`）。共享空间根浏览若遇 DSM `120`（`id_folder required for non management user`），先区分会话过期与受限账号，再通过 `listNasPhotoFolders` 读取顶层授权子目录回退进入（无可用子目录时抛出 `NasSharedSpaceRestrictedError`）。
+- **范围切换竞态保护**：通过 `requestEpochRef` 递增 epoch 拦截所有过期的异步列表、计数、缩略图与元数据响应；切换范围或请求报错时立即重置候选池，防止旧范围数据串池残留。
 - **剥离目录配置**：登录弹窗**彻底移除**「相册空间（个人/共享）」与「相册目录路径」输入框；连接认证成功后直接进入 NAS 整理台（不再自动强制请求某一个硬编码目录）。
 - **历史配置迁移**：若旧版本 `NasServerConfig` 中已保存过 `photosSpace` 与 `photosFolder`，首次升级时仅读取一次并自动生成一条可编辑的默认「相机评审预设」，之后登录链路不再读写这两个字段。
 
@@ -132,8 +136,8 @@ export interface CameraReviewPreset {
 | **上滑** | 精选（入默认精选相册） | 待删（暂存池） | **`5★ 精选`（仅标星）** | **`1★ 淘汰`（仅标星）** |
 | **下滑** | 仅本轮跳过（无标记） | 仅本轮跳过（无标记） | **仅本轮跳过（无标记）** | **仅本轮跳过（无标记）** |
 | **底部快捷胶囊** | 自定义目标相册 / 精选 | 自定义目标相册 / 精选 | **`4★ 优选`** 与直达 `1★/3★/4★/5★` | **`3★/4★/5★` 与 `1★`** |
-| **屏幕两侧边缘单击**（左/右贴边 26%） | `1x` 未放大态 `0ms` 切**上一张 / 下一张照片**；**多人脸巡检态（`N >= 2`）** `0ms` 切**上一张脸 / 下一张脸**（无标记） | `1x` 未放大态 `0ms` 切**上一张 / 下一张照片**；**多人脸巡检态（`N >= 2`）** `0ms` 切**上一张脸 / 下一张脸**（无标记） | **`1x` 未放大态 `0ms` 切上一张 / 下一张照片；多人脸巡检态（`N >= 2`） `0ms` 切上一张脸 / 下一张脸（无标记）** | **`1x` 未放大态 `0ms` 切上一张 / 下一张照片；多人脸巡检态（`N >= 2`） `0ms` 切上一张脸 / 下一张脸（无标记）** |
-| **双击缩放 / 还原** | 未放大态仅**中间安全区（26%–74%）**双击触发 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态非多人巡检全屏双击、多人巡检中间区双击还原 `1x` | 未放大态仅**中间安全区（26%–74%）**双击触发 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态非多人巡检全屏双击、多人巡检中间区双击还原 `1x` | 未放大态仅**中间安全区（26%–74%）**双击触发 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态非多人巡检全屏双击、多人巡检中间区双击还原 `1x` | 未放大态仅**中间安全区（26%–74%）**双击触发 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态非多人巡检全屏双击、多人巡检中间区双击还原 `1x` |
+| **屏幕两侧边缘单击**（左/右贴边 26%） | `1x` 未放大态与**手动放大态（`scale > 1.05`）**全高 `0ms` 切**上一张 / 下一张照片**（手动放大按规格相似度延续同位）；**多人脸巡检态（`N >= 2`）**上半 `50%` `0ms` 切**上一张脸 / 下一张脸**、下半 `50%` 切**上一张 / 下一张照片**并保持追焦；**单人脸巡检态（`N === 1`）**全高切图并保持追焦 | `1x` 未放大态与**手动放大态（`scale > 1.05`）**全高 `0ms` 切**上一张 / 下一张照片**（手动放大按规格相似度延续同位）；**多人脸巡检态（`N >= 2`）**上半 `50%` `0ms` 切**上一张脸 / 下一张脸**、下半 `50%` 切**上一张 / 下一张照片**并保持追焦；**单人脸巡检态（`N === 1`）**全高切图并保持追焦 | **`1x` / 手动放大态全高 `0ms` 切照片；多人脸巡检态上半 `50%` 切脸、下半 `50%` 切照片并保持追焦；单人脸巡检态全高切图（无标记）** | **`1x` / 手动放大态全高 `0ms` 切照片；多人脸巡检态上半 `50%` 切脸、下半 `50%` 切照片并保持追焦；单人脸巡检态全高切图（无标记）** |
+| **双击缩放 / 还原** | 仅**中间安全区（26%–74%）**双击有效：未放大态 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态（含手动放大与验脸巡检）双击中间安全区一键还原 `1x` | 仅**中间安全区（26%–74%）**双击有效：未放大态 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态（含手动放大与验脸巡检）双击中间安全区一键还原 `1x` | 仅**中间安全区（26%–74%）**双击有效：未放大态 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态（含手动放大与验脸巡检）双击中间安全区一键还原 `1x` | 仅**中间安全区（26%–74%）**双击有效：未放大态 `2.5x` 对焦点放大（落在人脸感应框内自动磁吸进入验脸）；已放大态（含手动放大与验脸巡检）双击中间安全区一键还原 `1x` |
 
 > **文案强制红线**：在 NAS 滑卡及阶段一结算页中，左滑和 `1★` 的所有浮标、Toast、计数胶囊与按钮文案必须使用「**`1★ 淘汰`**」「**待同步星标**」，**严禁**出现「待删」「移入回收站」或「预计释放 xx MB」等误导性字样；只有进入 Layer 6 阶段二专门清理页时，才展示真实文件删除与预计释放空间。
 
@@ -153,19 +157,24 @@ export interface CameraReviewPreset {
   - **中立安全区**：`stageW * 0.26 <= tapX <= stageW * 0.74` → 不翻页（承载未放大态双击对焦放大，防单手握持或双击看图误切）；
   - **右边缘区**：`stageW * 0.74 < tapX <= stageW` → `onStepRelative(+1)`（下一张，无标记）；
   - 热区仅覆盖主卡片舞台区域，不含顶部导航栏、状态底栏、连拍胶片条与底部快捷胶囊。
-- **按缩放态空间分治仲裁（0ms 零延迟连翻）**：
-  1. **未放大态（`scaleSV.value <= 1.02 && !isPinching.value && panMode.value === 0`）**：`doubleTap`（显式配置 `maxDelay(220)`）在 `onTouchesDown` 检测到触点位于左右 `26%` 边缘热区时立即调用 `stateManager.fail()` 主动放弃识别，让 `singleEdgeTap` 在手指抬起瞬间 **0ms 等待立即触发**，支持 `哒-哒-哒` 高频连续点击连翻多张且绝不误触发放大；仅中间 `26%–74%` 安全区保留双击 `2.5x`（或锁定倍率）触点对焦放大（边缘细节随时支持任意位置双指捏合 `1x–5x` 或中间双击后平移查看）。
-  2. **已放大态分级仲裁（普通放大 vs. 多人脸巡检放大）**：
-     - **普通已放大态（非多人脸巡检态，或单人脸放大态）**：自动禁用边缘单击翻页以防平移细节时误跳图；同时 `doubleTap` 在 `0–100%` 全幅生效，任意位置双击一键平滑还原 `1x`；
-     - **多人脸巡检放大态（`faceInspectActive && faces.length >= 2`）**：左右贴边 `26%` 热区切换为 **`0ms` 瞬时切换上一张脸 / 下一张脸**（此时边缘 `26%` 在 `onTouchesDown` 同样令 `doubleTap` 主动 `fail()`，确保连续快点切脸零延迟且不被双击误踢回 `1x`；在中间 `26%–74%` 安全区双击或点右下角悬浮胶囊 `×` 随时一键退出巡检还原 `1x`）。
-  3. **拇指友好容差与拖拽防抢跑**：`singleEdgeTap` 放宽至 `maxDuration(380)`、`maxDistance(20)`；`panGesture` 启动阈值由 `minDistance(8)` 调优至 `minDistance(14)`，兼容大屏单手够屏幕两侧时 `8–14pt` 的拇指腹自然滚动而不误杀点击，超过 `14pt` 再进入四向滑卡。
-  4. **跨卡连点不断流**：舞台预挂载 `prevAsset` / `currentAsset` / `nextAsset`（或由持久舞台手势层承载边缘轻点），确保快速向前/向后连续点击不会因卡片重挂载丢失第 2、3 次触控。
+- **按缩放态空间分治仲裁（全缩放态 `0ms` 零延迟连翻 + 手动放大同位对比）**：
+  1. **全缩放态边缘双击让位**：`shouldFailDoubleTapOnTouchDown` 只要 `isTop`、视口有效、非捏合且 `panMode === 0`，在 **1x、验脸巡检态与手动放大态** 下检测到触点位于左右 `26%` 贴边热区时，均在 `onTouchesDown` 立即主动 `fail()` 双击手势，让 `singleEdgeTap` 抬手 **`0ms` 无延迟触发**，支持高频连点且绝不误放大或误退出；中间 `26%–74%` 安全区始终保留双击放大（`1x`）/ 还原 `1x`（已放大）。
+  2. **手动放大态（`scale > 1.05`，非验脸巡检）**：**不再禁用边缘翻页**——左右贴边 `26%` 全高均支持 `0ms` 切上/下一张照片；通过 `extractNormalizedZoomAnchor` + `evaluateManualZoomCarryOver` + `resolveManualAnchorTransform`（`src/lib/photo-cull/zoomMath.ts`）评估是否继承当前归一化视口位置：
+     - **自动继承**：显式锁（`explicit_lock`）、同连拍组（`same_burst`）或前后照片均为静态图且方向/画幅/文件体积相近（`similar_size_and_frame`：90s 内体积比 `<= 2.35`，否则 `<= 1.8`，`|ln(r1/r2)| <= 0.2`），顶部轻胶囊展示 **`智能同位 / 已锁同位 | Nx · 还原`**（点击切换智能同位与强制锁定，点击倍率还原 `1x`）；
+     - **自动还原**：切换至视频或方向/画幅/体积差异过大（`video_asset` / `orientation_mismatch` / `aspect_mismatch` / `filesize_diverged`）时，自动平滑还原 `1x` 并显示轻量提示 `前后照片规格差异较大，已自动还原 1x`。
+  3. **验脸巡检放大态（`faceInspectActive === true`）**：
+     - **多人脸（`N >= 2`）**：左右贴边 `26%` 按 `FACE_INSPECT_EDGE_SPLIT_Y_RATIO = 0.5`（`resolveFaceInspectEdgeBand`）垂直分治——**上半 `50%`** `0ms` 切上一张脸 / 下一张脸（`step_face`），**下半 `50%`** `0ms` 切上一张 / 下一张照片并保持追焦（`step` / `boundary`）；
+     - **单人脸（`N === 1`）**：全高左右 `26%` 贴边均直接切上/下一张照片并保持追焦；
+     - 在中间 `26%–74%` 安全区双击或点右下角悬浮胶囊 `×` 随时一键退出巡检还原 `1x`。
+  4. **三页签交互引导蒙层（`CullGestureGuideOverlay`）**：顶栏 `?` 按钮随时呼出三页签 `CullGestureGuideOverlay`（`src/components/photo-cull/CullGestureGuideOverlay.tsx`、`src/lib/photo-cull/gestureGuideModel.ts`），包含 **`🙂 验脸连拍模式`**、**`🔍 缩放同位对比`**、**`🖐️ 1x 滑卡快筛`** 三个可视化热区蓝图页签（按 `26% / 48% / 26%` 与 `50% / 50%` 真实比例绘制），首次进入验脸模式时按 `PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY`（`andyphonetool.photo_cull.face_guide_seen.v1`）自动弹出一次。
+  5. **拇指友好容差与拖拽防抢跑**：`singleEdgeTap` 放宽至 `maxDuration(380)`、`maxDistance(20)`；`panGesture` 启动阈值由 `minDistance(8)` 调优至 `minDistance(14)`，兼容大屏单手够屏幕两侧时 `8–14pt` 的拇指腹自然滚动而不误杀点击，超过 `14pt` 再进入四向滑卡或细节平移。
+  6. **跨卡连点不断流**：舞台预挂载 `prevAsset` / `currentAsset` / `nextAsset`（或由持久舞台手势层承载边缘轻点），确保快速向前/向后连续点击不会因卡片重挂载丢失第 2、3 次触控。
 - **视觉、首尾边界与回看暂存状态反馈**：
   - **切换成功**：触发轻触觉 `Haptics.selectionAsync()`，并在对应侧偏中上位置（避开下端拇指遮挡）显示约 `220ms` 的高对比 `<` / `>` 微闪浮标提示方向；
   - **边界明确提示**：已在第 1 张点左侧或最后 1 张点右侧时，不越界、不产生任何状态变更，显示轻量边界提示胶囊（`已是第 1 张` / `已是最后 1 张`）并给轻触觉反馈；
   - **回看已审角标**：回翻到本轮已有暂存决策（位于 `pendingMutations` / `reviewedIds` / `sessionSkippedIds`）的照片时，在卡片顶部角标区展示当前暂存状态（如 `已标 3★ 入库`、`已标 1★ 淘汰`、`已标待删`、`本轮已跳过`），方便核对并支持直接重滑改判；
   - **不写状态**：纯浏览翻页绝不改动 `pendingMutations`、`reviewedIds`、`history` 或 `sessionSkippedIds`。
-- **与视口锁定（`zoomLocked`）协同**：若用户主动开启了验焦视口锁定（`zoomLocked === true`），仍可通过顶部 `<` / `>` 按钮或连拍胶片条切图，并保持当前缩放倍率与视口偏移以便像素级对比两张照片合焦位置；未锁定态直接通过左右边缘轻点极速翻看。
+- **与视口锁定（`zoomLocked`）及智能同位协同**：无论是否开启视口锁定，均可通过左右贴边 `26%` 单击、顶部 `<` / `>` 按钮或连拍胶片条切图；开启锁定（`已锁同位` / `explicit_lock`）时跨场景强制保持当前缩放倍率与归一化焦点，未锁定（`智能同位`）时仅对同连拍或规格相近照片延续焦点位置（差异较大自动还原 `1x`）。
 
 #### 4.4.3 下滑「仅本轮跳过」语义
 
@@ -198,11 +207,12 @@ export interface CameraReviewPreset {
 
 为在移动端对齐 Web 端人像审片效率（合照逐脸扫视眨眼/对焦、连拍同人物追脸对比），在 P5 引入端侧视觉检测与巡检交互：
 
-- **端侧引擎与双源零差异输入（`modules/vision-face-detector`）**：
-  - **iOS**：直接调用系统内置 `Vision.framework`（`VNDetectFaceLandmarksRequest`，`iOS >= 16.4` 零包体积增量，走 Apple Neural Engine，单张约 `6–18ms`）；同时支持 `file://`（含 NAS `downloadSynologyThumbToCache` 已落盘的 `size=xl` 缓存图与本机文件）与本机相册 `PHAsset` `localIdentifier`（通过 `PHImageManager` 提取长边 `<= 1280px` 且带 EXIF 方向校正的 `CGImage`），无需下载几十 MB 原图；
-  - **Android**：使用 Google ML Kit Face Detection（开启 Landmark 与 Classification `leftEyeOpenProbability` / `rightEyeOpenProbability`）；
-  - **降级与沙盒**：Web 或原生模块不可用时 `isSupported() === false` 静默隐藏验脸胶囊；`demoProvider` 内置单人、多人合照及含闭眼样本的 mock 人脸数据供单测与 UI 验证。
-  - **预检测与内存缓存**：主卡展示 `currentIndex` 时在后台队列（最大并发 `2`，切卡自动取消过期低优请求）检测当前卡并预检 `currentIndex + 1`，存入 LRU `Map<assetId, FaceDetectionResult>`，切卡时 `0ms` 命中。
+- **端侧引擎、两阶段 `fastBoxesOnly` 加速与持久化特征索引（`modules/vision-face-detector` / `faceDetectionQueue.ts` / `faceIndexPolicy.ts` / `faceIndexStore.ts`）**：
+  - **iOS**：直接调用系统内置 `Vision.framework`（`iOS >= 16.4` 零包体积增量，走 Apple Neural Engine）；支持两阶段加速——首阶段传入 `fastBoxesOnly: true` 调用 `VNDetectFaceRectanglesRequest`（长边钳制 `<= 640px`）快速返回 `precision: 'coarse'` 人脸框聚焦（典型耗时 `<15ms`），后台再以 `VNDetectFaceLandmarksRequest`（长边 `<= 1280px`）升级为 `precision: 'full'` 眼部特征点与闭眼评分（防粗结果覆盖完整结果）；同时支持 `file://` 与本机相册 `PHAsset` `localIdentifier`，无需下载原图；
+  - **Android**：使用 Google ML Kit Face Detection（同步支持 `fastBoxesOnly` 两阶段模式与 `leftEyeOpenProbability` / `rightEyeOpenProbability` 闭眼分类）；
+  - **降级与沙盒**：Web 或原生模块不可用时 `isSupported() === false` 静默隐藏验脸胶囊；`demoProvider` 内置单人、多人合照及含闭眼样本的 mock 人脸数据供单测与 UI 验证；
+  - **并发预检测队列（`FaceDetectionLruQueue`）**：按翻页方向规划预检窗口（`planFaceDetectionWindowOffsets`：正向 `0, +1..+4, -1..-2`，反向镜像），最大并发 `2`、内存 LRU `512` 条，切卡自动取消尚未开始的过期低优请求；
+  - **持久化特征索引缓存（`faceIndexStore.ts` / `faceIndexPolicy.ts`）**：原生端落盘至 `Paths.cache/face-detect-cache/face-index-v1.json`（上限 `FACE_INDEX_MAX_ENTRIES = 2000` 条、`FACE_INDEX_MAX_BYTES = 1.5 MB`、`FACE_INDEX_TTL_MS = 30 天`），采用 `1,500ms` 防抖 + `.tmp` 原子替换写入；仅保存 `assetId`、`fingerprint`、图片宽高、归一化人脸框/眼部数值评分与时间戳，**严禁落盘 `filename`、`uri`、`subtitle`、相册名或目录路径**（且跳过 `coarse` 与 `demo-` 条目）；命中后切图 `0ms` 复用。
 - **噪点过滤、从左到右排序与自适应眼部放大（`src/lib/photo-cull/faceZoomMath.ts`）**：
   - 过滤远景路人噪点（人脸框占画面面积 `< 0.15%` 或检测图像素短边 `< 28px`）；
   - **从左到右排序（已锁定 D6）**：严格按归一化人脸框中心横坐标 `centerX` 升序排列 `1..N`（当 `|ΔcenterX| < 0.04` 上下叠站时按 `centerY` 从上到下破平局）；
@@ -217,11 +227,35 @@ export interface CameraReviewPreset {
      - `faces.length === 0`：隐藏胶囊，保持纯粹暗房；
      - `1x` 待检态（`N >= 1`）：显示 `[🙂 验脸]`（单人）或 `[🙂 验脸 N]`（多人）；若任一人脸 `blinkSuspected` 为真，高亮暖色警示点并显示 **`[🙂 N · 疑似闭眼]`**（单人为 **`[🙂 疑似闭眼]`**）；首次检出时可在对应人脸闪现 `~400ms` 极细四角 L 形微标后淡出，不常驻画框挡五官；
      - 巡检放大态（`faceInspectActive === true`）：点击胶囊聚焦第 `1` 张脸（最左侧），胶囊展开为 **`[🙂 1/N ▸ | ×]`**（当前脸若疑似闭眼则显示 **`[🙂 1/N · 疑似闭眼 ▸ | ×]`**）：继续点主区按 `1 -> 2 -> ... -> N -> 1` 循环切脸（单人脸 `N = 1` 再点直接还原 `1x`），点右侧 `[×]`（`minWidth: 32pt` 独立热区）或中间区域双击随时一键还原 `1x`；
-  3. **巡检态左右边缘快切（Web 左右键体感）**：当 `faceInspectActive === true && faces.length >= 2` 时，轻点屏幕左/右贴边 `26%` 热区 `0ms` 瞬时切换上一张脸 / 下一张脸（支持首尾循环并在胶囊页码微闪反馈，配合单指拖拽 `minDistance(14)` 互不干扰：原地轻点切脸、按住拖动微调平移看眼部细节）；退出至 `1x` 后左右边缘自动恢复切上一张 / 下一张照片；
+  3. **巡检态左右边缘上下分治快切与 `heldFaceAnchor` 防甩动追焦**：
+     - 当 `faceInspectActive === true && faces.length >= 2` 时，左右贴边 `26%` 按垂直 `50%` 分治：**上半 `50%`** `0ms` 瞬时切换上一张脸 / 下一张脸（首尾循环），**下半 `50%`** `0ms` 切换上一张 / 下一张照片并保持追焦；当 `N === 1` 时全高贴边均直接切照片；
+     - `SwipeDeckCard` 接收 `heldFaceAnchor`（来自 `trackedFaceAnchorRef`）：连拍切图瞬间新照片尚未检出人脸时，保持在上一帧人物归一化锚点位置避免画面来回甩回 `1x`（whiplash）；待 `coarse`/`full` 检测到达后再微幅平滑贴合至目标眼部（微平移时长 `140ms`，常规聚焦 `190ms`）。
+     - 退出至 `1x` 后左右边缘恢复全高切照片（手动放大态亦支持全高 `26%` 边缘切图与智能同位延续）。
   4. **`1x` 中间双击智能磁吸 & 顶栏「🙂 追脸锁」& 放大态直接判片**：
      - `1x` 态在中间 `26%–74%` 双击时，若触点落在某张人脸 `1.6x` 外扩感应框内，自动进入该脸巡检放大态；否则保持原触点 `2.5x` 放大；
      - 顶栏 `zoomLockPill` 循环升级为 `关闭 -> 🙂 追脸锁 -> 2.4x -> 3.6x -> 关闭`（检出人脸后同步回填运行时主焦点，开启 `🙂 追脸锁` 切下一张连拍时通过 `matchFaceAcrossFrames` 自动追踪空间位置最接近的人物眼部并自适应放大）；
      - 巡检放大态下，底部 `QuickTagDock` 与 `phoomToolbar` 全程可直接点击完成星标/相册/淘汰飞卡，无需先退回 `1x`。
+
+#### 4.4.6 暗房 EXIF / GPS 拍摄参数浮层与常驻 HUD（`PhotoInfoOverlay` / `PinnedExifHudStrip`）
+
+- **即时基线 + 异步补全架构**（`src/lib/photo-cull/photoMetadata.ts`、`src/lib/photo-cull/photoMetadataFetcher.ts`）：
+  - 切卡即用 `buildInstantAssetMetadata` 渲染文件名、格式徽章（含 `RAW+JPG` 识别）、分辨率/画幅/体积基线；
+  - 后台异步补全并写入 `PhotoMetadataLruCache(128)`（`src/lib/photo-cull/photoMetadata.ts`）：本机端走 Expo SDK 58 `expo-media-library` OOP `new Asset(id).getExif()` / `getLocation()`；NAS 端走 `SYNO.Foto(Team).Browse.Item method=get`（请求 `exif`/`gps`/`address`/`video_meta`/`orientation`，遇 DSM `120` 自动剥离互斥 `passphrase` 或降级至 `["resolution","exif","gps"]`）；`demo` 模式提供拟真样片元数据。
+- **暗房视觉与交互**（`src/components/photo-cull/PhotoInfoOverlay.tsx`）：
+  - `PhotoInfoOverlay` 展示 4 格等宽曝光 HUD（焦段/等效焦段与分类、光圈、快门、ISO/EV）、闪光/测光/白平衡/色彩空间标签、光影时段（黄金时刻/蓝调时刻/日间/夜间）与慢快门/高感诊断提示、机身/镜头、带时区拍摄时间、GPS 十进制度/度分秒/海拔（支持一键复制坐标及跳转 Apple Maps / Android `geo:` / Web 地图），以及 `RAW+JPG` 同组侧车文件清单；
+  - `PinnedExifHudStrip` 为可常驻单行极简暗房参数条（`compactHudLine`），开关状态持久化于 `PIN_EXIF_HUD_V1_KEY`（`andyphonetool.photo_cull.pin_exif_hud.v1`），点击打开完整浮层。
+
+#### 4.4.7 滑动窗口预加载与防双倍磁盘缓存治理（`slidingWindowPrefetch` / `imageCacheManager`）
+
+- **方向感知分级滑动窗口**（`src/lib/photo-cull/slidingWindowPrefetch.ts`）：
+  - `planSlidingWindowPrefetch` 依据翻页方向（`inferStepDirection`）与网络画像规划三层任务（`hot_memory` 主预览 `memory-disk`、`thumb_strip` 缩略条 `disk`、`warm_disk` 前瞻远端预览 `disk`）并按 `${assetId}:${variant}` 去重：
+    - `lan`：并发 `4`，`hot [-1,+3]` / `warm [+4,+8]` / `thumb [-5,+10]` / 保护窗口 `[-8,+16]`；
+    - `relay`：并发 `2`，`hot [-1,+2]` / `warm [+3,+4]` / `thumb [-3,+5]` / 保护窗口 `[-5,+8]`；
+    - `local`：并发 `3`，`hot [-1,+3]` / 保护窗口 `[-6,+10]`；
+  - 接近窗口尾部（剩余 `<= 12` 项）时通过 `shouldLoadNextPage` 触发续拉，并回收超出保护窗口且非 pinned 的已解析缓存键（默认保留上限 `72`）。
+- **防双倍磁盘缓存与五档动态配额**（`src/lib/photo-cull/imageCacheManager.ts`、`src/lib/storage/storagePolicy.ts`）：
+  - `resolveImageViewCachePolicy` 强制将已落盘的 `file://.../nas-tls-cache/` 图片设为 `expo-image` `cachePolicy="memory"`，避免 `SDImageCache` / Glide 在磁盘再复制一份 `.img`；`resolvePrefetchActionForLocalFile` 对仅要求 `disk` 的本地文件直接跳过预取；
+  - 配额统一由 `DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb = 512` 驱动（`IMAGE_CACHE_PRESETS_MB = [128, 256, 512, 1024, 2048]` MB），与全局设置中心和本地存储治理中心同源同步；按 `computeImageCacheByteBudgets` 分配 `45%` 给 `expo-image` 磁盘上限、`55%` 给 `nas-tls-cache` 软上限、超限时按 LRU 裁剪至 `80%` 安全线，并清理超时孤儿 `.tmp` 与历史重复 `.img`。
 
 ---
 
@@ -263,16 +297,27 @@ stateDiagram-v2
   PendingDraft --> PendingDraft: 部分失败保留原条目等待重试
 ```
 
-`AsyncStorage` 存储键按数据源严格拆分，彻底告别旧版混池：
+- **统一照片口径（`张`）与全范围总数**：通过 `computeCullAnnotationBreakdown`（`src/lib/photo-cull/cullProgressMetrics.ts`）与 `formatPhotoUnitCount` 统一滑卡台、进度网格与退场抽屉的统计单位为「**张**」（RAW+JPG 同组计为 1 张照片并在辅助文案标注关联文件数）；NAS 范围加载时配合 `Browse.Item method=count` 获取全范围总数，避免仅以已加载页数误导整体进度，同时输出 `1★/3★/4★/5★` 与本机 `留/选/删` 分项计数。
+- **全屏缩略图进度定位（`DeckProgressGridModal`）**：点击顶栏进度胶囊打开 4 列虚拟化暗房缩略图网格（`src/components/photo-cull/DeckProgressGridModal.tsx`、`src/lib/photo-cull/progressGridModel.ts`），支持「全部 / 未标注 / 已标注 / 连拍/RAW同拍」筛选、`首张 / 20% / 40% / 60% / 80% / 末尾` 快捷跳转与精确输入张数定位；跨百张跳转时经 `computeDirectSeekWindowOffset` 执行稀疏分段直跳（`shouldSparseSeek`），并支持一键返回跳转前位置与可见行缩略图节流按需解析。
 
-| 存储键名 | 持久化内容 | 说明 |
-| --- | --- | --- |
-| `andy_tool_photo_cull_local_reviewed_v2` | `Record<string, CullDecision>` | 仅保存**本机相册**已显式 `keep` 或已提交完成的记录 |
-| `andy_tool_photo_cull_local_pending_v2` | `Record<string, PendingMutation>` | 本机待提交草稿，每次变更立即落盘（防杀后台丢失） |
-| `andy_tool_photo_cull_syno_pending_v2` | `Record<serverKey, Record<string, PendingMutation>>` | 按服务器 + 账号键隔离保存 NAS 待提交星标草稿；**NAS 已审进度以服务端 `rating > 0` 为唯一事实源，不再落盘易漂移的本地 NAS `reviewedIds`** |
-| `andy_tool_photo_cull_camera_presets_v1` | `CameraReviewPreset[]` | 用户自定义相机评审预设列表 |
-| `andy_tool_photo_cull_capsules_v1` | `QuickCapsule[]` | 快捷标签/星标胶囊配置（沿用既有） |
-| `andy_tool_photo_cull_prefs_v1` | `{ gestureMode, sortOrder, activePresetId }` | 交互偏好设置 |
+`AsyncStorage` 与 Keychain 存储键按数据源严格拆分，彻底告别旧版混池：
+
+| 存储键名 | 存储介质 | 持久化内容 | 说明 |
+| --- | --- | --- | --- |
+| `andy_tool_photo_cull_local_reviewed_v2` | `AsyncStorage` | `Record<string, CullDecision>` | 仅保存**本机相册**已显式 `keep` 或已提交完成的记录 |
+| `andy_tool_photo_cull_local_pending_v2` | `AsyncStorage` | `Record<string, PendingMutation>` | 本机待提交草稿，每次变更立即落盘（防杀后台丢失） |
+| `andy_tool_photo_cull_syno_pending_v2` | `AsyncStorage` | `Record<serverKey, Record<string, PendingMutation>>` | 按服务器 + 账号键隔离保存 NAS 待提交星标草稿；**NAS 已审进度以服务端 `rating > 0` 为唯一事实源，不再落盘易漂移的本地 NAS `reviewedIds`** |
+| `andy_tool_photo_cull_camera_presets_v1` | `AsyncStorage` | `CameraReviewPreset[]` | 用户自定义相机评审预设列表 |
+| `andy_tool_photo_cull_capsules_v1` | `AsyncStorage` | `QuickCapsule[]` | 快捷标签/星标胶囊配置（沿用既有） |
+| `andy_tool_photo_cull_prefs_v1` | `AsyncStorage` | `PhotoCullPrefs`（含 `gestureMode`、`sortOrder`、`nasSpace`、`autoSyncNasRatings`、`lastSession`） | 交互偏好与上次会话筛选上下文 |
+| `andy_tool_photo_cull_resume_bookmarks_v1` | `AsyncStorage` | `Record<string, CullResumeBookmark>` | 按范围隔离的断点续审书签（含 `windowStartOffset` / `rawAnchorOffset` / `knownTotalCount`） |
+| `andy_tool_photo_cull_recent_nas_scopes_v1` | `AsyncStorage` | `RecentNasScopeEntry[]` | 最近访问的 NAS 目录/相册快速入口（上限 `6` 条） |
+| `andy_photo_cull_context_backup_v1` | Keychain (`SecureStore`) | `CompactCullContextBackupPayload`（`<= 1800B`） | 紧凑型整理上下文备份（重装后优先保留 `lastSession` 与最新断点书签，超长自动按序裁减） |
+| `andy_nas_server_config_v1` / `andy_nas_server_config_backup_v1` | `AsyncStorage` + Keychain | `NasServerConfig` | NAS 连接配置主存与 Keychain 双写备份（供 `resolveSelfHealingNasConfig` 三级自愈） |
+| `andyphonetool.photo_cull.face_guide_seen.v1` | `AsyncStorage` | `'1'` | 验脸与手势引导蒙层已读标记 |
+| `andyphonetool.photo_cull.pin_exif_hud.v1` | `AsyncStorage` | `'1' \| '0'` | 常驻单行 `PinnedExifHudStrip` 显示偏好 |
+| `andy_tool_storage_cache_policy_v1` | `AsyncStorage` | `StorageCachePolicyPrefs` | 全局五档图片缓存配额策略（默认 `512 MB`） |
+| `face-detect-cache/face-index-v1.json` | `Paths.cache` | `PersistedFaceIndexPayload` | 端侧人脸特征索引缓存（上限 `2000` 条 / `1.5 MB` / `30 天`，纯数值无隐私字段） |
 
 **旧版 `v1` 迁移策略**：首次启动检测旧键 `andy_tool_photo_cull_reviewed_v1` 时，仅提取非 `syno:` 前缀的条目迁移至 `local_reviewed_v2`；丢弃旧版混入的 `syno:` 本地伪进度（直接由 NAS 服务端真实 `rating` 接管），避免旧版幽灵照片残留。
 
@@ -300,6 +345,7 @@ export interface FaceDetectionResult {
   imageHeight: number;
   faces: DetectedFace[];        // 已过滤极小噪点并按从左到右排好序
   durationMs: number;
+  precision?: 'coarse' | 'full'; // coarse: fastBoxesOnly 首阶段矩形框；full: 完整眼部特征与闭眼评分
 }
 ```
 
@@ -313,9 +359,10 @@ export interface FaceDetectionResult {
   - 支持筛选：`全部` / `待删` / `精选` / `自定义相册`；
   - 支持 3 列暗房网格预览、单张大图复查、单张/批量救回（`RESCUE_PENDING` / `RESCUE_BATCH`）；
   - 提交顺序：先执行目标相册归档（`commitLocalFavoritesAndAlbums`），再一次性调用 `MediaLibrary.deleteAssetsAsync`（仅弹一次系统框移入「最近删除」）。
-- **群晖 NAS 结算**：
+- **群晖 NAS 结算与后台微批自动上云（`autoSyncNasRatings`）**：
   - 支持筛选：`全部` / `1★ 淘汰` / `3★ 入库` / `4★ 优选` / `5★ 精选`；
   - 按钮文案明确：「同步提交星标（N 组 · 不删除原文件）」；
+  - **默认开启微批自动上云**（`autoSyncNasRatings = true`）：待同步草稿达到 **`>= 5` 组**时立即触发 `flushNasPendingCloudSync('batch')`；**`1–4` 组**时按 **`1200ms` 防抖**触发 `flushNasPendingCloudSync('debounce')`；`AppState` 离开 `active`（切后台/锁屏）前自动上云剩余草稿；`DeckProgressGridModal` 顶栏同步展示轻量云状态胶囊（同步中 / 待重试 / 待同步 / 自动同步已关 / `☁️ 已上云`）；
   - 按每组 `synologyItemIds`（整组联动同词干 `.ARW` / `.JPG` / `.MP4` / `M01.XML`）调用 `SYNO.Foto(Team).Browse.Item method=set rating=...`；
   - **容错与续传**：单组失败不影响其他组；仅从 `syno_pending_v2` 移除成功项，失败项保留并提供「一键重试失败项」；若遇到 DSM 会话过期错误（`105/106/107/119`），自动通过 `nasKeychain` 静默重登后继续重试。
 
@@ -342,7 +389,9 @@ export interface FaceDetectionResult {
 | 能力 | 个人 / 共享 API | 关键参数与说明 |
 | --- | --- | --- |
 | **目录树列表** | `Browse.Folder` (`v1`, `method=list`) | `id`（根为 `0`）、`offset`、`limit`；支持逐级下钻与面包屑 |
-| **时间线 / 媒体列表** | `Browse.Item` (`v1`, `method=list`) | `folder_id`（可选，缺省配合筛选全库）、`offset`、`limit`、`sort_by`、`sort_direction`、`additional=["resolution","rating","thumbnail"]` |
+| **时间线 / 媒体列表** | `Browse.Item` (`v1`, `method=list`) | `folder_id`（可选，缺省配合筛选全库）、`album_id` 与 `passphrase` 严格互斥（由 `buildSynologyAlbumBrowseKeyParams` 控制防 `120`）、`offset`、`limit`、`sort_by`、`sort_direction`、`additional=["resolution","rating","thumbnail"]` |
+| **范围总数统计** | `Browse.Item` (`v1`, `method=count`) | 与 `method=list` 共享目录/相册互斥参数，返回全范围原始文件总数支撑 `computeCullAnnotationBreakdown` 与进度百分比 |
+| **单条富元数据** | `Browse.Item` (`v1`, `method=get`) | `id=[primaryId]`、`additional=["resolution","rating","exif","gps","address","video_meta","orientation"]`（DSM `120` 时剥离互斥 `passphrase` 或降级至 `["resolution","exif","gps"]`） |
 | **时间线聚合** | `Browse.Timeline` (`v1`, `method=get`) | 支撑全库按年/月/日切片定位 |
 | **个人相册列表** | `SYNO.Foto.Browse.Album` (`v1`, `method=list`) | 仅个人空间支持，用于按相册评审 |
 | **缩略图拉取** | `Thumbnail` (`v2`, `method=get`) | `type=unit`、`mode=download`、`cache_key`；网格/胶片条传 `size=sm`/`m`，主卡与缩放传 `size=xl` |
@@ -353,9 +402,9 @@ export interface FaceDetectionResult {
 
 ---
 
-## 8. 分阶段实施路线图（P0–P6）与验收准则
+## 8. 分阶段实施路线图（P0–P11）与验收准则
 
-后续新开会话按以下四个阶段循序推进；**每阶段完成后必须通过 `npm run verify`（`tsc --noEmit` + 全量单测）与真机实测，并及时提交中文 commit 推送至远端以便多机协同**：
+各阶段均按模块边界分步推进并已通过 `npm run verify`（`tsc --noEmit` + 全量单测）与真机实测验收；后续迭代继续遵循中文 Conventional Commit 并及时推送远端分支以便多机协同：
 
 | 阶段 | 核心目标 | 涉及主要文件 | 关键单测与验收准则 |
 | --- | --- | --- | --- |
@@ -368,8 +417,13 @@ export interface FaceDetectionResult {
 | **P5b · 智能验脸巡检与跨图追脸交互** | 接入右下角悬浮 `[🙂 验脸]` 胶囊（防穿透兄弟层）、多人巡检态左右贴边 `26%` `0ms` 切脸、`1x` 中间双击磁吸、顶栏 `🙂 追脸锁` 跨帧匹配与放大态直接判片 | `src/components/photo-cull/SwipeDeckCard.tsx`、`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/zoomMath.ts` | ① 多人照点击右下角胶囊从最左人脸起逐个巡检，点两侧边缘切上一张/下一张脸，点 `×` 或中间双击回 `1x` 后恢复切照片；<br>② 含闭眼人脸正确展示「疑似闭眼」警示且不自动淘汰；<br>③ 点击右下角悬浮胶囊不穿透触发右边缘切图；<br>④ 开启 `🙂 追脸锁` 切卡自动追焦同行主角脸部 |
 | **P6a · 断点续审与退场同步闭环** | 持久化 `lastSession` 与按范围隔离的断点续审书签（`anchorAssetId` + 时间戳顺延兜底 + 跨页深自动续拉 + `sessionSkippedIds` 保留）；首页「最近审过」快切与底部 `StickyResumeBar`（一键续审 + 一键同步）；退滑卡台有草稿弹出底部 `DeckExitConfirmSheet`；`Deck ↔ Review` 原路返回且提交完原地变身 `▶ 继续评审` | `src/lib/photo-cull/types.ts`、`cullPersistence.ts`、`cullEngine.ts`、`src/components/photo-cull/DeckExitConfirmSheet.tsx`、`src/app/tools/photo-cull.tsx`、`tests/toolkit-logic.test.mts` | ① 评到一半退滑卡台或退出工具页再进，自动恢复原数据源/空间/目录/相册并定位至上次断点；<br>② 有未同步草稿退出滑卡台触发底部轻抽屉，支持「立即同步并退出」「同步并继续审」「暂存退出」「取消」；<br>③ 从复查页提交完毕后原地直接点 `▶ 继续评审` 返回牌桌，不丢游标 |
 | **P6b · 全链路拇指可达主控舱** | NAS 滑卡底栏去重整合为单层高可达主控舱（左下 `⌄ 暂离` + `4★优选` 突出 + 长按 `待标星` 同步）；顶栏精简为进度胶囊并带续审 `回首张` 条；右下角 `[🙂 验脸]` 就近接入 `[🔒 追脸]` 开关；保留底部 Phoom 进度缩略图胶片条常驻展示并直观显示 `1★/3★/4★/5★` 进度角标；复查大图底部就地改判 `1★/3★/4★/5★` | `src/components/photo-cull/FaceInspectFloatingPill.tsx`、`BurstFilmstrip.tsx`、`AssetPreviewModal.tsx`、`src/app/tools/photo-cull.tsx`、`tests/toolkit-logic.test.mts` | ① NAS 底栏不再重复堆叠两排星标与撤回；<br>② 底部 Phoom 进度缩略图条常驻直观反馈已标星/待删/跳过进度；<br>③ 单手拇指在屏幕下半区可完成暂离、4★优选、追脸锁开关与复查大图就地改星级 |
+| **P7 · 范围竞态修复、可见会话与登录态自愈**（`4c728c6` / `2939853` / `b5c732a` / `9ba6385`） | 修复个人相册 `album_id` 与 `passphrase` DSM `120` 参数互斥并补共享空间顶层目录回退；`requestEpochRef` 竞态隔离与报错清池；外显 `NasSessionStatusBar` 退出清缓存；`synology-securesignin://` 直拉与 `AppState` 剪贴板 6 位 OTP 自动登录；双写 Keychain 连接备份与 `resolveSelfHealingNasConfig` 三级自愈恢复 | `src/lib/photo-cull/nasPhotosProvider.ts`、`cullEngine.ts`、`src/components/NasLoginStatusCards.tsx`、`src/lib/synology/nasKeychain.ts`、`formEncoding.ts`、`secureSignInLauncher.ts`、`tests/nas-persistence-recovery.test.mts` | ① 个人相册浏览不触发 DSM `120` 参数互斥；<br>② 快速切换范围不串池、失败即时清空旧候选池；<br>③ 从 Secure SignIn 切回前台自动填入并提交新增 6 位 OTP；<br>④ 模拟丢失 `AsyncStorage` 后可经 Keychain 备份无损恢复配置 |
+| **P8 · 验脸上下分治、引导浮层、EXIF 与滑动预取**（`e62cb96`） | 多人脸巡检态左右 `26%` 按垂直 `50%` 上下分治（上切脸 / 下切图保持追焦，单脸全边切图）；新增三页签 `CullGestureGuideOverlay` 引导蒙层；落地暗房 `PhotoInfoOverlay` + `PinnedExifHudStrip` + `PhotoMetadataLruCache(128)`；新增 `slidingWindowPrefetch` 方向感知分级预加载与 `imageCacheManager` | `src/lib/photo-cull/gestureGuideModel.ts`、`photoMetadata.ts`、`photoMetadataFetcher.ts`、`slidingWindowPrefetch.ts`、`imageCacheManager.ts`、`src/components/photo-cull/CullGestureGuideOverlay.tsx`、`PhotoInfoOverlay.tsx`、`tests/photo-cull-face-burst-guide.test.mts`、`photo-cull-metadata.test.mts`、`photo-cull-sliding-window.test.mts` | ① 多人照上半区 `0ms` 切脸、下半区 `0ms` 切图并保持追焦；<br>② `?` 随时呼出三页签蓝图浮层且首次验脸自动展示一次；<br>③ EXIF/GPS 面板支持基线秒开、慢快门/高感诊断与地图跳转；<br>④ `lan`/`relay`/`local` 按对应并发与保护窗口预取回收 |
+| **P9 · 上下文保留、微批自动上云与全屏进度定位**（`77b296e`） | 保留登录筛选上下文并双写 Keychain 紧凑备份（`COMPACT_CULL_CONTEXT_BACKUP_V1_KEY`，`<= 1800B`）；默认开启 `autoSyncNasRatings` 微批自动上云（`>=5` 立即 / `1–4` `1200ms` 防抖 / 退后台触发）；新增 `DeckProgressGridModal` 4 列缩略图进度定位与 `computeDirectSeekWindowOffset` 跨百张稀疏直跳 | `src/lib/photo-cull/cullPersistence.ts`、`progressGridModel.ts`、`src/components/photo-cull/DeckProgressGridModal.tsx`、`src/app/tools/photo-cull.tsx`、`tests/photo-cull-progress-and-sync.test.mts` | ① Keychain 备份严格控制在 `<= 1800` UTF-8 字节；<br>② 连续标星满 5 组立即上云、不足 5 组 1.2s 防抖自动同步且退后台补发；<br>③ 进度网格支持筛选、百分比直跳与跨百稀疏分段加载并可一键回原点 |
+| **P10 · 存储治理、防双倍缓存与验脸两阶段加速**（`11a943a` / `8912eca`） | `resolveImageViewCachePolicy` 消除 `nas-tls-cache` 双倍磁盘 `.img` 复制并联动本地存储治理中心；`VisionFaceDetector` 新增 `fastBoxesOnly` 两阶段加速（`<15ms` 矩形框先聚焦 + 后台特征点升级）；升级 `FaceDetectionLruQueue`（并发 `2` / LRU `512`）与 `face-detect-cache/face-index-v1.json` 持久化特征索引（`2000` 条 / `1.5 MB` / `30` 天，零隐私字段） | `src/lib/storage/storagePolicy.ts`、`src/lib/photo-cull/imageCacheManager.ts`、`faceIndexPolicy.ts`、`faceIndexStore.ts`、`faceDetectionQueue.ts`、`modules/vision-face-detector/*`、`tests/storage-policy-and-health.test.mts`、`face-detection-accel-and-cache.test.mts` | ① `file://.../nas-tls-cache/` 仅走 `expo-image` 内存缓存；<br>② `coarse` 结果不覆盖 `full` 且不落盘；<br>③ `face-index-v1.json` 严禁含 `filename`/`uri`/路径，且受条数/体积/TTL 约束；<br>④ 切图命中索引 `0ms` 复用无需重算 |
+| **P11 · 统一标注口径、手动放大同位对比与全局五档缓存**（`f5a47be` / `61e876c` / `da2fabe`） | `computeCullAnnotationBreakdown` + `Browse.Item method=count` 统一全入口 `张` 统计口径与全范围总数；手动放大态（`scale > 1.05`）支持贴边 `26%` 全高 `0ms` 切图与 `evaluateManualZoomCarryOver`（`智能同位 / 已锁同位 \| Nx · 还原`）跨图对比；接入全局设置中心与 `IMAGE_CACHE_PRESETS_MB` 五档限额（默认 `512 MB`）全模块同源同步 | `src/lib/photo-cull/cullProgressMetrics.ts`、`zoomMath.ts`、`gestureGuideModel.ts`、`src/components/photo-cull/SwipeDeckCard.tsx`、`DeckProgressGridModal.tsx`、`src/lib/storage/storagePolicy.ts`、`tests/photo-cull-progress-metrics.test.mts`、`photo-cull-manual-zoom-compare.test.mts` | ① 滑卡台、进度网格与退场抽屉统一按「张」计（RAW+JPG 同拍计 1 张）并展示分项标注；<br>② 手动放大态边缘 `26%` `0ms` 切图，相近照片自动同位保持、差异过大自动还原 `1x` 并轻提示；<br>③ 图片缓存五档预设 `[128, 256, 512, 1024, 2048]` MB（默认 `512 MB`）与设置中心/存储中心实时同源同步 |
 
 ### 多机协同与提交规范
 
-- 每个 P0–P3 子阶段验收通过后，运行 `npm run verify` 并提交清晰的中文 Conventional Commit（如 `refactor(photo-cull): P0 分源持久化与跨目录分组修复`），及时推送远端分支以保持多台开发机同步。
+- 每个 P0–P11 子阶段验收通过后，运行 `npm run verify` 并提交清晰的中文 Conventional Commit，及时推送远端分支以保持多台开发机同步。
 - 若本机或他机同时更新原生模块（如 `modules/`），切换设备后按 `docs/setup.md` 与 `npm run tool` 执行对应构建。

@@ -6,8 +6,9 @@
 
 1. **单点承载、可扩展注册表（`DebugRegistry`）**：
    - 各业务页面与基础设施模块不再各自复制“导出日志 / 复制诊断 / 清缓存”按钮，而是向全局 `appDebugRegistry` 注册：
-     - **State Snapshot Providers**：结构化状态快照（如 `app`、`nas`、`photoCull`、`nasDownload`），导出前统一经过 `redactLogMeta` 脱敏。
-     - **Debug Actions**：可就地触发、也可通过桥接远程调用的调试动作（如打点 `logs.mark`、刷新快照 `diag.snapshot`、清 NAS 图片/API 缓存、导航跳转 `nav.goto`、单次故障注入 `fault.*`、开关 L2 实时桥接 `bridge.*`）。
+     - **State Snapshot Providers**：结构化状态快照（内置 `app`、`nas`、`storage`，以及页面按需注册的 `photoCull`、`nasDownload` 等），导出前统一经过 `redactLogMeta` 脱敏。
+     - **Debug Actions**：可就地触发、也可通过桥接远程调用的调试动作（如打点 `logs.mark`、清空日志 `logs.clear`、刷新快照 `diag.snapshot`、清 NAS 图片/API 缓存、存储扫描与分级清理、只读设置摘要、导航跳转 `nav.goto`、单次故障注入 `fault.*`、开关 L2 实时桥接 `bridge.*`）。
+   - **FloatingDebugOverlay 快捷入口**：抽屉顶栏常驻 `全局设置` 快捷按钮（关闭抽屉并直达 `/settings`），动作页快捷路由栏包含 `/tools/storage-center` 等常用页面，方便真机调试时快速核对缓存配额与全局偏好。
 2. **Release 包零人工直连优先（L1 / L2 双通道）**：
    - **L1（物理连接零点击通道，Release 默认可用）**：
      - **iOS**：通过 `xcrun devicectl device info files` / `copy from` / `copy to` 读写 App 沙盒 `Library/Caches/app-logs/`，并用 `xcrun devicectl device process launch --payload-url "andyphonetool://debug-ctl?..."` 唤醒或投递命令信箱。
@@ -49,3 +50,18 @@
 - `aptool diag actions`：列出设备端已注册可调用 Debug Actions。
 - `aptool diag exec <action> [--args <json>]`：触发远端调试动作并等待 `cmd-result.json`。
 - `aptool diag tail [--live] [--channel ...]`：持续拉取（L1 轮询）或启动本地 HTTP+SSE 桥接（L2 实时）输出结构化事件流。
+
+### 内置存储治理与全局设置远程动作（`storage` 分组）
+
+除日志、缓存、故障注入与桥接控制动作外，`src/lib/diagnostics/debugBridgeRuntime.ts` 另注册了以下存储与设置相关动作，供抽屉 `动作` 页与 `aptool diag exec` 远程调用：
+
+| 动作名 | 说明 | 副作用与脱敏边界 |
+| --- | --- | --- |
+| `storage.inspect` | 调用 `inspectLocalStorageSnapshot()` 执行沙盒目录、AsyncStorage、Keychain 与一致性全量扫描 | 只读；返回值经 `redactLogMeta` 脱敏，不含主机名/账号/凭据原文 |
+| `storage.enforce_quota` | 调用 `enforceImageCacheQuota()` 清理超时孤儿临时文件、重复图缓存并按 LRU 裁剪至配额目标 | 写操作；保留受保护文件 |
+| `storage.clear_face_cache` | 调用 `executeStorageCleanup({ tier: 'face_cache_only' })` 清空端侧验脸持久化索引与内存缓存队列 | 写操作；不影响照片与草稿 |
+| `storage.clean_l1` | 执行 `L1` 安全缓存清理（清理图片磁盘/内存缓存与临时导出目录） | 写操作；保留草稿、配置与诊断日志 |
+| `storage.clean_l2` | 执行 `L2` 缓存与日志清理（在 `L1` 基础上清空本地运行诊断日志与快照） | 高危写操作（`dangerous: true`）；仍强制保护未同步草稿与核心配置 |
+| `settings.summary` | 只读汇总存储配额策略、脱敏 NAS 状态（`buildMaskedNasStatusSummary`）、相册默认偏好、网速悬浮窗与调试胶囊偏好及首页置顶/最近计数 | 只读；严禁返回密码、`_sid`、IP/域名或 QuickConnect ID 原文 |
+
+同时，`storage` 快照提供器会在 `state-snapshot.json` 中轻量上报当前 `policy`（缓存配额策略）、`quickCacheUsage` 与 `faceCache` 汇总，配合 `diag.snapshot` 无需全量扫盘即可观察配额水位。

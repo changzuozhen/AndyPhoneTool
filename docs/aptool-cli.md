@@ -125,6 +125,19 @@ aptool dev run-ios --simulator        # 强制模拟器
 
 构建类命令会自动**清屏**并修改**终端标题**，按顺序直通 stdio 展示步骤日志，避免 spinner 吞掉底层报错信息。
 
+### 真机诊断桥接（`aptool diag`）
+
+Release 包无需打开 Metro 即可通过物理连接（L1 信箱）或局域网实时流（L2 Live Bridge）拉取日志、快照与触发已注册远程动作，完整协议见 [`floating-debug-bridge-design.md`](floating-debug-bridge-design.md)：
+
+```bash
+aptool diag pull                                       # 拉取 logs-*.jsonl 与 state-snapshot.json
+aptool diag actions                                    # 列出设备端已注册的可调用 Debug Actions
+aptool diag exec diag.snapshot                         # 立即触发全量快照采集并落盘 state-snapshot.json
+aptool diag exec storage.inspect                       # 扫描沙盒目录、AsyncStorage、Keychain 与一致性问题
+aptool diag exec settings.summary                      # 读取脱敏后的缓存配额、NAS 会话与各模块偏好摘要
+aptool diag tail --live                                # 启动本地 HTTP+SSE 实时双向调试流
+```
+
 ### 内置调试 App Icon（构建溯源）
 
 `aptool` 在 `dev run-android`、`dev run-ios`、`build android`、`build ios` 执行时会自动向 **gitignored** 的 `ios/` 与 `android/` 临时注入包含 7 行构建诊断信息的桌面图标（构建结束、失败或 `Ctrl+C` 时自动恢复原始图标，绝不改动 `src/assets/images/` 源资源），并通过 `.aptool/build-provenance.json` + `./plugins/withBuildProvenance.js` 同步给 App 首页胶囊与「设备信息中心 → 构建溯源」卡片：

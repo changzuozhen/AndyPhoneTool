@@ -118,7 +118,7 @@ aptool() { node "/abs/path/AndyPhoneTool/packages/aptool/dist/index.js" "$@"; }
 
 ```
 ┌ AndyPhoneTool aptool ────────────────────────────────┐
-│ 📁 项目路径    Node 20.x    Expo SDK 57               │
+│ 📁 项目路径    Node 20.x    Expo SDK 58               │
 │ 🤖 android/ ✓  ios/ ✗     Registry: npmmirror       │
 │ ⚡ 推荐: dev run-android（相机/闪光灯需 Dev Build）     │
 ├──────────────────────────────────────────────────────┤

@@ -47,13 +47,27 @@ npm run web                     # Web / 桌面浏览器预览
   - iOS 端采用宽幅自适应画中画（PiP）视频帧渲染与 `AVAudioSession` 音频混音共存；页内常驻 60 点波形看板与多节点延迟抖动诊断
 - **相册滑卡整理（Phoom 风格）**：
   - 四向滑卡筛片（左滑入待删暂存池免中途弹窗、右滑保留、上滑精选、下滑跳过）+ 多步 Undo 撤销
-  - 底部常驻快捷相册/星标胶囊栏（支持自定义新建胶囊）、3 秒连拍胶片条对比、双击 `2.4x` 对焦点放大与视口锁定
-  - 支持本机系统相册（一次性确认移入「最近删除」）、Synology Photos（`RAW+JPG` / `MP4+XML` 同词干成组审片标星）与离线演示沙盒
+  - 底部常驻快捷相册/星标胶囊栏（支持自定义新建胶囊）、3 秒连拍胶片条对比与统一审片进度标注统计口径（全范围总数与分项展示）
+  - 端侧快速验脸（`modules/vision-face-detector`）与持久化特征索引缓存（`face-detect-cache`，命中后切图免重算）；支持双击 `2.4x` 对焦点放大、手动放大态贴边 `0ms` 切图与跨照片智能同位对比，以及拍摄参数 / GPS 位置浮层（EXIF/GPS Overlay）
+  - 滑动窗口预加载与默认 `512 MB` 五档图片缓存限额（防双重落盘，支持后台自动 LRU 裁剪）、全屏缩略图进度定位跳转、登录筛选上下文保留与微批自动上云
+  - 支持本机系统相册（一次性确认移入「最近删除」）、Synology Photos（`RAW+JPG` / `MP4+XML` 同词干成组审片标星，配合 `modules/nas-tls-client` 加密直连与钥匙串双写三级自愈）与离线演示沙盒
   - 完整交互与架构设计规格见 [`docs/photo-cull-design.md`](docs/photo-cull-design.md)
 - **NAS 下载管理（Synology Download Station）**：
   - 实时总速率仪表盘、任务状态筛选、暂停/继续/移除
   - 支持剪贴板 `magnet:`/URL、本地 `.torrent` 上传、NAS 共享目录浏览与 `magnet://` 深链直调
-  - 与相册模块共享原生钥匙串凭据存储与 2FA 动态码登录
+  - 与相册模块共享原生钥匙串凭据存储、双写自愈备份、2FA 动态码登录与 `Secure SignIn` 直拉
+- **本地存储与缓存治理中心（`/tools/storage-center`）**：
+  - 全量透视 8 类沙盒存储桶、16 项 `AsyncStorage` 键值与 7 个 `Keychain` 槽位（含容量阈值告警与镜像对账）
+  - 防双重磁盘缓存校验、11 类存储健康自检异常暴露，以及保护未同步草稿与核心配置的分级清理（配额裁剪 / 验脸索引 / `L1`–`L3`）
+  - 完整设计与安全锁规格见 [`docs/storage-and-settings-design.md`](docs/storage-and-settings-design.md)
+- **全局设置中心（`/settings`）**：
+  - 保留隐藏底部 TabBar 的单屏 Hub 形态，通过首页右上角 `设置` 胶囊、搜索直达横幅、子工具顶栏与悬浮调试台 `全局设置` 入口统一进入
+  - 提供五档图片缓存限额（`128 MB / 256 MB / 512 MB 默认推荐 / 1 GB / 2 GB` 及自定义 `32–2048 MB`），并与存储治理、NAS 共享会话、相册偏好、网速悬浮窗及调试胶囊保持同源双向同步
+  - 完整设计见 [`docs/storage-and-settings-design.md`](docs/storage-and-settings-design.md)
+- **全局悬浮调试台与 `aptool diag` 零人工真机桥接**：
+  - 可贴边拖拽悬浮调试胶囊与四页签控制台（日志 / 状态 / 动作 / 桥接），统一由全局 `DebugRegistry` 驱动状态快照与远程调试动作
+  - 支持 L1 物理连接零点击信箱（iOS `devicectl` / Android `adb`，Release 可用）与 L2 可选局域网实时流（`aptool diag tail --live`），全程严格脱敏
+  - 架构与协议见 [`docs/floating-debug-bridge-design.md`](docs/floating-debug-bridge-design.md) 与 [`docs/app-log-export-design.md`](docs/app-log-export-design.md)
 
 ## 技术栈
 
@@ -66,7 +80,9 @@ npm run web                     # Web / 桌面浏览器预览
 - `react-native-gesture-handler` / `react-native-reanimated`（四向滑卡与捏合缩放）
 - `modules/net-speed-overlay`（Swift PiP / Kotlin 原生悬浮窗模块）
 - `modules/device-telemetry`（Swift Mach/Darwin / Kotlin 硬件、散热、电池与网卡遥测模块）
-- `aptool` CLI（开发/构建快捷入口，内置 7 行调试 App Icon 溯源生成器）
+- `modules/vision-face-detector`（端侧人脸与闭眼特征检测原生模块，配合持久化索引加速连拍追脸）
+- `modules/nas-tls-client`（Synology 自签证书 TLS 校验与直连图片落盘传输模块）
+- `aptool` CLI（开发/构建快捷入口，内置 7 行调试 App Icon 溯源生成器与 `diag` 零人工真机桥接）
 
 ## 设计
 
@@ -133,14 +149,26 @@ src/
   components/           # UI 组件
   constants/            # 主题、工具注册表
   assets/               # 图片、字体
-packages/aptool/        # 开发 CLI（Node/TS）
+modules/
+  device-telemetry/           # 硬件、散热、电池与网卡原生遥测模块
+  nas-tls-client/             # NAS 自签 TLS 校验与加密图片缓存模块
+  net-speed-overlay/          # 网速悬浮窗原生模块（iOS PiP / Android 悬浮窗）
+  vision-face-detector/       # 端侧人脸检测原生模块
+packages/aptool/              # 开发 CLI（Node/TS，含 diag 真机桥接）
 scripts/
-  setup.sh              # 新机器一键配置
-  setup-china-env.sh    # 国内镜像配置
+  setup.sh                    # 新机器一键配置
+  setup-china-env.sh          # 国内镜像配置
 docs/
-  setup.md              # 新机器配置指南
-  aptool-cli.md         # aptool 使用说明
-  photo-cull-design.md  # 相册滑卡整理交互与架构设计规格
+  setup.md                        # 新机器配置指南
+  development-china.md            # 国内镜像与网络配置
+  aptool-cli.md                   # aptool 使用与 diag 桥接示例
+  aptool-design.md                # aptool CLI 设计规格
+  photo-cull-design.md            # 相册滑卡整理交互与架构设计规格
+  net-speed-overlay-plan.md       # 网速悬浮窗设计与实现方案
+  responsive-and-hub-design.md    # 平板 / Mac 适配与可扩展工具 Hub 设计
+  app-log-export-design.md        # 全局运行日志采集与诊断导出方案
+  floating-debug-bridge-design.md # 全局悬浮调试台与 aptool diag 桥接设计
+  storage-and-settings-design.md  # 本地存储治理中心与全局设置中心设计
 ```
 
 ## 扩展新工具 / 个人项目（2 步）
