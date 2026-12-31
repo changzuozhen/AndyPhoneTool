@@ -7,6 +7,7 @@ export interface DetectFacesOptions {
   fileUri?: string;
   localIdentifier?: string;
   maxDimension?: number;
+  fastBoxesOnly?: boolean;
 }
 
 export type NativeFaceDetectionResponse = FaceDetectionResult;

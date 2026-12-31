@@ -152,7 +152,19 @@ import {
   formatDeckProgressDisplay,
 } from '@/lib/photo-cull/progressGridModel';
 import { getDemoFaceDetectionResult, loadDemoAssets } from '@/lib/photo-cull/demoProvider';
-import { FaceDetectionLruQueue } from '@/lib/photo-cull/faceDetectionQueue';
+import {
+  FaceDetectionLruQueue,
+  planFaceDetectionWindowOffsets,
+} from '@/lib/photo-cull/faceDetectionQueue';
+import { buildAssetFaceFingerprint } from '@/lib/photo-cull/faceIndexPolicy';
+import {
+  clearPersistedFaceIndex,
+  ensureFaceIndexHydrated,
+  flushPersistedFaceIndexSync,
+  getPersistedFaceResult,
+  recordPersistedFaceResult,
+  registerFaceMemoryCacheResetHook,
+} from '@/lib/photo-cull/faceIndexStore';
 import { cycleFaceIndex, matchFaceAcrossFrames } from '@/lib/photo-cull/faceZoomMath';
 import {
   type GestureGuideTab,
@@ -168,6 +180,7 @@ import {
   type QuickImageCacheUsage,
   type SlidingWindowPrefetchController,
 } from '@/lib/photo-cull/imageCacheManager';
+import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
 import {
   getCachedStorageCachePolicy,
   loadStorageCachePolicy,
@@ -603,11 +616,34 @@ export default function PhotoCullScreen() {
 
   useEffect(() => {
     configureCullImageCachesOnce();
+    void ensureFaceIndexHydrated();
     const unsubPolicy = subscribeStorageCachePolicy(setStoragePolicy);
     void loadStorageCachePolicy().then(setStoragePolicy).catch(() => {});
+    const unsubFaceReset = registerFaceMemoryCacheResetHook((prefix) => {
+      if (prefix) {
+        faceQueueRef.current?.removeByPrefix(prefix);
+        setFaceDetectionMap((prev) => {
+          const next: Record<string, FaceDetectionResult> = {};
+          let removed = false;
+          for (const [key, val] of Object.entries(prev)) {
+            if (key.startsWith(prefix)) {
+              removed = true;
+            } else {
+              next[key] = val;
+            }
+          }
+          return removed ? next : prev;
+        });
+      } else {
+        faceQueueRef.current?.clear();
+        setFaceDetectionMap({});
+      }
+    });
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         refreshQuickCacheUsage();
+      } else {
+        flushPersistedFaceIndexSync();
       }
     });
     let mounted = true;
@@ -621,6 +657,7 @@ export default function PhotoCullScreen() {
     return () => {
       mounted = false;
       unsubPolicy();
+      unsubFaceReset();
       appStateSub.remove();
       if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
       if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
@@ -1088,13 +1125,19 @@ export default function PhotoCullScreen() {
 
   const faceQueueRef = useRef<FaceDetectionLruQueue | null>(null);
   if (!faceQueueRef.current) {
-    faceQueueRef.current = new FaceDetectionLruQueue({ maxConcurrency: 2, maxCacheEntries: 128 });
+    faceQueueRef.current = new FaceDetectionLruQueue({ maxConcurrency: 2, maxCacheEntries: 512 });
   }
+  const [faceQueueTick, setFaceQueueTick] = useState(0);
+  const prevFaceWindowIdxRef = useRef<number>(deckState.currentIndex);
+  const faceStepDirRef = useRef<'forward' | 'backward'>('forward');
+  const scheduledFaceAssetIdRef = useRef<string | null>(null);
   const [faceDetectionMap, setFaceDetectionMap] = useState<Record<string, FaceDetectionResult>>({});
   const [faceInspectState, setFaceInspectState] = useState<{ active: boolean; faceIndex: number }>({
     active: false,
     faceIndex: 0,
   });
+  const [pendingFaceLatchId, setPendingFaceLatchId] = useState<string | null>(null);
+  const [showDetectingPill, setShowDetectingPill] = useState(false);
   const [zoomLockMode, setZoomLockMode] = useState<ZoomLockMode>('off');
   const trackedFaceAnchorRef = useRef<{ x: number; y: number; boxWidth?: number } | null>(null);
   const preserveFaceInspectAcrossStepRef = useRef(false);
@@ -1115,13 +1158,40 @@ export default function PhotoCullScreen() {
   const nasCfgRef = useRef(nasCfg);
   nasCfgRef.current = nasCfg;
 
+  useEffect(() => {
+    const queue = faceQueueRef.current;
+    if (!queue) return;
+    return queue.subscribeState(() => {
+      setFaceQueueTick((t) => (t + 1) % 1_000_000);
+    });
+  }, []);
+
+  const currentFaceResult = currentDeckAssetId ? faceDetectionMap[currentDeckAssetId] : undefined;
   const currentAssetFaces = useMemo<DetectedFace[]>(() => {
-    if (!currentDeckAssetId) return [];
-    return faceDetectionMap[currentDeckAssetId]?.faces ?? [];
-  }, [currentDeckAssetId, faceDetectionMap]);
+    return currentFaceResult?.faces ?? [];
+  }, [currentFaceResult]);
+  const isCurrentFullReady = Boolean(
+    currentFaceResult && currentFaceResult.precision !== 'coarse',
+  );
+  const isCurrentQueueActive = Boolean(
+    currentDeckAssetId &&
+      faceQueueTick >= 0 &&
+      faceQueueRef.current?.isAssetActiveOrPending(currentDeckAssetId),
+  );
+  const isCurrentDetecting = Boolean(
+    viewMode === 'deck' &&
+      currentDeckAsset?.mediaType === 'photo' &&
+      currentDeckAssetId &&
+      !isCurrentFullReady &&
+      (source === 'demo' || VisionFaceDetector.isSupported()) &&
+      (isCurrentQueueActive || scheduledFaceAssetIdRef.current !== currentDeckAssetId),
+  );
 
   const runAssetFaceDetection = useCallback(
-    async (rawAsset: CullAsset): Promise<FaceDetectionResult | null> => {
+    async (
+      rawAsset: CullAsset,
+      emitStage?: (partial: FaceDetectionResult) => void,
+    ): Promise<FaceDetectionResult | null> => {
       if (rawAsset.mediaType !== 'photo') {
         return {
           assetId: rawAsset.id,
@@ -1129,22 +1199,33 @@ export default function PhotoCullScreen() {
           imageHeight: rawAsset.height || 0,
           faces: [],
           durationMs: 0,
+          precision: 'full',
         };
       }
       if (rawAsset.source === 'demo') {
         return getDemoFaceDetectionResult(rawAsset);
+      }
+      await ensureFaceIndexHydrated();
+      const fp = buildAssetFaceFingerprint(rawAsset);
+      const diskHit = getPersistedFaceResult(rawAsset.id, fp);
+      if (diskHit) {
+        return diskHit;
       }
       if (!VisionFaceDetector.isSupported()) {
         return null;
       }
       if (rawAsset.source === 'local') {
         try {
-          return await VisionFaceDetector.detectFacesAsync({
+          const res = await VisionFaceDetector.detectFacesAsync({
             assetId: rawAsset.id,
             fileUri: rawAsset.previewUri || rawAsset.uri,
             localIdentifier: rawAsset.id,
             maxDimension: 1280,
           });
+          if (res) {
+            recordPersistedFaceResult(res, fp);
+          }
+          return res;
         } catch (err) {
           logErrorEvent('cull.face.detect_error', `本机端侧验脸异常：${err instanceof Error ? err.message : String(err)}`, {
             meta: { source: 'local' },
@@ -1157,29 +1238,76 @@ export default function PhotoCullScreen() {
           resolvedNasUrisRef.current[`${rawAsset.id}:preview`] ??
           resolvedNasUrisRef.current[rawAsset.id];
         const targetUrl = rawAsset.previewUri || rawAsset.uri;
-        const localFileUri =
-          cachedLocal ??
-          (await resolveNasVisionCacheUri(
+        let expoPreviewCachePath: string | null = null;
+        if (!cachedLocal && targetUrl && !targetUrl.startsWith('file://') && !targetUrl.startsWith('/')) {
+          try {
+            expoPreviewCachePath = (await Image.getCachePathAsync(targetUrl)) ?? null;
+          } catch {
+            expoPreviewCachePath = null;
+          }
+        }
+        let localFileUri: string | null = cachedLocal ?? expoPreviewCachePath;
+
+        if (!localFileUri) {
+          const cachedThumbFromRef = resolvedNasUrisRef.current[`${rawAsset.id}:thumb`];
+          let cachedThumbUri: string | null = cachedThumbFromRef ?? null;
+          if (
+            !cachedThumbUri &&
+            rawAsset.thumbUri &&
+            !rawAsset.thumbUri.startsWith('file://') &&
+            !rawAsset.thumbUri.startsWith('/')
+          ) {
+            try {
+              cachedThumbUri = (await Image.getCachePathAsync(rawAsset.thumbUri)) ?? null;
+            } catch {
+              cachedThumbUri = null;
+            }
+          } else if (!cachedThumbUri && rawAsset.thumbUri) {
+            cachedThumbUri = rawAsset.thumbUri;
+          }
+
+          if (cachedThumbUri && emitStage) {
+            try {
+              const coarseRes = await VisionFaceDetector.detectFacesAsync({
+                assetId: rawAsset.id,
+                fileUri: cachedThumbUri,
+                maxDimension: 640,
+                fastBoxesOnly: true,
+              });
+              if (coarseRes) {
+                emitStage({ ...coarseRes, precision: coarseRes.precision ?? 'coarse' });
+              }
+            } catch {
+              // 缩略图粗检失败静默跳过，继续等待高清图完整验脸
+            }
+          }
+
+          const downloadedUri = await resolveNasVisionCacheUri(
             nasCfgRef.current,
             targetUrl,
             `${rawAsset.id}_preview`,
-          ));
-        if (!localFileUri) {
-          return null;
-        }
-        if (!cachedLocal) {
+          );
+          if (!downloadedUri) {
+            return null;
+          }
+          localFileUri = downloadedUri;
           setResolvedNasUris((prev) =>
             prev[`${rawAsset.id}:preview`]
               ? prev
-              : { ...prev, [`${rawAsset.id}:preview`]: localFileUri },
+              : { ...prev, [`${rawAsset.id}:preview`]: downloadedUri },
           );
         }
+
         try {
-          return await VisionFaceDetector.detectFacesAsync({
+          const fullRes = await VisionFaceDetector.detectFacesAsync({
             assetId: rawAsset.id,
             fileUri: localFileUri,
             maxDimension: 1280,
           });
+          if (fullRes) {
+            recordPersistedFaceResult(fullRes, fp);
+          }
+          return fullRes;
         } catch (err) {
           logErrorEvent('cull.face.detect_error', `NAS 端侧验脸异常：${err instanceof Error ? err.message : String(err)}`, {
             meta: { source: 'synology' },
@@ -1192,41 +1320,49 @@ export default function PhotoCullScreen() {
     [],
   );
 
-  // 滑卡台预检测队列：优先检测当前主卡并后台预检下一张，切卡自动取消过期低优请求
+  // 滑卡台预检测队列：按步进方向调度当前卡及前后预热窗口，切卡自动取消过期低优请求
   useEffect(() => {
-    if (viewMode !== 'deck' || !currentDeckAsset) return;
+    if (viewMode !== 'deck' || !currentDeckAsset) {
+      scheduledFaceAssetIdRef.current = null;
+      return;
+    }
     const queue = faceQueueRef.current;
     if (!queue) return;
 
-    const targets = [
-      {
-        assetId: currentDeckAsset.id,
-        priority: 0,
-        run: () => runAssetFaceDetection(currentDeckAsset),
-      },
-    ];
-    if (nextDeckAsset) {
-      targets.push({
-        assetId: nextDeckAsset.id,
-        priority: 1,
-        run: () => runAssetFaceDetection(nextDeckAsset),
-      });
-    }
-    if (prevDeckAsset) {
-      targets.push({
-        assetId: prevDeckAsset.id,
-        priority: 2,
-        run: () => runAssetFaceDetection(prevDeckAsset),
-      });
-    }
+    const dir = inferStepDirection(
+      prevFaceWindowIdxRef.current,
+      deckState.currentIndex,
+      faceStepDirRef.current,
+    );
+    prevFaceWindowIdxRef.current = deckState.currentIndex;
+    faceStepDirRef.current = dir;
+    scheduledFaceAssetIdRef.current = currentDeckAsset.id;
+
+    const offsets = planFaceDetectionWindowOffsets(dir);
+    const targets = offsets
+      .map(({ offset, priority }) => {
+        const targetAsset = deckState.assets[deckState.currentIndex + offset];
+        if (!targetAsset) return null;
+        return {
+          assetId: targetAsset.id,
+          priority,
+          run: (emitStage?: (partial: FaceDetectionResult) => void) =>
+            runAssetFaceDetection(targetAsset, emitStage),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
 
     queue.scheduleWindow(targets, (result) => {
       setFaceDetectionMap((prev) => {
-        if (prev[result.assetId] === result) return prev;
+        const existing = prev[result.assetId];
+        if (existing === result) return prev;
+        if (existing && existing.precision !== 'coarse' && result.precision === 'coarse') {
+          return prev;
+        }
         return { ...prev, [result.assetId]: result };
       });
     });
-  }, [currentDeckAsset, nextDeckAsset, prevDeckAsset, runAssetFaceDetection, viewMode]);
+  }, [currentDeckAsset, deckState.assets, deckState.currentIndex, runAssetFaceDetection, viewMode]);
 
   useEffect(() => {
     dragX.value = 0;
@@ -1235,7 +1371,30 @@ export default function PhotoCullScreen() {
     setBoundaryNotice(null);
   }, [currentDeckAssetId, dragX, dragY, viewMode]);
 
-  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 与连拍连续验脸自动追焦同行主角；非追脸锁且未跨步延续时恢复 1x
+  // 延迟 110ms 显示「识脸中…」轻胶囊，避免 0ms 缓存命中时闪烁
+  useEffect(() => {
+    if (
+      !isCurrentDetecting ||
+      currentAssetFaces.length > 0 ||
+      faceInspectState.active ||
+      pendingFaceLatchId === currentDeckAssetId
+    ) {
+      setShowDetectingPill(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setShowDetectingPill(true);
+    }, 110);
+    return () => clearTimeout(timer);
+  }, [
+    currentAssetFaces.length,
+    currentDeckAssetId,
+    faceInspectState.active,
+    isCurrentDetecting,
+    pendingFaceLatchId,
+  ]);
+
+  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 与连拍连续验脸自动追焦同行主角；识别期间保持人脸锚点 0ms 不回弹 1x
   useEffect(() => {
     if (viewMode !== 'deck' || !currentDeckAssetId) {
       preserveFaceInspectAcrossStepRef.current = false;
@@ -1257,13 +1416,17 @@ export default function PhotoCullScreen() {
           };
         }
         setFaceInspectState({ active: true, faceIndex: idx });
+      } else if (isCurrentDetecting) {
+        setFaceInspectState((prev) =>
+          prev.active ? prev : { active: true, faceIndex: 0 },
+        );
       } else {
         setFaceInspectState({ active: false, faceIndex: 0 });
       }
       return;
     }
     setFaceInspectState({ active: false, faceIndex: 0 });
-  }, [currentAssetFaces, currentDeckAssetId, viewMode, zoomLockMode]);
+  }, [currentAssetFaces, currentDeckAssetId, isCurrentDetecting, viewMode, zoomLockMode]);
 
   useEffect(() => {
     let mounted = true;
@@ -2976,6 +3139,7 @@ export default function PhotoCullScreen() {
   );
 
   const handleExitFaceInspect = useCallback(() => {
+    setPendingFaceLatchId(null);
     preserveFaceInspectAcrossStepRef.current = false;
     setFaceInspectState({ active: false, faceIndex: 0 });
     if (zoomLockMode === 'face_track') {
@@ -2984,9 +3148,39 @@ export default function PhotoCullScreen() {
     }
   }, [dispatchDeck, zoomLockMode]);
 
+  useEffect(() => {
+    if (!pendingFaceLatchId) return;
+    if (pendingFaceLatchId !== currentDeckAssetId || viewMode !== 'deck') {
+      setPendingFaceLatchId(null);
+      return;
+    }
+    if (currentAssetFaces.length > 0) {
+      setPendingFaceLatchId(null);
+      handleEnterFaceInspect(0);
+      return;
+    }
+    if (!isCurrentDetecting && currentAssetFaces.length === 0) {
+      setPendingFaceLatchId(null);
+    }
+  }, [
+    currentAssetFaces.length,
+    currentDeckAssetId,
+    handleEnterFaceInspect,
+    isCurrentDetecting,
+    pendingFaceLatchId,
+    viewMode,
+  ]);
+
   const handleFloatingFacePillMainPress = useCallback(() => {
     const totalFaces = currentAssetFaces.length;
-    if (totalFaces === 0) return;
+    if (totalFaces === 0) {
+      if (isCurrentDetecting && currentDeckAssetId) {
+        setPendingFaceLatchId((prev) =>
+          prev === currentDeckAssetId ? null : currentDeckAssetId,
+        );
+      }
+      return;
+    }
     if (!faceInspectState.active) {
       handleEnterFaceInspect(0);
       return;
@@ -2998,10 +3192,12 @@ export default function PhotoCullScreen() {
     handleStepFace(1);
   }, [
     currentAssetFaces.length,
+    currentDeckAssetId,
     faceInspectState.active,
     handleEnterFaceInspect,
     handleExitFaceInspect,
     handleStepFace,
+    isCurrentDetecting,
   ]);
 
   const handleCapsulePress = useCallback(
@@ -3589,6 +3785,20 @@ export default function PhotoCullScreen() {
         setHasTrustedDevice(false);
       }
       setResolvedNasUris({});
+      void clearPersistedFaceIndex({ sourcePrefix: 'syno:' });
+      faceQueueRef.current?.removeByPrefix('syno:');
+      setFaceDetectionMap((prev) => {
+        const next: Record<string, FaceDetectionResult> = {};
+        let removed = false;
+        for (const [key, val] of Object.entries(prev)) {
+          if (key.startsWith('syno:')) {
+            removed = true;
+          } else {
+            next[key] = val;
+          }
+        }
+        return removed ? next : prev;
+      });
       metadataCacheRef.current.clear();
       prefetchControllerRef.current?.reset();
       setPostCommitStarBatchDone(false);
@@ -5331,6 +5541,7 @@ export default function PhotoCullScreen() {
                 detectedFaces={currentAssetFaces}
                 faceInspectActive={faceInspectState.active}
                 activeFaceIndex={faceInspectState.faceIndex}
+                heldFaceAnchor={faceInspectState.active ? trackedFaceAnchorRef.current : null}
                 gestureMode={gestureMode}
                 canStepPrev={canStepPrev}
                 canStepNext={canStepNext}
@@ -5358,6 +5569,9 @@ export default function PhotoCullScreen() {
                 inspectActive={faceInspectState.active}
                 activeFaceIndex={faceInspectState.faceIndex}
                 faceTrackLocked={zoomLockMode === 'face_track'}
+                detecting={showDetectingPill}
+                pendingLatch={pendingFaceLatchId === currentDeckAssetId}
+                coarseOnly={currentFaceResult?.precision === 'coarse'}
                 dragX={dragX}
                 dragY={dragY}
                 onPressMain={handleFloatingFacePillMainPress}

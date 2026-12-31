@@ -6,6 +6,7 @@
 import type {
   AsyncStorageKeyReport,
   CleanupTierId,
+  FaceCacheStorageSummary,
   ImageCachePresetMb,
   KeychainSlotReport,
   L3CleanupSelection,
@@ -90,6 +91,7 @@ export interface StorageHealthEvaluationInput {
   totalImageCacheFiles: number;
   unsyncedDraftCount: number;
   unsyncedDraftBytes: number;
+  faceCacheSummary?: FaceCacheStorageSummary;
   buckets: Record<SandboxBucketId, StorageBucketReport>;
   asyncStorageKeys: readonly AsyncStorageKeyReport[];
   keychainSlots: readonly KeychainSlotReport[];
@@ -201,6 +203,21 @@ export function createEmptyBucketReports(): Record<SandboxBucketId, StorageBucke
       newestModifiedAt: null,
       samplePaths: [],
     },
+    face_detect_cache: {
+      id: 'face_detect_cache',
+      title: '端侧验脸特征索引',
+      subtitle: '照片归一化人脸框与闭眼特征缓存（face-detect-cache，命中后切图 0ms 免重算）',
+      cleanability: 'L1_safe',
+      bytes: 0,
+      fileCount: 0,
+      orphanTmpCount: 0,
+      orphanTmpBytes: 0,
+      duplicateImgCount: 0,
+      duplicateImgBytes: 0,
+      oldestModifiedAt: null,
+      newestModifiedAt: null,
+      samplePaths: [],
+    },
     temp_exports_picker: {
       id: 'temp_exports_picker',
       title: '临时导出与选择器缓存',
@@ -289,6 +306,9 @@ export function classifySandboxTopEntry(
 
   if (lower === 'nas-tls-cache') {
     return 'image_cache_tls';
+  }
+  if (location === 'cache' && lower === 'face-detect-cache') {
+    return 'face_detect_cache';
   }
   if (lower === 'app-logs' || lower === 'logs') {
     return 'diag_logs';
@@ -927,6 +947,44 @@ export function evaluateStorageHealthFindings(
     verifiedContracts.push('未发现孤儿临时文件或重复落盘图片');
   }
 
+  // 3b: Face detection index cache health & quota
+  const faceBucket = input.buckets.face_detect_cache;
+  const faceSummary = input.faceCacheSummary;
+  const faceMaxBytes = faceSummary?.maxBytes ?? 1572864;
+  const faceCorrupt = Boolean(faceSummary?.corrupt);
+  const faceOrphanTmpCount = faceBucket.orphanTmpCount;
+  const faceBucketOversized = faceBucket.bytes > faceMaxBytes;
+  const faceFileOversized = Boolean(faceSummary && faceSummary.fileBytes > faceSummary.maxBytes);
+
+  if (faceCorrupt || faceOrphanTmpCount > 0 || faceBucketOversized || faceFileOversized) {
+    const faceEvidenceParts: string[] = [];
+    if (faceCorrupt) {
+      faceEvidenceParts.push('索引文件结构损坏');
+    }
+    if (faceOrphanTmpCount > 0) {
+      faceEvidenceParts.push(
+        `残留临时文件 ${faceOrphanTmpCount} 个（${formatBytesHuman(faceBucket.orphanTmpBytes)}）`,
+      );
+    }
+    if (faceBucketOversized || faceFileOversized) {
+      const actualBytes = Math.max(faceBucket.bytes, faceSummary?.fileBytes ?? 0);
+      faceEvidenceParts.push(
+        `占用 ${formatBytesHuman(actualBytes)} / 上限 ${formatBytesHuman(faceMaxBytes)}`,
+      );
+    }
+    findings.push({
+      code: 'FACE_CACHE_CORRUPT_OR_OVERSIZED',
+      severity: 'warn',
+      title: '端侧验脸特征索引异常或超限',
+      detail: '持久化人脸坐标索引出现损坏、残留临时文件或超出配额，建议一键重建索引以恢复 0ms 命中。',
+      evidenceText: faceEvidenceParts.join('；'),
+      recommendedAction: 'clear_face_cache',
+      recommendedActionLabel: '重建验脸索引缓存',
+    });
+  } else {
+    verifiedContracts.push('端侧验脸特征索引结构健康且容量受控');
+  }
+
   // 4: Unsynced cull drafts
   if (input.unsyncedDraftCount > 0) {
     findings.push({
@@ -1145,7 +1203,12 @@ export function buildTieredCleanupPlans(
     riskTone: 'safe',
     estimatedFreedBytes: estimateQuotaPruneFreedBytes(snapshot),
     willClearLabels: ['超时孤儿 .tmp 文件', '引擎重复落盘 .img', '超额最旧图片缓存 (LRU)'],
-    willPreserveLabels: ['热缓存与活跃窗口图片', '诊断日志与调试快照', ...basePreserved],
+    willPreserveLabels: [
+      '热缓存与活跃窗口图片',
+      '端侧验脸特征索引（配额内保留免重算）',
+      '诊断日志与调试快照',
+      ...basePreserved,
+    ],
     requiresConfirmation: false,
   };
 
@@ -1155,7 +1218,12 @@ export function buildTieredCleanupPlans(
     badgeLabel: '推荐 · 零数据损失',
     riskTone: 'safe',
     estimatedFreedBytes: Math.max(0, snapshot.reclaimableL1Bytes),
-    willClearLabels: ['NAS 加密图片磁盘缓存', 'expo-image / SDImageCache 缓存', '临时导出与选择器副本'],
+    willClearLabels: [
+      'NAS 加密图片磁盘缓存',
+      'expo-image / SDImageCache 缓存',
+      '端侧验脸特征索引缓存',
+      '临时导出与选择器副本',
+    ],
     willPreserveLabels: ['诊断日志与调试快照', '本地已审历史与续审断点', ...basePreserved],
     requiresConfirmation: false,
   };

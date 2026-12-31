@@ -36,6 +36,12 @@ import {
   saveResumeBookmarksV1,
 } from '@/lib/photo-cull/cullPersistence';
 import {
+  clearPersistedFaceIndex,
+  flushPersistedFaceIndexSync,
+  inspectPersistedFaceIndexSummary,
+  prunePersistedFaceIndex,
+} from '@/lib/photo-cull/faceIndexStore';
+import {
   configureCullImageCaches,
   enforceImageCacheQuota,
   setActiveImageCacheQuotaMb,
@@ -695,6 +701,13 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
   const startedAt = Date.now();
   const policy = getCachedStorageCachePolicy();
 
+  // 扫描沙盒前先将内存中的防抖验脸索引同步落盘，确保字节与状态一致
+  try {
+    flushPersistedFaceIndexSync();
+  } catch {
+    // 忽略落盘异常，继续扫描并暴露健康状态
+  }
+
   const [diskSpace, asyncPairsResult] = await Promise.all([
     resolveDeviceDiskSpace(),
     (async () => {
@@ -709,6 +722,7 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
   ]);
 
   const buckets = scanSandboxBuckets();
+  const faceCacheSummary = inspectPersistedFaceIndexSummary();
 
   const rawAsyncByKey = new Map<string, string | null>();
   const asyncStorageKeys: AsyncStorageKeyReport[] = [];
@@ -739,7 +753,10 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
     buckets.image_cache_tls.bytes + buckets.image_cache_engine.bytes;
   const totalImageCacheFiles =
     buckets.image_cache_tls.fileCount + buckets.image_cache_engine.fileCount;
-  const reclaimableL1Bytes = totalImageCacheBytes + buckets.temp_exports_picker.bytes;
+  const reclaimableL1Bytes =
+    totalImageCacheBytes +
+    buckets.face_detect_cache.bytes +
+    buckets.temp_exports_picker.bytes;
   const reclaimableL2Bytes = reclaimableL1Bytes + buckets.diag_logs.bytes;
   const l3ClearableAsyncBytes = asyncStorageKeys.reduce(
     (sum, item) => (item.canClearInL3 ? sum + item.bytes : sum),
@@ -755,6 +772,7 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
     totalImageCacheFiles,
     unsyncedDraftCount,
     unsyncedDraftBytes,
+    faceCacheSummary,
     buckets,
     asyncStorageKeys,
     keychainSlots,
@@ -778,6 +796,7 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
     reclaimableL3Bytes,
     unsyncedDraftCount,
     unsyncedDraftBytes,
+    faceCacheSummary,
     buckets,
     asyncStorageTotalBytes,
     asyncStorageKeys,
@@ -915,18 +934,116 @@ function deleteDirectoryFilesRecursive(
   }
 }
 
+function countFilesInDirectory(dir: Directory): number {
+  try {
+    if (!dir.exists) return 0;
+    let count = 0;
+    for (const entry of dir.list()) {
+      if (entry instanceof File) {
+        count += 1;
+      } else if (entry instanceof Directory) {
+        count += countFilesInDirectory(entry);
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+async function clearFaceDetectCacheBucket(
+  counters: DeleteCounters,
+): Promise<{ removedEntries: number }> {
+  const cacheRoots =
+    Platform.OS === 'web'
+      ? []
+      : getSandboxRoots().filter((root) => root.location === 'cache');
+
+  const deletedCountAtStart = counters.deletedFilesCount;
+  let beforeFiles = 0;
+  for (const root of cacheRoots) {
+    try {
+      beforeFiles += countFilesInDirectory(new Directory(root.dir, 'face-detect-cache'));
+    } catch {
+      // 忽略目录异常
+    }
+  }
+
+  const res = await clearPersistedFaceIndex();
+
+  for (const root of cacheRoots) {
+    try {
+      const faceDir = new Directory(root.dir, 'face-detect-cache');
+      const remainingBeforeSweep = countFilesInDirectory(faceDir);
+      if (remainingBeforeSweep > 0) {
+        deleteDirectoryFilesRecursive(faceDir, counters);
+      }
+    } catch {
+      // 忽略目录异常
+    }
+  }
+
+  let afterFiles = 0;
+  for (const root of cacheRoots) {
+    try {
+      afterFiles += countFilesInDirectory(new Directory(root.dir, 'face-detect-cache'));
+    } catch {
+      // 忽略目录异常
+    }
+  }
+  const deletedBySweep = counters.deletedFilesCount - deletedCountAtStart;
+  const deltaRemovedByStore = Math.max(0, beforeFiles - afterFiles - deletedBySweep);
+  if (deltaRemovedByStore > 0) {
+    counters.deletedFilesCount += deltaRemovedByStore;
+  }
+
+  return res;
+}
+
+function cleanStaleTempFilesInFaceDetectCache(counters: DeleteCounters): number {
+  if (Platform.OS === 'web') return 0;
+  const cacheRoots = getSandboxRoots().filter((root) => root.location === 'cache');
+  let deleted = 0;
+  for (const root of cacheRoots) {
+    try {
+      const faceDir = new Directory(root.dir, 'face-detect-cache');
+      if (!faceDir.exists) continue;
+      for (const entry of faceDir.list()) {
+        if (!(entry instanceof File)) continue;
+        const lowerName = readEntryName(entry).toLowerCase();
+        if (lowerName.endsWith('.tmp') || lowerName.endsWith('.part')) {
+          try {
+            entry.delete();
+            counters.deletedFilesCount += 1;
+            deleted += 1;
+          } catch {
+            counters.skippedLockedFilesCount += 1;
+          }
+        }
+      }
+    } catch {
+      // 忽略目录异常
+    }
+  }
+  return deleted;
+}
+
 async function executeL1Cleanup(
   counters: DeleteCounters,
   notes: string[],
 ): Promise<void> {
   if (Platform.OS === 'web') {
-    notes.push('Web 预览模式无需清理原生磁盘缓存');
+    await clearPersistedFaceIndex();
+    notes.push('Web 预览模式无需清理原生磁盘缓存，已清空内存验脸索引');
     return;
   }
 
   const cacheRoots = getSandboxRoots().filter((root) => root.location === 'cache');
 
-  // 1) 清理 nas-tls-cache 与临时导出目录
+  // 1) 原子清空端侧验脸特征索引（内存 + 队列 + 磁盘文件）
+  await clearFaceDetectCacheBucket(counters);
+
+  // 2) 清理 nas-tls-cache 与临时导出目录
   for (const root of cacheRoots) {
     try {
       deleteDirectoryFilesRecursive(new Directory(root.dir, 'nas-tls-cache'), counters);
@@ -961,10 +1078,10 @@ async function executeL1Cleanup(
     }
   }
 
-  // 2) 清空 expo-image 内存与磁盘缓存
+  // 3) 清空 expo-image 内存与磁盘缓存
   await Promise.allSettled([Image.clearMemoryCache(), Image.clearDiskCache()]);
 
-  // 3) 兜底清理引擎磁盘缓存中的残留文件
+  // 4) 兜底清理引擎磁盘缓存中的残留文件
   for (const root of cacheRoots) {
     for (const engineName of ENGINE_CACHE_DIR_NAMES) {
       try {
@@ -975,7 +1092,7 @@ async function executeL1Cleanup(
     }
   }
 
-  notes.push('已清空图片缓存与临时导出目录（L1）');
+  notes.push('已清空图片缓存、验脸特征索引与临时导出目录（L1）');
 }
 
 async function executeL2Cleanup(
@@ -1060,6 +1177,22 @@ export async function executeStorageCleanup(
     notes.push(
       `按配额裁剪完成：删除 ${pruneResult.deletedCount} 个文件，剩余图片缓存 ${formatBytesHuman(pruneResult.remainingBytes)}`,
     );
+
+    const facePrune = prunePersistedFaceIndex();
+    const deletedFaceTmp = cleanStaleTempFilesInFaceDetectCache(counters);
+    if (facePrune.prunedCount > 0 || deletedFaceTmp > 0) {
+      const parts: string[] = [];
+      if (facePrune.prunedCount > 0) {
+        parts.push(`淘汰 ${facePrune.prunedCount} 条过期或超限索引`);
+      }
+      if (deletedFaceTmp > 0) {
+        parts.push(`清理 ${deletedFaceTmp} 个残留 .tmp 文件`);
+      }
+      notes.push(`验脸索引维护：${parts.join('，')}`);
+    }
+  } else if (request.tier === 'face_cache_only') {
+    const res = await clearFaceDetectCacheBucket(counters);
+    notes.push(`已清空 ${res.removedEntries} 条验脸特征缓存与磁盘索引`);
   } else if (request.tier === 'L1') {
     await executeL1Cleanup(counters, notes);
   } else if (request.tier === 'L2') {

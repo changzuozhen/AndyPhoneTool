@@ -69,6 +69,7 @@ type PendingConfirmState = {
 
 const MUTED_SYSTEM_BAR_COLOR = '#6B7280';
 const UNKNOWN_RESIDUE_BAR_COLOR = '#94A3B8';
+const FACE_INDEX_BAR_COLOR = '#A78BFA';
 const MONO_FONT = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
 function formatPresetLabel(mb: number): string {
@@ -294,9 +295,15 @@ export default function StorageCenterScreen() {
         setCustomMbInput(String(receipt.postSnapshot.policy.maxImageCacheMb));
         triggerHaptic('success');
         const freedLabel = formatBytesHuman(Math.max(0, receipt.freedBytes));
+        const tierLabel =
+          tier === 'prune_quota'
+            ? '配额裁剪'
+            : tier === 'face_cache_only'
+              ? '验脸缓存清理'
+              : `${tier} 清理`;
         showBanner(
           'success',
-          `${tier === 'prune_quota' ? '配额裁剪' : tier + ' 清理'}完成，释放 ${freedLabel}，删除 ${receipt.deletedFilesCount} 个文件`,
+          `${tierLabel}完成，释放 ${freedLabel}，删除 ${receipt.deletedFilesCount} 个文件`,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : '执行清理失败';
@@ -311,7 +318,11 @@ export default function StorageCenterScreen() {
 
   const requestCleanupWithConfirm = useCallback(
     (plan: TieredCleanupPlan) => {
-      if (plan.tier === 'prune_quota' || plan.tier === 'L1') {
+      if (
+        plan.tier === 'prune_quota' ||
+        plan.tier === 'face_cache_only' ||
+        plan.tier === 'L1'
+      ) {
         void runCleanup(plan.tier);
         return;
       }
@@ -473,6 +484,9 @@ export default function StorageCenterScreen() {
         case 'prune_quota':
           void runCleanup('prune_quota');
           break;
+        case 'clear_face_cache':
+          void runCleanup('face_cache_only');
+          break;
         case 'clean_l1':
           void runCleanup('L1');
           break;
@@ -524,6 +538,7 @@ export default function StorageCenterScreen() {
     const imageCacheBytes =
       (snapshot.buckets.image_cache_tls?.bytes ?? 0) +
       (snapshot.buckets.image_cache_engine?.bytes ?? 0);
+    const faceIndexBytes = snapshot.buckets.face_detect_cache?.bytes ?? 0;
     const tempAndLogsBytes =
       (snapshot.buckets.temp_exports_picker?.bytes ?? 0) +
       (snapshot.buckets.diag_logs?.bytes ?? 0);
@@ -533,7 +548,12 @@ export default function StorageCenterScreen() {
     const unknownBytes = snapshot.buckets.unknown_files?.bytes ?? 0;
     const distributionTotal = Math.max(
       1,
-      imageCacheBytes + tempAndLogsBytes + docsAndAsyncBytes + systemCacheBytes + unknownBytes,
+      imageCacheBytes +
+        faceIndexBytes +
+        tempAndLogsBytes +
+        docsAndAsyncBytes +
+        systemCacheBytes +
+        unknownBytes,
     );
 
     const quotaRatio =
@@ -568,6 +588,7 @@ export default function StorageCenterScreen() {
       budgets,
       totalLocalBytes,
       imageCacheBytes,
+      faceIndexBytes,
       tempAndLogsBytes,
       docsAndAsyncBytes,
       systemCacheBytes,
@@ -815,6 +836,17 @@ export default function StorageCenterScreen() {
                           ]}
                         />
                       ) : null}
+                      {derived.faceIndexBytes > 0 ? (
+                        <View
+                          style={[
+                            styles.stackedSeg,
+                            {
+                              flex: derived.faceIndexBytes / derived.distributionTotal,
+                              backgroundColor: FACE_INDEX_BAR_COLOR,
+                            },
+                          ]}
+                        />
+                      ) : null}
                       {derived.tempAndLogsBytes > 0 ? (
                         <View
                           style={[
@@ -866,6 +898,11 @@ export default function StorageCenterScreen() {
                         color={AppTheme.accent}
                         label="图片缓存"
                         value={formatBytesHuman(derived.imageCacheBytes)}
+                      />
+                      <LegendItem
+                        color={FACE_INDEX_BAR_COLOR}
+                        label="端侧验脸索引"
+                        value={formatBytesHuman(derived.faceIndexBytes)}
                       />
                       <LegendItem
                         color={AppTheme.accentWarm}
@@ -1090,6 +1127,107 @@ export default function StorageCenterScreen() {
                         <Ionicons name="cut-outline" size={16} color={AppTheme.accent} />
                       )}
                       <Text style={styles.pruneQuotaBtnText}>仅裁剪超额/异常缓存</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+
+              {/* 3b. 端侧验脸特征加速缓存 */}
+              <View style={styles.section}>
+                <SectionHeader title="端侧验脸特征加速缓存" />
+                <View style={styles.card}>
+                  <View style={styles.cardPad}>
+                    <View style={styles.quotaHeader}>
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={styles.cardTitle}>
+                          已缓存 {snapshot.faceCacheSummary.entryCount} /{' '}
+                          {snapshot.faceCacheSummary.maxEntries} 张照片
+                        </Text>
+                        <Text style={styles.cardSubMeta}>
+                          本机 {snapshot.faceCacheSummary.localCount} · NAS{' '}
+                          {snapshot.faceCacheSummary.synologyCount} · 占用{' '}
+                          {formatBytesHuman(snapshot.faceCacheSummary.fileBytes)} / 上限{' '}
+                          {formatBytesHuman(snapshot.faceCacheSummary.maxBytes)}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.quotaStatusPill,
+                          {
+                            backgroundColor: snapshot.faceCacheSummary.corrupt
+                              ? 'rgba(255,107,107,0.16)'
+                              : 'rgba(74,222,128,0.16)',
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.quotaStatusText,
+                            {
+                              color: snapshot.faceCacheSummary.corrupt
+                                ? AppTheme.danger
+                                : AppTheme.success,
+                            },
+                          ]}
+                        >
+                          {snapshot.faceCacheSummary.corrupt ? '已损坏需重建' : '结构健康'}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.quotaTrack}>
+                      <View
+                        style={[
+                          styles.quotaFill,
+                          {
+                            width: `${Math.min(
+                              100,
+                              Math.max(
+                                snapshot.faceCacheSummary.entryCount > 0 ||
+                                  snapshot.faceCacheSummary.fileBytes > 0
+                                  ? 2
+                                  : 0,
+                                Math.round(
+                                  Math.max(
+                                    snapshot.faceCacheSummary.maxEntries > 0
+                                      ? snapshot.faceCacheSummary.entryCount /
+                                          snapshot.faceCacheSummary.maxEntries
+                                      : 0,
+                                    snapshot.faceCacheSummary.maxBytes > 0
+                                      ? snapshot.faceCacheSummary.fileBytes /
+                                          snapshot.faceCacheSummary.maxBytes
+                                      : 0,
+                                  ) * 100,
+                                ),
+                              ),
+                            )}%`,
+                            backgroundColor: snapshot.faceCacheSummary.corrupt
+                              ? AppTheme.danger
+                              : FACE_INDEX_BAR_COLOR,
+                          },
+                        ]}
+                      />
+                    </View>
+
+                    <Text style={styles.budgetBreakdownText}>
+                      切图与重进审片台 0ms 命中人脸坐标，仅存归一化特征，不含图片文件与相册名
+                    </Text>
+
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.faceCacheClearBtn,
+                        isBusy && styles.btnDisabled,
+                        pressed && styles.pressed,
+                      ]}
+                      onPress={() => void runCleanup('face_cache_only')}
+                      disabled={isBusy}
+                    >
+                      {busyAction === 'face_cache_only' ? (
+                        <ActivityIndicator size="small" color={FACE_INDEX_BAR_COLOR} />
+                      ) : (
+                        <Ionicons name="sparkles-outline" size={16} color={FACE_INDEX_BAR_COLOR} />
+                      )}
+                      <Text style={styles.faceCacheClearBtnText}>仅清空验脸缓存</Text>
                     </Pressable>
                   </View>
                 </View>
@@ -1530,7 +1668,11 @@ function CheckboxRow({
 
 function CleanupReceiptCard({ receipt }: { receipt: StorageCleanupReceipt }) {
   const tierLabel =
-    receipt.tier === 'prune_quota' ? '配额/异常裁剪' : `${receipt.tier} 清理`;
+    receipt.tier === 'prune_quota'
+      ? '配额/异常裁剪'
+      : receipt.tier === 'face_cache_only'
+        ? '验脸缓存清理'
+        : `${receipt.tier} 清理`;
   return (
     <View style={styles.receiptCard}>
       <View style={styles.receiptHeader}>
@@ -2376,6 +2518,22 @@ const styles = StyleSheet.create({
   },
   pruneQuotaBtnText: {
     color: AppTheme.accent,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  faceCacheClearBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 42,
+    borderRadius: AppLayout.buttonRadius,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: FACE_INDEX_BAR_COLOR,
+  },
+  faceCacheClearBtnText: {
+    color: FACE_INDEX_BAR_COLOR,
     fontSize: 13,
     fontWeight: '700',
   },

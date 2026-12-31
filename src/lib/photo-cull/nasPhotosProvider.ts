@@ -589,12 +589,23 @@ export async function fetchNasPhotoAssets(
   return page.assets;
 }
 
+const pinnedInFlight = new Map<string, Promise<string | null>>();
+const visionInFlight = new Map<string, Promise<string | null>>();
+
 export async function resolveNasThumbnailUriIfPinned(
   cfg: NasServerConfig,
   uri: string,
   cacheKey: string,
 ): Promise<string | null> {
-  return downloadSynologyThumbToCache(cfg, uri, cacheKey);
+  const existing = pinnedInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+  const task = downloadSynologyThumbToCache(cfg, uri, cacheKey).finally(() => {
+    pinnedInFlight.delete(cacheKey);
+  });
+  pinnedInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function resolveNasVisionCacheUri(
@@ -602,7 +613,26 @@ export async function resolveNasVisionCacheUri(
   uri: string,
   cacheKey: string,
 ): Promise<string | null> {
-  return downloadNasImageToCacheForVision(cfg, uri, cacheKey);
+  const pendingPinned = pinnedInFlight.get(cacheKey);
+  if (pendingPinned) {
+    try {
+      const pinnedUri = await pendingPinned;
+      if (pinnedUri) {
+        return pinnedUri;
+      }
+    } catch {
+      // Fall through to vision cache download if pinned download failed.
+    }
+  }
+  const existingVision = visionInFlight.get(cacheKey);
+  if (existingVision) {
+    return existingVision;
+  }
+  const task = downloadNasImageToCacheForVision(cfg, uri, cacheKey).finally(() => {
+    visionInFlight.delete(cacheKey);
+  });
+  visionInFlight.set(cacheKey, task);
+  return task;
 }
 
 export async function updateNasPhotoRatings(

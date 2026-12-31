@@ -273,6 +273,7 @@ export interface FaceDetectionResult {
   imageHeight: number;
   faces: DetectedFace[];
   durationMs: number;
+  precision?: 'coarse' | 'full';
 }
 
 export type ZoomLockMode = 'off' | 'face_track' | 'fixed_2_4' | 'fixed_3_6';

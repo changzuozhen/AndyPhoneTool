@@ -39,6 +39,16 @@ class VisionFaceDetectorModule : Module() {
     FaceDetection.getClient(options)
   }
 
+  private val fastBoxDetector by lazy {
+    val options = FaceDetectorOptions.Builder()
+      .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+      .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+      .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+      .setMinFaceSize(0.05f)
+      .build()
+    FaceDetection.getClient(options)
+  }
+
   override fun definition() = ModuleDefinition {
     Name("VisionFaceDetector")
 
@@ -51,27 +61,31 @@ class VisionFaceDetectorModule : Module() {
       val fileUri = options["fileUri"] as? String
       val localIdentifier = options["localIdentifier"] as? String
       val maxDimension = ((options["maxDimension"] as? Number)?.toInt() ?: 1280).coerceIn(320, 2048)
+      val fastBoxesOnly = (options["fastBoxesOnly"] as? Boolean) ?: false
+      val effectiveMaxDim = if (fastBoxesOnly) min(maxDimension, 640) else maxDimension
+      val precision = if (fastBoxesOnly) "coarse" else "full"
       val startedAt = System.nanoTime()
 
       val rawTarget = fileUri?.takeIf { it.isNotBlank() } ?: localIdentifier?.takeIf { it.isNotBlank() }
       if (rawTarget == null) {
-        promise.resolve(emptyResult(assetId, 0, 0, startedAt))
+        promise.resolve(emptyResult(assetId, 0, 0, startedAt, precision))
         return@AsyncFunction
       }
 
-      val bitmap = loadOrientedBitmap(rawTarget, maxDimension)
+      val bitmap = loadOrientedBitmap(rawTarget, effectiveMaxDim)
       if (bitmap == null) {
-        promise.resolve(emptyResult(assetId, 0, 0, startedAt))
+        promise.resolve(emptyResult(assetId, 0, 0, startedAt, precision))
         return@AsyncFunction
       }
 
       val imgW = bitmap.width.coerceAtLeast(1)
       val imgH = bitmap.height.coerceAtLeast(1)
       val inputImage = InputImage.fromBitmap(bitmap, 0)
+      val activeDetector = if (fastBoxesOnly) fastBoxDetector else detector
 
-      detector.process(inputImage)
+      activeDetector.process(inputImage)
         .addOnSuccessListener { faces ->
-          val parsed = parseAndSortFaces(faces, imgW, imgH)
+          val parsed = parseAndSortFaces(faces, imgW, imgH, fastBoxesOnly)
           val elapsedMs = ((System.nanoTime() - startedAt) / 1_000_000L).toInt().coerceAtLeast(0)
           promise.resolve(
             mapOf(
@@ -80,11 +94,12 @@ class VisionFaceDetectorModule : Module() {
               "imageHeight" to imgH,
               "faces" to parsed,
               "durationMs" to elapsedMs,
+              "precision" to precision,
             ),
           )
         }
         .addOnFailureListener {
-          promise.resolve(emptyResult(assetId, imgW, imgH, startedAt))
+          promise.resolve(emptyResult(assetId, imgW, imgH, startedAt, precision))
         }
     }
   }
@@ -94,6 +109,7 @@ class VisionFaceDetectorModule : Module() {
     width: Int,
     height: Int,
     startedAtNs: Long,
+    precision: String = "full",
   ): Map<String, Any> {
     val elapsedMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).toInt().coerceAtLeast(0)
     return mapOf(
@@ -102,6 +118,7 @@ class VisionFaceDetectorModule : Module() {
       "imageHeight" to height,
       "faces" to emptyList<Map<String, Any>>(),
       "durationMs" to elapsedMs,
+      "precision" to precision,
     )
   }
 
@@ -193,6 +210,7 @@ class VisionFaceDetectorModule : Module() {
     faces: List<Face>,
     imgW: Int,
     imgH: Int,
+    fastBoxesOnly: Boolean = false,
   ): List<Map<String, Any>> {
     val w = imgW.toDouble().coerceAtLeast(1.0)
     val h = imgH.toDouble().coerceAtLeast(1.0)
@@ -218,6 +236,34 @@ class VisionFaceDetectorModule : Module() {
 
       val centerX = clamp01(boxX + boxW * 0.5)
       val centerY = clamp01(boxY + boxH * 0.5)
+      val yawDeg = face.headEulerAngleY.toDouble()
+      val rollDeg = face.headEulerAngleZ.toDouble()
+
+      if (fastBoxesOnly) {
+        val eyeCenter = mapOf(
+          "x" to centerX,
+          "y" to clamp01(boxY + boxH * 0.38),
+        )
+        val dict = mutableMapOf<String, Any>(
+          "box" to mapOf(
+            "x" to boxX,
+            "y" to boxY,
+            "width" to boxW,
+            "height" to boxH,
+          ),
+          "center" to mapOf(
+            "x" to centerX,
+            "y" to centerY,
+          ),
+          "eyeCenter" to eyeCenter,
+          "yawDeg" to yawDeg,
+          "rollDeg" to rollDeg,
+          "blinkSuspected" to false,
+          "confidence" to 0.95,
+        )
+        entries.add(RawEntry(dict = dict, centerX = centerX, centerY = centerY))
+        continue
+      }
 
       val leftEyePt = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
       val rightEyePt = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
@@ -239,8 +285,6 @@ class VisionFaceDetectorModule : Module() {
 
       val leftOpen = face.leftEyeOpenProbability?.toDouble()?.takeIf { it in 0.0..1.0 }
       val rightOpen = face.rightEyeOpenProbability?.toDouble()?.takeIf { it in 0.0..1.0 }
-      val yawDeg = face.headEulerAngleY.toDouble()
-      val rollDeg = face.headEulerAngleZ.toDouble()
       val absYaw = abs(yawDeg)
 
       var blinkSuspected = false

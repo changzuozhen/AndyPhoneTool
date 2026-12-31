@@ -93,6 +93,10 @@ test('anti-double-caching helpers for nas-tls-cache URIs and prefetch', () => {
 test('classifySandboxTopEntry routes known directories and isolates unknown residue', () => {
   assert.equal(classifySandboxTopEntry('cache', 'nas-tls-cache', true), 'image_cache_tls');
   assert.equal(
+    classifySandboxTopEntry('cache', 'face-detect-cache', true),
+    'face_detect_cache',
+  );
+  assert.equal(
     classifySandboxTopEntry('cache', 'com.hackemist.SDImageCache', true),
     'image_cache_engine',
   );
@@ -452,6 +456,18 @@ test('evaluateStorageHealthFindings and buildTieredCleanupPlans expose all criti
     totalImageCacheFiles: 210,
     unsyncedDraftCount: 1,
     unsyncedDraftBytes: 120,
+    faceCacheSummary: {
+      exists: true,
+      fileBytes: 64 * 1024,
+      entryCount: 42,
+      maxEntries: 2000,
+      maxBytes: 1572864,
+      localCount: 12,
+      synologyCount: 30,
+      corrupt: false,
+      oldestUpdatedAt: 1000,
+      newestUpdatedAt: 2000,
+    },
     buckets,
     asyncStorageKeys,
     keychainSlots,
@@ -484,6 +500,18 @@ test('evaluateStorageHealthFindings and buildTieredCleanupPlans expose all criti
     reclaimableL3Bytes: 343 * MB + 200,
     unsyncedDraftCount: 1,
     unsyncedDraftBytes: 120,
+    faceCacheSummary: {
+      exists: true,
+      fileBytes: 64 * 1024,
+      entryCount: 42,
+      maxEntries: 2000,
+      maxBytes: 1572864,
+      localCount: 12,
+      synologyCount: 30,
+      corrupt: false,
+      oldestUpdatedAt: 1000,
+      newestUpdatedAt: 2000,
+    },
     buckets,
     asyncStorageTotalBytes: 500,
     asyncStorageKeys,
@@ -517,6 +545,10 @@ test('evaluateStorageHealthFindings and buildTieredCleanupPlans expose all criti
   assert.equal(l3Plan.estimatedFreedBytes, 343 * MB + reviewedBytes + unknownBytes);
   assert.ok(l3Plan.estimatedFreedBytes < 343 * MB + reviewedBytes + bookmarkBytes + unknownBytes);
   assert.ok(l3Plan.blockedNote?.includes('1 条待结算/待上云草稿'));
+  assert.ok(
+    prunePlan.willPreserveLabels.includes('端侧验脸特征索引（配额内保留免重算）'),
+  );
+  assert.ok(l1Plan.willClearLabels.includes('端侧验脸特征索引缓存'));
 
   assert.equal(formatBytesHuman(0), '0 B');
   assert.equal(formatBytesHuman(512), '512 B');
@@ -562,5 +594,110 @@ test('evaluateStorageHealthFindings covers IMAGE_CACHE_NEAR_LIMIT and healthy ve
   );
   assert.equal(nearResult.findings[0].severity, 'warn');
   assert.equal(nearResult.findings[0].recommendedAction, 'prune_quota');
-  assert.ok(nearResult.verifiedContracts.length >= 6);
+  assert.ok(nearResult.verifiedContracts.length >= 7);
+  assert.ok(nearResult.verifiedContracts.includes('端侧验脸特征索引结构健康且容量受控'));
+});
+
+test('evaluateStorageHealthFindings flags FACE_CACHE_CORRUPT_OR_OVERSIZED on corrupt, orphan .tmp, or oversized index', () => {
+  const baseInput = {
+    deviceTotalBytes: 128 * GB,
+    deviceAvailableBytes: 40 * GB,
+    policy: { maxImageCacheMb: 256, autoEnforceOnBackground: true, updatedAt: 1 },
+    totalImageCacheBytes: 10 * MB,
+    totalImageCacheFiles: 20,
+    unsyncedDraftCount: 0,
+    unsyncedDraftBytes: 0,
+    asyncStorageKeys: [],
+    keychainSlots: [],
+  };
+
+  // Case 1: corrupt summary
+  const corruptBuckets = createEmptyBucketReports();
+  const corruptResult = evaluateStorageHealthFindings({
+    ...baseInput,
+    buckets: corruptBuckets,
+    faceCacheSummary: {
+      exists: true,
+      fileBytes: 1024,
+      entryCount: 0,
+      maxEntries: 2000,
+      maxBytes: 1572864,
+      localCount: 0,
+      synologyCount: 0,
+      corrupt: true,
+      oldestUpdatedAt: null,
+      newestUpdatedAt: null,
+    },
+  });
+  const corruptFinding = corruptResult.findings.find(
+    (f) => f.code === 'FACE_CACHE_CORRUPT_OR_OVERSIZED',
+  );
+  assert.ok(corruptFinding);
+  assert.equal(corruptFinding.severity, 'warn');
+  assert.equal(corruptFinding.recommendedAction, 'clear_face_cache');
+  assert.equal(corruptFinding.recommendedActionLabel, '重建验脸索引缓存');
+
+  // Case 2: orphan .tmp inside face_detect_cache bucket
+  const orphanBuckets = createEmptyBucketReports();
+  orphanBuckets.face_detect_cache.bytes = 4096;
+  orphanBuckets.face_detect_cache.fileCount = 2;
+  orphanBuckets.face_detect_cache.orphanTmpCount = 1;
+  orphanBuckets.face_detect_cache.orphanTmpBytes = 2048;
+  const orphanResult = evaluateStorageHealthFindings({
+    ...baseInput,
+    buckets: orphanBuckets,
+  });
+  assert.ok(
+    orphanResult.findings.some((f) => f.code === 'FACE_CACHE_CORRUPT_OR_OVERSIZED'),
+  );
+
+  // Case 3: oversized fileBytes
+  const oversizedBuckets = createEmptyBucketReports();
+  const oversizedResult = evaluateStorageHealthFindings({
+    ...baseInput,
+    buckets: oversizedBuckets,
+    faceCacheSummary: {
+      exists: true,
+      fileBytes: 2 * MB,
+      entryCount: 2000,
+      maxEntries: 2000,
+      maxBytes: 1572864,
+      localCount: 1000,
+      synologyCount: 1000,
+      corrupt: false,
+      oldestUpdatedAt: 1000,
+      newestUpdatedAt: 2000,
+    },
+  });
+  assert.ok(
+    oversizedResult.findings.some((f) => f.code === 'FACE_CACHE_CORRUPT_OR_OVERSIZED'),
+  );
+
+  // Case 4: healthy verifiedContract
+  const healthyBuckets = createEmptyBucketReports();
+  healthyBuckets.face_detect_cache.bytes = 32 * 1024;
+  healthyBuckets.face_detect_cache.fileCount = 1;
+  const healthyResult = evaluateStorageHealthFindings({
+    ...baseInput,
+    buckets: healthyBuckets,
+    faceCacheSummary: {
+      exists: true,
+      fileBytes: 32 * 1024,
+      entryCount: 25,
+      maxEntries: 2000,
+      maxBytes: 1572864,
+      localCount: 10,
+      synologyCount: 15,
+      corrupt: false,
+      oldestUpdatedAt: 1000,
+      newestUpdatedAt: 2000,
+    },
+  });
+  assert.equal(
+    healthyResult.findings.some((f) => f.code === 'FACE_CACHE_CORRUPT_OR_OVERSIZED'),
+    false,
+  );
+  assert.ok(
+    healthyResult.verifiedContracts.includes('端侧验脸特征索引结构健康且容量受控'),
+  );
 });

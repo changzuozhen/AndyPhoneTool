@@ -14,13 +14,14 @@ export interface StorageCachePolicyPrefs {
 export type SandboxBucketId =
   | 'image_cache_tls'
   | 'image_cache_engine'
+  | 'face_detect_cache'
   | 'temp_exports_picker'
   | 'diag_logs'
   | 'system_runtime_cache'
   | 'app_documents'
   | 'unknown_files';
 
-export type CleanupTierId = 'prune_quota' | 'L1' | 'L2' | 'L3';
+export type CleanupTierId = 'prune_quota' | 'face_cache_only' | 'L1' | 'L2' | 'L3';
 
 export interface ScannedFileSummary {
   uri: string;
@@ -105,6 +106,7 @@ export type StorageFindingCode =
   | 'IMAGE_CACHE_OVER_LIMIT'
   | 'IMAGE_CACHE_NEAR_LIMIT'
   | 'IMAGE_CACHE_ORPHAN_OR_DUPLICATE'
+  | 'FACE_CACHE_CORRUPT_OR_OVERSIZED'
   | 'UNSYNCED_CULL_DRAFTS'
   | 'KEYCHAIN_BACKUP_DRIFT'
   | 'KEYCHAIN_SLOT_NEAR_2KB'
@@ -115,6 +117,7 @@ export type StorageFindingCode =
 
 export type StorageRemediationAction =
   | 'prune_quota'
+  | 'clear_face_cache'
   | 'clean_l1'
   | 'clean_l2'
   | 'reconcile_backups'
@@ -129,6 +132,19 @@ export interface StorageHealthFinding {
   evidenceText: string;
   recommendedAction?: StorageRemediationAction;
   recommendedActionLabel?: string;
+}
+
+export interface FaceCacheStorageSummary {
+  exists: boolean;
+  fileBytes: number;
+  entryCount: number;
+  maxEntries: number;
+  maxBytes: number;
+  localCount: number;
+  synologyCount: number;
+  corrupt: boolean;
+  oldestUpdatedAt: number | null;
+  newestUpdatedAt: number | null;
 }
 
 export interface LocalStorageSnapshot {
@@ -146,6 +162,7 @@ export interface LocalStorageSnapshot {
   reclaimableL3Bytes: number;
   unsyncedDraftCount: number;
   unsyncedDraftBytes: number;
+  faceCacheSummary: FaceCacheStorageSummary;
   buckets: Record<SandboxBucketId, StorageBucketReport>;
   asyncStorageTotalBytes: number;
   asyncStorageKeys: AsyncStorageKeyReport[];

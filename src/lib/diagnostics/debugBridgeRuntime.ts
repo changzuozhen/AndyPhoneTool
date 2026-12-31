@@ -2,6 +2,7 @@ import { File } from 'expo-file-system';
 import { AppState, Platform } from 'react-native';
 
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
+import { inspectPersistedFaceIndexSummary } from '@/lib/photo-cull/faceIndexStore';
 import {
   enforceImageCacheQuota,
   measureQuickImageCacheUsage,
@@ -213,6 +214,7 @@ function registerBuiltinProvidersAndActions(): void {
     () => ({
       policy: getCachedStorageCachePolicy(),
       quickCacheUsage: measureQuickImageCacheUsage(),
+      faceCache: inspectPersistedFaceIndexSummary(),
     }),
     '本地存储配额'
   );
@@ -285,6 +287,13 @@ function registerBuiltinProvidersAndActions(): void {
         logActionEvent('debug.cache.clear_foto_api_info', '调试台重置 Foto API info 缓存');
         return { cleared: true };
       },
+    },
+    {
+      name: 'storage.clear_face_cache',
+      label: '清空验脸特征索引',
+      description: '清空端侧验脸持久化索引与内存缓存队列',
+      group: 'cache',
+      run: async () => executeStorageCleanup({ tier: 'face_cache_only' }),
     },
     {
       name: 'storage.inspect',

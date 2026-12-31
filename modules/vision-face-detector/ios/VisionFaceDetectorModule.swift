@@ -240,16 +240,19 @@ public final class VisionFaceDetectorModule: Module {
       let localIdentifier = options["localIdentifier"] as? String
       let requestedMaxDim = (options["maxDimension"] as? NSNumber)?.intValue ?? 1280
       let maxDimension = max(320, min(2048, requestedMaxDim))
+      let fastBoxesOnly = (options["fastBoxesOnly"] as? Bool) ?? false
+      let effectiveMaxDim = fastBoxesOnly ? min(maxDimension, 640) : maxDimension
+      let precision = fastBoxesOnly ? "coarse" : "full"
 
       self.detectionQueue.async {
         let startedAt = CFAbsoluteTimeGetCurrent()
 
         var loaded: LoadedVisionImage?
         if let fileUri, !fileUri.isEmpty {
-          loaded = loadImageFromFileUri(fileUri, maxDimension: maxDimension)
+          loaded = loadImageFromFileUri(fileUri, maxDimension: effectiveMaxDim)
         }
         if loaded == nil, let localIdentifier, !localIdentifier.isEmpty {
-          loaded = loadImageFromPhAsset(localIdentifier, maxDimension: maxDimension)
+          loaded = loadImageFromPhAsset(localIdentifier, maxDimension: effectiveMaxDim)
         }
 
         guard let loaded else {
@@ -260,19 +263,28 @@ public final class VisionFaceDetectorModule: Module {
             "imageHeight": 0,
             "faces": [],
             "durationMs": max(0, elapsedMs),
+            "precision": precision,
           ])
           return
         }
 
-        let request = VNDetectFaceLandmarksRequest()
         let handler = VNImageRequestHandler(
           cgImage: loaded.cgImage,
           orientation: loaded.orientation,
           options: [:]
         )
 
+        let observations: [VNFaceObservation]
         do {
-          try handler.perform([request])
+          if fastBoxesOnly {
+            let request = VNDetectFaceRectanglesRequest()
+            try handler.perform([request])
+            observations = request.results ?? []
+          } else {
+            let request = VNDetectFaceLandmarksRequest()
+            try handler.perform([request])
+            observations = request.results ?? []
+          }
         } catch {
           let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0)
           promise.resolve([
@@ -281,11 +293,11 @@ public final class VisionFaceDetectorModule: Module {
             "imageHeight": loaded.uprightHeight,
             "faces": [],
             "durationMs": max(0, elapsedMs),
+            "precision": precision,
           ])
           return
         }
 
-        let observations = request.results ?? []
         let imgW = Double(max(1, loaded.uprightWidth))
         let imgH = Double(max(1, loaded.uprightHeight))
 
@@ -318,6 +330,34 @@ public final class VisionFaceDetectorModule: Module {
           let yawRad = obs.yaw?.doubleValue
           let rollDeg = rollRad * 180.0 / Double.pi
           let yawDeg = yawRad.map { $0 * 180.0 / Double.pi }
+
+          if fastBoxesOnly {
+            let eyeCenterDict: [String: Double] = [
+              "x": centerX,
+              "y": clamp01(topLeftY + boxHeight * 0.38),
+            ]
+            var faceDict: [String: Any] = [
+              "box": [
+                "x": topLeftX,
+                "y": topLeftY,
+                "width": boxWidth,
+                "height": boxHeight,
+              ],
+              "center": [
+                "x": centerX,
+                "y": centerY,
+              ],
+              "eyeCenter": eyeCenterDict,
+              "blinkSuspected": false,
+              "confidence": Double(obs.confidence),
+              "rollDeg": rollDeg,
+            ]
+            if let yawDeg {
+              faceDict["yawDeg"] = yawDeg
+            }
+            rawFaces.append(RawFace(dict: faceDict, centerX: centerX, centerY: centerY))
+            continue
+          }
 
           let leftEyeMetric = computeEyeMetric(
             region: obs.landmarks?.leftEye,
@@ -425,6 +465,7 @@ public final class VisionFaceDetectorModule: Module {
           "imageHeight": loaded.uprightHeight,
           "faces": indexedFaces,
           "durationMs": max(0, elapsedMs),
+          "precision": precision,
         ])
       }
     }

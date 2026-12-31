@@ -86,6 +86,7 @@ interface Props {
   detectedFaces?: DetectedFace[];
   faceInspectActive?: boolean;
   activeFaceIndex?: number;
+  heldFaceAnchor?: { x: number; y: number; boxWidth?: number } | null;
   gestureMode?: CullGestureMode;
   canStepPrev?: boolean;
   canStepNext?: boolean;
@@ -113,6 +114,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       detectedFaces = EMPTY_FACES,
       faceInspectActive = false,
       activeFaceIndex = 0,
+      heldFaceAnchor = null,
       gestureMode = 'four_way',
       canStepPrev = false,
       canStepNext = false,
@@ -289,6 +291,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const prevFaceInspectRef = useRef<boolean>(false);
     const prevFaceIndexRef = useRef<number>(activeFaceIndex);
+    const wasHoldingFaceAnchorRef = useRef<boolean>(false);
 
     useEffect(() => {
       const assetChanged = prevAssetIdRef.current !== asset.id;
@@ -300,6 +303,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       prevFaceIndexRef.current = activeFaceIndex;
 
       if (assetChanged || becameTop) {
+        wasHoldingFaceAnchorRef.current = false;
         isFlyingOutRef.current = false;
         translateX.value = 0;
         translateY.value = 0;
@@ -316,6 +320,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       }
 
       if (!isTop) {
+        wasHoldingFaceAnchorRef.current = false;
         scaleSV.value = MIN_ZOOM;
         panX.value = 0;
         panY.value = 0;
@@ -330,6 +335,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           : null;
 
       if (activeFace) {
+        const microPanFromAnchor =
+          wasHoldingFaceAnchorRef.current && !assetChanged && !becameTop;
+        wasHoldingFaceAnchorRef.current = false;
         const target = computeFaceFocusTransform({
           face: activeFace,
           viewportW: viewportW.value,
@@ -342,14 +350,51 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           panX.value = target.panX;
           panY.value = target.panY;
         } else {
-          scaleSV.value = withTiming(target.scale, { duration: 190 });
-          panX.value = withTiming(target.panX, { duration: 190 });
-          panY.value = withTiming(target.panY, { duration: 190 });
+          const duration = microPanFromAnchor ? 140 : 190;
+          scaleSV.value = withTiming(target.scale, { duration });
+          panX.value = withTiming(target.panX, { duration });
+          panY.value = withTiming(target.panY, { duration });
         }
         lastReportedZoomSV.value = target.scale;
         setDisplayZoom(Number(target.scale.toFixed(2)));
         return;
       }
+
+      if (faceInspectActive && heldFaceAnchor) {
+        wasHoldingFaceAnchorRef.current = true;
+        const boxW = Math.min(0.45, Math.max(0.06, heldFaceAnchor.boxWidth ?? 0.14));
+        const syntheticTarget = {
+          center: { x: heldFaceAnchor.x, y: heldFaceAnchor.y },
+          eyeCenter: { x: heldFaceAnchor.x, y: heldFaceAnchor.y },
+          box: {
+            x: Math.max(0, Math.min(1 - boxW, heldFaceAnchor.x - boxW / 2)),
+            y: Math.max(0, Math.min(1 - boxW, heldFaceAnchor.y - boxW / 2)),
+            width: boxW,
+            height: boxW,
+          },
+        };
+        const target = computeFaceFocusTransform({
+          face: syntheticTarget,
+          viewportW: viewportW.value,
+          viewportH: viewportH.value,
+          imageW: asset.width || imgW.value,
+          imageH: asset.height || imgH.value,
+        });
+        if (assetChanged || becameTop) {
+          scaleSV.value = target.scale;
+          panX.value = target.panX;
+          panY.value = target.panY;
+        } else {
+          scaleSV.value = withTiming(target.scale, { duration: 140 });
+          panX.value = withTiming(target.panX, { duration: 140 });
+          panY.value = withTiming(target.panY, { duration: 140 });
+        }
+        lastReportedZoomSV.value = target.scale;
+        setDisplayZoom(Number(target.scale.toFixed(2)));
+        return;
+      }
+
+      wasHoldingFaceAnchorRef.current = false;
 
       if (inspectToggledOff && zoomLockMode !== 'face_track' && !zoomLocked) {
         scaleSV.value = withTiming(MIN_ZOOM, { duration: 190 });
@@ -426,6 +471,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       dragY,
       faceInspectActive,
       hadActiveDragOrPinchSV,
+      heldFaceAnchor,
       imgH,
       imgW,
       isPinching,

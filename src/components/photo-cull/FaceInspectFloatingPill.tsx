@@ -7,7 +7,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import React, { useEffect } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   useAnimatedProps,
   useAnimatedStyle,
@@ -26,6 +26,9 @@ interface Props {
   inspectActive: boolean;
   activeFaceIndex: number;
   faceTrackLocked?: boolean;
+  detecting?: boolean;
+  pendingLatch?: boolean;
+  coarseOnly?: boolean;
   dragX: SharedValue<number>;
   dragY: SharedValue<number>;
   onPressMain: () => void;
@@ -38,6 +41,9 @@ export function FaceInspectFloatingPill({
   inspectActive,
   activeFaceIndex,
   faceTrackLocked = false,
+  detecting = false,
+  pendingLatch = false,
+  coarseOnly = false,
   dragX,
   dragY,
   onPressMain,
@@ -49,6 +55,9 @@ export function FaceInspectFloatingPill({
     inspectActive,
     activeFaceIndex,
     faceTrackLocked,
+    detecting,
+    pendingLatch,
+    coarseOnly,
   });
 
   const pulseScale = useSharedValue(1);
@@ -89,6 +98,7 @@ export function FaceInspectFloatingPill({
         <View
           style={[
             styles.pillContainer,
+            model.isDetecting && styles.pillContainerDetecting,
             inspectActive && styles.pillContainerInspect,
             model.hasBlinkWarning && styles.pillContainerBlink,
           ]}
@@ -103,20 +113,37 @@ export function FaceInspectFloatingPill({
             hitSlop={{ top: 6, bottom: 6, left: 6, right: model.showCloseButton ? 2 : 6 }}
             accessibilityRole="button"
             accessibilityLabel={
-              inspectActive
-                ? `当前人脸 ${model.mainLabel}，点此切换下一张人脸`
-                : `验脸：${model.mainLabel}`
+              model.isPendingLatch
+                ? '人脸识别中，已预约自动聚焦'
+                : model.isDetecting
+                  ? '正在识脸…'
+                  : inspectActive
+                    ? `当前人脸 ${model.mainLabel}，点此切换下一张人脸`
+                    : `验脸：${model.mainLabel}`
             }
             style={({ pressed }) => [
               styles.mainTouchArea,
               pressed && { opacity: 0.78 },
             ]}
           >
-            <Text style={styles.emojiIcon}>🙂</Text>
+            {model.isDetecting ? (
+              model.isPendingLatch ? (
+                <Ionicons name="hourglass-outline" size={13} color={AppTheme.accent} />
+              ) : (
+                <ActivityIndicator
+                  size="small"
+                  color={AppTheme.accent}
+                  style={styles.detectingSpinner}
+                />
+              )
+            ) : (
+              <Text style={styles.emojiIcon}>🙂</Text>
+            )}
             {model.hasBlinkWarning && <View style={styles.blinkDot} />}
             <Text
               style={[
                 styles.mainText,
+                model.isDetecting && { color: AppTheme.accent },
                 model.hasBlinkWarning && { color: AppTheme.accentWarm },
               ]}
               numberOfLines={1}
@@ -224,6 +251,10 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(77, 163, 255, 0.72)',
     backgroundColor: 'rgba(12, 16, 26, 0.94)',
   },
+  pillContainerDetecting: {
+    borderColor: 'rgba(77, 163, 255, 0.52)',
+    backgroundColor: 'rgba(12, 16, 26, 0.9)',
+  },
   pillContainerBlink: {
     borderColor: 'rgba(255, 179, 71, 0.82)',
     backgroundColor: 'rgba(24, 17, 10, 0.94)',
@@ -234,6 +265,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 12,
+  },
+  detectingSpinner: {
+    width: 14,
+    height: 14,
+    transform: [{ scale: 0.72 }],
   },
   emojiIcon: {
     fontSize: 13,

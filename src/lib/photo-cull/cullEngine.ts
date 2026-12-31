@@ -1754,11 +1754,14 @@ export interface FaceInspectPillModel {
   showNextChevron: boolean;
   showCloseButton: boolean;
   faceTrackLocked?: boolean;
+  isDetecting?: boolean;
+  isPendingLatch?: boolean;
+  isCoarse?: boolean;
 }
 
 /**
  * 计算画布右下角悬浮验脸胶囊的三态显示模型：
- * - 0 人脸：隐藏；
+ * - 0 人脸：若处于 pendingLatch 显示「即将聚焦…」；若处于 detecting 显示「识脸中…」；否则隐藏；
  * - 1x 待检态：显示「验脸 / 验脸 N」或「疑似闭眼 / N · 疑似闭眼」；
  * - 巡检放大态：显示「k/N」或「k/N · 疑似闭眼」+ 多人下一张箭头 + 独立关闭按钮 ×。
  */
@@ -1767,12 +1770,47 @@ export function resolveFaceInspectPillModel(params: {
   inspectActive: boolean;
   activeFaceIndex: number;
   faceTrackLocked?: boolean;
+  detecting?: boolean;
+  pendingLatch?: boolean;
+  coarseOnly?: boolean;
 }): FaceInspectPillModel {
-  const { faces, inspectActive, activeFaceIndex, faceTrackLocked } = params;
+  const {
+    faces,
+    inspectActive,
+    activeFaceIndex,
+    faceTrackLocked,
+    detecting,
+    pendingLatch,
+    coarseOnly,
+  } = params;
   const total = faces.length;
   const trackPatch =
     typeof faceTrackLocked === 'boolean' ? { faceTrackLocked } : {};
   if (total === 0) {
+    if (pendingLatch) {
+      return {
+        visible: true,
+        mainLabel: '即将聚焦…',
+        hasBlinkWarning: false,
+        showNextChevron: false,
+        showCloseButton: true,
+        isDetecting: true,
+        isPendingLatch: true,
+        ...trackPatch,
+      };
+    }
+    if (detecting) {
+      return {
+        visible: true,
+        mainLabel: '识脸中…',
+        hasBlinkWarning: false,
+        showNextChevron: false,
+        showCloseButton: inspectActive,
+        isDetecting: true,
+        isPendingLatch: false,
+        ...trackPatch,
+      };
+    }
     return {
       visible: false,
       mainLabel: '',
@@ -1782,6 +1820,8 @@ export function resolveFaceInspectPillModel(params: {
       ...trackPatch,
     };
   }
+
+  const coarsePatch = coarseOnly ? { isCoarse: true } : {};
 
   if (!inspectActive) {
     const anyBlink = faces.some((f) => f.blinkSuspected);
@@ -1793,6 +1833,7 @@ export function resolveFaceInspectPillModel(params: {
         showNextChevron: false,
         showCloseButton: false,
         ...trackPatch,
+        ...coarsePatch,
       };
     }
     return {
@@ -1802,6 +1843,7 @@ export function resolveFaceInspectPillModel(params: {
       showNextChevron: false,
       showCloseButton: false,
       ...trackPatch,
+      ...coarsePatch,
     };
   }
 
@@ -1815,5 +1857,6 @@ export function resolveFaceInspectPillModel(params: {
     showNextChevron: total >= 2,
     showCloseButton: true,
     ...trackPatch,
+    ...coarsePatch,
   };
 }
