@@ -57,10 +57,15 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
+import { CullGestureGuideOverlay } from '@/components/photo-cull/CullGestureGuideOverlay';
 import { DeckExitConfirmSheet } from '@/components/photo-cull/DeckExitConfirmSheet';
 import { FaceInspectFloatingPill } from '@/components/photo-cull/FaceInspectFloatingPill';
 import { NasOneStarCleanupModal } from '@/components/photo-cull/NasOneStarCleanupModal';
 import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
+import {
+  PhotoInfoOverlay,
+  PinnedExifHudStrip,
+} from '@/components/photo-cull/PhotoInfoOverlay';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
 import {
   SwipeDeckCard,
@@ -135,6 +140,18 @@ import { getDemoFaceDetectionResult, loadDemoAssets } from '@/lib/photo-cull/dem
 import { FaceDetectionLruQueue } from '@/lib/photo-cull/faceDetectionQueue';
 import { cycleFaceIndex, matchFaceAcrossFrames } from '@/lib/photo-cull/faceZoomMath';
 import {
+  type GestureGuideTab,
+  hasSeenFaceInspectGuide,
+  markFaceInspectGuideSeen,
+  resolveInitialGuideTab,
+  shouldAutoShowFaceInspectGuide,
+} from '@/lib/photo-cull/gestureGuideModel';
+import {
+  configureCullImageCachesOnce,
+  createSlidingWindowPrefetchController,
+  type SlidingWindowPrefetchController,
+} from '@/lib/photo-cull/imageCacheManager';
+import {
   commitLocalFavoritesAndAlbums,
   commitLocalTrashBatch,
   fetchLocalAssetsPage,
@@ -142,6 +159,14 @@ import {
   openLimitedLibraryPicker,
   requestLocalPhotoPermission,
 } from '@/lib/photo-cull/localMediaProvider';
+import {
+  type NormalizedPhotoMetadata,
+  PhotoMetadataLruCache,
+} from '@/lib/photo-cull/photoMetadata';
+import {
+  buildInstantAssetMetadata,
+  fetchAssetRichMetadata,
+} from '@/lib/photo-cull/photoMetadataFetcher';
 import {
   clearFotoApiInfoCache,
   deleteNasPhotoGroups,
@@ -187,7 +212,6 @@ import {
   formatBytes,
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
-  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
@@ -227,6 +251,8 @@ const PHOTO_CULL_NAS_ACCESSORY_IDS = {
   password: 'photo-cull-nas-password-kb',
   otp: 'photo-cull-nas-otp-kb',
 } as const;
+
+const PIN_EXIF_HUD_V1_KEY = 'andyphonetool.photo_cull.pin_exif_hud.v1';
 
 const DEFAULT_LOCAL_CAPSULES: QuickCapsule[] = [
   {
@@ -438,6 +464,25 @@ export default function PhotoCullScreen() {
     asset: CullAsset;
   } | null>(null);
 
+  const prefetchControllerRef = useRef<SlidingWindowPrefetchController | null>(null);
+  if (!prefetchControllerRef.current) {
+    prefetchControllerRef.current = createSlidingWindowPrefetchController();
+  }
+  const metadataCacheRef = useRef(new PhotoMetadataLruCache(128));
+  const [pinnedExifHud, setPinnedExifHud] = useState(false);
+  const [photoInfoModalOpen, setPhotoInfoModalOpen] = useState(false);
+  const [photoInfoTargetAsset, setPhotoInfoTargetAsset] = useState<CullAsset | null>(null);
+  const [photoInfoLoading, setPhotoInfoLoading] = useState(false);
+  const [activePhotoMetadata, setActivePhotoMetadata] = useState<NormalizedPhotoMetadata | null>(
+    null,
+  );
+  const resumePreviewAfterInfoRef = useRef<{
+    mode: 'review' | 'asset';
+    asset: CullAsset;
+  } | null>(null);
+  const infoResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const photoInfoRequestSeqRef = useRef(0);
+
   // 群晖 NAS 相册会话（QuickConnect / 直连 + 两段式 OTP + 可信设备 device_id，无目录/空间输入强绑定）
   const [nasCfg, setNasCfg] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
   const [fotoSid, setFotoSid] = useState<string | null>(null);
@@ -459,7 +504,6 @@ export default function PhotoCullScreen() {
   const [clipboardHasContent, setClipboardHasContent] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
   const [secureSignInNotice, setSecureSignInNotice] = useState<string | null>(null);
-  const [shortcutGuideExpanded, setShortcutGuideExpanded] = useState(false);
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
   const [logoutClearDeviceTrust, setLogoutClearDeviceTrust] = useState(true);
   const [logoutBusy, setLogoutBusy] = useState(false);
@@ -498,17 +542,31 @@ export default function PhotoCullScreen() {
   const rightEdgeFlashOpacity = useSharedValue(0);
   const undoPillScale = useSharedValue(1);
   const [boundaryNotice, setBoundaryNotice] = useState<string | null>(null);
+  const [edgeFlashIntent, setEdgeFlashIntent] = useState<'photo' | 'face' | null>(null);
   const boundaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    configureCullImageCachesOnce();
+    let mounted = true;
+    void AsyncStorage.getItem(PIN_EXIF_HUD_V1_KEY)
+      .then((val) => {
+        if (mounted && val === '1') {
+          setPinnedExifHud(true);
+        }
+      })
+      .catch(() => {});
     return () => {
+      mounted = false;
       if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
       if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
+      if (infoResumeTimerRef.current) clearTimeout(infoResumeTimerRef.current);
+      prefetchControllerRef.current?.dispose();
     };
   }, []);
 
   const triggerEdgeTapFeedback = useCallback(
-    (side: 'left' | 'right', kind: 'step' | 'boundary') => {
+    (side: 'left' | 'right', kind: 'step' | 'boundary', intent?: 'photo' | 'face') => {
+      setEdgeFlashIntent(intent ?? null);
       const targetSV = side === 'left' ? leftEdgeFlashOpacity : rightEdgeFlashOpacity;
       const peak = kind === 'step' ? 0.94 : 0.42;
       targetSV.value = withSequence(
@@ -591,7 +649,6 @@ export default function PhotoCullScreen() {
       setOtpRequiredNotice(notice ?? null);
       setClipboardNotice(null);
       setSecureSignInNotice(null);
-      setShortcutGuideExpanded(false);
       lastAutoSubmittedOtpRef.current = null;
       clearNasModalErrors();
       setPendingCertTrust(null);
@@ -612,7 +669,6 @@ export default function PhotoCullScreen() {
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
     setSecureSignInNotice(null);
-    setShortcutGuideExpanded(false);
     setNasModalOpen(true);
   }, [clearNasModalErrors]);
 
@@ -626,7 +682,6 @@ export default function PhotoCullScreen() {
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
     setSecureSignInNotice(null);
-    setShortcutGuideExpanded(false);
     preJumpClipboardRef.current = null;
     lastAutoSubmittedOtpRef.current = null;
     setNasModalOpen(false);
@@ -764,6 +819,8 @@ export default function PhotoCullScreen() {
     pendingMutationsCount: Object.keys(deckState.pendingMutations).length,
     hasMoreAssets,
     requestEpoch: requestEpochRef.current,
+    prefetchStats: prefetchControllerRef.current?.getStats() ?? null,
+    metadataCacheSize: metadataCacheRef.current.size,
   };
 
   useEffect(() => {
@@ -802,6 +859,7 @@ export default function PhotoCullScreen() {
 
     const hasOpenOverlay =
       Boolean(previewState) ||
+      photoInfoModalOpen ||
       exitSheetOpen ||
       nasModalOpen ||
       logoutModalOpen ||
@@ -847,6 +905,7 @@ export default function PhotoCullScreen() {
     handleUndo,
     logoutModalOpen,
     nasModalOpen,
+    photoInfoModalOpen,
     presetModalState.open,
     previewState,
     resetConfirmOpen,
@@ -866,6 +925,7 @@ export default function PhotoCullScreen() {
 
   // 切卡或离开滑卡台时重置拖拽共享值、胶囊暂存与首尾边界提示
   const currentDeckAssetId = deckState.assets[deckState.currentIndex]?.id ?? null;
+  const prevDeckAsset = deckState.currentIndex > 0 ? deckState.assets[deckState.currentIndex - 1] ?? null : null;
   const currentDeckAsset = deckState.assets[deckState.currentIndex] ?? null;
   const nextDeckAsset = deckState.assets[deckState.currentIndex + 1] ?? null;
 
@@ -880,6 +940,19 @@ export default function PhotoCullScreen() {
   });
   const [zoomLockMode, setZoomLockMode] = useState<ZoomLockMode>('off');
   const trackedFaceAnchorRef = useRef<{ x: number; y: number; boxWidth?: number } | null>(null);
+  const preserveFaceInspectAcrossStepRef = useRef(false);
+  const [guideHasSeen, setGuideHasSeen] = useState(false);
+  const [guideHydrated, setGuideHydrated] = useState(false);
+  const [guideModalState, setGuideModalState] = useState<{
+    open: boolean;
+    tab: GestureGuideTab;
+    autoTriggered: boolean;
+  }>({
+    open: false,
+    tab: 'deck_1x',
+    autoTriggered: false,
+  });
+  const wasFaceInspectActiveRef = useRef(false);
   const resolvedNasUrisRef = useRef(resolvedNasUris);
   resolvedNasUrisRef.current = resolvedNasUris;
   const nasCfgRef = useRef(nasCfg);
@@ -982,6 +1055,13 @@ export default function PhotoCullScreen() {
         run: () => runAssetFaceDetection(nextDeckAsset),
       });
     }
+    if (prevDeckAsset) {
+      targets.push({
+        assetId: prevDeckAsset.id,
+        priority: 2,
+        run: () => runAssetFaceDetection(prevDeckAsset),
+      });
+    }
 
     queue.scheduleWindow(targets, (result) => {
       setFaceDetectionMap((prev) => {
@@ -989,7 +1069,7 @@ export default function PhotoCullScreen() {
         return { ...prev, [result.assetId]: result };
       });
     });
-  }, [currentDeckAsset, nextDeckAsset, runAssetFaceDetection, viewMode]);
+  }, [currentDeckAsset, nextDeckAsset, prevDeckAsset, runAssetFaceDetection, viewMode]);
 
   useEffect(() => {
     dragX.value = 0;
@@ -998,13 +1078,17 @@ export default function PhotoCullScreen() {
     setBoundaryNotice(null);
   }, [currentDeckAssetId, dragX, dragY, viewMode]);
 
-  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 自动追焦同行主角；非追脸锁模式切卡恢复 1x
+  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 与连拍连续验脸自动追焦同行主角；非追脸锁且未跨步延续时恢复 1x
   useEffect(() => {
     if (viewMode !== 'deck' || !currentDeckAssetId) {
+      preserveFaceInspectAcrossStepRef.current = false;
       setFaceInspectState((prev) => (prev.active ? { active: false, faceIndex: 0 } : prev));
+      if (viewMode !== 'deck') {
+        setGuideModalState((prev) => (prev.open ? { ...prev, open: false } : prev));
+      }
       return;
     }
-    if (zoomLockMode === 'face_track') {
+    if (zoomLockMode === 'face_track' || preserveFaceInspectAcrossStepRef.current) {
       if (currentAssetFaces.length > 0) {
         const matched = matchFaceAcrossFrames(trackedFaceAnchorRef.current, currentAssetFaces);
         const idx = matched ? Math.max(0, matched.index - 1) : 0;
@@ -1023,6 +1107,47 @@ export default function PhotoCullScreen() {
     }
     setFaceInspectState({ active: false, faceIndex: 0 });
   }, [currentAssetFaces, currentDeckAssetId, viewMode, zoomLockMode]);
+
+  useEffect(() => {
+    let mounted = true;
+    void hasSeenFaceInspectGuide(AsyncStorage)
+      .then((seen) => {
+        if (mounted) {
+          setGuideHasSeen(seen);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mounted) {
+          setGuideHydrated(true);
+        }
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const wasActive = wasFaceInspectActiveRef.current;
+    wasFaceInspectActiveRef.current = faceInspectState.active;
+    if (
+      viewMode === 'deck' &&
+      shouldAutoShowFaceInspectGuide({
+        faceInspectActive: faceInspectState.active,
+        wasFaceInspectActive: wasActive,
+        hasSeenGuide: guideHasSeen,
+        guideHydrated,
+      })
+    ) {
+      setGuideHasSeen(true);
+      void markFaceInspectGuideSeen(AsyncStorage);
+      setGuideModalState({
+        open: true,
+        tab: 'face_inspect',
+        autoTriggered: true,
+      });
+    }
+  }, [faceInspectState.active, guideHasSeen, guideHydrated, viewMode]);
 
   useEffect(() => {
     if (deckState.history.length > 0) {
@@ -1325,6 +1450,7 @@ export default function PhotoCullScreen() {
       setFaceDetectionMap({});
       faceQueueRef.current?.clear();
       inFlightThumbKeysRef.current.clear();
+      prefetchControllerRef.current?.reset();
       rebuildDeckForSource(
         targetSource,
         targetServerKey,
@@ -1964,22 +2090,8 @@ export default function PhotoCullScreen() {
     source,
   ]);
 
-  // 滑卡临近末尾（剩余 <= 8 张）时自动无感增量加载下一页
-  useEffect(() => {
-    if (viewMode !== 'deck' || !hasMoreAssets || loading || loadingMore) return;
-    const remaining = deckState.assets.length - deckState.currentIndex;
-    if (remaining <= 8) {
-      void handleLoadMoreAssets();
-    }
-  }, [
-    deckState.assets.length,
-    deckState.currentIndex,
-    handleLoadMoreAssets,
-    hasMoreAssets,
-    loading,
-    loadingMore,
-    viewMode,
-  ]);
+  const handleLoadMoreAssetsRef = useRef(handleLoadMoreAssets);
+  handleLoadMoreAssetsRef.current = handleLoadMoreAssets;
 
   const handleSourceSwitch = (next: PhotoSourceKind) => {
     logActionEvent('cull.source.switch', `切换数据源：${source} -> ${next}`, {
@@ -2033,6 +2145,7 @@ export default function PhotoCullScreen() {
       meta: { filter: nextFilter },
     });
     setNasRatingFilter(nextFilter);
+    prefetchControllerRef.current?.reset();
     rebuildDeckForSource(
       'synology',
       activeNasServerKey,
@@ -2208,6 +2321,7 @@ export default function PhotoCullScreen() {
         setFaceInspectState({ active: true, faceIndex: idx });
       }
     } else if (next.mode === 'off') {
+      preserveFaceInspectAcrossStepRef.current = false;
       trackedFaceAnchorRef.current = null;
       setFaceInspectState({ active: false, faceIndex: 0 });
     } else {
@@ -2252,6 +2366,7 @@ export default function PhotoCullScreen() {
   );
 
   const handleExitFaceInspect = useCallback(() => {
+    preserveFaceInspectAcrossStepRef.current = false;
     setFaceInspectState({ active: false, faceIndex: 0 });
     if (zoomLockMode === 'face_track') {
       setZoomLockMode('off');
@@ -2281,6 +2396,9 @@ export default function PhotoCullScreen() {
 
   const handleCapsulePress = useCallback(
     (capsule: QuickCapsule) => {
+      if (zoomLockMode !== 'face_track') {
+        preserveFaceInspectAcrossStepRef.current = false;
+      }
       if (topCardRef.current) {
         pendingCapsuleRef.current = capsule;
         topCardRef.current.triggerSwipe(capsule.decision);
@@ -2288,11 +2406,14 @@ export default function PhotoCullScreen() {
         dispatchDeck({ type: 'DECIDE_CURRENT', decision: capsule.decision, capsule });
       }
     },
-    [dispatchDeck],
+    [dispatchDeck, zoomLockMode],
   );
 
   const handleCardSwipeDecision = useCallback(
     (decision: CullDecision) => {
+      if (zoomLockMode !== 'face_track') {
+        preserveFaceInspectAcrossStepRef.current = false;
+      }
       const cap = pendingCapsuleRef.current;
       pendingCapsuleRef.current = null;
       if (cap && cap.decision === decision) {
@@ -2301,7 +2422,7 @@ export default function PhotoCullScreen() {
         dispatchDeck({ type: 'DECIDE_CURRENT', decision });
       }
     },
-    [dispatchDeck],
+    [dispatchDeck, zoomLockMode],
   );
 
   const refreshTrustStatus = useCallback(
@@ -2397,17 +2518,8 @@ export default function PhotoCullScreen() {
     });
     const res = await launchSynologySecureSignIn();
     if (!res.ok) {
-      setSecureSignInNotice(res.message ?? '未能自动拉起 Secure SignIn，请手动打开并复制 6 位动态码');
-      if (Platform.OS === 'ios') {
-        setShortcutGuideExpanded(true);
-      }
+      setSecureSignInNotice(res.message ?? '未能拉起群晖 Secure SignIn');
     }
-  };
-
-  const handleCopyShortcutName = async () => {
-    await Clipboard.setStringAsync(SECURE_SIGNIN_IOS_SHORTCUT_NAME);
-    preJumpClipboardRef.current = SECURE_SIGNIN_IOS_SHORTCUT_NAME;
-    setSecureSignInNotice(`已复制快捷指令名称「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」`);
   };
 
   const handlePasteOtpFromClipboard = async () => {
@@ -2448,7 +2560,7 @@ export default function PhotoCullScreen() {
       const pending = targets.filter((it) => {
         if (!it) return false;
         const key = `${it.id}:${variant}`;
-        return !resolvedNasUris[key] && !inFlightThumbKeysRef.current.has(key);
+        return !resolvedNasUrisRef.current[key] && !inFlightThumbKeysRef.current.has(key);
       });
       if (pending.length === 0) return;
 
@@ -2481,37 +2593,76 @@ export default function PhotoCullScreen() {
         setResolvedNasUris((prev) => ({ ...prev, ...updates }));
       }
     },
-    [nasCfg, resolvedNasUris, source],
+    [nasCfg, source],
   );
 
   useEffect(() => {
-    if (source !== 'synology' || nasCfg.scheme !== 'https') return;
-    const isRelay = nasCfg.resolvedRoute === 'relay';
-    if (viewMode === 'deck') {
-      const start = Math.max(0, isRelay ? deckState.currentIndex : deckState.currentIndex - 1);
-      const end = Math.min(
-        deckState.assets.length,
-        deckState.currentIndex + (isRelay ? 2 : 5),
-      );
-      void resolveThumbBatch(deckState.assets.slice(start, end), 'preview');
-      const filmStart = Math.max(0, deckState.currentIndex - (isRelay ? 3 : 5));
-      const filmEnd = Math.min(
-        deckState.assets.length,
-        deckState.currentIndex + (isRelay ? 4 : 6),
-      );
-      void resolveThumbBatch(deckState.assets.slice(filmStart, filmEnd), 'thumb');
-    } else if (viewMode === 'review') {
+    if (viewMode === 'deck' && deckState.assets.length > 0) {
+      const pinnedIds = [
+        prevDeckAsset?.id,
+        currentDeckAsset?.id,
+        nextDeckAsset?.id,
+        photoInfoTargetAsset?.id,
+        previewState?.asset.id,
+      ].filter((id): id is string => Boolean(id));
+      prefetchControllerRef.current?.sync({
+        source,
+        assets: deckState.assets,
+        currentIndex: deckState.currentIndex,
+        nasCfg,
+        resolvedUriMap: resolvedNasUrisRef.current,
+        pinnedAssetIds: pinnedIds,
+        hasMoreAssets,
+        loadingMore: loading || loadingMore,
+        onResolvedPatch: (patch) => {
+          setResolvedNasUris((prev) => ({ ...prev, ...patch }));
+        },
+        onEvictResolvedKeys: (keys) => {
+          if (keys.length === 0) return;
+          setResolvedNasUris((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const k of keys) {
+              if (k in next) {
+                delete next[k];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        },
+        onLoadNextPage: () => {
+          void handleLoadMoreAssetsRef.current();
+        },
+      });
+    } else if (
+      viewMode === 'deck' &&
+      deckState.assets.length === 0 &&
+      hasMoreAssets &&
+      !loading &&
+      !loadingMore
+    ) {
+      void handleLoadMoreAssetsRef.current();
+    } else if (viewMode === 'review' && source === 'synology' && nasCfg.scheme === 'https') {
+      const isRelay = nasCfg.resolvedRoute === 'relay';
       const targets = Object.values(deckState.pendingMutations)
         .map((m) => m.asset)
         .slice(0, isRelay ? 24 : 48);
       void resolveThumbBatch(targets, 'thumb');
     }
   }, [
+    currentDeckAsset?.id,
     deckState.assets,
     deckState.currentIndex,
     deckState.pendingMutations,
-    nasCfg.resolvedRoute,
-    nasCfg.scheme,
+    hasMoreAssets,
+    loading,
+    loadingMore,
+    nasCfg,
+    nextDeckAsset?.id,
+    photoInfoTargetAsset?.id,
+    prevDeckAsset?.id,
+    previewState?.asset.id,
     resolveThumbBatch,
     source,
     viewMode,
@@ -2798,6 +2949,8 @@ export default function PhotoCullScreen() {
         setHasTrustedDevice(false);
       }
       setResolvedNasUris({});
+      metadataCacheRef.current.clear();
+      prefetchControllerRef.current?.reset();
       setPostCommitStarBatchDone(false);
       setPostCommitOneStarAssets([]);
       setCleanupCandidates([]);
@@ -2865,6 +3018,7 @@ export default function PhotoCullScreen() {
     void saveResumeBookmarksV1(AsyncStorage, nextBookmarks).catch(() => {});
     setResumedBannerText(null);
     setResetConfirmOpen(false);
+    prefetchControllerRef.current?.reset();
     const targetServerKey = source === 'synology' ? activeNasServerKey : source;
     rebuildDeckForSource(source, targetServerKey, allAssets, scope, sortOrder, activeMonthKey, nasRatingFilter, {
       preserveBookmark: false,
@@ -3191,6 +3345,161 @@ export default function PhotoCullScreen() {
       }}
     />
   );
+
+  const handleTogglePinnedExifHud = useCallback(() => {
+    setPinnedExifHud((prev) => {
+      const next = !prev;
+      void AsyncStorage.setItem(PIN_EXIF_HUD_V1_KEY, next ? '1' : '0').catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleOpenPhotoInfoFromDeck = useCallback((asset: CullAsset) => {
+    if (infoResumeTimerRef.current) {
+      clearTimeout(infoResumeTimerRef.current);
+      infoResumeTimerRef.current = null;
+    }
+    resumePreviewAfterInfoRef.current = null;
+    setPhotoInfoTargetAsset(asset);
+    const cached = metadataCacheRef.current.get(asset.id);
+    setActivePhotoMetadata(cached ?? buildInstantAssetMetadata(asset));
+    setPhotoInfoLoading(!cached);
+    setPhotoInfoModalOpen(true);
+  }, []);
+
+  const handleOpenPhotoInfoFromPreview = useCallback(
+    (asset: CullAsset) => {
+      if (infoResumeTimerRef.current) {
+        clearTimeout(infoResumeTimerRef.current);
+        infoResumeTimerRef.current = null;
+      }
+      resumePreviewAfterInfoRef.current = previewState;
+      setPhotoInfoTargetAsset(asset);
+      const cached = metadataCacheRef.current.get(asset.id);
+      setActivePhotoMetadata(cached ?? buildInstantAssetMetadata(asset));
+      setPhotoInfoLoading(!cached);
+      setPreviewState(null);
+      if (Platform.OS === 'ios') {
+        infoResumeTimerRef.current = setTimeout(() => {
+          infoResumeTimerRef.current = null;
+          setPhotoInfoModalOpen(true);
+        }, 80);
+      } else {
+        setPhotoInfoModalOpen(true);
+      }
+    },
+    [previewState],
+  );
+
+  const handleClosePhotoInfo = useCallback(() => {
+    if (infoResumeTimerRef.current) {
+      clearTimeout(infoResumeTimerRef.current);
+      infoResumeTimerRef.current = null;
+    }
+    setPhotoInfoModalOpen(false);
+    const resumePreview = resumePreviewAfterInfoRef.current;
+    resumePreviewAfterInfoRef.current = null;
+    if (resumePreview) {
+      if (Platform.OS === 'ios') {
+        infoResumeTimerRef.current = setTimeout(() => {
+          infoResumeTimerRef.current = null;
+          setPreviewState(resumePreview);
+        }, 80);
+      } else {
+        setPreviewState(resumePreview);
+      }
+    }
+  }, []);
+
+  const activeInfoTarget = useMemo<CullAsset | null>(() => {
+    if (photoInfoModalOpen && photoInfoTargetAsset) {
+      return photoInfoTargetAsset;
+    }
+    if (viewMode === 'deck' && pinnedExifHud && currentDeckAsset) {
+      return currentDeckAsset;
+    }
+    return null;
+  }, [currentDeckAsset, photoInfoModalOpen, photoInfoTargetAsset, pinnedExifHud, viewMode]);
+
+  useEffect(() => {
+    if (!activeInfoTarget) {
+      setPhotoInfoLoading(false);
+      return;
+    }
+
+    const target = activeInfoTarget;
+    const reqSeq = ++photoInfoRequestSeqRef.current;
+    const cached = metadataCacheRef.current.get(target.id);
+    if (cached) {
+      setActivePhotoMetadata(cached);
+      setPhotoInfoLoading(false);
+    } else {
+      setActivePhotoMetadata(buildInstantAssetMetadata(target));
+      setPhotoInfoLoading(true);
+      void fetchAssetRichMetadata({
+        asset: target,
+        nasCfg,
+        fotoSid,
+        nasSpace,
+        albumPassphrase:
+          nasBrowseMode === 'album' ? nasSelectedAlbum?.passphrase : undefined,
+      })
+        .then((rich) => {
+          metadataCacheRef.current.set(target.id, rich);
+          if (reqSeq === photoInfoRequestSeqRef.current) {
+            setActivePhotoMetadata(rich);
+            setPhotoInfoLoading(false);
+          }
+        })
+        .catch(() => {
+          if (reqSeq === photoInfoRequestSeqRef.current) {
+            setPhotoInfoLoading(false);
+          }
+        });
+    }
+
+    if (
+      viewMode === 'deck' &&
+      nextDeckAsset &&
+      nextDeckAsset.id !== target.id &&
+      !metadataCacheRef.current.has(nextDeckAsset.id)
+    ) {
+      const warmTarget = nextDeckAsset;
+      void fetchAssetRichMetadata({
+        asset: warmTarget,
+        nasCfg,
+        fotoSid,
+        nasSpace,
+        albumPassphrase:
+          nasBrowseMode === 'album' ? nasSelectedAlbum?.passphrase : undefined,
+      })
+        .then((rich) => {
+          metadataCacheRef.current.set(warmTarget.id, rich);
+        })
+        .catch(() => {});
+    }
+  }, [
+    activeInfoTarget,
+    fotoSid,
+    nasBrowseMode,
+    nasCfg,
+    nasSelectedAlbum?.passphrase,
+    nasSpace,
+    nextDeckAsset,
+    viewMode,
+  ]);
+
+  const photoInfoOverlayElement = (
+    <PhotoInfoOverlay
+      visible={photoInfoModalOpen}
+      asset={photoInfoTargetAsset ? mapAssetUri(photoInfoTargetAsset) : null}
+      metadata={activePhotoMetadata}
+      loading={photoInfoLoading}
+      hudPinned={pinnedExifHud}
+      onToggleHudPin={handleTogglePinnedExifHud}
+      onClose={handleClosePhotoInfo}
+    />
+  );
   const trashBytes = useMemo(
     () =>
       isNasMode
@@ -3332,6 +3641,9 @@ export default function PhotoCullScreen() {
       void Haptics.selectionAsync();
     }
     if (inDeck) {
+      if (faceInspectState.active) {
+        preserveFaceInspectAcrossStepRef.current = true;
+      }
       dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
       return;
     }
@@ -3724,6 +4036,21 @@ export default function PhotoCullScreen() {
           <View style={styles.deckTopRight}>
             <Pressable
               onPress={() => {
+                if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                setGuideModalState({
+                  open: true,
+                  tab: resolveInitialGuideTab(faceInspectState.active),
+                  autoTriggered: false,
+                });
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="查看手势与验脸交互说明"
+              style={styles.slimIconBtn}
+            >
+              <Ionicons name="help-circle-outline" size={18} color={AppTheme.textPrimary} />
+            </Pressable>
+            <Pressable
+              onPress={() => {
                 if (deckState.currentIndex > 0) {
                   if (Platform.OS !== 'web') void Haptics.selectionAsync();
                   dispatchDeck({ type: 'JUMP_TO_INDEX', index: 0 });
@@ -3859,7 +4186,12 @@ export default function PhotoCullScreen() {
                 dragX={dragX}
                 dragY={dragY}
                 onSwipeDecision={handleCardSwipeDecision}
-                onStepRelative={(delta) => dispatchDeck({ type: 'STEP_RELATIVE', delta })}
+                onStepRelative={(delta) => {
+                  if (faceInspectState.active) {
+                    preserveFaceInspectAcrossStepRef.current = true;
+                  }
+                  dispatchDeck({ type: 'STEP_RELATIVE', delta });
+                }}
                 onEdgeTapFeedback={triggerEdgeTapFeedback}
                 onEnterFaceInspect={handleEnterFaceInspect}
                 onStepFace={handleStepFace}
@@ -3880,19 +4212,50 @@ export default function PhotoCullScreen() {
                     : undefined
                 }
               />
-              {/* 左右边缘轻点 ~220ms 高对比偏中上微闪方向浮标 */}
-              <Animated.View
-                pointerEvents="none"
-                style={[styles.edgeFlashPill, styles.edgeFlashLeft, leftEdgeFlashAnim]}
-              >
-                <Ionicons name="chevron-back" size={20} color={AppTheme.textPrimary} />
-              </Animated.View>
-              <Animated.View
-                pointerEvents="none"
-                style={[styles.edgeFlashPill, styles.edgeFlashRight, rightEdgeFlashAnim]}
-              >
-                <Ionicons name="chevron-forward" size={20} color={AppTheme.textPrimary} />
-              </Animated.View>
+              {/* 左右边缘轻点 ~220ms 高对比微闪方向浮标（区分切脸 vs 切图） */}
+              {(['left', 'right'] as const).map((side) => {
+                const animStyle = side === 'left' ? leftEdgeFlashAnim : rightEdgeFlashAnim;
+                const posStyle = side === 'left' ? styles.edgeFlashLeft : styles.edgeFlashRight;
+                const chevronName = side === 'left' ? 'chevron-back' : 'chevron-forward';
+                const intentColor =
+                  edgeFlashIntent === 'face'
+                    ? AppTheme.accent
+                    : edgeFlashIntent === 'photo'
+                      ? AppTheme.accentWarm
+                      : AppTheme.textPrimary;
+                const intentTop =
+                  edgeFlashIntent === 'face'
+                    ? '26%'
+                    : edgeFlashIntent === 'photo'
+                      ? '68%'
+                      : '44%';
+                return (
+                  <Animated.View
+                    key={side}
+                    pointerEvents="none"
+                    style={[
+                      styles.edgeFlashPill,
+                      posStyle,
+                      { top: intentTop },
+                      edgeFlashIntent === 'face' && styles.edgeFlashFace,
+                      edgeFlashIntent === 'photo' && styles.edgeFlashPhoto,
+                      animStyle,
+                    ]}
+                  >
+                    {edgeFlashIntent === 'face' && (
+                      <Ionicons name="person" size={14} color={AppTheme.accent} />
+                    )}
+                    {edgeFlashIntent === 'photo' && (
+                      <Ionicons name="images-outline" size={14} color={AppTheme.accentWarm} />
+                    )}
+                    <Ionicons
+                      name={chevronName}
+                      size={edgeFlashIntent ? 16 : 20}
+                      color={intentColor}
+                    />
+                  </Animated.View>
+                );
+              })}
               {boundaryNotice && (
                 <View pointerEvents="none" style={styles.boundaryNoticePill}>
                   <Text style={styles.boundaryNoticeText}>{boundaryNotice}</Text>
@@ -3959,10 +4322,26 @@ export default function PhotoCullScreen() {
           )}
         </View>
 
+        {currentAsset && pinnedExifHud && (
+          <View style={styles.pinnedHudWrap}>
+            <PinnedExifHudStrip
+              metadata={activePhotoMetadata}
+              loading={photoInfoLoading}
+              onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+            />
+          </View>
+        )}
+
         {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 右侧 >=46pt 防误触撤回胶囊 */}
         {currentAsset && (
           <View style={styles.stageFooterBar}>
-            <View style={styles.stageMetaCol} pointerEvents="none">
+            <Pressable
+              onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+              hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+              accessibilityRole="button"
+              accessibilityLabel="查看照片拍摄参数与位置信息"
+              style={({ pressed }) => [styles.stageMetaCol, pressed && { opacity: 0.72 }]}
+            >
               <Text style={styles.metaIndex}>
                 {deckState.currentIndex + 1}/{total}
               </Text>
@@ -3971,7 +4350,14 @@ export default function PhotoCullScreen() {
                 {currentAsset.groupStem ? `${currentAsset.groupStem} · ` : ''}
                 {formatAssetMetaLine(currentAsset)}
               </Text>
-            </View>
+              <View style={styles.stageInfoBadge}>
+                <Ionicons
+                  name="information-circle-outline"
+                  size={14}
+                  color={AppTheme.accent}
+                />
+              </View>
+            </Pressable>
 
             {lastHistoryEntry && (
               <Animated.View style={undoPillAnimStyle}>
@@ -4260,8 +4646,10 @@ export default function PhotoCullScreen() {
           reviewedDecision={
             previewState?.mode === 'asset' ? reviewedIds[previewState.asset.id] : undefined
           }
+          onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
+        {photoInfoOverlayElement}
         <DeckExitConfirmSheet
           visible={exitSheetOpen}
           isNasMode={isNasMode}
@@ -4281,6 +4669,15 @@ export default function PhotoCullScreen() {
           onCancel={() => {
             if (!submitting) setExitSheetOpen(false);
           }}
+        />
+        <CullGestureGuideOverlay
+          visible={guideModalState.open}
+          initialTab={guideModalState.tab}
+          gestureMode={gestureMode}
+          isNasMode={isNasMode}
+          faceCount={currentAssetFaces.length}
+          autoTriggered={guideModalState.autoTriggered}
+          onClose={() => setGuideModalState((prev) => ({ ...prev, open: false }))}
         />
       </View>
     );
@@ -4696,8 +5093,10 @@ export default function PhotoCullScreen() {
                 }
               : undefined
           }
+          onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
+        {photoInfoOverlayElement}
         <NasLogoutConfirmModal
         visible={logoutModalOpen}
         account={nasCfg.account || accountInput}
@@ -5693,9 +6092,6 @@ export default function PhotoCullScreen() {
                       clipboardNotice={clipboardNotice}
                       onPasteFromClipboard={() => void handlePasteOtpFromClipboard()}
                       onOpenSecureSignIn={() => void handleOpenSecureSignIn()}
-                      onCopyShortcutName={() => void handleCopyShortcutName()}
-                      shortcutGuideExpanded={shortcutGuideExpanded}
-                      onToggleShortcutGuide={() => setShortcutGuideExpanded((v) => !v)}
                       secureSignInNotice={secureSignInNotice}
                       rememberDevice={rememberDevice}
                       onToggleRememberDevice={() => setRememberDevice((v) => !v)}
@@ -6131,6 +6527,7 @@ export default function PhotoCullScreen() {
         onConfirm={() => void handleConfirmNasLogout()}
       />
       {cleanupModalElement}
+      {photoInfoOverlayElement}
       <FloatingDebugOverlay hostScope="modal-screen" />
     </View>
   );
@@ -6792,15 +7189,22 @@ const styles = StyleSheet.create({
   deckStage: { flex: 1, marginHorizontal: 0, marginTop: 6, marginBottom: 0 },
   edgeFlashPill: {
     position: 'absolute',
-    top: '36%',
-    width: 38,
-    height: 52,
+    top: '44%',
+    width: 40,
+    height: 54,
     borderRadius: 14,
     backgroundColor: 'rgba(8,10,14,0.8)',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.32)',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 2,
+  },
+  edgeFlashFace: {
+    borderColor: 'rgba(77,163,255,0.58)',
+  },
+  edgeFlashPhoto: {
+    borderColor: 'rgba(255,179,71,0.58)',
   },
   edgeFlashLeft: { left: 18 },
   edgeFlashRight: { right: 18 },
@@ -6821,6 +7225,10 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
 
+  pinnedHudWrap: {
+    paddingHorizontal: 12,
+    marginTop: 4,
+  },
   stageFooterBar: {
     height: 42,
     marginTop: 6,
@@ -6836,6 +7244,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+  },
+  stageInfoBadge: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: 'rgba(77,163,255,0.14)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(77,163,255,0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
   },
   metaIndex: {
     color: AppTheme.accentWarm,

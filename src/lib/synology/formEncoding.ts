@@ -118,13 +118,12 @@ export function sanitizeOtpCode(raw: string): string {
 }
 
 export const SECURE_SIGNIN_ANDROID_PACKAGE = 'com.synology.securesignin';
-export const SECURE_SIGNIN_IOS_SHORTCUT_NAME = '打开SecureSignIn';
+export const SECURE_SIGNIN_IOS_BUNDLE_ID = 'com.synology.SecureSignIn';
+export const SECURE_SIGNIN_IOS_SCHEME = 'synology-securesignin';
+export const SECURE_SIGNIN_IOS_URL = 'synology-securesignin://';
 
-export function buildSecureSignInShortcutUrl(
-  shortcutName = SECURE_SIGNIN_IOS_SHORTCUT_NAME,
-): string {
-  const cleanName = shortcutName.trim() || SECURE_SIGNIN_IOS_SHORTCUT_NAME;
-  return `shortcuts://run-shortcut?name=${encodeURIComponent(cleanName)}`;
+export function buildSecureSignInIosUrl(): string {
+  return SECURE_SIGNIN_IOS_URL;
 }
 
 /**

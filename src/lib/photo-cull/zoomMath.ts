@@ -7,6 +7,7 @@ export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 5;
 export const DEFAULT_DOUBLE_TAP_ZOOM = 2.5;
 export const EDGE_TAP_ZONE_RATIO = 0.26;
+export const FACE_INSPECT_EDGE_SPLIT_Y_RATIO = 0.5;
 export const DOUBLE_TAP_MAX_DELAY_MS = 220;
 export const SINGLE_EDGE_TAP_MAX_DURATION_MS = 380;
 export const SINGLE_EDGE_TAP_MAX_DISTANCE_PT = 20;
@@ -32,11 +33,32 @@ export function isTapInEdgeZone(tapX: number, viewportW: number): boolean {
 }
 
 /**
+ * 判断验脸放大态贴边触点位于上半区（切脸）还是下半区（连拍切图）。
+ * 缺省或无效坐标时默认返回 `'upper'` 以保持向后兼容。
+ */
+export function resolveFaceInspectEdgeBand(
+  tapY?: number,
+  viewportH?: number,
+): 'upper' | 'lower' {
+  'worklet';
+  if (
+    typeof tapY !== 'number' ||
+    typeof viewportH !== 'number' ||
+    !Number.isFinite(tapY) ||
+    !Number.isFinite(viewportH) ||
+    viewportH <= 0
+  ) {
+    return 'upper';
+  }
+  return tapY >= viewportH * FACE_INSPECT_EDGE_SPLIT_Y_RATIO ? 'lower' : 'upper';
+}
+
+/**
  * 空间分治双击仲裁：
- * - 在未放大态（scale <= 1.02）或多人脸巡检放大态（faceInspectActive && faceCount >= 2）下，
+ * - 在未放大态（scale <= 1.02）或验脸巡检放大态（faceInspectActive && faceCount >= 1）下，
  *   只要触点落在左右 26% 贴边热区，doubleTap 必须在 onTouchesDown 立即主动 fail()，
  *   让 singleEdgeTap 抬手 0ms 无延迟触发，支持高频连点且绝不误放大/误退出；
- * - 普通放大态或单人脸放大态返回 false，保留 0–100% 全区域双击一键还原 1x。
+ * - 中间 26%–74% 安全区与普通非验脸放大态返回 false，保留双击放大/退出还原 1x。
  */
 export function shouldFailDoubleTapOnTouchDown(params: {
   isTop: boolean;
@@ -60,9 +82,7 @@ export function shouldFailDoubleTapOnTouchDown(params: {
   if (!isTapInEdgeZone(params.tapX, params.viewportW)) {
     return false;
   }
-  const isMultiFaceInspect =
-    Boolean(params.faceInspectActive) && (params.faceCount ?? 0) >= 2;
-  if (isMultiFaceInspect) {
+  if (Boolean(params.faceInspectActive) && (params.faceCount ?? 0) >= 1) {
     return true;
   }
   return params.currentScale <= 1.02;
@@ -73,13 +93,17 @@ export function shouldFailDoubleTapOnTouchDown(params: {
  * - 左边缘 [0, 26%) -> 上一张 / 上一张脸 (-1)；
  * - 右边缘 (74%, 100%] -> 下一张 / 下一张脸 (+1)；
  * - 中间安全区 [26%, 74%] -> 忽略；
- * - 多人脸巡检放大态（faceInspectActive && faceCount >= 2）返回 step_face；
+ * - 验脸放大态（faceInspectActive）：
+ *   - 单人脸（faceCount <= 1）：全高贴边均直接切上/下一张照片（step / boundary）；
+ *   - 多人脸（faceCount >= 2）：上半区（< 50%）返回 step_face，下半区（>= 50%）返回 step / boundary；
  * - 普通放大态、多指捏合或拖拽中自动禁用。
  */
 export function evaluateEdgeTapNavigation(params: {
   isTop: boolean;
   tapX: number;
+  tapY?: number;
   viewportW: number;
+  viewportH?: number;
   currentScale: number;
   isPinching: boolean;
   panMode: number;
@@ -118,8 +142,21 @@ export function evaluateEdgeTapNavigation(params: {
     return { action: 'ignore' };
   }
 
-  if (Boolean(params.faceInspectActive) && (params.faceCount ?? 0) >= 2) {
-    return { action: 'step_face', delta, side };
+  if (Boolean(params.faceInspectActive)) {
+    if ((params.faceCount ?? 0) >= 2) {
+      const band = resolveFaceInspectEdgeBand(params.tapY, params.viewportH);
+      if (band === 'upper') {
+        return { action: 'step_face', delta, side };
+      }
+    }
+    if (delta === -1) {
+      return params.canStepPrev
+        ? { action: 'step', delta: -1, side: 'left' }
+        : { action: 'boundary', side: 'left' };
+    }
+    return params.canStepNext
+      ? { action: 'step', delta: 1, side: 'right' }
+      : { action: 'boundary', side: 'right' };
   }
 
   if (params.currentScale > 1.02) {

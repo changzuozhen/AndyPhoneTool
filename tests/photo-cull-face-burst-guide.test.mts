@@ -1,0 +1,474 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildGestureGuideContentModel,
+  hasSeenFaceInspectGuide,
+  markFaceInspectGuideSeen,
+  PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY,
+  resolveInitialGuideTab,
+  shouldAutoShowFaceInspectGuide,
+  type MinimalKeyValueStorage,
+} from '../src/lib/photo-cull/gestureGuideModel.ts';
+import {
+  evaluateEdgeTapNavigation,
+  FACE_INSPECT_EDGE_SPLIT_Y_RATIO,
+  resolveFaceInspectEdgeBand,
+  shouldFailDoubleTapOnTouchDown,
+} from '../src/lib/photo-cull/zoomMath.ts';
+
+function createMemoryStorage(initial?: Record<string, string>): MinimalKeyValueStorage {
+  const map = new Map<string, string>(Object.entries(initial ?? {}));
+  return {
+    async getItem(key: string) {
+      return map.has(key) ? (map.get(key) ?? null) : null;
+    },
+    async setItem(key: string, value: string) {
+      map.set(key, value);
+    },
+  };
+}
+
+test('resolveFaceInspectEdgeBand splits upper and lower bands at 50% with safe fallback', () => {
+  assert.equal(FACE_INSPECT_EDGE_SPLIT_Y_RATIO, 0.5);
+  assert.equal(resolveFaceInspectEdgeBand(undefined, 800), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(300, undefined), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(300, 0), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(300, -100), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(Number.NaN, 800), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(0, 800), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(399.9, 800), 'upper');
+  assert.equal(resolveFaceInspectEdgeBand(400, 800), 'lower');
+  assert.equal(resolveFaceInspectEdgeBand(650, 800), 'lower');
+});
+
+test('single-face inspect uses full-height edges for 0ms photo stepping and preserves center double-tap', () => {
+  const W = 400;
+  const H = 800;
+
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 1,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 360,
+      viewportW: W,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 1,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 200,
+      viewportW: W,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 1,
+    }),
+    false,
+  );
+  // Non-face-inspect 2.5x zoom keeps double-tap exit on edges
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 2.5,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: false,
+      faceCount: 0,
+    }),
+    false,
+  );
+  // Face inspect with faceCount 0 or pinching / non-top keeps normal arbitration
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 2.5,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 0,
+    }),
+    false,
+  );
+
+  // Upper half & lower half both step photo when faceCount <= 1
+  for (const tapY of [120, 400, 680]) {
+    assert.deepEqual(
+      evaluateEdgeTapNavigation({
+        isTop: true,
+        tapX: 40,
+        tapY,
+        viewportW: W,
+        viewportH: H,
+        currentScale: 2.8,
+        isPinching: false,
+        panMode: 0,
+        canStepPrev: true,
+        canStepNext: true,
+        faceInspectActive: true,
+        faceCount: 1,
+      }),
+      { action: 'step', delta: -1, side: 'left' },
+    );
+    assert.deepEqual(
+      evaluateEdgeTapNavigation({
+        isTop: true,
+        tapX: 360,
+        tapY,
+        viewportW: W,
+        viewportH: H,
+        currentScale: 2.8,
+        isPinching: false,
+        panMode: 0,
+        canStepPrev: false,
+        canStepNext: false,
+        faceInspectActive: true,
+        faceCount: 1,
+      }),
+      { action: 'boundary', side: 'right' },
+    );
+  }
+
+  // faceCount = 0 while faceInspectActive also steps photo across both bands
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 100,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 0,
+    }),
+    { action: 'step', delta: 1, side: 'right' },
+  );
+
+  // Center zone ignored even in face inspect mode
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 200,
+      tapY: 200,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 1,
+    }),
+    { action: 'ignore' },
+  );
+});
+
+test('multi-face inspect splits upper-half step_face vs lower-half photo step and boundary', () => {
+  const W = 400;
+  const H = 800;
+
+  // Upper half -> step_face regardless of canStepPrev / canStepNext
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      tapY: 160,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: false,
+      canStepNext: false,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'step_face', delta: -1, side: 'left' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 399,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: false,
+      canStepNext: false,
+      faceInspectActive: true,
+      faceCount: 2,
+    }),
+    { action: 'step_face', delta: 1, side: 'right' },
+  );
+
+  // Missing tapY/viewportH defaults to upper -> step_face
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 2,
+    }),
+    { action: 'step_face', delta: -1, side: 'left' },
+  );
+
+  // Lower half -> step photo or boundary
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      tapY: 400,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: false,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'step', delta: -1, side: 'left' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      tapY: 640,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: false,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'boundary', side: 'left' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 700,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'step', delta: 1, side: 'right' },
+  );
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 700,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: false,
+      faceInspectActive: true,
+      faceCount: 3,
+    }),
+    { action: 'boundary', side: 'right' },
+  );
+
+  // Ordinary zoom without faceInspectActive stays ignored
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 700,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 2.5,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: false,
+      faceCount: 3,
+    }),
+    { action: 'ignore' },
+  );
+});
+
+test('gestureGuideModel builds mode-aware Chinese guide copy and layout ratios', () => {
+  assert.equal(resolveInitialGuideTab(true), 'face_inspect');
+  assert.equal(resolveInitialGuideTab(false), 'deck_1x');
+
+  const multiFace = buildGestureGuideContentModel({
+    tab: 'face_inspect',
+    gestureMode: 'four_way',
+    isNasMode: true,
+    faceCount: 3,
+  });
+  assert.equal(multiFace.activeTab, 'face_inspect');
+  assert.equal(multiFace.edgeRatioPercent, 26);
+  assert.equal(multiFace.centerRatioPercent, 48);
+  assert.equal(multiFace.splitYPercent, 50);
+  assert.deepEqual(
+    multiFace.edgeZones.map((z) => ({ id: z.id, tone: z.tone })),
+    [
+      { id: 'upper_left', tone: 'face' },
+      { id: 'upper_right', tone: 'face' },
+      { id: 'lower_left', tone: 'photo' },
+      { id: 'lower_right', tone: 'photo' },
+    ],
+  );
+  assert.match(multiFace.summary, /上半/);
+  assert.match(multiFace.summary, /下半/);
+  assert.ok(multiFace.centerTips.some((t) => t.title.includes('追脸锁')));
+  assert.ok(multiFace.centerTips.some((t) => t.detail.includes('1★')));
+
+  const singleFace = buildGestureGuideContentModel({
+    tab: 'face_inspect',
+    gestureMode: 'phoom_up',
+    isNasMode: false,
+    faceCount: 1,
+  });
+  assert.equal(singleFace.edgeZones.length, 4);
+  assert.ok(singleFace.edgeZones.every((z) => z.tone === 'photo'));
+  assert.match(singleFace.headline, /单人脸/);
+  assert.match(singleFace.summary, /追脸锁/);
+  assert.ok(singleFace.centerTips.some((t) => t.detail.includes('待删')));
+
+  const deckFourWayLocal = buildGestureGuideContentModel({
+    tab: 'deck_1x',
+    gestureMode: 'four_way',
+    isNasMode: false,
+  });
+  assert.equal(deckFourWayLocal.activeTab, 'deck_1x');
+  assert.deepEqual(
+    deckFourWayLocal.edgeZones.map((z) => z.id),
+    ['full_left', 'full_right'],
+  );
+  assert.match(deckFourWayLocal.summary, /四向/);
+  assert.match(deckFourWayLocal.summary, /待删/);
+  assert.match(deckFourWayLocal.summary, /保留/);
+  assert.match(deckFourWayLocal.summary, /收藏/);
+
+  const deckPhoomNas = buildGestureGuideContentModel({
+    tab: 'deck_1x',
+    gestureMode: 'phoom_up',
+    isNasMode: true,
+  });
+  assert.match(deckPhoomNas.summary, /Phoom/);
+  assert.match(deckPhoomNas.summary, /1★/);
+  assert.ok(deckPhoomNas.centerTips.some((t) => t.title.includes('追脸锁')));
+});
+
+test('gestureGuideModel persistence and auto-show transitions', async () => {
+  const storage = createMemoryStorage();
+  assert.equal(await hasSeenFaceInspectGuide(storage), false);
+
+  await markFaceInspectGuideSeen(storage);
+  assert.equal(await storage.getItem(PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY), '1');
+  assert.equal(await hasSeenFaceInspectGuide(storage), true);
+
+  const legacyTrueStorage = createMemoryStorage({
+    [PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY]: 'true',
+  });
+  assert.equal(await hasSeenFaceInspectGuide(legacyTrueStorage), true);
+
+  const throwingStorage: MinimalKeyValueStorage = {
+    async getItem() {
+      throw new Error('read failed');
+    },
+    async setItem() {
+      throw new Error('write failed');
+    },
+  };
+  assert.equal(await hasSeenFaceInspectGuide(throwingStorage), false);
+  await assert.doesNotReject(() => markFaceInspectGuideSeen(throwingStorage));
+
+  assert.equal(
+    shouldAutoShowFaceInspectGuide({
+      faceInspectActive: true,
+      wasFaceInspectActive: false,
+      hasSeenGuide: false,
+      guideHydrated: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoShowFaceInspectGuide({
+      faceInspectActive: true,
+      wasFaceInspectActive: false,
+      hasSeenGuide: false,
+      guideHydrated: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoShowFaceInspectGuide({
+      faceInspectActive: true,
+      wasFaceInspectActive: false,
+      hasSeenGuide: true,
+      guideHydrated: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoShowFaceInspectGuide({
+      faceInspectActive: true,
+      wasFaceInspectActive: true,
+      hasSeenGuide: false,
+      guideHydrated: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoShowFaceInspectGuide({
+      faceInspectActive: false,
+      wasFaceInspectActive: false,
+      hasSeenGuide: false,
+      guideHydrated: true,
+    }),
+    false,
+  );
+});

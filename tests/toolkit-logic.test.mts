@@ -122,7 +122,7 @@ import type { CullAsset, DetectedFace, QuickCapsule, SynologyRawItem } from '../
 import {
   buildNasDeviceTrustKey,
   buildNasTrustKey,
-  buildSecureSignInShortcutUrl,
+  buildSecureSignInIosUrl,
   classifyNasNetworkError,
   detectSuspiciousNasHost,
   encodeSynologyForm,
@@ -136,7 +136,9 @@ import {
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
   sanitizeTorrentFilename,
-  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
+  SECURE_SIGNIN_IOS_BUNDLE_ID,
+  SECURE_SIGNIN_IOS_SCHEME,
+  SECURE_SIGNIN_IOS_URL,
 } from '../src/lib/synology/formEncoding.ts';
 import {
   buildQuickConnectCandidates,
@@ -2006,7 +2008,7 @@ test('PhotoCull P4-①..④: 贴边 26% 0ms 快翻空间分治双击仲裁、拇
     false,
   );
 
-  // ② 普通放大态或单人脸放大态全区域保留双击一键还原 1x（不 fail doubleTap）
+  // ② 普通放大态全区域保留双击一键还原 1x（不 fail doubleTap）；单人脸验脸放大态贴边允许 0ms 切图，中间区保留双击退出
   assert.equal(
     shouldFailDoubleTapOnTouchDown({
       isTop: true,
@@ -2024,6 +2026,19 @@ test('PhotoCull P4-①..④: 贴边 26% 0ms 快翻空间分治双击仲裁、拇
     shouldFailDoubleTapOnTouchDown({
       isTop: true,
       tapX: 40,
+      viewportW: W,
+      currentScale: 2.8,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 1,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 200,
       viewportW: W,
       currentScale: 2.8,
       isPinching: false,
@@ -2784,16 +2799,13 @@ test('NAS 相册参数互斥(防 120 报错)、sort_by 降级重试、根目录 
   assert.equal(filterNasAssetsByRating(pool, 'unrated', {}, { scope: 'nas_folder' }).length, 3);
 });
 
-test('NAS 2FA Secure SignIn 快捷指令 URL 构造与跳出剪贴板快照自动 OTP 提交门禁', () => {
-  // 1. iOS 快捷指令 URL 合法编码中文快捷指令名
-  assert.equal(
-    buildSecureSignInShortcutUrl(),
-    `shortcuts://run-shortcut?name=${encodeURIComponent(SECURE_SIGNIN_IOS_SHORTCUT_NAME)}`,
-  );
-  assert.equal(
-    buildSecureSignInShortcutUrl(),
-    'shortcuts://run-shortcut?name=%E6%89%93%E5%BC%80SecureSignIn',
-  );
+test('NAS 2FA Secure SignIn iOS URL Scheme 构造与跳出剪贴板快照自动 OTP 提交门禁', () => {
+  // 1. iOS 直接通过独占 URL Scheme 拉起 com.synology.SecureSignIn（不再走快捷指令）
+  assert.equal(SECURE_SIGNIN_IOS_BUNDLE_ID, 'com.synology.SecureSignIn');
+  assert.equal(SECURE_SIGNIN_IOS_SCHEME, 'synology-securesignin');
+  assert.equal(SECURE_SIGNIN_IOS_URL, 'synology-securesignin://');
+  assert.equal(buildSecureSignInIosUrl(), 'synology-securesignin://');
+  assert.equal(buildSecureSignInIosUrl().includes('shortcuts://'), false);
 
   // 2. 跳出前剪贴板已有旧 6 位码，切回时内容未变或数字相同 -> 绝不误触发自动提交
   assert.deepEqual(

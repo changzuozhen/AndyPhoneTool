@@ -93,7 +93,7 @@ interface Props {
   dragY?: SharedValue<number>;
   onSwipeDecision: (decision: CullDecision) => void;
   onStepRelative?: (delta: -1 | 1) => void;
-  onEdgeTapFeedback?: (side: 'left' | 'right', kind: 'step' | 'boundary') => void;
+  onEdgeTapFeedback?: (side: 'left' | 'right', kind: 'step' | 'boundary', intent?: 'photo' | 'face') => void;
   onEnterFaceInspect?: (zeroBasedIdx: number) => void;
   onStepFace?: (delta: -1 | 1, side: 'left' | 'right') => void;
   onExitFaceInspect?: () => void;
@@ -141,6 +141,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const panY = useSharedValue(0);
 
     const stageW = useSharedValue(Math.max(1, effectiveCardWidth));
+    const stageH = useSharedValue(Math.max(1, screenHeight * 0.6));
     const viewportW = useSharedValue(Math.max(1, effectiveCardWidth - CARD_STAGE_SIDE_INSET * 2));
     const viewportH = useSharedValue(Math.max(1, screenHeight * 0.56));
     const imgW = useSharedValue(asset.width || 1200);
@@ -231,22 +232,28 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onSwipeDecisionRef.current(decision);
     }, []);
 
-    const completeStep = useCallback((delta: -1 | 1, edgeSide?: 'left' | 'right') => {
-      if (Platform.OS !== 'web') {
-        void Haptics.selectionAsync();
-      }
-      if (edgeSide) {
-        onEdgeTapFeedbackRef.current?.(edgeSide, 'step');
-      }
-      onStepRelativeRef.current?.(delta);
-    }, []);
+    const completeStep = useCallback(
+      (delta: -1 | 1, edgeSide?: 'left' | 'right', intent?: 'photo' | 'face') => {
+        if (Platform.OS !== 'web') {
+          void Haptics.selectionAsync();
+        }
+        if (edgeSide) {
+          onEdgeTapFeedbackRef.current?.(edgeSide, 'step', intent);
+        }
+        onStepRelativeRef.current?.(delta);
+      },
+      [],
+    );
 
-    const completeBoundaryTap = useCallback((edgeSide: 'left' | 'right') => {
-      if (Platform.OS !== 'web') {
-        void Haptics.selectionAsync();
-      }
-      onEdgeTapFeedbackRef.current?.(edgeSide, 'boundary');
-    }, []);
+    const completeBoundaryTap = useCallback(
+      (edgeSide: 'left' | 'right', intent?: 'photo' | 'face') => {
+        if (Platform.OS !== 'web') {
+          void Haptics.selectionAsync();
+        }
+        onEdgeTapFeedbackRef.current?.(edgeSide, 'boundary', intent);
+      },
+      [],
+    );
 
     const notifyEnterFaceInspect = useCallback((zeroBasedIdx: number) => {
       if (Platform.OS !== 'web') {
@@ -259,7 +266,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       if (Platform.OS !== 'web') {
         void Haptics.selectionAsync();
       }
-      onEdgeTapFeedbackRef.current?.(side, 'step');
+      onEdgeTapFeedbackRef.current?.(side, 'step', 'face');
       onStepFaceRef.current?.(delta, side);
     }, []);
 
@@ -870,7 +877,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             const verdict = evaluateEdgeTapNavigation({
               isTop,
               tapX: e.x,
+              tapY: e.y,
               viewportW: stageW.value,
+              viewportH: stageH.value,
               currentScale: scaleSV.value,
               isPinching: isPinching.value,
               panMode: panMode.value,
@@ -883,9 +892,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             if (verdict.action === 'step_face') {
               runOnJS(notifyStepFace)(verdict.delta, verdict.side);
             } else if (verdict.action === 'step') {
-              runOnJS(completeStep)(verdict.delta, verdict.side);
+              const intent = faceInspectActiveSV.value ? 'photo' : undefined;
+              runOnJS(completeStep)(verdict.delta, verdict.side, intent);
             } else if (verdict.action === 'boundary') {
-              runOnJS(completeBoundaryTap)(verdict.side);
+              const intent = faceInspectActiveSV.value ? 'photo' : undefined;
+              runOnJS(completeBoundaryTap)(verdict.side, intent);
             }
           }),
       [
@@ -901,6 +912,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         notifyStepFace,
         panMode,
         scaleSV,
+        stageH,
         stageW,
       ],
     );
@@ -1069,9 +1081,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         <Animated.View
           pointerEvents={isTop ? 'auto' : 'none'}
           onLayout={(e) => {
-            const { width } = e.nativeEvent.layout;
+            const { width, height } = e.nativeEvent.layout;
             if (width > 0) {
               stageW.value = width;
+            }
+            if (height > 0) {
+              stageH.value = height;
             }
           }}
           style={[styles.cardStageWrap, cardAnimStyle]}

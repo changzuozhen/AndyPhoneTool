@@ -29,6 +29,7 @@ interface Props {
   onStepNext?: () => void;
   onRescue?: (assetId: string) => void;
   onChangeNasStar?: (assetId: string, starRating: 1 | 3 | 4 | 5) => void;
+  onOpenInfo?: (asset: CullAsset) => void;
   onClose: () => void;
 }
 
@@ -58,6 +59,7 @@ export function AssetPreviewModal({
   onStepNext,
   onRescue,
   onChangeNasStar,
+  onOpenInfo,
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
@@ -130,6 +132,17 @@ export function AssetPreviewModal({
             {indexLabel && <Text style={styles.indexText}>{indexLabel}</Text>}
           </View>
           <View style={styles.stepRow}>
+            {onOpenInfo && (
+              <Pressable
+                onPress={() => onOpenInfo(asset)}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="查看照片参数与位置"
+                style={styles.iconBtn}
+              >
+                <Ionicons name="information-circle-outline" size={19} color={AppTheme.textPrimary} />
+              </Pressable>
+            )}
             {onStepPrev && (
               <Pressable
                 onPress={onStepPrev}

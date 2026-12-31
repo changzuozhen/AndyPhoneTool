@@ -19,10 +19,7 @@ import {
   copyDiagnosticReportToClipboard,
   exportDiagnosticLogFile,
 } from '@/lib/diagnostics/diagnosticExport';
-import {
-  SECURE_SIGNIN_ANDROID_PACKAGE,
-  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
-} from '@/lib/synology/formEncoding';
+import { SECURE_SIGNIN_ANDROID_PACKAGE } from '@/lib/synology/formEncoding';
 import type { SynologyTlsUntrustedError } from '@/lib/synology/nasKeychain';
 
 export interface NasCertTrustCardProps {
@@ -418,9 +415,6 @@ export interface NasOtpStepSectionProps {
   clipboardNotice?: string | null;
   onPasteFromClipboard: () => void;
   onOpenSecureSignIn?: () => void;
-  onCopyShortcutName?: () => void;
-  shortcutGuideExpanded?: boolean;
-  onToggleShortcutGuide?: () => void;
   secureSignInNotice?: string | null;
   rememberDevice: boolean;
   onToggleRememberDevice: () => void;
@@ -445,9 +439,6 @@ export function NasOtpStepSection({
   clipboardNotice,
   onPasteFromClipboard,
   onOpenSecureSignIn,
-  onCopyShortcutName,
-  shortcutGuideExpanded = false,
-  onToggleShortcutGuide,
   secureSignInNotice,
   rememberDevice,
   onToggleRememberDevice,
@@ -500,7 +491,7 @@ export function NasOtpStepSection({
                 {isAndroid
                   ? `按包名 ${SECURE_SIGNIN_ANDROID_PACKAGE} 拉起 · 复制后切回自动登录`
                   : isIos
-                    ? `运行快捷指令「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」· 复制后切回自动登录`
+                    ? '直接拉起群晖 Secure SignIn · 复制后切回自动登录'
                     : '请在手机端打开 Secure SignIn 复制 6 位验证码'}
               </Text>
             </View>
@@ -509,52 +500,6 @@ export function NasOtpStepSection({
 
           {secureSignInNotice ? (
             <Text style={styles.secureSignInNoticeText}>{secureSignInNotice}</Text>
-          ) : null}
-
-          {isIos && onToggleShortcutGuide ? (
-            <View style={styles.shortcutGuideWrap}>
-              <Pressable
-                onPress={onToggleShortcutGuide}
-                style={styles.shortcutGuideToggle}
-              >
-                <Ionicons name="help-circle-outline" size={14} color={AppTheme.textSecondary} />
-                <Text style={styles.shortcutGuideToggleText}>
-                  {shortcutGuideExpanded
-                    ? '收起 iOS 快捷指令配置说明'
-                    : `首次使用需配置 iOS 快捷指令「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」`}
-                </Text>
-                <Ionicons
-                  name={shortcutGuideExpanded ? 'chevron-up' : 'chevron-down'}
-                  size={14}
-                  color={AppTheme.textSecondary}
-                />
-              </Pressable>
-
-              {shortcutGuideExpanded ? (
-                <View style={styles.shortcutGuideBody}>
-                  <Text style={styles.shortcutGuideStep}>
-                    1. 打开系统「快捷指令」App，点右上角「+」新建快捷指令。
-                  </Text>
-                  <Text style={styles.shortcutGuideStep}>
-                    2. 添加操作「打开 App」，选择「Secure SignIn」。
-                  </Text>
-                  <Text style={styles.shortcutGuideStep}>
-                    3. 将快捷指令精确命名为「{SECURE_SIGNIN_IOS_SHORTCUT_NAME}」，保存后即可在此一键拉起；在 Secure SignIn 复制 6 位验证码切回即自动登录。
-                  </Text>
-                  {onCopyShortcutName ? (
-                    <Pressable
-                      onPress={onCopyShortcutName}
-                      style={styles.copyShortcutNameBtn}
-                    >
-                      <Ionicons name="copy-outline" size={13} color={accentColor} />
-                      <Text style={[styles.copyShortcutNameText, { color: accentColor }]}>
-                        复制名称：{SECURE_SIGNIN_IOS_SHORTCUT_NAME}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
           ) : null}
         </View>
       ) : null}
@@ -1086,52 +1031,5 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
     paddingLeft: 2,
-  },
-  shortcutGuideWrap: {
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.background,
-    overflow: 'hidden',
-  },
-  shortcutGuideToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  shortcutGuideToggleText: {
-    flex: 1,
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  shortcutGuideBody: {
-    paddingHorizontal: 10,
-    paddingBottom: 10,
-    gap: 5,
-  },
-  shortcutGuideStep: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    lineHeight: 16,
-  },
-  copyShortcutNameBtn: {
-    alignSelf: 'flex-start',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 3,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.surfaceElevated,
-  },
-  copyShortcutNameText: {
-    fontSize: 11,
-    fontWeight: '700',
   },
 });

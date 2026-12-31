@@ -19,7 +19,7 @@
         "NSMicrophoneUsageDescription": "AndyPhoneTool 需要访问麦克风以在手电筒相机录像时录制声音。",
         "NSLocalNetworkUsageDescription": "AndyPhoneTool 需要访问局域网内的 Synology NAS，以管理下载任务与审阅相册。",
         "LSApplicationQueriesSchemes": [
-          "shortcuts"
+          "synology-securesignin"
         ],
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true

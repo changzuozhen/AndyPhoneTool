@@ -75,7 +75,6 @@ import {
   formatSpeedBps,
   normalizeNasServerEndpoint,
   sanitizeOtpCode,
-  SECURE_SIGNIN_IOS_SHORTCUT_NAME,
 } from '@/lib/synology/formEncoding';
 import {
   clearPinnedCertFingerprint,
@@ -173,7 +172,6 @@ export default function NasDownloadScreen() {
   const [clipboardHasContent, setClipboardHasContent] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
   const [secureSignInNotice, setSecureSignInNotice] = useState<string | null>(null);
-  const [shortcutGuideExpanded, setShortcutGuideExpanded] = useState(false);
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
   const [logoutClearDeviceTrust, setLogoutClearDeviceTrust] = useState(true);
   const [logoutBusy, setLogoutBusy] = useState(false);
@@ -250,7 +248,6 @@ export default function NasDownloadScreen() {
       setOtpRequiredNotice(notice ?? null);
       setClipboardNotice(null);
       setSecureSignInNotice(null);
-      setShortcutGuideExpanded(false);
       lastAutoSubmittedOtpRef.current = null;
       clearLoginErrors();
       setPendingCertTrust(null);
@@ -271,7 +268,6 @@ export default function NasDownloadScreen() {
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
     setSecureSignInNotice(null);
-    setShortcutGuideExpanded(false);
     setLoginOpen(true);
   }, [clearLoginErrors]);
 
@@ -285,7 +281,6 @@ export default function NasDownloadScreen() {
     setOtpRequiredNotice(null);
     setClipboardNotice(null);
     setSecureSignInNotice(null);
-    setShortcutGuideExpanded(false);
     preJumpClipboardRef.current = null;
     lastAutoSubmittedOtpRef.current = null;
     setLoginOpen(false);
@@ -603,17 +598,8 @@ export default function NasDownloadScreen() {
     });
     const res = await launchSynologySecureSignIn();
     if (!res.ok) {
-      setSecureSignInNotice(res.message ?? '未能自动拉起 Secure SignIn，请手动打开并复制 6 位动态码');
-      if (Platform.OS === 'ios') {
-        setShortcutGuideExpanded(true);
-      }
+      setSecureSignInNotice(res.message ?? '未能拉起群晖 Secure SignIn');
     }
-  };
-
-  const handleCopyShortcutName = async () => {
-    await Clipboard.setStringAsync(SECURE_SIGNIN_IOS_SHORTCUT_NAME);
-    preJumpClipboardRef.current = SECURE_SIGNIN_IOS_SHORTCUT_NAME;
-    setSecureSignInNotice(`已复制快捷指令名称「${SECURE_SIGNIN_IOS_SHORTCUT_NAME}」`);
   };
 
   const handlePasteOtpFromClipboard = async () => {
@@ -1414,9 +1400,6 @@ export default function NasDownloadScreen() {
                       clipboardNotice={clipboardNotice}
                       onPasteFromClipboard={() => void handlePasteOtpFromClipboard()}
                       onOpenSecureSignIn={() => void handleOpenSecureSignIn()}
-                      onCopyShortcutName={() => void handleCopyShortcutName()}
-                      shortcutGuideExpanded={shortcutGuideExpanded}
-                      onToggleShortcutGuide={() => setShortcutGuideExpanded((v) => !v)}
                       secureSignInNotice={secureSignInNotice}
                       rememberDevice={rememberDevice}
                       onToggleRememberDevice={() => setRememberDevice((v) => !v)}
