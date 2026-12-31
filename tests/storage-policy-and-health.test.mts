@@ -31,7 +31,8 @@ const GB = 1024 * 1024 * 1024;
 
 test('quota clamping, sanitization, and byte budget derivation', () => {
   assert.equal(STORAGE_CACHE_POLICY_KEY, 'andy_tool_storage_cache_policy_v1');
-  assert.deepEqual([...IMAGE_CACHE_PRESETS_MB], [64, 128, 256, 512, 1024]);
+  assert.deepEqual([...IMAGE_CACHE_PRESETS_MB], [128, 256, 512, 1024, 2048]);
+  assert.equal(DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb, 512);
 
   assert.equal(clampImageCacheMb(8), MIN_IMAGE_CACHE_MB);
   assert.equal(clampImageCacheMb(99999), MAX_IMAGE_CACHE_MB);
@@ -53,12 +54,12 @@ test('quota clamping, sanitization, and byte budget derivation', () => {
   const fallback = sanitizeStorageCachePolicy('corrupt');
   assert.deepEqual(fallback, DEFAULT_STORAGE_CACHE_POLICY);
 
-  const budget256 = computeImageCacheByteBudgets(256);
-  assert.equal(budget256.maxTotalBytes, 256 * MB);
-  assert.equal(budget256.targetPruneBytes, Math.round(0.8 * 256 * MB));
-  assert.equal(budget256.iosExpoImageMaxDiskBytes, Math.round(0.45 * 256 * MB));
-  assert.equal(budget256.tlsCacheSoftMaxBytes, Math.round(0.55 * 256 * MB));
-  assert.equal(budget256.maxTotalFiles, 384);
+  const budget512 = computeImageCacheByteBudgets(512);
+  assert.equal(budget512.maxTotalBytes, 512 * MB);
+  assert.equal(budget512.targetPruneBytes, Math.round(0.8 * 512 * MB));
+  assert.equal(budget512.iosExpoImageMaxDiskBytes, Math.round(0.45 * 512 * MB));
+  assert.equal(budget512.tlsCacheSoftMaxBytes, Math.round(0.55 * 512 * MB));
+  assert.equal(budget512.maxTotalFiles, 768);
 
   const budget32 = computeImageCacheByteBudgets(1);
   assert.equal(budget32.maxTotalBytes, 32 * MB);

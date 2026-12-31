@@ -23,14 +23,14 @@ import type {
 export const STORAGE_CACHE_POLICY_KEY = 'andy_tool_storage_cache_policy_v1';
 
 export const IMAGE_CACHE_PRESETS_MB: readonly ImageCachePresetMb[] = [
-  64, 128, 256, 512, 1024,
+  128, 256, 512, 1024, 2048,
 ];
 
 export const MIN_IMAGE_CACHE_MB = 32;
 export const MAX_IMAGE_CACHE_MB = 2048;
 
 export const DEFAULT_STORAGE_CACHE_POLICY: StorageCachePolicyPrefs = {
-  maxImageCacheMb: 256,
+  maxImageCacheMb: 512,
   autoEnforceOnBackground: true,
   updatedAt: 0,
 };

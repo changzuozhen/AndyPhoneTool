@@ -1,7 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Linking, PermissionsAndroid, Platform } from 'react-native';
 
 import type { OverlayConfig } from 'net-speed-overlay';
+import NetSpeedOverlay from 'net-speed-overlay';
+import { Linking, PermissionsAndroid, Platform } from 'react-native';
+
 import {
   computeJitterMs,
   evaluateLatencyGrade,
@@ -99,12 +101,60 @@ export async function loadOverlayPrefs(): Promise<OverlayConfig> {
   }
 }
 
+const overlayPrefsListeners = new Set<(config: OverlayConfig) => void>();
+
+export function subscribeOverlayPrefs(
+  listener: (config: OverlayConfig) => void,
+): () => void {
+  overlayPrefsListeners.add(listener);
+  return () => {
+    overlayPrefsListeners.delete(listener);
+  };
+}
+
+function notifyOverlayPrefsListeners(config: OverlayConfig): void {
+  const snapshot: OverlayConfig = { ...config };
+  for (const listener of overlayPrefsListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // 单个订阅方异常不影响其他监听者
+    }
+  }
+}
+
 export async function saveOverlayPrefs(config: OverlayConfig): Promise<void> {
   try {
     await AsyncStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(config));
   } catch {
     // 忽略本地存储写入异常
+  } finally {
+    notifyOverlayPrefsListeners(config);
   }
+}
+
+export async function updateOverlayPrefs(
+  patch: Partial<OverlayConfig>,
+): Promise<OverlayConfig> {
+  const current = await loadOverlayPrefs();
+  let next: OverlayConfig = { ...current, ...patch };
+  await saveOverlayPrefs(next);
+
+  if (NetSpeedOverlay.isSupported()) {
+    try {
+      if (await NetSpeedOverlay.isRunning()) {
+        const updated = await NetSpeedOverlay.updateConfig(patch);
+        if (updated && typeof updated === 'object') {
+          next = { ...next, ...updated };
+          await saveOverlayPrefs(next);
+        }
+      }
+    } catch {
+      // 原生悬浮窗配置更新失败时保留已保存偏好
+    }
+  }
+
+  return next;
 }
 
 async function measureSingleRtt(url: string, timeoutMs = 3500): Promise<number> {

@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Stack, useRouter } from 'expo-router';
+import { type Href, Stack, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -45,6 +45,7 @@ import {
   mapOverlayError,
   probeEndpointLatency,
   saveOverlayPrefs,
+  subscribeOverlayPrefs,
   type ProbeTarget,
 } from '@/lib/netSpeedOverlay';
 import { buildNasBaseUrl, loadNasConfig } from '@/lib/synology/nasKeychain';
@@ -192,6 +193,22 @@ export default function NetSpeedToolScreen() {
   }, [refreshStatusAndConfig, pollSample]);
 
   useEffect(() => {
+    const unsub = subscribeOverlayPrefs((nextPrefs) => {
+      setConfig((prev) =>
+        prev.style === nextPrefs.style &&
+        prev.intervalMs === nextPrefs.intervalMs &&
+        prev.unitMode === nextPrefs.unitMode &&
+        prev.idleFade === nextPrefs.idleFade &&
+        prev.edgeSnap === nextPrefs.edgeSnap &&
+        prev.mixAudio === nextPrefs.mixAudio
+          ? prev
+          : nextPrefs,
+      );
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
     if (!state.supported) return;
     const timer = setInterval(() => {
       pollSample().catch(() => {});
@@ -308,7 +325,21 @@ export default function NetSpeedToolScreen() {
   return (
     <View style={styles.root}>
       <Stack.Screen options={{ title: '网速悬浮窗', headerShown: false }} />
-      <ScreenHeader title="网速悬浮窗" onBack={() => router.back()} />
+      <ScreenHeader
+        title="网速悬浮窗"
+        onBack={() => router.back()}
+        rightSlot={
+          <Pressable
+            style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.78 }]}
+            onPress={() => router.push('/settings' as Href)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="打开全局设置"
+          >
+            <Ionicons name="settings-outline" size={20} color={AppTheme.textPrimary} />
+          </Pressable>
+        }
+      />
 
       <ScrollView
         contentContainerStyle={[
@@ -669,6 +700,14 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: AppTheme.background,
+  },
+  headerIconBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: AppTheme.surface,
   },
   scrollContent: {
     paddingTop: 8,

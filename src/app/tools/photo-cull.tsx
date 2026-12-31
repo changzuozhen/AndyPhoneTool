@@ -183,6 +183,11 @@ import {
 } from '@/lib/photo-cull/imageCacheManager';
 import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
 import {
+  loadGlobalPhotoCullUiPrefs,
+  setGlobalPinnedExifHud,
+  subscribeGlobalPhotoCullUiPrefs,
+} from '@/lib/settings/settingsSync';
+import {
   getCachedStorageCachePolicy,
   loadStorageCachePolicy,
   subscribeStorageCachePolicy,
@@ -272,6 +277,7 @@ import {
   pinCertFingerprint,
   resolveQuickConnectConfig,
   saveNasConfig,
+  subscribeNasAuthChanges,
   SynologyApiError,
   SynologyNetworkError,
   SynologyOtpInvalidError,
@@ -437,10 +443,16 @@ export default function PhotoCullScreen() {
     setQuickCacheUsage(measureQuickImageCacheUsage());
   }, []);
   const [source, setSource] = useState<PhotoSourceKind>('demo');
+  const sourceRef = useRef<PhotoSourceKind>(source);
+  sourceRef.current = source;
   const [scope, setScope] = useState<CullScopeId>('all');
   const [activeMonthKey, setActiveMonthKey] = useState<string | null>(null);
   const [sortOrder, setSortOrder] = useState<CullSortOrder>('newest');
+  const sortOrderRef = useRef<CullSortOrder>(sortOrder);
+  sortOrderRef.current = sortOrder;
   const [gestureMode, setGestureMode] = useState<CullGestureMode>('four_way');
+  const gestureModeRef = useRef<CullGestureMode>(gestureMode);
+  gestureModeRef.current = gestureMode;
   const [albumDockOpen, setAlbumDockOpen] = useState(true);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
@@ -462,6 +474,8 @@ export default function PhotoCullScreen() {
   );
   const [nasSelectedAlbum, setNasSelectedAlbum] = useState<NasAlbumEntry | null>(null);
   const [nasRatingFilter, setNasRatingFilter] = useState<NasRatingFilter>('unrated');
+  const nasRatingFilterRef = useRef<NasRatingFilter>(nasRatingFilter);
+  nasRatingFilterRef.current = nasRatingFilter;
   const [resumeBookmarks, setResumeBookmarks] = useState<Record<string, CullResumeBookmark>>({});
   const resumeBookmarksRef = useRef<Record<string, CullResumeBookmark>>({});
   resumeBookmarksRef.current = resumeBookmarks;
@@ -558,6 +572,8 @@ export default function PhotoCullScreen() {
   }
   const metadataCacheRef = useRef(new PhotoMetadataLruCache(128));
   const [pinnedExifHud, setPinnedExifHud] = useState(false);
+  const pinnedExifHudRef = useRef(pinnedExifHud);
+  pinnedExifHudRef.current = pinnedExifHud;
   const [photoInfoModalOpen, setPhotoInfoModalOpen] = useState(false);
   const [photoInfoTargetAsset, setPhotoInfoTargetAsset] = useState<CullAsset | null>(null);
   const [photoInfoLoading, setPhotoInfoLoading] = useState(false);
@@ -595,6 +611,8 @@ export default function PhotoCullScreen() {
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
   const [logoutClearDeviceTrust, setLogoutClearDeviceTrust] = useState(true);
   const [logoutBusy, setLogoutBusy] = useState(false);
+  const logoutBusyRef = useRef(false);
+  logoutBusyRef.current = logoutBusy;
   const [authBusy, setAuthBusy] = useState(false);
   const [nasModalError, setNasModalError] = useState<string | null>(null);
   const [nasErrorDetail, setNasErrorDetail] = useState<string | null>(null);
@@ -687,11 +705,91 @@ export default function PhotoCullScreen() {
     };
   }, [refreshQuickCacheUsage]);
 
+  const applyGlobalUiPrefsIfChanged = useCallback(
+    (incoming: {
+      prefs: {
+        gestureMode: CullGestureMode;
+        sortOrder: CullSortOrder;
+        autoSyncNasRatings?: boolean;
+        nasSpace?: SynologyPhotosSpace;
+      };
+      pinnedExifHud: boolean;
+    }) => {
+      if (incoming.prefs.gestureMode !== gestureModeRef.current) {
+        gestureModeRef.current = incoming.prefs.gestureMode;
+        setGestureMode(incoming.prefs.gestureMode);
+      }
+      if (incoming.prefs.sortOrder !== sortOrderRef.current) {
+        sortOrderRef.current = incoming.prefs.sortOrder;
+        setSortOrder(incoming.prefs.sortOrder);
+      }
+      const nextAutoSync = incoming.prefs.autoSyncNasRatings ?? true;
+      if (nextAutoSync !== autoSyncNasRatingsRef.current) {
+        autoSyncNasRatingsRef.current = nextAutoSync;
+        setAutoSyncNasRatings(nextAutoSync);
+      }
+      const nextNasSpace = incoming.prefs.nasSpace ?? 'shared';
+      if (nextNasSpace !== nasSpaceRef.current) {
+        nasSpaceRef.current = nextNasSpace;
+        setNasSpace(nextNasSpace);
+      }
+      if (incoming.pinnedExifHud !== pinnedExifHudRef.current) {
+        pinnedExifHudRef.current = incoming.pinnedExifHud;
+        setPinnedExifHud(incoming.pinnedExifHud);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const unsubUiPrefs = subscribeGlobalPhotoCullUiPrefs((incoming) => {
+      applyGlobalUiPrefsIfChanged(incoming);
+    });
+    const unsubNasAuth = subscribeNasAuthChanges(() => {
+      void getStoredSid('Foto')
+        .then((nextSid) => {
+          const prevSid = fotoSidRef.current;
+          if (!nextSid && prevSid) {
+            fotoSidRef.current = null;
+            setFotoSid(null);
+            setResolvedNasUris({});
+            setServerTotalItemCount(null);
+            clearFotoApiInfoCache();
+            if (!logoutBusyRef.current && sourceRef.current === 'synology') {
+              clearCandidatePoolRef.current?.(
+                'synology',
+                activeNasServerKeyRef.current,
+                'nas_folder',
+                null,
+                nasRatingFilterRef.current,
+              );
+              setViewMode((prev) => (prev === 'home' ? prev : 'home'));
+              setErrorMsg('NAS 会话已在全局设置中退出，请重新登录');
+            }
+          } else if (nextSid && nextSid !== prevSid) {
+            setFotoSid(nextSid);
+          }
+        })
+        .catch(() => {});
+    });
+    return () => {
+      unsubUiPrefs();
+      unsubNasAuth();
+    };
+  }, [applyGlobalUiPrefsIfChanged]);
+
   useFocusEffect(
     useCallback(() => {
       setStoragePolicy(getCachedStorageCachePolicy());
       refreshQuickCacheUsage();
-    }, [refreshQuickCacheUsage]),
+      if (storageHydratedRef.current) {
+        void loadGlobalPhotoCullUiPrefs()
+          .then((incoming) => {
+            applyGlobalUiPrefsIfChanged(incoming);
+          })
+          .catch(() => {});
+      }
+    }, [applyGlobalUiPrefsIfChanged, refreshQuickCacheUsage]),
   );
 
   const showBoundaryNotice = useCallback((message: string, durationMs: number) => {
@@ -875,6 +973,8 @@ export default function PhotoCullScreen() {
   }, [checkClipboardForOtp, clearNasModalErrors, nasLoginStep, nasModalOpen, snapshotClipboardBaseline]);
 
   const activeNasServerKey = useMemo(() => buildNasPendingServerKey(nasCfg), [nasCfg]);
+  const activeNasServerKeyRef = useRef(activeNasServerKey);
+  activeNasServerKeyRef.current = activeNasServerKey;
   const activePreset = useMemo(
     () => cameraPresets.find((p) => p.id === activePresetId) ?? null,
     [activePresetId, cameraPresets],
@@ -895,6 +995,18 @@ export default function PhotoCullScreen() {
   const nasSpaceRef = useRef(nasSpace);
   nasSpaceRef.current = nasSpace;
   const [storageHydrated, setStorageHydrated] = useState(false);
+  const storageHydratedRef = useRef(false);
+  storageHydratedRef.current = storageHydrated;
+  const clearCandidatePoolRef = useRef<
+    | ((
+        targetSource: PhotoSourceKind,
+        targetServerKey: string,
+        targetScope: CullScopeId,
+        nextMonthKey: string | null,
+        nextNasRatingFilter: NasRatingFilter,
+      ) => void)
+    | null
+  >(null);
 
   const localReviewedRef = useRef(localReviewedStore);
   localReviewedRef.current = localReviewedStore;
@@ -2026,6 +2138,7 @@ export default function PhotoCullScreen() {
     },
     [clearManualZoomAnchor, rebuildDeckForSource, sortOrder],
   );
+  clearCandidatePoolRef.current = clearCandidatePool;
 
   const executeNasPageFetchWithRecovery = useCallback(
     async (
@@ -4371,7 +4484,8 @@ export default function PhotoCullScreen() {
   const handleTogglePinnedExifHud = useCallback(() => {
     setPinnedExifHud((prev) => {
       const next = !prev;
-      void AsyncStorage.setItem(PIN_EXIF_HUD_V1_KEY, next ? '1' : '0').catch(() => {});
+      pinnedExifHudRef.current = next;
+      void setGlobalPinnedExifHud(next).catch(() => {});
       return next;
     });
   }, []);
@@ -6716,6 +6830,14 @@ export default function PhotoCullScreen() {
         onBack={() => router.back()}
         rightSlot={
           <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Pressable
+              onPress={() => router.push('/settings' as Href)}
+              accessibilityRole="button"
+              accessibilityLabel="打开全局设置"
+              style={styles.slimIconBtn}
+            >
+              <Ionicons name="settings-outline" size={16} color={AppTheme.textPrimary} />
+            </Pressable>
             <Pressable
               onPress={openNasModal}
               accessibilityRole="button"

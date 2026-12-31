@@ -221,6 +221,10 @@ export default function RootLayout() {
             name="tools/storage-center"
             options={{ headerShown: false, presentation: 'modal' }}
           />
+          <Stack.Screen
+            name="settings"
+            options={{ headerShown: false, presentation: 'modal' }}
+          />
         </Stack>
         <FloatingDebugOverlay />
       </ThemeProvider>

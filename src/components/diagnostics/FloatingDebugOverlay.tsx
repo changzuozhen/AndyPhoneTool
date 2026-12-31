@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { usePathname } from 'expo-router';
+import { type Href, usePathname, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
@@ -91,6 +91,7 @@ function formatShortTime(ts: number): string {
 }
 
 export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverlayProps) {
+  const router = useRouter();
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
@@ -362,6 +363,19 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                   {pathname} · {provenance?.commitShort ?? 'local'} · 日志 {logStats.total}（err {logStats.errorCount}）
                 </Text>
               </View>
+              <Pressable
+                onPress={() => {
+                  setDrawerOpen(false);
+                  router.push('/settings' as Href);
+                }}
+                style={styles.headerSettingsBtn}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="打开全局设置"
+              >
+                <Ionicons name="settings-outline" size={14} color={AppTheme.accent} />
+                <Text style={styles.headerSettingsText}>全局设置</Text>
+              </Pressable>
               <Pressable onPress={() => setDrawerOpen(false)} style={styles.closeBtn} hitSlop={8}>
                 <Ionicons name="close" size={18} color={AppTheme.textPrimary} />
               </Pressable>
@@ -803,6 +817,22 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     marginTop: 2,
+  },
+  headerSettingsBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(77, 163, 255, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(77, 163, 255, 0.3)',
+  },
+  headerSettingsText: {
+    color: AppTheme.accent,
+    fontSize: 11,
+    fontWeight: '700',
   },
   closeBtn: {
     width: 30,

@@ -174,6 +174,34 @@ const DEVICE_TOKENS_KEY = 'andy_nas_device_tokens_v1';
 
 // Web 预览模式下仅保活于当前内存会话，不持久化敏感信息
 const webMemorySecrets = new Map<string, string>();
+const nasAuthChangeListeners = new Set<() => void>();
+
+export interface NasSharedCredentialStatus {
+  config: NasServerConfig;
+  configured: boolean;
+  hasSavedPassword: boolean;
+  fotoLoggedIn: boolean;
+  downloadStationLoggedIn: boolean;
+  deviceTrusted: boolean;
+  pinnedCertCount: number;
+}
+
+export function subscribeNasAuthChanges(listener: () => void): () => void {
+  nasAuthChangeListeners.add(listener);
+  return () => {
+    nasAuthChangeListeners.delete(listener);
+  };
+}
+
+function notifyNasAuthChanges(): void {
+  for (const listener of nasAuthChangeListeners) {
+    try {
+      listener();
+    } catch {
+      // 单个订阅方异常不影响其他监听者
+    }
+  }
+}
 
 async function setSecret(key: string, value: string): Promise<void> {
   if (Platform.OS === 'web') {
@@ -256,6 +284,7 @@ export async function saveNasConfig(cfg: NasServerConfig): Promise<void> {
   const serialized = JSON.stringify(cleanCfg);
   await AsyncStorage.setItem(CONFIG_STORAGE_KEY, serialized);
   await setSecret(CONFIG_SECRET_BACKUP_KEY, serialized).catch(() => {});
+  notifyNasAuthChanges();
 }
 
 export async function getStoredPassword(): Promise<string | null> {
@@ -268,6 +297,7 @@ export async function getStoredSid(sessionName: SynologySessionName): Promise<st
 
 export async function clearStoredSid(sessionName: SynologySessionName): Promise<void> {
   await deleteSecret(sessionName === 'DownloadStation' ? DS_SID_KEY : FOTO_SID_KEY);
+  notifyNasAuthChanges();
 }
 
 export async function clearAllNasSecrets(): Promise<void> {
@@ -279,6 +309,7 @@ export async function clearAllNasSecrets(): Promise<void> {
     deleteSecret(DEVICE_TOKENS_KEY),
     deleteSecret(CONFIG_SECRET_BACKUP_KEY),
   ]);
+  notifyNasAuthChanges();
 }
 
 async function readDeviceTokenMap(): Promise<Record<string, string>> {
@@ -334,6 +365,7 @@ export async function clearStoredDeviceId(
   if (!(key in map)) return;
   delete map[key];
   await setSecret(DEVICE_TOKENS_KEY, JSON.stringify(map));
+  notifyNasAuthChanges();
 }
 
 function resolveDeviceTrustTarget(cfg: NasServerConfig): {
@@ -459,6 +491,7 @@ export async function pinCertFingerprint(
   const map = await readTrustedCertMap();
   map[buildNasTrustKey(cleanHost, port)] = normalized;
   await setSecret(TRUSTED_CERTS_KEY, JSON.stringify(map));
+  notifyNasAuthChanges();
 }
 
 export async function clearPinnedCertFingerprint(host: string, port: number): Promise<void> {
@@ -469,6 +502,40 @@ export async function clearPinnedCertFingerprint(host: string, port: number): Pr
   if (!(key in map)) return;
   delete map[key];
   await setSecret(TRUSTED_CERTS_KEY, JSON.stringify(map));
+  notifyNasAuthChanges();
+}
+
+export async function clearAllPinnedCertFingerprints(): Promise<number> {
+  const map = await readTrustedCertMap();
+  const count = Object.keys(map).length;
+  if (count === 0) return 0;
+  await deleteSecret(TRUSTED_CERTS_KEY);
+  notifyNasAuthChanges();
+  return count;
+}
+
+export async function inspectNasSharedCredentialStatus(): Promise<NasSharedCredentialStatus> {
+  const config = await loadNasConfig();
+  const configured =
+    config.connectionMode === 'quickconnect'
+      ? config.quickConnectId.trim().length > 0
+      : config.host.trim().length > 0;
+  const [savedPassword, fotoSid, dsSid, deviceId, trustedCertMap] = await Promise.all([
+    getStoredPassword().catch(() => null),
+    getStoredSid('Foto').catch(() => null),
+    getStoredSid('DownloadStation').catch(() => null),
+    getStoredDeviceIdForConfig(config).catch(() => null),
+    readTrustedCertMap().catch(() => ({})),
+  ]);
+  return {
+    config,
+    configured,
+    hasSavedPassword: Boolean(savedPassword && savedPassword.length > 0),
+    fotoLoggedIn: Boolean(fotoSid && fotoSid.trim().length > 0),
+    downloadStationLoggedIn: Boolean(dsSid && dsSid.trim().length > 0),
+    deviceTrusted: Boolean(deviceId),
+    pinnedCertCount: Object.keys(trustedCertMap).length,
+  };
 }
 
 function handleNativeTlsFailure(
@@ -1058,6 +1125,7 @@ export async function loginSynologySession(
       routeKind: cfg.resolvedRoute ?? 'direct',
     },
   });
+  notifyNasAuthChanges();
   return { sid: resp.data.sid, deviceTrusted: Boolean(returnedDeviceId || usedDeviceId) };
 }
 
@@ -1124,7 +1192,27 @@ export async function logoutSynologySession(
       clearedImageCache: options?.clearImageCache !== false,
     },
   });
+  notifyNasAuthChanges();
   return { remoteLoggedOut };
+}
+
+export async function logoutAllSynologySessions(options?: {
+  clearDeviceTrust?: boolean;
+  clearImageCache?: boolean;
+}): Promise<{ fotoRemoteLoggedOut: boolean; dsRemoteLoggedOut: boolean }> {
+  const cfg = await loadNasConfig();
+  const fotoRes = await logoutSynologySession(cfg, 'Foto', {
+    clearDeviceTrust: options?.clearDeviceTrust,
+    clearImageCache: false,
+  });
+  const dsRes = await logoutSynologySession(cfg, 'DownloadStation', {
+    clearDeviceTrust: options?.clearDeviceTrust,
+    clearImageCache: options?.clearImageCache,
+  });
+  return {
+    fotoRemoteLoggedOut: fotoRes.remoteLoggedOut,
+    dsRemoteLoggedOut: dsRes.remoteLoggedOut,
+  };
 }
 
 export type SilentReloginResult =

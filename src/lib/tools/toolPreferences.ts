@@ -43,16 +43,63 @@ export async function loadToolHubPreferences(): Promise<ToolHubPreferences> {
   }
 }
 
+const toolHubPrefsListeners = new Set<(prefs: ToolHubPreferences) => void>();
+
+export function subscribeToolHubPreferences(
+  listener: (prefs: ToolHubPreferences) => void,
+): () => void {
+  toolHubPrefsListeners.add(listener);
+  return () => {
+    toolHubPrefsListeners.delete(listener);
+  };
+}
+
+function notifyToolHubPrefsListeners(prefs: ToolHubPreferences): void {
+  const snapshot: ToolHubPreferences = {
+    pinnedIds: [...prefs.pinnedIds],
+    recentIds: [...prefs.recentIds],
+  };
+  for (const listener of toolHubPrefsListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // 单个订阅方异常不影响其他监听者
+    }
+  }
+}
+
 export async function saveToolHubPreferences(
   prefs: ToolHubPreferences,
 ): Promise<void> {
+  const payload: ToolHubPreferences = {
+    pinnedIds: sanitizeStringArray(prefs.pinnedIds, 24),
+    recentIds: sanitizeStringArray(prefs.recentIds, 12),
+  };
   try {
-    const payload: ToolHubPreferences = {
-      pinnedIds: sanitizeStringArray(prefs.pinnedIds, 24),
-      recentIds: sanitizeStringArray(prefs.recentIds, 12),
-    };
     await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // 存储不可用时静默降级为内存状态，避免阻断首页浏览
+  } finally {
+    notifyToolHubPrefsListeners(payload);
   }
+}
+
+export async function clearRecentToolIds(): Promise<ToolHubPreferences> {
+  const current = await loadToolHubPreferences();
+  const next: ToolHubPreferences = {
+    pinnedIds: current.pinnedIds,
+    recentIds: [],
+  };
+  await saveToolHubPreferences(next);
+  return next;
+}
+
+export async function clearPinnedToolIds(): Promise<ToolHubPreferences> {
+  const current = await loadToolHubPreferences();
+  const next: ToolHubPreferences = {
+    pinnedIds: [],
+    recentIds: current.recentIds,
+  };
+  await saveToolHubPreferences(next);
+  return next;
 }

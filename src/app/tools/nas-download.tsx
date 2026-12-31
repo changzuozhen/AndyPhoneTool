@@ -8,7 +8,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { type Href, Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -90,6 +90,7 @@ import {
   pinCertFingerprint,
   resolveQuickConnectConfig,
   saveNasConfig,
+  subscribeNasAuthChanges,
   SynologyApiError,
   SynologyNetworkError,
   SynologyOtpInvalidError,
@@ -149,6 +150,11 @@ export default function NasDownloadScreen() {
   const { enabled: floatingDebugEnabled } = useFloatingDebugPreferences();
   const [config, setConfig] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
   const [sid, setSid] = useState<string | null>(null);
+  const sidRef = useRef<string | null>(null);
+  sidRef.current = sid;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const logoutBusyRef = useRef(false);
   const [tasks, setTasks] = useState<DownloadTaskItem[]>(() => loadDemoDownloadTasks());
   const [filter, setFilter] = useState<DownloadFilterKey>('all');
   const [loading, setLoading] = useState(false);
@@ -469,6 +475,35 @@ export default function NasDownloadScreen() {
   useEffect(() => {
     void refreshTasks(false);
   }, [refreshTasks]);
+
+  useEffect(() => {
+    logoutBusyRef.current = logoutBusy;
+  }, [logoutBusy]);
+
+  useEffect(() => {
+    let active = true;
+    const unsub = subscribeNasAuthChanges(() => {
+      void getStoredSid('DownloadStation')
+        .then((nextSid) => {
+          if (!active) return;
+          const prevSid = sidRef.current;
+          if (!nextSid && prevSid) {
+            setSid(null);
+            if (!logoutBusyRef.current && modeRef.current === 'nas') {
+              setTasks([]);
+              setErrorMsg('NAS 会话已在全局设置中退出，请重新登录');
+            }
+          } else if (nextSid && nextSid !== prevSid) {
+            setSid(nextSid);
+          }
+        })
+        .catch(() => {});
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   useEffect(() => {
     if (mode !== 'nas' || !sid) return;
@@ -1120,6 +1155,15 @@ export default function NasDownloadScreen() {
         onBack={() => router.back()}
         rightSlot={
           <View style={styles.headerActions}>
+            <Pressable
+              onPress={() => router.push('/settings' as Href)}
+              style={styles.headerBtn}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="打开全局设置"
+            >
+              <Ionicons name="settings-outline" size={18} color={AppTheme.textPrimary} />
+            </Pressable>
             <Pressable onPress={openLoginModal} style={styles.headerBtn}>
               <Ionicons
                 name={sid ? 'key' : 'key-outline'}

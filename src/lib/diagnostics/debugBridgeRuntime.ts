@@ -2,12 +2,16 @@ import { File } from 'expo-file-system';
 import { AppState, Platform } from 'react-native';
 
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
+import { getFloatingDebugPreferencesSync } from '@/lib/diagnostics/debugPreferences';
+import { loadOverlayPrefs } from '@/lib/netSpeedOverlay';
 import { inspectPersistedFaceIndexSummary } from '@/lib/photo-cull/faceIndexStore';
 import {
   enforceImageCacheQuota,
   measureQuickImageCacheUsage,
 } from '@/lib/photo-cull/imageCacheManager';
 import { clearFotoApiInfoCache } from '@/lib/photo-cull/nasPhotosProvider';
+import { buildMaskedNasStatusSummary } from '@/lib/settings/settingsModel';
+import { loadGlobalPhotoCullUiPrefs } from '@/lib/settings/settingsSync';
 import {
   executeStorageCleanup,
   getCachedStorageCachePolicy,
@@ -16,8 +20,10 @@ import {
 import {
   clearLocalNasImageCaches,
   getStoredSid,
+  inspectNasSharedCredentialStatus,
   loadNasConfig,
 } from '@/lib/synology/nasKeychain';
+import { loadToolHubPreferences } from '@/lib/tools/toolPreferences';
 
 import {
   clearAllAppLogs,
@@ -294,6 +300,51 @@ function registerBuiltinProvidersAndActions(): void {
       description: '清空端侧验脸持久化索引与内存缓存队列',
       group: 'cache',
       run: async () => executeStorageCleanup({ tier: 'face_cache_only' }),
+    },
+    {
+      name: 'settings.summary',
+      label: '读取全局设置摘要',
+      description: '只读返回脱敏后的存储配额、NAS 会话、相册与浮窗设置摘要',
+      group: 'storage',
+      run: async () => {
+        const [nasStatus, cullUi, overlayPrefs, toolPrefs] = await Promise.all([
+          inspectNasSharedCredentialStatus(),
+          loadGlobalPhotoCullUiPrefs(),
+          loadOverlayPrefs(),
+          loadToolHubPreferences(),
+        ]);
+        const nasSummary = buildMaskedNasStatusSummary({
+          connectionMode: nasStatus.config.connectionMode ?? 'direct',
+          scheme: nasStatus.config.scheme,
+          hasHost: Boolean(nasStatus.config.host.trim()),
+          hasQuickConnectId: Boolean(nasStatus.config.quickConnectId.trim()),
+          account: nasStatus.config.account,
+          resolvedRoute: nasStatus.config.resolvedRoute,
+          hasSavedPassword: nasStatus.hasSavedPassword,
+          fotoLoggedIn: nasStatus.fotoLoggedIn,
+          downloadStationLoggedIn: nasStatus.downloadStationLoggedIn,
+          deviceTrusted: nasStatus.deviceTrusted,
+          pinnedCertCount: nasStatus.pinnedCertCount,
+        });
+        const debugPillPrefs = getFloatingDebugPreferencesSync();
+        return {
+          storagePolicy: getCachedStorageCachePolicy(),
+          nasSummary,
+          photoCullUiPrefs: {
+            gestureMode: cullUi.prefs.gestureMode,
+            sortOrder: cullUi.prefs.sortOrder,
+            nasSpace: cullUi.prefs.nasSpace ?? 'shared',
+            autoSyncNasRatings: cullUi.prefs.autoSyncNasRatings ?? true,
+            pinnedExifHud: cullUi.pinnedExifHud,
+          },
+          overlayPrefs,
+          debugPillPrefs,
+          toolHubCounts: {
+            pinnedCount: toolPrefs.pinnedIds.length,
+            recentCount: toolPrefs.recentIds.length,
+          },
+        };
+      },
     },
     {
       name: 'storage.inspect',

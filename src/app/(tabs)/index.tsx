@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { type Href, useRouter } from 'expo-router';
+import { type Href, useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type LayoutChangeEvent,
@@ -33,9 +33,11 @@ import {
   recordRecentToolId,
   togglePinnedToolId,
 } from '@/lib/tools/toolIndex';
+import { matchesSettingsQuickJumpQuery } from '@/lib/settings/settingsModel';
 import {
   loadToolHubPreferences,
   saveToolHubPreferences,
+  subscribeToolHubPreferences,
 } from '@/lib/tools/toolPreferences';
 
 type CategoryPillOption = {
@@ -102,6 +104,22 @@ export default function HomeScreen() {
 
   const buildProvenance = useMemo(() => getRuntimeBuildProvenance(), []);
 
+  const refreshToolPreferences = useCallback(async () => {
+    const prefs = await loadToolHubPreferences();
+    setPinnedIds((prev) =>
+      prev.length === prefs.pinnedIds.length &&
+      prev.every((id, idx) => id === prefs.pinnedIds[idx])
+        ? prev
+        : prefs.pinnedIds,
+    );
+    setRecentIds((prev) =>
+      prev.length === prefs.recentIds.length &&
+      prev.every((id, idx) => id === prefs.recentIds[idx])
+        ? prev
+        : prefs.recentIds,
+    );
+  }, []);
+
   useEffect(() => {
     let active = true;
     void loadToolHubPreferences().then((prefs) => {
@@ -109,10 +127,22 @@ export default function HomeScreen() {
       setPinnedIds(prefs.pinnedIds);
       setRecentIds(prefs.recentIds);
     });
+    const unsub = subscribeToolHubPreferences((prefs) => {
+      if (!active) return;
+      setPinnedIds(prefs.pinnedIds);
+      setRecentIds(prefs.recentIds);
+    });
     return () => {
       active = false;
+      unsub();
     };
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshToolPreferences();
+    }, [refreshToolPreferences]),
+  );
 
   useEffect(() => {
     if (Platform.OS !== 'web') return;
@@ -239,6 +269,11 @@ export default function HomeScreen() {
       ? Math.max(0, Math.floor((effectiveWidth - gridGap * (cols - 1)) / cols))
       : undefined;
 
+  const showSettingsQuickJump = useMemo(
+    () => matchesSettingsQuickJumpQuery(query),
+    [query],
+  );
+
   const formFactorLabel = getFormFactorBadgeLabel(
     layout.formFactor,
     layout.breakpoint,
@@ -303,9 +338,23 @@ export default function HomeScreen() {
       <ResponsiveContainer style={styles.containerInner}>
         <View style={[styles.hero, layout.isWide && styles.heroWide]}>
           <View style={[styles.heroBrand, layout.isWide && styles.heroBrandWide]}>
-            <Text style={[styles.appName, layout.isWide && styles.appNameWide]}>
-              AndyPhoneTool
-            </Text>
+            <View style={styles.heroTitleRow}>
+              <Text style={[styles.appName, layout.isWide && styles.appNameWide]}>
+                AndyPhoneTool
+              </Text>
+              {!layout.isWide ? (
+                <Pressable
+                  onPress={() => router.push('/settings' as Href)}
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.settingsPill, pressed && styles.pillPressed]}
+                  accessibilityRole="button"
+                  accessibilityLabel="打开全局设置"
+                >
+                  <Ionicons name="settings-outline" size={14} color={AppTheme.textPrimary} />
+                  <Text style={styles.settingsPillText}>设置</Text>
+                </Pressable>
+              ) : null}
+            </View>
             <Text style={styles.subtitle}>
               跨端个人工具箱 · 手机 / 平板 / Mac
             </Text>
@@ -359,56 +408,70 @@ export default function HomeScreen() {
             </View>
           </View>
 
-          <View
-            style={[
-              styles.searchWrap,
-              layout.isWide && styles.searchWrapWide,
-              searchFocused && styles.searchWrapFocused,
-            ]}
-          >
-            <Ionicons
-              name="search-outline"
-              size={18}
-              color={searchFocused ? AppTheme.accent : AppTheme.textSecondary}
-            />
-            <TextInput
-              ref={searchInputRef}
-              value={query}
-              onChangeText={setQuery}
-              onFocus={() => {
-                searchFocusedRef.current = true;
-                setSearchFocused(true);
-              }}
-              onBlur={() => {
-                searchFocusedRef.current = false;
-                setSearchFocused(false);
-              }}
-              placeholder="搜索工具、标签或关键词..."
-              placeholderTextColor={AppTheme.textSecondary}
-              style={styles.searchInput}
-              returnKeyType="search"
-              autoCorrect={false}
-              autoCapitalize="none"
-              accessibilityLabel="搜索工具"
-            />
-            {query.length > 0 ? (
+          <View style={[styles.heroActions, layout.isWide && styles.heroActionsWide]}>
+            <View
+              style={[
+                styles.searchWrap,
+                layout.isWide && styles.searchWrapWide,
+                searchFocused && styles.searchWrapFocused,
+              ]}
+            >
+              <Ionicons
+                name="search-outline"
+                size={18}
+                color={searchFocused ? AppTheme.accent : AppTheme.textSecondary}
+              />
+              <TextInput
+                ref={searchInputRef}
+                value={query}
+                onChangeText={setQuery}
+                onFocus={() => {
+                  searchFocusedRef.current = true;
+                  setSearchFocused(true);
+                }}
+                onBlur={() => {
+                  searchFocusedRef.current = false;
+                  setSearchFocused(false);
+                }}
+                placeholder="搜索工具、标签或关键词..."
+                placeholderTextColor={AppTheme.textSecondary}
+                style={styles.searchInput}
+                returnKeyType="search"
+                autoCorrect={false}
+                autoCapitalize="none"
+                accessibilityLabel="搜索工具"
+              />
+              {query.length > 0 ? (
+                <Pressable
+                  onPress={() => setQuery('')}
+                  hitSlop={8}
+                  style={styles.searchClearBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="清空搜索"
+                >
+                  <Ionicons
+                    name="close-circle"
+                    size={18}
+                    color={AppTheme.textSecondary}
+                  />
+                </Pressable>
+              ) : Platform.OS === 'web' ? (
+                <View style={styles.shortcutBadge}>
+                  <Text style={styles.shortcutText}>⌘K</Text>
+                </View>
+              ) : null}
+            </View>
+            {layout.isWide ? (
               <Pressable
-                onPress={() => setQuery('')}
+                onPress={() => router.push('/settings' as Href)}
                 hitSlop={8}
-                style={styles.searchClearBtn}
+                style={({ pressed }) => [styles.settingsPill, styles.settingsPillWide, pressed && styles.pillPressed]}
                 accessibilityRole="button"
-                accessibilityLabel="清空搜索"
+                accessibilityLabel="打开全局设置"
               >
-                <Ionicons
-                  name="close-circle"
-                  size={18}
-                  color={AppTheme.textSecondary}
-                />
+                <Ionicons name="settings-outline" size={15} color={AppTheme.textPrimary} />
+                <Text style={styles.settingsPillText}>设置</Text>
               </Pressable>
-            ) : Platform.OS === 'web' ? (
-              <View style={styles.shortcutBadge}>
-                <Text style={styles.shortcutText}>⌘K</Text>
-              </View>
             ) : null}
           </View>
         </View>
@@ -531,6 +594,25 @@ export default function HomeScreen() {
         ) : null}
 
         <View style={styles.sectionsWrap} onLayout={handleSectionsLayout}>
+          {showSettingsQuickJump ? (
+            <Pressable
+              onPress={() => router.push('/settings' as Href)}
+              style={({ pressed }) => [styles.settingsJumpBanner, pressed && styles.pillPressed]}
+              accessibilityRole="button"
+              accessibilityLabel="前往全局设置中心"
+            >
+              <View style={styles.settingsJumpIconWrap}>
+                <Ionicons name="settings-outline" size={18} color={AppTheme.accent} />
+              </View>
+              <View style={styles.settingsJumpBody}>
+                <Text style={styles.settingsJumpTitle}>前往全局设置中心</Text>
+                <Text style={styles.settingsJumpSub} numberOfLines={1}>
+                  图片缓存配额、NAS 共享会话、相册偏好、浮窗与诊断设置
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={AppTheme.accent} />
+            </Pressable>
+          ) : null}
           {indexResult.items.length === 0 ? (
             <View style={styles.emptyCard}>
               <View style={styles.emptyIconWrap}>
@@ -665,6 +747,75 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
+  heroTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  heroActions: {
+    width: '100%',
+  },
+  heroActionsWide: {
+    width: 'auto',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  settingsPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  settingsPillWide: {
+    height: 46,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+  },
+  settingsPillText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  settingsJumpBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: AppLayout.toolCardRadius,
+    backgroundColor: 'rgba(77, 163, 255, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(77, 163, 255, 0.35)',
+  },
+  settingsJumpIconWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: 'rgba(77, 163, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  settingsJumpBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  settingsJumpTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  settingsJumpSub: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+  },
   appName: {
     color: AppTheme.textPrimary,
     fontSize: 28,
@@ -738,9 +889,8 @@ const styles = StyleSheet.create({
     borderColor: AppTheme.border,
   },
   searchWrapWide: {
-    width: 340,
-    maxWidth: '42%',
-    minWidth: 260,
+    width: 320,
+    minWidth: 240,
   },
   searchWrapFocused: {
     borderColor: AppTheme.accent,

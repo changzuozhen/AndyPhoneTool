@@ -492,7 +492,21 @@ export default function DeviceInfoScreen() {
   return (
     <View style={styles.root}>
       <Stack.Screen options={{ headerShown: false }} />
-      <ScreenHeader title="设备信息中心" onBack={() => router.back()} />
+      <ScreenHeader
+        title="设备信息中心"
+        onBack={() => router.back()}
+        rightSlot={
+          <Pressable
+            style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.78 }]}
+            onPress={() => router.push('/settings' as Href)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="打开全局设置"
+          >
+            <Ionicons name="settings-outline" size={20} color={AppTheme.textPrimary} />
+          </Pressable>
+        }
+      />
 
       {/* 顶部工具栏 */}
       <ResponsiveContainer maxWidth={1080}>
@@ -1299,6 +1313,14 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: AppTheme.background,
+  },
+  headerIconBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: AppTheme.surface,
   },
   toolbar: {
     flexDirection: 'row',

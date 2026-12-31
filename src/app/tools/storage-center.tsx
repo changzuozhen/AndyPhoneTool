@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { Stack, useFocusEffect, useRouter } from 'expo-router';
+import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -27,6 +27,7 @@ import {
   inspectLocalStorageSnapshot,
   reconcileStorageKeychainMirrors,
   saveStorageCachePolicy,
+  subscribeStorageCachePolicy,
 } from '@/lib/storage/storageInspector';
 import {
   IMAGE_CACHE_PRESETS_MB,
@@ -270,6 +271,25 @@ export default function StorageCenterScreen() {
     },
     [showBanner],
   );
+
+  useEffect(() => {
+    const unsub = subscribeStorageCachePolicy((nextPolicy) => {
+      if (!isMountedRef.current) return;
+      setSnapshot((prev) =>
+        prev
+          ? prev.policy.maxImageCacheMb === nextPolicy.maxImageCacheMb &&
+            prev.policy.autoEnforceOnBackground === nextPolicy.autoEnforceOnBackground
+            ? prev
+            : { ...prev, policy: nextPolicy }
+          : prev,
+      );
+      setCustomMbInput((prev) => {
+        const nextStr = String(nextPolicy.maxImageCacheMb);
+        return prev === nextStr ? prev : nextStr;
+      });
+    });
+    return unsub;
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -613,20 +633,31 @@ export default function StorageCenterScreen() {
         title="本地存储与缓存治理"
         onBack={() => router.back()}
         rightSlot={
-          <Pressable
-            style={({ pressed }) => [styles.headerIconBtn, pressed && styles.pressed]}
-            onPress={() => void loadSnapshot('refresh')}
-            disabled={refreshing || isBusy}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="重新扫描本地存储"
-          >
-            {refreshing ? (
-              <ActivityIndicator size="small" color={AppTheme.accent} />
-            ) : (
-              <Ionicons name="refresh-outline" size={20} color={AppTheme.textPrimary} />
-            )}
-          </Pressable>
+          <View style={styles.headerActions}>
+            <Pressable
+              style={({ pressed }) => [styles.headerIconBtn, pressed && styles.pressed]}
+              onPress={() => router.push('/settings' as Href)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="打开全局设置"
+            >
+              <Ionicons name="settings-outline" size={20} color={AppTheme.textPrimary} />
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [styles.headerIconBtn, pressed && styles.pressed]}
+              onPress={() => void loadSnapshot('refresh')}
+              disabled={refreshing || isBusy}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="重新扫描本地存储"
+            >
+              {refreshing ? (
+                <ActivityIndicator size="small" color={AppTheme.accent} />
+              ) : (
+                <Ionicons name="refresh-outline" size={20} color={AppTheme.textPrimary} />
+              )}
+            </Pressable>
+          </View>
         }
       />
 
@@ -1989,6 +2020,11 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: AppTheme.background,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   headerIconBtn: {
     width: 40,
