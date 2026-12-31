@@ -23,3 +23,9 @@ Apply these rules whenever you stage files or create a commit, even if the user 
 ## When unsure
 
 Prefer a focused commit over bundling generated or unrelated files. Warn the user if they asked to commit something that should stay ignored.
+
+## Remote Sync, Privacy Gate & Immediate Push
+
+1. **Fetch & rebase before coding**: Before making changes in this repo, run `git fetch origin` to check remote progress (e.g., `origin/main`); if local is behind, rebase promptly onto the latest remote branch before editing to avoid accumulated conflicts.
+2. **Verify & privacy-scan before committing**: Before committing, pass `npm run verify` and review `git status` and `git diff` file by file. Never commit `.env*.local`, real accounts/passwords/tokens/`_sid`/`passphrase`/OTP, Apple `DEVELOPMENT_TEAM`, real private LAN IPs / NAS domains / QuickConnect IDs, local absolute paths (e.g., `/Users/...`), or precise home GPS coordinates to the public repo.
+3. **Push immediately once clean**: Stage explicitly by file (never `git add -A`), create a semantic Chinese commit, and as soon as privacy/sensitive-data safety is confirmed, `git push` immediately (explicitly using the `changzuozhen` GitHub credentials in multi-account environments). After pushing, confirm `origin/main...HEAD` is `0 0`.
