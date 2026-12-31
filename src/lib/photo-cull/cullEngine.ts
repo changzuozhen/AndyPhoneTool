@@ -730,6 +730,15 @@ export type DeckAction =
   | { type: 'TOGGLE_ZOOM_LOCK'; scale?: number }
   | { type: 'SET_ZOOM_LOCK'; locked: boolean; scale?: number }
   | { type: 'APPEND_ASSETS'; assets: CullAsset[] }
+  | { type: 'PREPEND_ASSETS'; assets: CullAsset[] }
+  | {
+      type: 'MARK_MUTATIONS_CLOUD_SYNCED';
+      syncedItems: {
+        assetId: string;
+        starRating: number;
+        mutationCreatedAt: number;
+      }[];
+    }
   | { type: 'COMMIT_PENDING_SUCCESS'; committedIds: string[] };
 
 export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullDeckState {
@@ -768,6 +777,7 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
               prevIndex: state.currentIndex,
               prevDecision,
               prevSessionSkipped,
+              prevAssetRating: current.rating,
               decision: 'skip',
               prevPending,
               newPending: null,
@@ -840,6 +850,7 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
             prevIndex: state.currentIndex,
             prevDecision,
             prevSessionSkipped,
+            prevAssetRating: current.rating,
             decision: action.decision,
             capsuleLabel: resolvedCapsuleLabel,
             targetAlbumName: action.capsule?.targetAlbumName,
@@ -874,8 +885,25 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       } else if (nextSessionSkipped.includes(last.assetId)) {
         nextSessionSkipped = nextSessionSkipped.filter((id) => id !== last.assetId);
       }
+      let nextAssets = state.assets;
+      const shouldRestoreNumericRating = typeof last.prevAssetRating === 'number';
+      const shouldRestoreUndefinedRating =
+        last.prevAssetRating === undefined &&
+        'prevAssetRating' in last &&
+        last.source === 'synology';
+      if (shouldRestoreNumericRating || shouldRestoreUndefinedRating) {
+        const assetIdx = state.assets.findIndex((a) => a.id === last.assetId);
+        if (assetIdx >= 0 && state.assets[assetIdx].rating !== last.prevAssetRating) {
+          nextAssets = state.assets.slice();
+          nextAssets[assetIdx] = {
+            ...nextAssets[assetIdx],
+            rating: last.prevAssetRating,
+          };
+        }
+      }
       return {
         ...state,
+        assets: nextAssets,
         currentIndex: last.prevIndex,
         reviewedIds: nextReviewed,
         pendingMutations: nextPending,
@@ -909,6 +937,8 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       const prevPending = state.pendingMutations[action.assetId];
       if (!prevPending) return state;
       const prevDecision = state.reviewedIds[action.assetId];
+      const deckAsset = state.assets.find((a) => a.id === action.assetId);
+      const prevAssetRating = deckAsset ? deckAsset.rating : prevPending.asset.rating;
       const nextPending = { ...state.pendingMutations };
       delete nextPending[action.assetId];
       const nextReviewed = { ...state.reviewedIds };
@@ -936,6 +966,7 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
             assetFilename: prevPending.asset.filename,
             prevIndex: state.currentIndex,
             prevDecision,
+            prevAssetRating,
             decision: isSynology ? undefined : 'keep',
             prevPending,
             newPending: null,
@@ -954,6 +985,8 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         const prevPending = nextPending[id];
         if (!prevPending) continue;
         const prevDecision = nextReviewed[id];
+        const deckAsset = state.assets.find((a) => a.id === id);
+        const prevAssetRating = deckAsset ? deckAsset.rating : prevPending.asset.rating;
         delete nextPending[id];
         const isSynology = prevPending.asset.source === 'synology';
         if (isSynology) {
@@ -972,6 +1005,7 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
           assetFilename: prevPending.asset.filename,
           prevIndex: state.currentIndex,
           prevDecision,
+          prevAssetRating,
           decision: isSynology ? undefined : 'keep',
           prevPending,
           newPending: null,
@@ -988,6 +1022,8 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
     case 'UPDATE_PENDING_STAR': {
       const prevPending = state.pendingMutations[action.assetId];
       if (!prevPending || prevPending.starRating === action.starRating) return state;
+      const deckAsset = state.assets.find((a) => a.id === action.assetId);
+      const prevAssetRating = deckAsset ? deckAsset.rating : prevPending.asset.rating;
       const nextDecision = mapNasRatingToDecision(action.starRating);
       const nextLabel = formatNasStarLabel(action.starRating);
       const updatedPending: PendingMutation = {
@@ -1015,6 +1051,7 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
             assetFilename: prevPending.asset.filename,
             prevIndex: state.currentIndex,
             prevDecision: state.reviewedIds[action.assetId],
+            prevAssetRating,
             decision: nextDecision,
             capsuleLabel: nextLabel,
             starRating: action.starRating,
@@ -1071,6 +1108,76 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
       return {
         ...state,
         assets: [...state.assets, ...fresh],
+      };
+    }
+
+    case 'PREPEND_ASSETS': {
+      if (action.assets.length === 0) return state;
+      const existingIds = new Set(state.assets.map((a) => a.id));
+      const fresh: CullAsset[] = [];
+      for (const asset of action.assets) {
+        if (existingIds.has(asset.id)) continue;
+        existingIds.add(asset.id);
+        fresh.push(asset);
+      }
+      if (fresh.length === 0) return state;
+      return {
+        ...state,
+        assets: [...fresh, ...state.assets],
+        currentIndex: state.currentIndex + fresh.length,
+      };
+    }
+
+    case 'MARK_MUTATIONS_CLOUD_SYNCED': {
+      if (action.syncedItems.length === 0) return state;
+      const syncedById = new Map<
+        string,
+        { assetId: string; starRating: number; mutationCreatedAt: number }
+      >();
+      for (const item of action.syncedItems) {
+        const prev = syncedById.get(item.assetId);
+        if (!prev || item.mutationCreatedAt >= prev.mutationCreatedAt) {
+          syncedById.set(item.assetId, item);
+        }
+      }
+
+      const nextPending = { ...state.pendingMutations };
+      const ratingUpdates = new Map<string, number>();
+      let pendingChanged = false;
+
+      for (const item of syncedById.values()) {
+        const curPending = state.pendingMutations[item.assetId];
+        const matchesSynced =
+          curPending !== undefined &&
+          curPending.starRating === item.starRating &&
+          curPending.createdAt <= item.mutationCreatedAt;
+        if (matchesSynced) {
+          delete nextPending[item.assetId];
+          pendingChanged = true;
+        }
+        if (!curPending || matchesSynced) {
+          ratingUpdates.set(item.assetId, item.starRating);
+        }
+      }
+
+      let assetsChanged = false;
+      let nextAssets = state.assets;
+      if (ratingUpdates.size > 0) {
+        nextAssets = state.assets.map((asset) => {
+          const nextRating = ratingUpdates.get(asset.id);
+          if (nextRating === undefined || asset.rating === nextRating) {
+            return asset;
+          }
+          assetsChanged = true;
+          return { ...asset, rating: nextRating };
+        });
+      }
+
+      if (!pendingChanged && !assetsChanged) return state;
+      return {
+        ...state,
+        assets: assetsChanged ? nextAssets : state.assets,
+        pendingMutations: pendingChanged ? nextPending : state.pendingMutations,
       };
     }
 

@@ -31,6 +31,7 @@ export const CAPSULES_V1_KEY = 'andy_tool_photo_cull_capsules_v1';
 export const PREFS_V1_KEY = 'andy_tool_photo_cull_prefs_v1';
 export const RESUME_BOOKMARKS_V1_KEY = 'andy_tool_photo_cull_resume_bookmarks_v1';
 export const RECENT_NAS_SCOPES_V1_KEY = 'andy_tool_photo_cull_recent_nas_scopes_v1';
+export const COMPACT_CULL_CONTEXT_BACKUP_V1_KEY = 'andy_photo_cull_context_backup_v1';
 
 export interface StorageLike {
   getItem(key: string): Promise<string | null>;
@@ -54,6 +55,7 @@ export const DEFAULT_PHOTO_CULL_PREFS: PhotoCullPrefs = {
   sortOrder: 'newest',
   activePresetId: null,
   nasSpace: 'shared',
+  autoSyncNasRatings: true,
 };
 
 const VALID_PERSISTED_DECISIONS = new Set<CullDecision>(['keep', 'trash', 'favorite']);
@@ -249,6 +251,11 @@ export function sanitizeSessionContext(raw: unknown): CullSessionContext | null 
   };
 }
 
+function toOptionalNonNegInt(val: unknown): number | undefined {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return undefined;
+  return Math.floor(val);
+}
+
 export function sanitizeResumeBookmarksMap(raw: unknown): Record<string, CullResumeBookmark> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const result: Record<string, CullResumeBookmark> = {};
@@ -257,6 +264,9 @@ export function sanitizeResumeBookmarksMap(raw: unknown): Record<string, CullRes
     const b = item as Partial<CullResumeBookmark>;
     if (!b.source || !VALID_SOURCES.has(b.source)) continue;
     if (typeof b.anchorAssetId !== 'string' || !b.anchorAssetId) continue;
+    const windowStartOffset = toOptionalNonNegInt(b.windowStartOffset);
+    const rawAnchorOffset = toOptionalNonNegInt(b.rawAnchorOffset);
+    const knownTotalCount = toOptionalNonNegInt(b.knownTotalCount);
     result[key] = {
       scopeKey: typeof b.scopeKey === 'string' && b.scopeKey ? b.scopeKey : key,
       title: typeof b.title === 'string' && b.title ? b.title : '相册评审',
@@ -278,6 +288,9 @@ export function sanitizeResumeBookmarksMap(raw: unknown): Record<string, CullRes
         typeof b.loadedOffset === 'number' && Number.isFinite(b.loadedOffset)
           ? Math.max(0, Math.floor(b.loadedOffset))
           : 0,
+      ...(windowStartOffset !== undefined ? { windowStartOffset } : {}),
+      ...(rawAnchorOffset !== undefined ? { rawAnchorOffset } : {}),
+      ...(knownTotalCount !== undefined ? { knownTotalCount } : {}),
       sessionSkippedIds: Array.isArray(b.sessionSkippedIds)
         ? b.sessionSkippedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
         : [],
@@ -417,6 +430,8 @@ export async function hydratePhotoCullStorage(
     nasSpace:
       rawPrefs.nasSpace ??
       (legacyNasCfg?.photosSpace === 'personal' ? 'personal' : DEFAULT_PHOTO_CULL_PREFS.nasSpace),
+    autoSyncNasRatings:
+      typeof rawPrefs.autoSyncNasRatings === 'boolean' ? rawPrefs.autoSyncNasRatings : true,
     ...(lastSession ? { lastSession } : {}),
   };
 
@@ -658,4 +673,376 @@ export async function saveRecentNasScopesV1(
   list: readonly RecentNasScopeEntry[],
 ): Promise<void> {
   await storage.setItem(RECENT_NAS_SCOPES_V1_KEY, JSON.stringify(sanitizeRecentNasScopes(list)));
+}
+
+export interface CompactCullContextBackupPayload {
+  v: 1;
+  updatedAt: number;
+  prefs: PhotoCullPrefs;
+  recentNasScopes: RecentNasScopeEntry[];
+  resumeBookmarks: Record<string, CullResumeBookmark>;
+  cameraPresets: CameraReviewPreset[];
+}
+
+export function getUtf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function sanitizeCameraPresets(raw: unknown): CameraReviewPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const result: CameraReviewPreset[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const p = item as Partial<CameraReviewPreset>;
+    if (typeof p.id !== 'string' || !p.id.trim()) continue;
+    if (typeof p.folderPath !== 'string' || !p.folderPath.trim()) continue;
+    const normalizedPath = normalizePresetFolderPath(p.folderPath);
+    result.push({
+      id: p.id.trim(),
+      name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : normalizedPath,
+      space: p.space === 'personal' ? 'personal' : 'shared',
+      folderPath: normalizedPath,
+      enableStemGrouping: Boolean(p.enableStemGrouping),
+      defaultFilter:
+        p.defaultFilter && VALID_NAS_FILTERS.has(p.defaultFilter) ? p.defaultFilter : 'unrated',
+      starOnlyGuard: Boolean(p.starOnlyGuard),
+      ...(p.pinned ? { pinned: true } : {}),
+    });
+  }
+  return sortCameraPresets(result);
+}
+
+function sanitizeCompactPrefs(raw: unknown): PhotoCullPrefs {
+  const c =
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Partial<PhotoCullPrefs>) : {};
+  const lastSession = sanitizeSessionContext(c.lastSession);
+  return {
+    gestureMode: c.gestureMode === 'phoom_up' ? 'phoom_up' : 'four_way',
+    sortOrder: c.sortOrder === 'oldest' ? 'oldest' : 'newest',
+    activePresetId:
+      typeof c.activePresetId === 'string' && c.activePresetId.trim()
+        ? c.activePresetId.trim()
+        : null,
+    nasSpace: c.nasSpace === 'personal' ? 'personal' : 'shared',
+    autoSyncNasRatings: typeof c.autoSyncNasRatings === 'boolean' ? c.autoSyncNasRatings : true,
+    ...(lastSession ? { lastSession } : {}),
+  };
+}
+
+function bookmarkListToMap(list: readonly CullResumeBookmark[]): Record<string, CullResumeBookmark> {
+  const map: Record<string, CullResumeBookmark> = {};
+  for (const item of list) {
+    map[item.scopeKey] = item;
+  }
+  return map;
+}
+
+/**
+ * 构建用于 expo-secure-store（2048B 限制）的紧凑型整理上下文备份（默认 <= 1800 UTF-8 字节）。
+ * 优先保留 prefs.lastSession 与最新断点书签，超长时依次裁减旧书签、旧范围、非置顶预设。
+ */
+export function buildCompactCullContextBackup(input: {
+  prefs: PhotoCullPrefs;
+  recentNasScopes: readonly RecentNasScopeEntry[];
+  resumeBookmarks: Record<string, CullResumeBookmark>;
+  cameraPresets: readonly CameraReviewPreset[];
+  maxBytes?: number;
+}): string {
+  const maxBytes =
+    typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 0
+      ? Math.floor(input.maxBytes)
+      : 1800;
+
+  const prefs = sanitizeCompactPrefs(input.prefs);
+  const scopes = sanitizeRecentNasScopes(input.recentNasScopes).slice(0, 4);
+  const presets = sanitizeCameraPresets(input.cameraPresets).slice(0, 4);
+  const sanitizedBookmarks = sanitizeResumeBookmarksMap(input.resumeBookmarks);
+  const bookmarks = Object.values(sanitizedBookmarks)
+    .map((b) => ({ ...b, sessionSkippedIds: [] }))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 6);
+
+  const updatedAt = Date.now();
+  const serialize = (): string => {
+    const payload: CompactCullContextBackupPayload = {
+      v: 1,
+      updatedAt,
+      prefs,
+      recentNasScopes: scopes,
+      resumeBookmarks: bookmarkListToMap(bookmarks),
+      cameraPresets: presets,
+    };
+    return JSON.stringify(payload);
+  };
+
+  let json = serialize();
+  // 1) 优先裁减较旧书签，尽可能至少保留最新 1 条书签
+  while (bookmarks.length > 1 && getUtf8ByteLength(json) > maxBytes) {
+    bookmarks.pop();
+    json = serialize();
+  }
+  // 2) 裁减较旧的最近访问目录/相册
+  while (scopes.length > 0 && getUtf8ByteLength(json) > maxBytes) {
+    scopes.pop();
+    json = serialize();
+  }
+  // 3) 裁减非置顶预设（从末尾开始）
+  while (getUtf8ByteLength(json) > maxBytes) {
+    const lastNonPinnedIdx = presets.reduce(
+      (found, p, idx) => (!p.pinned ? idx : found),
+      -1,
+    );
+    if (lastNonPinnedIdx < 0) break;
+    presets.splice(lastNonPinnedIdx, 1);
+    json = serialize();
+  }
+  // 4) 仍超长时继续裁减剩余置顶预设
+  while (presets.length > 0 && getUtf8ByteLength(json) > maxBytes) {
+    presets.pop();
+    json = serialize();
+  }
+  // 5) 最后才裁减仅存的 1 条书签，尽量保全 prefs.lastSession
+  while (bookmarks.length > 0 && getUtf8ByteLength(json) > maxBytes) {
+    bookmarks.pop();
+    json = serialize();
+  }
+
+  return json;
+}
+
+export function parseCompactCullContextBackup(
+  raw: string | null | undefined,
+): CompactCullContextBackupPayload | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const parsed = safeJsonParse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const candidate = parsed as Partial<CompactCullContextBackupPayload>;
+  if (candidate.v !== 1) return null;
+  return {
+    v: 1,
+    updatedAt:
+      typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+        ? candidate.updatedAt
+        : 0,
+    prefs: sanitizeCompactPrefs(candidate.prefs),
+    recentNasScopes: sanitizeRecentNasScopes(candidate.recentNasScopes),
+    resumeBookmarks: sanitizeResumeBookmarksMap(candidate.resumeBookmarks),
+    cameraPresets: sanitizeCameraPresets(candidate.cameraPresets),
+  };
+}
+
+/**
+ * 将 Keychain 紧凑备份合入 AsyncStorage 水合结果，用于重装/清空 AsyncStorage 后的无感自愈。
+ */
+export function mergeHydratedWithCompactBackup(
+  hydrated: HydratedPhotoCullStorage,
+  backup: CompactCullContextBackupPayload | null,
+): { merged: HydratedPhotoCullStorage; restoredFromBackup: boolean } {
+  if (!backup) {
+    return { merged: hydrated, restoredFromBackup: false };
+  }
+
+  let restoredFromBackup = false;
+  let prefs = hydrated.prefs;
+  if (!hydrated.prefs.lastSession && backup.prefs.lastSession) {
+    prefs = {
+      ...hydrated.prefs,
+      lastSession: backup.prefs.lastSession,
+      sortOrder: backup.prefs.sortOrder,
+      gestureMode: backup.prefs.gestureMode,
+      activePresetId: backup.prefs.activePresetId ?? null,
+      nasSpace: backup.prefs.nasSpace ?? 'shared',
+      autoSyncNasRatings:
+        typeof backup.prefs.autoSyncNasRatings === 'boolean'
+          ? backup.prefs.autoSyncNasRatings
+          : true,
+    };
+    restoredFromBackup = true;
+  }
+
+  const presetIds = new Set(hydrated.cameraPresets.map((p) => p.id));
+  const nextPresets = [...hydrated.cameraPresets];
+  let presetsChanged = false;
+  for (const bp of backup.cameraPresets) {
+    if (!presetIds.has(bp.id)) {
+      presetIds.add(bp.id);
+      nextPresets.push(bp);
+      presetsChanged = true;
+      restoredFromBackup = true;
+    }
+  }
+  const cameraPresets = presetsChanged ? sortCameraPresets(nextPresets) : hydrated.cameraPresets;
+
+  const scopeKeys = new Set(hydrated.recentNasScopes.map((s) => s.key));
+  const nextScopes = [...hydrated.recentNasScopes];
+  let scopesChanged = false;
+  for (const bs of backup.recentNasScopes) {
+    if (!scopeKeys.has(bs.key)) {
+      scopeKeys.add(bs.key);
+      nextScopes.push(bs);
+      scopesChanged = true;
+      restoredFromBackup = true;
+    }
+  }
+  const recentNasScopes = scopesChanged
+    ? nextScopes.sort((a, b) => b.updatedAt - a.updatedAt)
+    : hydrated.recentNasScopes;
+
+  const nextBookmarks = { ...hydrated.resumeBookmarks };
+  let bookmarksChanged = false;
+  for (const [scopeKey, backupBookmark] of Object.entries(backup.resumeBookmarks)) {
+    const existing = nextBookmarks[scopeKey];
+    if (!existing || backupBookmark.updatedAt > existing.updatedAt) {
+      nextBookmarks[scopeKey] = backupBookmark;
+      bookmarksChanged = true;
+      restoredFromBackup = true;
+    }
+  }
+  const resumeBookmarks = bookmarksChanged ? nextBookmarks : hydrated.resumeBookmarks;
+
+  if (!restoredFromBackup) {
+    return { merged: hydrated, restoredFromBackup: false };
+  }
+
+  return {
+    merged: {
+      ...hydrated,
+      prefs,
+      cameraPresets,
+      recentNasScopes,
+      resumeBookmarks,
+    },
+    restoredFromBackup: true,
+  };
+}
+
+export interface ResolvedPostLoginNasScope {
+  preserved: boolean;
+  space: SynologyPhotosSpace;
+  browseMode: NasBrowseMode;
+  folder: { id?: number; path: string } | null;
+  album: NasAlbumEntry | null;
+  ratingFilter: NasRatingFilter;
+  activePreset: CameraReviewPreset | null;
+  scope: CullScopeId;
+  monthKey: string | null;
+}
+
+/**
+ * 登录 / 重登完成后解析应当保留的 NAS 浏览上下文：
+ * - 同服务器或此前未配置/匿名：优先保留当前显式选择，其次回退到 savedLastSession（source=synology）；
+ * - 切换到另一台已配置服务器或账号：干净重置为默认共享时间轴未标星视图。
+ */
+export function resolvePostLoginNasScope(params: {
+  prevServerKey?: string | null;
+  nextServerKey: string;
+  currentContext: {
+    nasSpace: SynologyPhotosSpace;
+    nasBrowseMode: NasBrowseMode;
+    nasFolder?: { id?: number; path: string } | null;
+    nasAlbum?: NasAlbumEntry | null;
+    nasRatingFilter: NasRatingFilter;
+    activePresetId?: string | null;
+    scope?: CullScopeId;
+    monthKey?: string | null;
+  };
+  savedLastSession?: CullSessionContext | null;
+  cameraPresets?: readonly CameraReviewPreset[];
+}): ResolvedPostLoginNasScope {
+  const prev = (params.prevServerKey ?? '').trim();
+  const isSameOrUnconfigured =
+    !prev ||
+    prev.includes(':unconfigured:') ||
+    prev.endsWith(':anonymous') ||
+    prev === params.nextServerKey;
+
+  if (!isSameOrUnconfigured) {
+    return {
+      preserved: false,
+      space: 'shared',
+      browseMode: 'timeline',
+      folder: null,
+      album: null,
+      ratingFilter: 'unrated',
+      activePreset: null,
+      scope: 'nas_folder',
+      monthKey: null,
+    };
+  }
+
+  const cur = params.currentContext;
+  const hasExplicitCurrent = Boolean(
+    cur.activePresetId ||
+      (cur.nasBrowseMode === 'album' && cur.nasAlbum) ||
+      (cur.nasBrowseMode === 'folder' && cur.nasFolder?.path) ||
+      cur.nasRatingFilter !== 'unrated' ||
+      cur.nasSpace === 'personal' ||
+      Boolean(cur.monthKey) ||
+      (cur.scope && cur.scope !== 'nas_folder' && cur.scope !== 'all'),
+  );
+
+  const chosen = hasExplicitCurrent
+    ? cur
+    : params.savedLastSession?.source === 'synology'
+      ? params.savedLastSession
+      : cur;
+
+  const presets = params.cameraPresets ?? [];
+  const activePreset = chosen.activePresetId
+    ? (presets.find((p) => p.id === chosen.activePresetId) ?? null)
+    : null;
+
+  const space: SynologyPhotosSpace = activePreset
+    ? activePreset.space
+    : chosen.nasSpace === 'personal'
+      ? 'personal'
+      : 'shared';
+  const browseMode: NasBrowseMode = activePreset ? 'folder' : chosen.nasBrowseMode;
+  const folder: { id?: number; path: string } | null = activePreset
+    ? { path: normalizePresetFolderPath(activePreset.folderPath) }
+    : chosen.nasBrowseMode === 'folder' && chosen.nasFolder?.path
+      ? {
+          id:
+            typeof chosen.nasFolder.id === 'number' && Number.isFinite(chosen.nasFolder.id)
+              ? chosen.nasFolder.id
+              : undefined,
+          path: normalizePresetFolderPath(chosen.nasFolder.path),
+        }
+      : null;
+  const album: NasAlbumEntry | null = activePreset
+    ? null
+    : chosen.nasBrowseMode === 'album'
+      ? (chosen.nasAlbum ?? null)
+      : null;
+  const ratingFilter: NasRatingFilter = chosen.nasRatingFilter ?? 'unrated';
+  const scope: CullScopeId = !chosen.scope || chosen.scope === 'all' ? 'nas_folder' : chosen.scope;
+  const monthKey =
+    typeof chosen.monthKey === 'string' && chosen.monthKey.trim() ? chosen.monthKey.trim() : null;
+
+  return {
+    preserved: true,
+    space,
+    browseMode,
+    folder,
+    album,
+    ratingFilter,
+    activePreset,
+    scope,
+    monthKey,
+  };
 }

@@ -147,6 +147,9 @@ export interface CullResumeBookmark {
   currentIndex: number;
   totalAtSave: number;
   loadedOffset: number;
+  windowStartOffset?: number;
+  rawAnchorOffset?: number;
+  knownTotalCount?: number;
   sessionSkippedIds: string[];
   updatedAt: number;
 }
@@ -166,6 +169,7 @@ export interface PhotoCullPrefs {
   sortOrder: CullSortOrder;
   activePresetId?: string | null;
   nasSpace?: SynologyPhotosSpace;
+  autoSyncNasRatings?: boolean;
   lastSession?: CullSessionContext | null;
 }
 
@@ -198,6 +202,7 @@ export interface HistoryEntry {
   assetFilename: string;
   prevIndex: number;
   prevDecision?: CullDecision;
+  prevAssetRating?: number;
   prevSessionSkipped?: boolean;
   decision?: CullDecision;
   capsuleLabel?: string;
