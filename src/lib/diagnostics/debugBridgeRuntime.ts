@@ -2,7 +2,16 @@ import { File } from 'expo-file-system';
 import { AppState, Platform } from 'react-native';
 
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
+import {
+  enforceImageCacheQuota,
+  measureQuickImageCacheUsage,
+} from '@/lib/photo-cull/imageCacheManager';
 import { clearFotoApiInfoCache } from '@/lib/photo-cull/nasPhotosProvider';
+import {
+  executeStorageCleanup,
+  getCachedStorageCachePolicy,
+  inspectLocalStorageSnapshot,
+} from '@/lib/storage/storageInspector';
 import {
   clearLocalNasImageCaches,
   getStoredSid,
@@ -199,6 +208,15 @@ function registerBuiltinProvidersAndActions(): void {
     'NAS 会话摘要'
   );
 
+  appDebugRegistry.registerSnapshotProvider(
+    'storage',
+    () => ({
+      policy: getCachedStorageCachePolicy(),
+      quickCacheUsage: measureQuickImageCacheUsage(),
+    }),
+    '本地存储配额'
+  );
+
   appDebugRegistry.registerActions([
     {
       name: 'logs.mark',
@@ -266,6 +284,72 @@ function registerBuiltinProvidersAndActions(): void {
         clearFotoApiInfoCache();
         logActionEvent('debug.cache.clear_foto_api_info', '调试台重置 Foto API info 缓存');
         return { cleared: true };
+      },
+    },
+    {
+      name: 'storage.inspect',
+      label: '本地存储全量扫描',
+      description: '扫描沙盒目录、AsyncStorage、Keychain 与一致性问题',
+      group: 'storage',
+      run: async () => {
+        const snapshot = await inspectLocalStorageSnapshot();
+        logActionEvent('debug.storage.inspect', '调试台执行本地存储全量扫描', {
+          meta: {
+            totalAppSandboxBytes: snapshot.totalAppSandboxBytes,
+            totalImageCacheBytes: snapshot.totalImageCacheBytes,
+            findingsCount: snapshot.findings.length,
+          },
+        });
+        return snapshot;
+      },
+    },
+    {
+      name: 'storage.enforce_quota',
+      label: '执行图片缓存配额裁剪',
+      description: '清理孤立临时文件、重复图缓存并按 LRU 裁剪至配额目标',
+      group: 'storage',
+      run: () => {
+        const result = enforceImageCacheQuota();
+        logActionEvent('debug.storage.enforce_quota', '调试台执行图片缓存配额裁剪', {
+          meta: {
+            deletedCount: result.deletedCount,
+            remainingBytes: result.remainingBytes,
+          },
+        });
+        return result;
+      },
+    },
+    {
+      name: 'storage.clean_l1',
+      label: '执行 L1 安全缓存清理',
+      description: '清理全部图片磁盘/内存缓存与临时导出目录（保留草稿与日志）',
+      group: 'storage',
+      run: async () => {
+        const receipt = await executeStorageCleanup({ tier: 'L1' });
+        logActionEvent('debug.storage.clean_l1', '调试台执行 L1 安全缓存清理', {
+          meta: {
+            freedBytes: receipt.freedBytes,
+            deletedFilesCount: receipt.deletedFilesCount,
+          },
+        });
+        return receipt;
+      },
+    },
+    {
+      name: 'storage.clean_l2',
+      label: '执行 L2 缓存+日志清理',
+      description: '清理 L1 缓存并清空本地运行诊断日志与快照',
+      group: 'storage',
+      dangerous: true,
+      run: async () => {
+        const receipt = await executeStorageCleanup({ tier: 'L2' });
+        logActionEvent('debug.storage.clean_l2', '调试台执行 L2 缓存与日志清理', {
+          meta: {
+            freedBytes: receipt.freedBytes,
+            deletedFilesCount: receipt.deletedFilesCount,
+          },
+        });
+        return receipt;
       },
     },
     {

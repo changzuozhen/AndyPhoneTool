@@ -42,6 +42,7 @@ import type {
   PendingMutation,
   PhotoSourceKind,
 } from '@/lib/photo-cull/types';
+import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
 export interface CloudSyncStatusDisplay {
   enabled: boolean;
@@ -233,7 +234,7 @@ const ProgressGridCell = React.memo(function ProgressGridCell({
           source={{ uri: mappedUri }}
           style={StyleSheet.absoluteFill}
           contentFit="cover"
-          cachePolicy="memory-disk"
+          cachePolicy={resolveImageViewCachePolicy(mappedUri)}
           recyclingKey={cell.asset.id}
           transition={80}
         />

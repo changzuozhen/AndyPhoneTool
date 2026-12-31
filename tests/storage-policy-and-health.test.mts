@@ -1,0 +1,566 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  DEFAULT_STORAGE_CACHE_POLICY,
+  IMAGE_CACHE_PRESETS_MB,
+  MAX_IMAGE_CACHE_MB,
+  MIN_IMAGE_CACHE_MB,
+  STORAGE_CACHE_POLICY_KEY,
+  buildTieredCleanupPlans,
+  clampImageCacheMb,
+  classifyAsyncStorageEntry,
+  classifySandboxTopEntry,
+  computeImageCacheByteBudgets,
+  createEmptyBucketReports,
+  evaluateStorageHealthFindings,
+  formatBytesHuman,
+  planDiskCachePruning,
+  resolveImageViewCachePolicy,
+  resolvePrefetchActionForLocalFile,
+  sanitizeStorageCachePolicy,
+} from '../src/lib/storage/storagePolicy.ts';
+import type {
+  KeychainSlotReport,
+  LocalStorageSnapshot,
+  ScannedFileSummary,
+} from '../src/lib/storage/storageTypes.ts';
+
+const MB = 1024 * 1024;
+const GB = 1024 * 1024 * 1024;
+
+test('quota clamping, sanitization, and byte budget derivation', () => {
+  assert.equal(STORAGE_CACHE_POLICY_KEY, 'andy_tool_storage_cache_policy_v1');
+  assert.deepEqual([...IMAGE_CACHE_PRESETS_MB], [64, 128, 256, 512, 1024]);
+
+  assert.equal(clampImageCacheMb(8), MIN_IMAGE_CACHE_MB);
+  assert.equal(clampImageCacheMb(99999), MAX_IMAGE_CACHE_MB);
+  assert.equal(clampImageCacheMb(127.6), 128);
+  assert.equal(clampImageCacheMb(Number.NaN), DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb);
+  assert.equal(clampImageCacheMb('512'), DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb);
+
+  const sanitized = sanitizeStorageCachePolicy({
+    maxImageCacheMb: 4096,
+    autoEnforceOnBackground: false,
+    updatedAt: 1700000000.4,
+  });
+  assert.deepEqual(sanitized, {
+    maxImageCacheMb: 2048,
+    autoEnforceOnBackground: false,
+    updatedAt: 1700000000,
+  });
+
+  const fallback = sanitizeStorageCachePolicy('corrupt');
+  assert.deepEqual(fallback, DEFAULT_STORAGE_CACHE_POLICY);
+
+  const budget256 = computeImageCacheByteBudgets(256);
+  assert.equal(budget256.maxTotalBytes, 256 * MB);
+  assert.equal(budget256.targetPruneBytes, Math.round(0.8 * 256 * MB));
+  assert.equal(budget256.iosExpoImageMaxDiskBytes, Math.round(0.45 * 256 * MB));
+  assert.equal(budget256.tlsCacheSoftMaxBytes, Math.round(0.55 * 256 * MB));
+  assert.equal(budget256.maxTotalFiles, 384);
+
+  const budget32 = computeImageCacheByteBudgets(1);
+  assert.equal(budget32.maxTotalBytes, 32 * MB);
+  assert.equal(budget32.maxTotalFiles, 80);
+
+  const budget2048 = computeImageCacheByteBudgets(5000);
+  assert.equal(budget2048.maxTotalBytes, 2048 * MB);
+  assert.equal(budget2048.maxTotalFiles, 2400);
+});
+
+test('anti-double-caching helpers for nas-tls-cache URIs and prefetch', () => {
+  assert.equal(
+    resolveImageViewCachePolicy('file:///var/mock/Cache/nas-tls-cache/abc123.jpg'),
+    'memory',
+  );
+  assert.equal(
+    resolveImageViewCachePolicy('FILE:///sandbox/nas-tls-cache/item.webp'),
+    'memory',
+  );
+  assert.equal(
+    resolveImageViewCachePolicy('https://demo.invalid/thumb/1.jpg'),
+    'memory-disk',
+  );
+  assert.equal(resolveImageViewCachePolicy('ph://local-asset-id'), 'memory-disk');
+  assert.equal(resolveImageViewCachePolicy(null), 'memory-disk');
+  assert.equal(resolveImageViewCachePolicy(undefined), 'memory-disk');
+
+  assert.equal(resolvePrefetchActionForLocalFile('disk'), 'skip_already_on_disk');
+  assert.equal(resolvePrefetchActionForLocalFile('memory-disk'), 'memory_only');
+});
+
+test('classifySandboxTopEntry routes known directories and isolates unknown residue', () => {
+  assert.equal(classifySandboxTopEntry('cache', 'nas-tls-cache', true), 'image_cache_tls');
+  assert.equal(
+    classifySandboxTopEntry('cache', 'com.hackemist.SDImageCache', true),
+    'image_cache_engine',
+  );
+  assert.equal(
+    classifySandboxTopEntry('cache', 'image_manager_disk_cache', true),
+    'image_cache_engine',
+  );
+  assert.equal(classifySandboxTopEntry('cache', 'diag-exports', true), 'temp_exports_picker');
+  assert.equal(
+    classifySandboxTopEntry('cache', 'slingshot-exports', true),
+    'temp_exports_picker',
+  );
+  assert.equal(classifySandboxTopEntry('cache', 'DocumentPicker', true), 'temp_exports_picker');
+  assert.equal(classifySandboxTopEntry('cache', 'leftover.tmp', false), 'temp_exports_picker');
+  assert.equal(classifySandboxTopEntry('cache', 'app-logs', true), 'diag_logs');
+  assert.equal(classifySandboxTopEntry('document', 'app-logs', true), 'diag_logs');
+  assert.equal(
+    classifySandboxTopEntry('cache', 'com.apple.dyld', true),
+    'system_runtime_cache',
+  );
+  assert.equal(classifySandboxTopEntry('cache', 'fsCachedData', true), 'system_runtime_cache');
+  assert.equal(
+    classifySandboxTopEntry('cache', 'RCTAsyncLocalStorage_V1', true),
+    'system_runtime_cache',
+  );
+  assert.equal(classifySandboxTopEntry('document', 'user-data', true), 'app_documents');
+  assert.equal(classifySandboxTopEntry('cache', 'mystery-cache-folder', true), 'unknown_files');
+});
+
+test('classifyAsyncStorageEntry handles all 16 known keys, redacts sensitive fields, and flags corrupt JSON', () => {
+  const localPending = classifyAsyncStorageEntry(
+    'andy_tool_photo_cull_local_pending_v2',
+    JSON.stringify({ 'a1': { action: 'trash' }, 'a2': { action: 'favorite' } }),
+  );
+  assert.equal(localPending.category, 'protected_drafts');
+  assert.equal(localPending.canClearInL3, false);
+  assert.equal(localPending.itemCount, 2);
+  assert.equal(localPending.parseHealthy, true);
+  assert.ok(localPending.protectedReason);
+
+  const synoPending = classifyAsyncStorageEntry(
+    'andy_tool_photo_cull_syno_pending_v2',
+    JSON.stringify({
+      'qc:mock-qc-id:mock-account': { '100': { targetRating: 1 }, '101': { targetRating: 5 } },
+    }),
+  );
+  assert.equal(synoPending.category, 'protected_drafts');
+  assert.equal(synoPending.canClearInL3, false);
+  assert.equal(synoPending.itemCount, 2);
+  assert.equal(synoPending.summaryText.includes('mock-qc-id'), false);
+  assert.equal(synoPending.summaryText.includes('mock-account'), false);
+
+  const nasCfg = classifyAsyncStorageEntry(
+    'andy_nas_server_config_v1',
+    JSON.stringify({
+      connectionMode: 'quickconnect',
+      scheme: 'https',
+      host: '203.0.113.42',
+      port: 5001,
+      quickConnectId: 'synthetic-qc-token',
+      account: 'synthetic-user-name',
+      photosSpace: 'shared',
+      photosFolder: '/secret-mock-album/2026',
+    }),
+  );
+  assert.equal(nasCfg.moduleLabel, 'NAS 连接');
+  assert.equal(nasCfg.canClearInL3, false);
+  assert.equal(nasCfg.parseHealthy, true);
+  for (const forbidden of [
+    '203.0.113.42',
+    '5001',
+    'synthetic-qc-token',
+    'synthetic-user-name',
+    'secret-mock-album',
+  ]) {
+    assert.equal(
+      nasCfg.summaryText.includes(forbidden),
+      false,
+      `summaryText must redact ${forbidden}: ${nasCfg.summaryText}`,
+    );
+  }
+
+  const prefs = classifyAsyncStorageEntry(
+    'andy_tool_photo_cull_prefs_v1',
+    JSON.stringify({
+      gestureMode: 'phoom_up',
+      sortOrder: 'newest',
+      autoSyncNasRatings: true,
+      lastSession: {
+        source: 'synology',
+        albumTitle: 'mock-private-album-title',
+        account: 'mock-acct',
+      },
+    }),
+  );
+  assert.equal(prefs.canClearInL3, false);
+  assert.equal(prefs.summaryText.includes('mock-private-album-title'), false);
+  assert.equal(prefs.summaryText.includes('mock-acct'), false);
+
+  const clearableL3Keys = [
+    'andy_tool_photo_cull_local_reviewed_v2',
+    'andy_tool_photo_cull_reviewed_v1',
+    'andy_tool_photo_cull_resume_bookmarks_v1',
+    'andy_tool_photo_cull_recent_nas_scopes_v1',
+  ];
+  for (const key of clearableL3Keys) {
+    const report = classifyAsyncStorageEntry(
+      key,
+      key.includes('scopes')
+        ? JSON.stringify([{ label: 'mock-album-name', host: '198.51.100.8' }])
+        : JSON.stringify({ k1: 'v1' }),
+    );
+    assert.equal(report.category, 'cull_history');
+    assert.equal(report.canClearInL3, true);
+    assert.equal(report.summaryText.includes('mock-album-name'), false);
+    assert.equal(report.summaryText.includes('198.51.100.8'), false);
+  }
+
+  const flagReport = classifyAsyncStorageEntry(
+    'andyphonetool.photo_cull.pin_exif_hud.v1',
+    '1',
+  );
+  assert.equal(flagReport.parseHealthy, true);
+  assert.equal(flagReport.canClearInL3, false);
+
+  const guideFlag = classifyAsyncStorageEntry(
+    'andyphonetool.photo_cull.face_guide_seen.v1',
+    '0',
+  );
+  assert.equal(guideFlag.parseHealthy, true);
+
+  const cameraPresets = classifyAsyncStorageEntry(
+    'andy_tool_photo_cull_camera_presets_v1',
+    JSON.stringify([{ id: 'p1' }]),
+  );
+  assert.equal(cameraPresets.itemCount, 1);
+
+  const capsules = classifyAsyncStorageEntry(
+    'andy_tool_photo_cull_capsules_v1',
+    JSON.stringify([{ id: 'c1' }, { id: 'c2' }]),
+  );
+  assert.equal(capsules.itemCount, 2);
+
+  const debugPill = classifyAsyncStorageEntry(
+    'andyphonetool:debug-pill:v1',
+    JSON.stringify({ enabled: true }),
+  );
+  assert.equal(debugPill.moduleLabel, '系统调试');
+
+  const hubPrefs = classifyAsyncStorageEntry(
+    'andyphonetool:tool-hub-prefs:v1',
+    JSON.stringify({ pinned: ['photo-cull'] }),
+  );
+  assert.equal(hubPrefs.moduleLabel, '首页与网速');
+
+  const netSpeed = classifyAsyncStorageEntry(
+    'andy_net_speed_overlay_prefs_v1',
+    JSON.stringify({ visible: false }),
+  );
+  assert.equal(netSpeed.moduleLabel, '首页与网速');
+
+  const storagePolicy = classifyAsyncStorageEntry(
+    STORAGE_CACHE_POLICY_KEY,
+    JSON.stringify({ maxImageCacheMb: 128, autoEnforceOnBackground: true }),
+  );
+  assert.equal(storagePolicy.moduleLabel, '本地存储');
+  assert.match(storagePolicy.summaryText, /128 MB/);
+
+  const corrupt = classifyAsyncStorageEntry(
+    'andy_tool_photo_cull_local_reviewed_v2',
+    '{bad json',
+  );
+  assert.equal(corrupt.parseHealthy, false);
+  assert.equal(corrupt.itemCount, null);
+
+  const unknown = classifyAsyncStorageEntry('legacy_unused_key_xyz', 'secret-raw-token');
+  assert.equal(unknown.category, 'unknown_residue');
+  assert.equal(unknown.moduleLabel, '未归类残留');
+  assert.equal(unknown.canClearInL3, true);
+  assert.equal(unknown.summaryText.includes('secret-raw-token'), false);
+});
+
+test('planDiskCachePruning removes orphan .tmp and duplicate .img first, preserves protected URIs, and LRU-evicts to targetBytes', () => {
+  const nowMs = 1_700_000_000_000;
+  const files: ScannedFileSummary[] = [
+    {
+      uri: 'file:///cache/nas-tls-cache/stale.tmp',
+      name: 'stale.tmp',
+      relativePath: 'nas-tls-cache/stale.tmp',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 2 * MB,
+      modifiedAt: nowMs - 20 * 60 * 1000,
+      isOrphanTmp: true,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/nas-tls-cache/fresh.tmp',
+      name: 'fresh.tmp',
+      relativePath: 'nas-tls-cache/fresh.tmp',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 1 * MB,
+      modifiedAt: nowMs - 2 * 60 * 1000,
+      isOrphanTmp: true,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/SDImageCache/dup.img',
+      name: 'dup.img',
+      relativePath: 'SDImageCache/dup.img',
+      bucketId: 'image_cache_engine',
+      sizeBytes: 3 * MB,
+      modifiedAt: nowMs - 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: true,
+    },
+    {
+      uri: 'file:///cache/nas-tls-cache/protected-oldest.jpg',
+      name: 'protected-oldest.jpg',
+      relativePath: 'nas-tls-cache/protected-oldest.jpg',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 4 * MB,
+      modifiedAt: nowMs - 90 * 60 * 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/nas-tls-cache/old-a.jpg',
+      name: 'old-a.jpg',
+      relativePath: 'nas-tls-cache/old-a.jpg',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 4 * MB,
+      modifiedAt: nowMs - 80 * 60 * 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/nas-tls-cache/mid-b.jpg',
+      name: 'mid-b.jpg',
+      relativePath: 'nas-tls-cache/mid-b.jpg',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 4 * MB,
+      modifiedAt: nowMs - 40 * 60 * 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/nas-tls-cache/newest-c.jpg',
+      name: 'newest-c.jpg',
+      relativePath: 'nas-tls-cache/newest-c.jpg',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 4 * MB,
+      modifiedAt: nowMs - 10_000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+  ];
+
+  // After removing stale.tmp (2MB) + dup.img (3MB), 17MB remain (1+4+4+4+4).
+  // maxBytes = 12MB, targetBytes = 10MB => evict old-a (4MB) + mid-b (4MB) => 9MB remaining.
+  const plan = planDiskCachePruning({
+    files,
+    maxBytes: 12 * MB,
+    targetBytes: 10 * MB,
+    maxFiles: 20,
+    protectedFileUris: ['file:///cache/nas-tls-cache/protected-oldest.jpg'],
+    nowMs,
+  });
+
+  assert.equal(plan.deletedOrphanTmpCount, 1);
+  assert.equal(plan.deletedDuplicateImgCount, 1);
+  assert.equal(plan.deletedLruCount, 2);
+  assert.equal(plan.skippedProtectedCount, 1);
+  assert.equal(plan.projectedRemainingBytes, 9 * MB);
+  assert.equal(plan.projectedRemainingFiles, 3);
+  assert.deepEqual(plan.toDeleteUris, [
+    'file:///cache/nas-tls-cache/stale.tmp',
+    'file:///cache/SDImageCache/dup.img',
+    'file:///cache/nas-tls-cache/old-a.jpg',
+    'file:///cache/nas-tls-cache/mid-b.jpg',
+  ]);
+  assert.equal(
+    plan.toDeleteUris.includes('file:///cache/nas-tls-cache/protected-oldest.jpg'),
+    false,
+  );
+  assert.equal(
+    plan.toDeleteUris.includes('file:///cache/nas-tls-cache/fresh.tmp'),
+    false,
+  );
+});
+
+test('evaluateStorageHealthFindings and buildTieredCleanupPlans expose all critical risks and honest L1/L2/L3 estimates', () => {
+  const buckets = createEmptyBucketReports();
+  buckets.image_cache_tls.bytes = 180 * MB;
+  buckets.image_cache_tls.fileCount = 120;
+  buckets.image_cache_tls.orphanTmpCount = 2;
+  buckets.image_cache_tls.orphanTmpBytes = 4 * MB;
+
+  buckets.image_cache_engine.bytes = 120 * MB;
+  buckets.image_cache_engine.fileCount = 90;
+  buckets.image_cache_engine.duplicateImgCount = 15;
+  buckets.image_cache_engine.duplicateImgBytes = 18 * MB;
+
+  buckets.temp_exports_picker.bytes = 35 * MB;
+  buckets.temp_exports_picker.fileCount = 12;
+
+  buckets.diag_logs.bytes = 8 * MB;
+  buckets.diag_logs.fileCount = 4;
+
+  buckets.unknown_files.bytes = 512 * 1024;
+  buckets.unknown_files.fileCount = 1;
+
+  const asyncStorageKeys = [
+    classifyAsyncStorageEntry(
+      'andy_tool_photo_cull_syno_pending_v2',
+      JSON.stringify({ 'qc:mock:u': { '1': { targetRating: 5 } } }),
+    ),
+    classifyAsyncStorageEntry(
+      'andy_tool_photo_cull_local_reviewed_v2',
+      JSON.stringify({ a: 'keep', b: 'keep', c: 'trash' }),
+    ),
+    classifyAsyncStorageEntry(
+      'andy_tool_photo_cull_resume_bookmarks_v1',
+      JSON.stringify({ s1: { idx: 50 } }),
+    ),
+    classifyAsyncStorageEntry('mystery_legacy_key', 'raw-unused'),
+    classifyAsyncStorageEntry('andy_tool_photo_cull_camera_presets_v1', '{broken'),
+  ];
+
+  const keychainSlots: KeychainSlotReport[] = [
+    {
+      slotKey: 'andy_nas_server_config_backup_v1',
+      title: 'NAS 配置镜像备份',
+      present: false,
+      bytes: 0,
+      maxRecommendedBytes: 2048,
+      isBackupMirror: true,
+      mirrorSyncStatus: 'missing_mirror',
+      summaryText: '缺失镜像',
+    },
+    {
+      slotKey: 'andy_photo_cull_context_backup_v1',
+      title: '相册上下文紧凑备份',
+      present: true,
+      bytes: 1920,
+      maxRecommendedBytes: 2048,
+      isBackupMirror: true,
+      mirrorSyncStatus: 'synced',
+      summaryText: '接近 2KB 上限',
+    },
+  ];
+
+  const evalResult = evaluateStorageHealthFindings({
+    deviceTotalBytes: 64 * GB,
+    deviceAvailableBytes: 800 * MB,
+    policy: { maxImageCacheMb: 256, autoEnforceOnBackground: true, updatedAt: 1 },
+    totalImageCacheBytes: 300 * MB,
+    totalImageCacheFiles: 210,
+    unsyncedDraftCount: 1,
+    unsyncedDraftBytes: 120,
+    buckets,
+    asyncStorageKeys,
+    keychainSlots,
+  });
+
+  const codes = new Set(evalResult.findings.map((f) => f.code));
+  assert.ok(codes.has('IMAGE_CACHE_OVER_LIMIT'));
+  assert.ok(codes.has('IMAGE_CACHE_ORPHAN_OR_DUPLICATE'));
+  assert.ok(codes.has('UNSYNCED_CULL_DRAFTS'));
+  assert.ok(codes.has('KEYCHAIN_BACKUP_DRIFT'));
+  assert.ok(codes.has('KEYCHAIN_SLOT_NEAR_2KB'));
+  assert.ok(codes.has('TEMP_EXPORT_ACCUMULATION'));
+  assert.ok(codes.has('ASYNC_STORAGE_CORRUPT_JSON'));
+  assert.ok(codes.has('UNKNOWN_STORAGE_RESIDUE'));
+  assert.ok(codes.has('DEVICE_DISK_LOW'));
+  assert.equal(evalResult.findings[0].severity, 'danger');
+
+  const snapshot: LocalStorageSnapshot = {
+    capturedAt: 1,
+    scanDurationMs: 12,
+    platform: 'ios',
+    deviceTotalBytes: 64 * GB,
+    deviceAvailableBytes: 800 * MB,
+    policy: { maxImageCacheMb: 256, autoEnforceOnBackground: true, updatedAt: 1 },
+    totalAppSandboxBytes: 343 * MB + 512 * 1024,
+    totalImageCacheBytes: 300 * MB,
+    totalImageCacheFiles: 210,
+    reclaimableL1Bytes: 335 * MB,
+    reclaimableL2Bytes: 343 * MB,
+    reclaimableL3Bytes: 343 * MB + 200,
+    unsyncedDraftCount: 1,
+    unsyncedDraftBytes: 120,
+    buckets,
+    asyncStorageTotalBytes: 500,
+    asyncStorageKeys,
+    keychainTotalBytes: 1920,
+    keychainSlots,
+    findings: evalResult.findings,
+    verifiedContracts: evalResult.verifiedContracts,
+  };
+
+  const reviewedBytes = asyncStorageKeys[1].bytes;
+  const bookmarkBytes = asyncStorageKeys[2].bytes;
+  const unknownBytes = asyncStorageKeys[3].bytes;
+
+  const plans = buildTieredCleanupPlans(snapshot, {
+    clearLocalReviewedHistory: true,
+    clearResumeBookmarksAndRecentScopes: false,
+    clearUnknownAsyncKeys: true,
+  });
+  assert.deepEqual(
+    plans.map((p) => p.tier),
+    ['prune_quota', 'L1', 'L2', 'L3'],
+  );
+
+  const [prunePlan, l1Plan, l2Plan, l3Plan] = plans;
+  assert.equal(prunePlan.requiresConfirmation, false);
+  assert.ok(prunePlan.estimatedFreedBytes > 0);
+  assert.equal(l1Plan.estimatedFreedBytes, 335 * MB);
+  assert.equal(l1Plan.requiresConfirmation, false);
+  assert.equal(l2Plan.estimatedFreedBytes, 343 * MB);
+  assert.equal(l2Plan.requiresConfirmation, true);
+  assert.equal(l3Plan.estimatedFreedBytes, 343 * MB + reviewedBytes + unknownBytes);
+  assert.ok(l3Plan.estimatedFreedBytes < 343 * MB + reviewedBytes + bookmarkBytes + unknownBytes);
+  assert.ok(l3Plan.blockedNote?.includes('1 条待结算/待上云草稿'));
+
+  assert.equal(formatBytesHuman(0), '0 B');
+  assert.equal(formatBytesHuman(512), '512 B');
+  assert.equal(formatBytesHuman(2048), '2.0 KB');
+  assert.equal(formatBytesHuman(128 * MB), '128 MB');
+  assert.equal(formatBytesHuman(1.5 * GB), '1.50 GB');
+});
+
+test('evaluateStorageHealthFindings covers IMAGE_CACHE_NEAR_LIMIT and healthy verifiedContracts', () => {
+  const buckets = createEmptyBucketReports();
+  buckets.image_cache_tls.bytes = 210 * MB; // 82% of 256MB -> NEAR_LIMIT
+  buckets.image_cache_tls.fileCount = 80;
+
+  const nearResult = evaluateStorageHealthFindings({
+    deviceTotalBytes: 128 * GB,
+    deviceAvailableBytes: 40 * GB,
+    policy: { maxImageCacheMb: 256, autoEnforceOnBackground: true, updatedAt: 1 },
+    totalImageCacheBytes: 210 * MB,
+    totalImageCacheFiles: 80,
+    unsyncedDraftCount: 0,
+    unsyncedDraftBytes: 0,
+    buckets,
+    asyncStorageKeys: [
+      classifyAsyncStorageEntry(STORAGE_CACHE_POLICY_KEY, JSON.stringify({ maxImageCacheMb: 256 })),
+    ],
+    keychainSlots: [
+      {
+        slotKey: 'andy_nas_server_config_backup_v1',
+        title: 'NAS 配置镜像备份',
+        present: true,
+        bytes: 320,
+        maxRecommendedBytes: 2048,
+        isBackupMirror: true,
+        mirrorSyncStatus: 'synced',
+        summaryText: '已对齐',
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    nearResult.findings.map((f) => f.code),
+    ['IMAGE_CACHE_NEAR_LIMIT'],
+  );
+  assert.equal(nearResult.findings[0].severity, 'warn');
+  assert.equal(nearResult.findings[0].recommendedAction, 'prune_quota');
+  assert.ok(nearResult.verifiedContracts.length >= 6);
+});

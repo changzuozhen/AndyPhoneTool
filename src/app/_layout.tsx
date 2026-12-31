@@ -16,6 +16,11 @@ import {
   logLifecycleEvent,
   logNavEvent,
 } from '@/lib/diagnostics/appLogger';
+import { enforceImageCacheQuota } from '@/lib/photo-cull/imageCacheManager';
+import {
+  getCachedStorageCachePolicy,
+  loadStorageCachePolicy,
+} from '@/lib/storage/storageInspector';
 import {
   appDebugRegistry,
   handleIncomingDebugControlUrl,
@@ -53,6 +58,7 @@ function AppDiagnosticsObserver() {
 
   useEffect(() => {
     initDebugBridge();
+    void loadStorageCachePolicy();
   }, []);
 
   useEffect(() => {
@@ -82,6 +88,15 @@ function AppDiagnosticsObserver() {
       logLifecycleEvent('lifecycle.app_state', `应用状态变更：${prevState} -> ${nextState}`, {
         meta: { from: prevState, to: nextState, path: prevPathRef.current },
       });
+      if (nextState === 'background') {
+        try {
+          if (getCachedStorageCachePolicy().autoEnforceOnBackground) {
+            enforceImageCacheQuota();
+          }
+        } catch {
+          // 后台缓存配额裁剪异常不阻塞生命周期
+        }
+      }
       if (nextState === 'background' || nextState === 'inactive') {
         flushAppLogsSync();
         void persistLatestDebugSnapshot();
@@ -202,6 +217,10 @@ export default function RootLayout() {
           />
           <Stack.Screen name="tools/nas-download" options={{ headerShown: false }} />
           <Stack.Screen name="tools/slingshot-lab" options={{ headerShown: false }} />
+          <Stack.Screen
+            name="tools/storage-center"
+            options={{ headerShown: false, presentation: 'modal' }}
+          />
         </Stack>
         <FloatingDebugOverlay />
       </ThemeProvider>

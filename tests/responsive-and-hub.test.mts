@@ -139,7 +139,7 @@ test('layoutMath: 断点、形态、网格列数与徽标覆盖典型视口', ()
 });
 
 test('tools 注册表: 唯一 ID、包含 slingshot-lab、无 coming-soon 且分类合法', () => {
-  assert.equal(TOOLS.length, 6);
+  assert.equal(TOOLS.length, 7);
   const validCategoryIds = new Set<ToolCategoryId>(
     TOOL_CATEGORIES.map((category) => category.id),
   );
@@ -178,13 +178,13 @@ test('tools 注册表: 唯一 ID、包含 slingshot-lab、无 coming-soon 且分
 
 test('toolIndex: 多词分词搜索、分类筛选与分类计数', () => {
   const allResult = filterAndSortTools(TOOLS, {});
-  assert.equal(allResult.totalAvailableCount, 6);
+  assert.equal(allResult.totalAvailableCount, 7);
   assert.equal(allResult.hasActiveFilter, false);
   assert.deepEqual(allResult.categoryCounts, {
-    all: 6,
+    all: 7,
     utilities: 1,
     'media-nas': 2,
-    diagnostics: 2,
+    diagnostics: 3,
     labs: 1,
   });
 
@@ -212,13 +212,13 @@ test('toolIndex: 多词分词搜索、分类筛选与分类计数', () => {
     mediaNas.items.map((t) => t.id),
     ['photo-cull', 'nas-download'],
   );
-  assert.equal(mediaNas.categoryCounts.all, 6);
+  assert.equal(mediaNas.categoryCounts.all, 7);
   assert.equal(mediaNas.categoryCounts['media-nas'], 2);
 
   // 无匹配结果
   const empty = filterAndSortTools(TOOLS, { query: 'definitely-nonexistent-xyz' });
   assert.equal(empty.items.length, 0);
-  assert.equal(empty.categoryCounts.all, 6);
+  assert.equal(empty.categoryCounts.all, 7);
 });
 
 test('toolIndex: 置顶排序、最近使用去重截断与纯转换函数', () => {
@@ -235,6 +235,7 @@ test('toolIndex: 置顶排序、最近使用去重截断与纯转换函数', () 
       'photo-cull',
       'nas-download',
       'device-info',
+      'storage-center',
     ],
   );
   assert.deepEqual(

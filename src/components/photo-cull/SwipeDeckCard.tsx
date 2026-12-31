@@ -41,6 +41,7 @@ import type {
   DetectedFace,
   ZoomLockMode,
 } from '@/lib/photo-cull/types';
+import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 import {
   CARD_PAN_MIN_DISTANCE_PT,
   clampZoomPan,
@@ -1111,6 +1112,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 source={{ uri: asset.uri }}
                 style={styles.image}
                 contentFit="contain"
+                cachePolicy={resolveImageViewCachePolicy(asset.uri)}
                 transition={110}
                 onLoad={(e) => {
                   const w = e.source?.width ?? 0;

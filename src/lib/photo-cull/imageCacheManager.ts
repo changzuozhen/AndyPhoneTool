@@ -1,14 +1,22 @@
 /**
  * 相册整理图片缓存配置、NAS TLS 磁盘缓存淘汰与滑动窗口预取控制器（Expo SDK v58）。
- * - iOS 端幂等配置 expo-image（SDImageCache）磁盘与内存对象上限；
- * - 定期按修改时间淘汰 `nas-tls-cache` 中未受保护的旧文件；
+ * - iOS 端按动态配额配置 expo-image（SDImageCache）磁盘与内存对象上限；
+ * - 统一扫描与按配额裁剪 `nas-tls-cache`、`SDImageCache` 与 `image_manager_disk_cache`；
  * - 统一调度已固定自签名 HTTPS、HTTP/公信 HTTPS 与本机相册三条预取管线，
- *   并在每次出队时复核窗口归属以取消过期请求。
+ *   并在本地已落盘时避免双重写入磁盘缓存，出队时复核窗口归属以取消过期请求。
  */
 import { Directory, File, Paths } from 'expo-file-system';
 import { Image } from 'expo-image';
 import { Platform } from 'react-native';
 
+import {
+  DEFAULT_STORAGE_CACHE_POLICY,
+  clampImageCacheMb,
+  computeImageCacheByteBudgets,
+  planDiskCachePruning,
+  resolvePrefetchActionForLocalFile,
+} from '@/lib/storage/storagePolicy';
+import type { SandboxBucketId, ScannedFileSummary } from '@/lib/storage/storageTypes';
 import type { NasServerConfig } from '@/lib/synology/nasKeychain';
 import { resolveNasThumbnailUriIfPinned } from './nasPhotosProvider';
 import {
@@ -21,15 +29,39 @@ import {
 } from './slidingWindowPrefetch';
 import type { CullAsset, PhotoSourceKind } from './types';
 
-const IOS_IMAGE_MAX_DISK_BYTES = 160 * 1024 * 1024;
 const IOS_IMAGE_MAX_MEMORY_COUNT = 48;
-
-const DEFAULT_TLS_CACHE_MAX_BYTES = 120 * 1024 * 1024;
-const DEFAULT_TLS_CACHE_TARGET_BYTES = 96 * 1024 * 1024;
-const DEFAULT_TLS_CACHE_MAX_FILES = 160;
 const DEFAULT_PRUNE_INTERVAL_MS = 30_000;
+const MAX_CACHE_SCAN_DEPTH = 4;
 
-let cullImageCachesConfigured = false;
+const ENGINE_CACHE_DIR_NAMES = [
+  'com.hackemist.SDImageCache',
+  'image_manager_disk_cache',
+] as const;
+
+let activeQuotaMb = DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb;
+let configuredQuotaMb: number | null = null;
+
+export interface QuickImageCacheUsage {
+  totalBytes: number;
+  totalFiles: number;
+  tlsBytes: number;
+  engineBytes: number;
+  orphanTmpCount: number;
+  duplicateImgCount: number;
+}
+
+export interface EnforceImageCacheQuotaOptions {
+  maxImageCacheMb?: number;
+  protectedFileUris?: readonly string[];
+  forceToTarget?: boolean;
+}
+
+export interface EnforceImageCacheQuotaResult {
+  deletedFileUris: string[];
+  deletedCount: number;
+  remainingBytes: number;
+  remainingFiles: number;
+}
 
 export interface PrefetchControllerStats {
   enqueuedCount: number;
@@ -87,18 +119,38 @@ export interface SlidingWindowPrefetchController {
   getStats(): PrefetchControllerStats;
 }
 
-export function configureCullImageCachesOnce(): void {
-  if (cullImageCachesConfigured) return;
+export function getActiveImageCacheQuotaMb(): number {
+  return activeQuotaMb;
+}
+
+export function setActiveImageCacheQuotaMb(maxMb: number): void {
+  const next = clampImageCacheMb(maxMb);
+  if (next !== activeQuotaMb) {
+    activeQuotaMb = next;
+    configuredQuotaMb = null;
+  }
+}
+
+export function configureCullImageCaches(maxImageCacheMb?: number): void {
+  if (maxImageCacheMb !== undefined) {
+    setActiveImageCacheQuotaMb(maxImageCacheMb);
+  }
   if (Platform.OS !== 'ios') return;
-  cullImageCachesConfigured = true;
+  if (configuredQuotaMb === activeQuotaMb) return;
+  configuredQuotaMb = activeQuotaMb;
+  const budgets = computeImageCacheByteBudgets(activeQuotaMb);
   try {
     Image.configureCache({
-      maxDiskSize: IOS_IMAGE_MAX_DISK_BYTES,
+      maxDiskSize: budgets.iosExpoImageMaxDiskBytes,
       maxMemoryCount: IOS_IMAGE_MAX_MEMORY_COUNT,
     });
   } catch {
     // 缓存上限配置失败不阻塞相册整理主流程
   }
+}
+
+export function configureCullImageCachesOnce(): void {
+  configureCullImageCaches(activeQuotaMb);
 }
 
 function readFileModificationTime(file: File): number {
@@ -122,6 +174,240 @@ function readFileSizeBytes(file: File): number {
   return 0;
 }
 
+function readEntryName(entry: File | Directory): string {
+  try {
+    if (typeof entry.name === 'string' && entry.name.length > 0) {
+      return entry.name;
+    }
+  } catch {
+    // 个别受限条目读取名称失败时回退至 URI 尾段
+  }
+  const cleanUri = (entry.uri ?? '').replace(/\/+$/, '');
+  const idx = cleanUri.lastIndexOf('/');
+  return idx >= 0 ? cleanUri.slice(idx + 1) : cleanUri;
+}
+
+interface ScannedCacheEntry {
+  summary: ScannedFileSummary;
+  file: File;
+}
+
+function collectCacheDirEntries(
+  dir: Directory,
+  bucketId: SandboxBucketId,
+  baseRelativePath: string,
+  depth: number,
+  out: ScannedCacheEntry[],
+  visitedDirUris: Set<string>,
+): void {
+  if (depth > MAX_CACHE_SCAN_DEPTH) return;
+  let normalizedDirUri = '';
+  try {
+    if (!dir.exists) return;
+    normalizedDirUri = dir.uri.replace(/\/+$/, '');
+  } catch {
+    return;
+  }
+  if (!normalizedDirUri || visitedDirUris.has(normalizedDirUri)) return;
+  visitedDirUris.add(normalizedDirUri);
+
+  let entries: (File | Directory)[] = [];
+  try {
+    entries = dir.list();
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    try {
+      const name = readEntryName(entry);
+      const relPath = baseRelativePath ? `${baseRelativePath}/${name}` : name;
+      if (entry instanceof Directory) {
+        collectCacheDirEntries(entry, bucketId, relPath, depth + 1, out, visitedDirUris);
+      } else if (entry instanceof File) {
+        const lowerName = name.toLowerCase();
+        const isOrphanTmp = lowerName.endsWith('.tmp') || lowerName.endsWith('.part');
+        const isDuplicateLocalImg =
+          bucketId === 'image_cache_engine' && lowerName.endsWith('.img');
+        out.push({
+          file: entry,
+          summary: {
+            uri: entry.uri,
+            name,
+            relativePath: relPath,
+            bucketId,
+            sizeBytes: readFileSizeBytes(entry),
+            modifiedAt: readFileModificationTime(entry),
+            isOrphanTmp,
+            isDuplicateLocalImg,
+          },
+        });
+      }
+    } catch {
+      // 跳过单个受限或并发删除的条目，确保扫描稳定完成
+    }
+  }
+}
+
+function scanAllImageCacheEntries(): ScannedCacheEntry[] {
+  if (Platform.OS === 'web') return [];
+  const collected: ScannedCacheEntry[] = [];
+  const visited = new Set<string>();
+
+  try {
+    collectCacheDirEntries(
+      new Directory(Paths.cache, 'nas-tls-cache'),
+      'image_cache_tls',
+      'cache/nas-tls-cache',
+      0,
+      collected,
+      visited,
+    );
+  } catch {
+    // 忽略单个目录读取失败
+  }
+
+  for (const engineDirName of ENGINE_CACHE_DIR_NAMES) {
+    try {
+      collectCacheDirEntries(
+        new Directory(Paths.cache, engineDirName),
+        'image_cache_engine',
+        `cache/${engineDirName}`,
+        0,
+        collected,
+        visited,
+      );
+    } catch {
+      // 忽略单个目录读取失败
+    }
+  }
+
+  return collected;
+}
+
+export function measureQuickImageCacheUsage(): QuickImageCacheUsage {
+  if (Platform.OS === 'web') {
+    return {
+      totalBytes: 0,
+      totalFiles: 0,
+      tlsBytes: 0,
+      engineBytes: 0,
+      orphanTmpCount: 0,
+      duplicateImgCount: 0,
+    };
+  }
+
+  try {
+    const entries = scanAllImageCacheEntries();
+    let tlsBytes = 0;
+    let engineBytes = 0;
+    let orphanTmpCount = 0;
+    let duplicateImgCount = 0;
+
+    for (const { summary } of entries) {
+      if (summary.bucketId === 'image_cache_tls') {
+        tlsBytes += summary.sizeBytes;
+      } else {
+        engineBytes += summary.sizeBytes;
+      }
+      if (summary.isOrphanTmp) orphanTmpCount += 1;
+      if (summary.isDuplicateLocalImg) duplicateImgCount += 1;
+    }
+
+    return {
+      totalBytes: tlsBytes + engineBytes,
+      totalFiles: entries.length,
+      tlsBytes,
+      engineBytes,
+      orphanTmpCount,
+      duplicateImgCount,
+    };
+  } catch {
+    return {
+      totalBytes: 0,
+      totalFiles: 0,
+      tlsBytes: 0,
+      engineBytes: 0,
+      orphanTmpCount: 0,
+      duplicateImgCount: 0,
+    };
+  }
+}
+
+export function enforceImageCacheQuota(
+  options: EnforceImageCacheQuotaOptions = {},
+): EnforceImageCacheQuotaResult {
+  if (Platform.OS === 'web') {
+    return {
+      deletedFileUris: [],
+      deletedCount: 0,
+      remainingBytes: 0,
+      remainingFiles: 0,
+    };
+  }
+
+  const quotaMb = options.maxImageCacheMb ?? activeQuotaMb;
+  const budgets = computeImageCacheByteBudgets(quotaMb);
+
+  try {
+    const entries = scanAllImageCacheEntries();
+    if (entries.length === 0) {
+      return {
+        deletedFileUris: [],
+        deletedCount: 0,
+        remainingBytes: 0,
+        remainingFiles: 0,
+      };
+    }
+
+    const entryByUri = new Map<string, ScannedCacheEntry>();
+    let totalBytes = 0;
+    for (const entry of entries) {
+      entryByUri.set(entry.summary.uri, entry);
+      totalBytes += entry.summary.sizeBytes;
+    }
+
+    const plan = planDiskCachePruning({
+      files: entries.map((item) => item.summary),
+      maxBytes: options.forceToTarget ? budgets.targetPruneBytes : budgets.maxTotalBytes,
+      targetBytes: budgets.targetPruneBytes,
+      maxFiles: budgets.maxTotalFiles,
+      protectedFileUris: options.protectedFileUris,
+    });
+
+    const deletedFileUris: string[] = [];
+    let remainingBytes = totalBytes;
+    let remainingFiles = entries.length;
+
+    for (const uri of plan.toDeleteUris) {
+      const target = entryByUri.get(uri);
+      if (!target) continue;
+      try {
+        target.file.delete();
+        deletedFileUris.push(uri);
+        remainingBytes = Math.max(0, remainingBytes - target.summary.sizeBytes);
+        remainingFiles = Math.max(0, remainingFiles - 1);
+      } catch {
+        // 个别文件被占用或已移除时跳过，继续回收后续候选文件
+      }
+    }
+
+    return {
+      deletedFileUris,
+      deletedCount: deletedFileUris.length,
+      remainingBytes,
+      remainingFiles,
+    };
+  } catch {
+    return {
+      deletedFileUris: [],
+      deletedCount: 0,
+      remainingBytes: 0,
+      remainingFiles: 0,
+    };
+  }
+}
+
 export function pruneNasTlsDiskCache(
   options: PruneNasTlsDiskCacheOptions = {},
 ): PruneNasTlsDiskCacheResult {
@@ -129,50 +415,61 @@ export function pruneNasTlsDiskCache(
     return { deletedFileUris: [], remainingBytes: 0, remainingFiles: 0 };
   }
 
-  const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_TLS_CACHE_MAX_BYTES);
+  const budgets = computeImageCacheByteBudgets(activeQuotaMb);
+  const maxBytes = Math.max(0, options.maxBytes ?? budgets.tlsCacheSoftMaxBytes);
   const targetBytes = Math.min(
     maxBytes,
-    Math.max(0, options.targetBytes ?? DEFAULT_TLS_CACHE_TARGET_BYTES),
+    Math.max(0, options.targetBytes ?? Math.round(budgets.tlsCacheSoftMaxBytes * 0.8)),
   );
-  const maxFiles = Math.max(0, Math.floor(options.maxFiles ?? DEFAULT_TLS_CACHE_MAX_FILES));
-  const protectedSet = new Set<string>(options.protectedFileUris ?? []);
+  const maxFiles = Math.max(0, Math.floor(options.maxFiles ?? budgets.maxTotalFiles));
 
   try {
-    const cacheDir = new Directory(Paths.cache, 'nas-tls-cache');
-    if (!cacheDir.exists) {
+    const collected: ScannedCacheEntry[] = [];
+    collectCacheDirEntries(
+      new Directory(Paths.cache, 'nas-tls-cache'),
+      'image_cache_tls',
+      'cache/nas-tls-cache',
+      0,
+      collected,
+      new Set<string>(),
+    );
+    if (collected.length === 0) {
       return { deletedFileUris: [], remainingBytes: 0, remainingFiles: 0 };
     }
 
-    const entries = cacheDir.list();
-    const files: { file: File; uri: string; size: number; mtime: number }[] = [];
+    const entryByUri = new Map<string, ScannedCacheEntry>();
     let totalBytes = 0;
-
-    for (const entry of entries) {
-      if (!(entry instanceof File)) continue;
-      const size = readFileSizeBytes(entry);
-      const mtime = readFileModificationTime(entry);
-      files.push({ file: entry, uri: entry.uri, size, mtime });
-      totalBytes += size;
+    for (const item of collected) {
+      entryByUri.set(item.summary.uri, item);
+      totalBytes += item.summary.sizeBytes;
     }
 
-    let remainingBytes = totalBytes;
-    let remainingFiles = files.length;
+    const plan = planDiskCachePruning({
+      files: collected.map((item) => item.summary),
+      maxBytes,
+      targetBytes,
+      maxFiles,
+      protectedFileUris: options.protectedFileUris,
+    });
 
-    if (remainingBytes <= maxBytes && remainingFiles <= maxFiles) {
-      return { deletedFileUris: [], remainingBytes, remainingFiles };
+    if (plan.toDeleteUris.length === 0) {
+      return {
+        deletedFileUris: [],
+        remainingBytes: totalBytes,
+        remainingFiles: collected.length,
+      };
     }
-
-    const evictable = files
-      .filter((item) => !protectedSet.has(item.uri))
-      .sort((a, b) => a.mtime - b.mtime || a.uri.localeCompare(b.uri));
 
     const deletedFileUris: string[] = [];
-    for (const item of evictable) {
-      if (remainingBytes <= targetBytes && remainingFiles <= maxFiles) break;
+    let remainingBytes = totalBytes;
+    let remainingFiles = collected.length;
+    for (const uri of plan.toDeleteUris) {
+      const target = entryByUri.get(uri);
+      if (!target) continue;
       try {
-        item.file.delete();
-        deletedFileUris.push(item.uri);
-        remainingBytes = Math.max(0, remainingBytes - item.size);
+        target.file.delete();
+        deletedFileUris.push(uri);
+        remainingBytes = Math.max(0, remainingBytes - target.summary.sizeBytes);
         remainingFiles = Math.max(0, remainingFiles - 1);
       } catch {
         // 个别文件被占用或已移除时跳过，继续回收后续候选文件
@@ -246,6 +543,30 @@ export function createSlidingWindowPrefetchController(
     lastPruneAt: 0,
   };
 
+  const prefetchLocalDiskFile = async (
+    localUri: string,
+    task: PlannedPrefetchTask,
+    key: string,
+    taskEpoch: number,
+  ): Promise<void> => {
+    const action = resolvePrefetchActionForLocalFile(task.cachePolicy);
+    if (action === 'skip_already_on_disk') {
+      if (taskEpoch === epoch) {
+        prefetchedPolicyByKey.set(key, 'disk');
+        stats.completedCount += 1;
+      }
+      return;
+    }
+
+    const ok = await Image.prefetch(localUri, 'memory');
+    if (ok && taskEpoch === epoch) {
+      prefetchedPolicyByKey.set(key, 'memory-disk');
+      stats.completedCount += 1;
+    } else if (!ok) {
+      stats.failedCount += 1;
+    }
+  };
+
   const executeTask = async (
     task: PlannedPrefetchTask,
     taskEpoch: number,
@@ -281,13 +602,7 @@ export function createSlidingWindowPrefetchController(
 
     const existingLocalUri = latestResolvedMap[key];
     if (existingLocalUri) {
-      const ok = await Image.prefetch(existingLocalUri, task.cachePolicy);
-      if (ok && taskEpoch === epoch) {
-        prefetchedPolicyByKey.set(key, task.cachePolicy);
-        stats.completedCount += 1;
-      } else if (!ok) {
-        stats.failedCount += 1;
-      }
+      await prefetchLocalDiskFile(existingLocalUri, task, key, taskEpoch);
       return;
     }
 
@@ -311,13 +626,7 @@ export function createSlidingWindowPrefetchController(
     if (pinnedLocalUri) {
       latestResolvedMap = { ...latestResolvedMap, [key]: pinnedLocalUri };
       latestOnResolvedPatch?.({ [key]: pinnedLocalUri });
-      const ok = await Image.prefetch(pinnedLocalUri, task.cachePolicy);
-      if (ok && taskEpoch === epoch) {
-        prefetchedPolicyByKey.set(key, task.cachePolicy);
-        stats.completedCount += 1;
-      } else if (!ok) {
-        stats.failedCount += 1;
-      }
+      await prefetchLocalDiskFile(pinnedLocalUri, task, key, taskEpoch);
       return;
     }
 

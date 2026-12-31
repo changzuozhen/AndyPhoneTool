@@ -70,7 +70,13 @@ const CHANNEL_FILTERS: { key: ChannelFilterKey; label: string }[] = [
   { key: 'error', label: '错误' },
 ];
 
-const QUICK_ROUTES = ['/', '/tools/photo-cull', '/tools/nas-download', '/tools/device-info'];
+const QUICK_ROUTES = [
+  '/',
+  '/tools/photo-cull',
+  '/tools/nas-download',
+  '/tools/device-info',
+  '/tools/storage-center',
+];
 
 export interface FloatingDebugOverlayProps {
   hostScope?: 'root' | 'modal-screen';

@@ -16,6 +16,7 @@ import {
   formatNasStarLabel,
 } from '@/lib/photo-cull/cullEngine';
 import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
+import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
 interface Props {
   visible: boolean;
@@ -175,6 +176,7 @@ export function AssetPreviewModal({
             source={{ uri: asset.previewUri || asset.uri }}
             style={styles.image}
             contentFit="contain"
+            cachePolicy={resolveImageViewCachePolicy(asset.previewUri || asset.uri)}
           />
           {asset.mediaType === 'video' && (
             <View style={styles.videoNotice} pointerEvents="none">

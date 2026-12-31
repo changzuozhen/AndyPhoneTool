@@ -18,6 +18,7 @@ export type ToolRoute =
   | '/tools/nas-download'
   | '/tools/device-info'
   | '/tools/net-speed'
+  | '/tools/storage-center'
   | '/tools/slingshot-lab';
 
 export type ToolCategoryMeta = {
@@ -148,6 +149,20 @@ export const TOOLS: readonly ToolDefinition[] = [
     keywords: ['pip', 'network', 'latency', 'wangsu'],
     platforms: ['ios', 'android'],
     mobilePrimary: true,
+    accentColor: '#4ADE80',
+  },
+  {
+    id: 'storage-center',
+    title: '本地存储治理',
+    description: '图片缓存上限配额、沙盒与键值存储全量透视、异常暴露与 L1–L3 分级空间清理',
+    icon: 'layers-outline',
+    route: '/tools/storage-center',
+    available: true,
+    category: 'diagnostics',
+    kind: 'native-tool',
+    tags: ['缓存配额', '空间透视', '分级清理', '一致性自检'],
+    keywords: ['storage', 'cache', 'disk', 'clean', 'cunchu', 'huancun', 'qingli'],
+    platforms: ['ios', 'ipad', 'android', 'mac', 'web'],
     accentColor: '#4ADE80',
   },
   {

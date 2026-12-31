@@ -11,6 +11,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { AppTheme } from '@/constants/theme';
 import { computeNearbyAssets } from '@/lib/photo-cull/cullEngine';
 import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
+import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
 interface Props {
   currentAsset: CullAsset;
@@ -121,6 +122,7 @@ export function BurstFilmstrip({
                 source={{ uri: peer.thumbUri || peer.uri }}
                 style={styles.thumb}
                 contentFit="cover"
+                cachePolicy={resolveImageViewCachePolicy(peer.thumbUri || peer.uri)}
               />
               {peer.mediaType === 'video' && (
                 <View style={styles.videoCorner}>

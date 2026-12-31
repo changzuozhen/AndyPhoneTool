@@ -27,6 +27,7 @@ import {
 } from '@/lib/photo-cull/cullEngine';
 import type { DeleteNasPhotoGroupsResult } from '@/lib/photo-cull/nasPhotosProvider';
 import type { CullAsset, NasCleanupGroupItem } from '@/lib/photo-cull/types';
+import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 import { formatBytes } from '@/lib/synology/formEncoding';
 
 interface Props {
@@ -251,6 +252,7 @@ export function NasOneStarCleanupModal({
                         source={{ uri: mapped.thumbUri || mapped.uri }}
                         style={styles.thumb}
                         contentFit="cover"
+                        cachePolicy={resolveImageViewCachePolicy(mapped.thumbUri || mapped.uri)}
                       />
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text style={styles.groupTitle} numberOfLines={1}>

@@ -10,7 +10,7 @@ import * as Clipboard from 'expo-clipboard';
 import * as Device from 'expo-device';
 import * as Haptics from 'expo-haptics';
 import { getIpAddressAsync, useNetworkState } from 'expo-network';
-import { Stack, useRouter } from 'expo-router';
+import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
 import {
   Accelerometer,
   Barometer,
@@ -65,6 +65,13 @@ import {
 } from '@/lib/diagnostics/diagnosticExport';
 import type { AppLogEntry } from '@/lib/diagnostics/logFormat';
 import { formatTrafficTotal } from '@/lib/net-speed/speedMetrics';
+import { measureQuickImageCacheUsage } from '@/lib/photo-cull/imageCacheManager';
+import {
+  getCachedStorageCachePolicy,
+  loadStorageCachePolicy,
+  subscribeStorageCachePolicy,
+} from '@/lib/storage/storageInspector';
+import { formatBytesHuman } from '@/lib/storage/storagePolicy';
 
 type CategoryKey =
   | 'all'
@@ -157,6 +164,8 @@ export default function DeviceInfoScreen() {
   const [logEntries, setLogEntries] = useState<AppLogEntry[]>(() => getMemoryLogEntries());
   const [logFilter, setLogFilter] = useState<LogFilterKey>('all');
   const [exportBusy, setExportBusy] = useState(false);
+  const [storagePolicy, setStoragePolicy] = useState(() => getCachedStorageCachePolicy());
+  const [quickCacheUsage, setQuickCacheUsage] = useState(() => measureQuickImageCacheUsage());
 
   const batteryLevel = useBatteryLevel();
   const batteryState = useBatteryState();
@@ -182,6 +191,7 @@ export default function DeviceInfoScreen() {
   );
 
   const refreshStaticAndTelemetry = useCallback(async () => {
+    setQuickCacheUsage(measureQuickImageCacheUsage());
     Device.getUptimeAsync()
       .then((ms) => setUptime(formatUptime(ms)))
       .catch(() => {});
@@ -208,6 +218,19 @@ export default function DeviceInfoScreen() {
       setLogEntries(getMemoryLogEntries());
     });
   }, []);
+
+  useEffect(() => {
+    const unsub = subscribeStorageCachePolicy(setStoragePolicy);
+    void loadStorageCachePolicy().then(setStoragePolicy).catch(() => {});
+    return unsub;
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      setStoragePolicy(getCachedStorageCachePolicy());
+      setQuickCacheUsage(measureQuickImageCacheUsage());
+    }, []),
+  );
 
   const floatingDebugPrefs = useFloatingDebugPreferences();
 
@@ -909,6 +932,29 @@ export default function DeviceInfoScreen() {
                 last
               />
             </View>
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.storageCenterCard,
+                pressed && { opacity: 0.8 },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="打开应用本地存储与缓存治理"
+              onPress={() => router.push('/tools/storage-center' as Href)}
+            >
+              <View style={styles.storageCenterIconBox}>
+                <Ionicons name="layers-outline" size={18} color={AppTheme.success} />
+              </View>
+              <View style={styles.storageCenterTextCol}>
+                <Text style={styles.storageCenterTitle}>应用本地存储与缓存治理</Text>
+                <Text style={styles.storageCenterSub} numberOfLines={1}>
+                  {Platform.OS !== 'web'
+                    ? `图片缓存 ${formatBytesHuman(quickCacheUsage.totalBytes)} / 上限 ${storagePolicy.maxImageCacheMb} MB · ${quickCacheUsage.totalFiles} 个文件`
+                    : '沙盒目录、键值存储透视与 L1–L3 分级清理'}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
+            </Pressable>
           </Section>
         ) : null}
 
@@ -1774,5 +1820,41 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     lineHeight: 15,
+  },
+  storageCenterCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: AppTheme.surface,
+    borderRadius: AppLayout.cardRadius,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  storageCenterIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: 'rgba(74, 222, 128, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(74, 222, 128, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  storageCenterTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  storageCenterTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  storageCenterSub: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
   },
 });

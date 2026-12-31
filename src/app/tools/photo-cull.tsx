@@ -10,7 +10,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
-import { Stack, useRouter } from 'expo-router';
+import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
 import * as SecureStore from 'expo-secure-store';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -164,8 +164,19 @@ import {
 import {
   configureCullImageCachesOnce,
   createSlidingWindowPrefetchController,
+  measureQuickImageCacheUsage,
+  type QuickImageCacheUsage,
   type SlidingWindowPrefetchController,
 } from '@/lib/photo-cull/imageCacheManager';
+import {
+  getCachedStorageCachePolicy,
+  loadStorageCachePolicy,
+  subscribeStorageCachePolicy,
+} from '@/lib/storage/storageInspector';
+import {
+  formatBytesHuman,
+  resolveImageViewCachePolicy,
+} from '@/lib/storage/storagePolicy';
 import {
   commitLocalFavoritesAndAlbums,
   commitLocalTrashBatch,
@@ -387,6 +398,13 @@ export default function PhotoCullScreen() {
 
   const [viewMode, setViewMode] = useState<'home' | 'deck' | 'review'>('home');
   const { enabled: floatingDebugEnabled } = useFloatingDebugPreferences();
+  const [storagePolicy, setStoragePolicy] = useState(() => getCachedStorageCachePolicy());
+  const [quickCacheUsage, setQuickCacheUsage] = useState<QuickImageCacheUsage>(() =>
+    measureQuickImageCacheUsage(),
+  );
+  const refreshQuickCacheUsage = useCallback(() => {
+    setQuickCacheUsage(measureQuickImageCacheUsage());
+  }, []);
   const [source, setSource] = useState<PhotoSourceKind>('demo');
   const [scope, setScope] = useState<CullScopeId>('all');
   const [activeMonthKey, setActiveMonthKey] = useState<string | null>(null);
@@ -585,6 +603,13 @@ export default function PhotoCullScreen() {
 
   useEffect(() => {
     configureCullImageCachesOnce();
+    const unsubPolicy = subscribeStorageCachePolicy(setStoragePolicy);
+    void loadStorageCachePolicy().then(setStoragePolicy).catch(() => {});
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        refreshQuickCacheUsage();
+      }
+    });
     let mounted = true;
     void AsyncStorage.getItem(PIN_EXIF_HUD_V1_KEY)
       .then((val) => {
@@ -595,6 +620,8 @@ export default function PhotoCullScreen() {
       .catch(() => {});
     return () => {
       mounted = false;
+      unsubPolicy();
+      appStateSub.remove();
       if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
       if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
       if (infoResumeTimerRef.current) clearTimeout(infoResumeTimerRef.current);
@@ -602,7 +629,14 @@ export default function PhotoCullScreen() {
       if (compactBackupTimerRef.current) clearTimeout(compactBackupTimerRef.current);
       prefetchControllerRef.current?.dispose();
     };
-  }, []);
+  }, [refreshQuickCacheUsage]);
+
+  useFocusEffect(
+    useCallback(() => {
+      setStoragePolicy(getCachedStorageCachePolicy());
+      refreshQuickCacheUsage();
+    }, [refreshQuickCacheUsage]),
+  );
 
   const triggerEdgeTapFeedback = useCallback(
     (side: 'left' | 'right', kind: 'step' | 'boundary', intent?: 'photo' | 'face') => {
@@ -1442,6 +1476,7 @@ export default function PhotoCullScreen() {
         // 保持内存安全默认态
       } finally {
         setStorageHydrated(true);
+        refreshQuickCacheUsage();
       }
     })();
   }, []);
@@ -3573,6 +3608,7 @@ export default function PhotoCullScreen() {
       setLogoutModalOpen(false);
       setNasModalOpen(false);
       setViewMode((prev) => (prev === 'home' ? prev : 'home'));
+      refreshQuickCacheUsage();
       setCommitNotice('已安全退出 NAS 会话并清理本地图片缓存（账号密码已保留）');
     } finally {
       setLogoutBusy(false);
@@ -4532,12 +4568,16 @@ export default function PhotoCullScreen() {
         void flushNasPendingCloudSync('exit');
       }
       prevViewModeRef.current = viewMode;
+      if (viewMode === 'home') {
+        refreshQuickCacheUsage();
+      }
     }
   }, [
     autoSyncNasRatings,
     deckState.history.length,
     deckState.pendingMutations,
     flushNasPendingCloudSync,
+    refreshQuickCacheUsage,
     source,
     viewMode,
   ]);
@@ -6052,6 +6092,7 @@ export default function PhotoCullScreen() {
                   source={{ uri: mappedAsset.thumbUri || mappedAsset.uri }}
                   style={[styles.cellImg, isSelected && { opacity: 0.45 }]}
                   contentFit="cover"
+                  cachePolicy={resolveImageViewCachePolicy(mappedAsset.thumbUri || mappedAsset.uri)}
                 />
                 <View style={[styles.cellBadge, { backgroundColor: badgeColor }]}>
                   <Text style={styles.cellBadgeText} numberOfLines={1}>
@@ -6926,6 +6967,49 @@ export default function PhotoCullScreen() {
             <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
           </Pressable>
         </View>
+
+        {(() => {
+          const limitBytes = storagePolicy.maxImageCacheMb * 1024 * 1024;
+          const usageRatio = limitBytes > 0 ? quickCacheUsage.totalBytes / limitBytes : 0;
+          const anomalyCount =
+            quickCacheUsage.duplicateImgCount + quickCacheUsage.orphanTmpCount;
+          const showWarn = usageRatio > 0.85 || anomalyCount > 0;
+          return (
+            <Pressable
+              onPress={() => router.push('/tools/storage-center' as Href)}
+              accessibilityRole="button"
+              accessibilityLabel="打开本地存储治理"
+              style={({ pressed }) => [
+                styles.storageQuotaStrip,
+                showWarn && styles.storageQuotaStripWarn,
+                pressed && { opacity: 0.8 },
+              ]}
+            >
+              <Ionicons
+                name={showWarn ? 'warning-outline' : 'layers-outline'}
+                size={15}
+                color={showWarn ? AppTheme.accentWarm : AppTheme.success}
+              />
+              <Text style={styles.storageQuotaText} numberOfLines={1}>
+                本地图片缓存 {formatBytesHuman(quickCacheUsage.totalBytes)} /{' '}
+                {storagePolicy.maxImageCacheMb} MB
+              </Text>
+              {showWarn && (
+                <View style={styles.storageQuotaWarnBadge}>
+                  <Text style={styles.storageQuotaWarnBadgeText}>
+                    {anomalyCount > 0
+                      ? `${anomalyCount} 项异常`
+                      : `${Math.round(usageRatio * 100)}%`}
+                  </Text>
+                </View>
+              )}
+              <View style={styles.storageQuotaCta}>
+                <Text style={styles.storageQuotaCtaText}>存储治理</Text>
+                <Ionicons name="chevron-forward" size={13} color={AppTheme.accentWarm} />
+              </View>
+            </Pressable>
+          );
+        })()}
 
         {hasMoreAssets && (
           <Pressable
@@ -8941,5 +9025,51 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 13,
+  },
+  storageQuotaStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#141720',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+  },
+  storageQuotaStripWarn: {
+    borderColor: 'rgba(255,179,71,0.45)',
+    backgroundColor: 'rgba(255,179,71,0.08)',
+  },
+  storageQuotaText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  storageQuotaWarnBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: 'rgba(255,179,71,0.2)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.6)',
+  },
+  storageQuotaWarnBadgeText: {
+    color: AppTheme.accentWarm,
+    fontSize: 10,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  storageQuotaCta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  storageQuotaCtaText: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '700',
   },
 });
