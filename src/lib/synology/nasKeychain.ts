@@ -29,6 +29,7 @@ import {
   mapSynologyError,
   normalizeCertFingerprint,
   normalizeNasServerEndpoint,
+  resolveSelfHealingNasConfig,
   sanitizeOtpCode,
 } from './formEncoding';
 import { resolveQuickConnectEndpoint } from './quickConnect';
@@ -164,6 +165,7 @@ export const DEFAULT_NAS_CONFIG: NasServerConfig = {
 };
 
 const CONFIG_STORAGE_KEY = 'andy_nas_server_config_v1';
+const CONFIG_SECRET_BACKUP_KEY = 'andy_nas_server_config_backup_v1';
 const PASSWORD_KEY = 'andy_nas_password_v1';
 const DS_SID_KEY = 'andy_nas_ds_sid_v1';
 const FOTO_SID_KEY = 'andy_nas_foto_sid_v1';
@@ -178,7 +180,13 @@ async function setSecret(key: string, value: string): Promise<void> {
     webMemorySecrets.set(key, value);
     return;
   }
-  await SecureStore.setItemAsync(key, value);
+  try {
+    await SecureStore.setItemAsync(key, value, {
+      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+    });
+  } catch {
+    await SecureStore.setItemAsync(key, value);
+  }
 }
 
 async function getSecret(key: string): Promise<string | null> {
@@ -218,21 +226,36 @@ function getEndpointRouteHint(host: string, port: number): string {
 }
 
 export async function loadNasConfig(): Promise<NasServerConfig> {
-  try {
-    const raw = await AsyncStorage.getItem(CONFIG_STORAGE_KEY);
-    if (!raw) return DEFAULT_NAS_CONFIG;
-    const merged = { ...DEFAULT_NAS_CONFIG, ...JSON.parse(raw) } as NasServerConfig;
-    updateEndpointRouteHint(merged);
-    return merged;
-  } catch {
-    return DEFAULT_NAS_CONFIG;
+  const [primaryRaw, backupSecretRaw, deviceTokensRaw] = await Promise.all([
+    AsyncStorage.getItem(CONFIG_STORAGE_KEY).catch(() => null),
+    getSecret(CONFIG_SECRET_BACKUP_KEY).catch(() => null),
+    getSecret(DEVICE_TOKENS_KEY).catch(() => null),
+  ]);
+  const resolved = resolveSelfHealingNasConfig({
+    primaryRaw,
+    backupSecretRaw,
+    deviceTokensRaw,
+    defaultConfig: DEFAULT_NAS_CONFIG,
+  });
+  const cfg = resolved.config as NasServerConfig;
+  const { photosSpace: _legacySpace, photosFolder: _legacyFolder, ...cleanCfg } = cfg;
+  const serializedClean = JSON.stringify(cleanCfg);
+  if (resolved.shouldHealPrimary) {
+    void AsyncStorage.setItem(CONFIG_STORAGE_KEY, serializedClean).catch(() => {});
   }
+  if (resolved.shouldHealBackup) {
+    void setSecret(CONFIG_SECRET_BACKUP_KEY, serializedClean).catch(() => {});
+  }
+  updateEndpointRouteHint(cfg);
+  return cfg;
 }
 
 export async function saveNasConfig(cfg: NasServerConfig): Promise<void> {
   const { photosSpace: _legacySpace, photosFolder: _legacyFolder, ...cleanCfg } = cfg;
   updateEndpointRouteHint(cleanCfg);
-  await AsyncStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cleanCfg));
+  const serialized = JSON.stringify(cleanCfg);
+  await AsyncStorage.setItem(CONFIG_STORAGE_KEY, serialized);
+  await setSecret(CONFIG_SECRET_BACKUP_KEY, serialized).catch(() => {});
 }
 
 export async function getStoredPassword(): Promise<string | null> {
@@ -254,6 +277,7 @@ export async function clearAllNasSecrets(): Promise<void> {
     deleteSecret(FOTO_SID_KEY),
     deleteSecret(TRUSTED_CERTS_KEY),
     deleteSecret(DEVICE_TOKENS_KEY),
+    deleteSecret(CONFIG_SECRET_BACKUP_KEY),
   ]);
 }
 

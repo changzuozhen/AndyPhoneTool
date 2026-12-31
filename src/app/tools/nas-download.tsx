@@ -89,6 +89,7 @@ import {
   logoutSynologySession,
   pinCertFingerprint,
   resolveQuickConnectConfig,
+  saveNasConfig,
   SynologyApiError,
   SynologyNetworkError,
   SynologyOtpInvalidError,
@@ -356,19 +357,33 @@ export default function NasDownloadScreen() {
         getStoredSid('DownloadStation'),
         getStoredPassword(),
       ]);
-      setConfig(cfg);
-      setConnectionMode(cfg.connectionMode ?? 'direct');
-      setQcIdInput(cfg.quickConnectId ?? '');
-      setHostInput(cfg.host);
-      setPortInput(String(cfg.port));
-      setSchemeInput(cfg.scheme);
-      setAccountInput(cfg.account);
+      let effectiveCfg = cfg;
+      if (
+        !effectiveCfg.host.trim() &&
+        effectiveCfg.connectionMode === 'quickconnect' &&
+        effectiveCfg.quickConnectId.trim() &&
+        savedSid
+      ) {
+        try {
+          effectiveCfg = await resolveQuickConnectConfig(effectiveCfg);
+          await saveNasConfig(effectiveCfg);
+        } catch {
+          // keep recovered quickConnectId/account for UI
+        }
+      }
+      setConfig(effectiveCfg);
+      setConnectionMode(effectiveCfg.connectionMode ?? 'direct');
+      setQcIdInput(effectiveCfg.quickConnectId ?? '');
+      setHostInput(effectiveCfg.host);
+      setPortInput(String(effectiveCfg.port));
+      setSchemeInput(effectiveCfg.scheme);
+      setAccountInput(effectiveCfg.account);
       if (savedPass) setPasswordInput(savedPass);
-      if (savedSid && cfg.host) {
+      if (savedSid && effectiveCfg.host) {
         setSid(savedSid);
         setMode('nas');
       }
-      const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
+      const trustedDid = await getStoredDeviceIdForConfig(effectiveCfg).catch(() => null);
       setHasTrustedDevice(Boolean(trustedDid));
     })();
   }, []);

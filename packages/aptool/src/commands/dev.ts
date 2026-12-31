@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -49,6 +50,37 @@ function printIosSigningHint(error: unknown): void {
    2. iPhone：设置 → 通用 → VPN与设备管理 → 信任开发者
    3. 再运行 aptool ai 或 aptool rr
 `);
+}
+
+function extractDeviceUdidFromExpoArgs(expoArgs: readonly string[]): string | null {
+  const idx = expoArgs.indexOf('--device');
+  if (idx >= 0 && expoArgs[idx + 1]?.trim()) {
+    return expoArgs[idx + 1]!.trim();
+  }
+  return null;
+}
+
+function warnDuplicateIosBundleVariants(deviceUdid: string, targetBundleId: string): void {
+  try {
+    const output = execFileSync(
+      'xcrun',
+      ['devicectl', 'device', 'info', 'apps', '--device', deviceUdid],
+      {
+        encoding: 'utf8',
+        timeout: 8_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    );
+    const matches = output.match(/com\.changzuozhen\.AndyPhoneTool[A-Za-z0-9._-]*/g) ?? [];
+    const others = Array.from(new Set(matches)).filter((id) => id !== targetBundleId);
+    if (others.length > 0) {
+      console.log(
+        `\n⚠️  提示：检测到真机同时装有同应用不同 Bundle ID（${others.join(', ')}），桌面同名图标的沙盒与钥匙串相互独立（受 .env.local EXPO_IOS_BUNDLE_IDENTIFIER 控制）。`,
+      );
+    }
+  } catch {
+    // 非阻塞检查，设备暂不可达或未解锁时静默跳过
+  }
 }
 
 export async function devStart(): Promise<void> {
@@ -276,6 +308,12 @@ export async function devRunIos(
     note: options?.iconNote,
   });
   writeBuildProvenanceFile(root, metadata);
+  if (!target.isSimulator) {
+    const deviceUdid = extractDeviceUdidFromExpoArgs(target.expoArgs);
+    if (deviceUdid) {
+      warnDuplicateIosBundleVariants(deviceUdid, metadata.bundleId);
+    }
+  }
   if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
     printIconBanner('iOS Debug', metadata.lines);
   }
@@ -440,6 +478,12 @@ export async function buildIos(
     note: options?.iconNote,
   });
   writeBuildProvenanceFile(root, metadata);
+  if (!target.isSimulator) {
+    const deviceUdid = extractDeviceUdidFromExpoArgs(target.expoArgs);
+    if (deviceUdid) {
+      warnDuplicateIosBundleVariants(deviceUdid, metadata.bundleId);
+    }
+  }
   if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
     printIconBanner(`iOS ${configuration}`, metadata.lines);
   }

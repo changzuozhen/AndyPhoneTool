@@ -113,6 +113,220 @@ export function buildNasDeviceTrustKey(host: string, port: number, account: stri
   return `${host.trim().toLowerCase()}:${port}:${account.trim().toLowerCase()}`;
 }
 
+export function hasConfiguredNasTarget(
+  cfg:
+    | {
+        host?: string | null;
+        connectionMode?: string | null;
+        quickConnectId?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!cfg) return false;
+  if (cfg.host?.trim()) return true;
+  return cfg.connectionMode === 'quickconnect' && Boolean(cfg.quickConnectId?.trim());
+}
+
+export interface ParsedDeviceTrustIdentity {
+  connectionMode: 'direct' | 'quickconnect';
+  quickConnectId: string;
+  host: string;
+  port: number;
+  scheme: 'https' | 'http';
+  account: string;
+}
+
+/**
+ * 解析 DEVICE_TOKENS_KEY 中保存的设备信任键：
+ * - `qc:<quickConnectId>:0:<account>` -> QuickConnect 模式（host 留空待重新解析）
+ * - `<host>:<port>:<account>`（从右向左解析，兼容 IPv6 `[::1]:5001:acc`）-> 直连模式
+ */
+export function parseNasDeviceTrustKey(trustKey: string): ParsedDeviceTrustIdentity | null {
+  const raw = trustKey.trim();
+  if (!raw) return null;
+
+  if (raw.toLowerCase().startsWith('qc:')) {
+    const rest = raw.slice(3);
+    const markerIdx = rest.indexOf(':0:');
+    if (markerIdx <= 0) return null;
+    const quickConnectId = rest.slice(0, markerIdx).trim();
+    const account = rest.slice(markerIdx + 3).trim();
+    if (!quickConnectId || !account) return null;
+    return {
+      connectionMode: 'quickconnect',
+      quickConnectId,
+      host: '',
+      port: 5001,
+      scheme: 'https',
+      account,
+    };
+  }
+
+  const lastColon = raw.lastIndexOf(':');
+  if (lastColon <= 0) return null;
+  const account = raw.slice(lastColon + 1).trim();
+  const hostAndPort = raw.slice(0, lastColon);
+  const portColon = hostAndPort.lastIndexOf(':');
+  if (portColon <= 0) return null;
+  const host = hostAndPort.slice(0, portColon).trim();
+  const portText = hostAndPort.slice(portColon + 1).trim();
+  if (!host || !account || !/^\d+$/.test(portText)) return null;
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+
+  return {
+    connectionMode: 'direct',
+    quickConnectId: '',
+    host,
+    port,
+    scheme: port === 5000 ? 'http' : 'https',
+    account,
+  };
+}
+
+export interface SelfHealingConfigCandidate {
+  scheme: 'https' | 'http';
+  host: string;
+  port: number;
+  account: string;
+  connectionMode: 'direct' | 'quickconnect';
+  quickConnectId: string;
+  resolvedRoute?: string;
+  photosSpace?: 'shared' | 'personal';
+  photosFolder?: string;
+}
+
+function stripLegacySelfHealingFields(
+  cfg: SelfHealingConfigCandidate,
+): SelfHealingConfigCandidate {
+  const { photosSpace: _legacySpace, photosFolder: _legacyFolder, ...clean } = cfg;
+  return clean;
+}
+
+function parseSelfHealingConfigCandidate(
+  raw: string | null | undefined,
+  defaultConfig: SelfHealingConfigCandidate,
+): SelfHealingConfigCandidate | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const merged = {
+      ...defaultConfig,
+      ...(parsed as Partial<SelfHealingConfigCandidate>),
+    };
+    const host = typeof merged.host === 'string' ? merged.host : '';
+    const quickConnectId =
+      typeof merged.quickConnectId === 'string' ? merged.quickConnectId : '';
+    const account = typeof merged.account === 'string' ? merged.account : '';
+    if (!host.trim() && !quickConnectId.trim() && !account.trim()) {
+      return null;
+    }
+    const scheme: 'https' | 'http' = merged.scheme === 'http' ? 'http' : 'https';
+    const port =
+      typeof merged.port === 'number' &&
+      Number.isInteger(merged.port) &&
+      merged.port >= 1 &&
+      merged.port <= 65535
+        ? merged.port
+        : defaultConfig.port;
+    const connectionMode: 'direct' | 'quickconnect' =
+      merged.connectionMode === 'quickconnect' ? 'quickconnect' : 'direct';
+    return {
+      ...merged,
+      scheme,
+      host,
+      port,
+      account,
+      connectionMode,
+      quickConnectId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 三级自愈解析 NAS 连接配置：
+ * 1. primaryRaw（AsyncStorage）有效则优先使用，并按需回填 Keychain 备份；
+ * 2. backupSecretRaw（Keychain 备份）在主存储丢失或为空时恢复，并标记回填主存储；
+ * 3. deviceTokensRaw（旧版钥匙串设备信任键）作为最终兜底，取最后一个有效键恢复并双写回填。
+ */
+export function resolveSelfHealingNasConfig(params: {
+  primaryRaw: string | null;
+  backupSecretRaw: string | null;
+  deviceTokensRaw: string | null;
+  defaultConfig: SelfHealingConfigCandidate;
+}): {
+  config: SelfHealingConfigCandidate;
+  source: 'primary' | 'keychain_backup' | 'device_tokens' | 'default';
+  shouldHealPrimary: boolean;
+  shouldHealBackup: boolean;
+} {
+  const primary = parseSelfHealingConfigCandidate(params.primaryRaw, params.defaultConfig);
+  if (primary) {
+    const serializedClean = JSON.stringify(stripLegacySelfHealingFields(primary));
+    return {
+      config: primary,
+      source: 'primary',
+      shouldHealPrimary: false,
+      shouldHealBackup: params.backupSecretRaw !== serializedClean,
+    };
+  }
+
+  const backup = parseSelfHealingConfigCandidate(params.backupSecretRaw, params.defaultConfig);
+  if (backup) {
+    return {
+      config: backup,
+      source: 'keychain_backup',
+      shouldHealPrimary: true,
+      shouldHealBackup: false,
+    };
+  }
+
+  if (params.deviceTokensRaw && params.deviceTokensRaw.trim()) {
+    try {
+      const parsedTokens = JSON.parse(params.deviceTokensRaw);
+      if (parsedTokens && typeof parsedTokens === 'object' && !Array.isArray(parsedTokens)) {
+        const keys = Object.keys(parsedTokens as Record<string, unknown>);
+        let lastIdentity: ParsedDeviceTrustIdentity | null = null;
+        for (const key of keys) {
+          const identity = parseNasDeviceTrustKey(key);
+          if (identity) {
+            lastIdentity = identity;
+          }
+        }
+        if (lastIdentity) {
+          return {
+            config: {
+              ...stripLegacySelfHealingFields(params.defaultConfig),
+              scheme: lastIdentity.scheme,
+              host: lastIdentity.host,
+              port: lastIdentity.port,
+              account: lastIdentity.account,
+              connectionMode: lastIdentity.connectionMode,
+              quickConnectId: lastIdentity.quickConnectId,
+            },
+            source: 'device_tokens',
+            shouldHealPrimary: true,
+            shouldHealBackup: true,
+          };
+        }
+      }
+    } catch {
+      // 忽略损坏的 device_tokens JSON，继续回退到默认配置
+    }
+  }
+
+  return {
+    config: params.defaultConfig,
+    source: 'default',
+    shouldHealPrimary: false,
+    shouldHealBackup: false,
+  };
+}
+
 export function sanitizeOtpCode(raw: string): string {
   return raw.replace(/\D/g, '').slice(0, 6);
 }

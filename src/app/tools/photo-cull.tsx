@@ -1165,7 +1165,21 @@ export default function PhotoCullScreen() {
           getStoredSid('Foto'),
           getStoredPassword(),
         ]);
-        const hydrated = await hydratePhotoCullStorage(AsyncStorage, cfg);
+        let effectiveCfg = cfg;
+        if (
+          !effectiveCfg.host.trim() &&
+          effectiveCfg.connectionMode === 'quickconnect' &&
+          effectiveCfg.quickConnectId.trim() &&
+          sid
+        ) {
+          try {
+            effectiveCfg = await resolveQuickConnectConfig(effectiveCfg);
+            await saveNasConfig(effectiveCfg);
+          } catch {
+            // keep recovered quickConnectId/account for UI
+          }
+        }
+        const hydrated = await hydratePhotoCullStorage(AsyncStorage, effectiveCfg);
         setLocalReviewedStore(hydrated.localReviewed);
         setLocalPendingStore(hydrated.localPending);
         setSynoPendingByServer(hydrated.synoPendingByServer);
@@ -1184,23 +1198,23 @@ export default function PhotoCullScreen() {
         setNasSpace(hydrated.prefs.nasSpace ?? 'shared');
 
         if (hydrated.migratedLegacyPreset) {
-          await saveNasConfig(cfg);
+          await saveNasConfig(effectiveCfg);
         }
-        setNasCfg(cfg);
-        setConnectionMode(cfg.connectionMode ?? 'direct');
-        setQcIdInput(cfg.quickConnectId ?? '');
-        setHostInput(cfg.host);
-        setPortInput(String(cfg.port));
-        setSchemeInput(cfg.scheme);
-        setAccountInput(cfg.account);
+        setNasCfg(effectiveCfg);
+        setConnectionMode(effectiveCfg.connectionMode ?? 'direct');
+        setQcIdInput(effectiveCfg.quickConnectId ?? '');
+        setHostInput(effectiveCfg.host);
+        setPortInput(String(effectiveCfg.port));
+        setSchemeInput(effectiveCfg.scheme);
+        setAccountInput(effectiveCfg.account);
         if (pass) setPasswordInput(pass);
         if (sid) setFotoSid(sid);
-        const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
+        const trustedDid = await getStoredDeviceIdForConfig(effectiveCfg).catch(() => null);
         setHasTrustedDevice(Boolean(trustedDid));
 
         const lastSession = hydrated.prefs.lastSession;
         if (lastSession) {
-          if (lastSession.source === 'synology' && cfg.host && sid) {
+          if (lastSession.source === 'synology' && effectiveCfg.host && sid) {
             const matchedPreset = lastSession.activePresetId
               ? sortedPresets.find((p) => p.id === lastSession.activePresetId) ?? null
               : null;
@@ -1219,7 +1233,7 @@ export default function PhotoCullScreen() {
             setActivePresetId(matchedPreset ? matchedPreset.id : null);
             pendingAutoRestoreRef.current = {
               session: lastSession,
-              cfg,
+              cfg: effectiveCfg,
               sid,
               presets: sortedPresets,
             };
@@ -1229,11 +1243,39 @@ export default function PhotoCullScreen() {
             setActiveMonthKey(lastSession.monthKey ?? null);
             pendingAutoRestoreRef.current = {
               session: lastSession,
-              cfg,
+              cfg: effectiveCfg,
               sid,
               presets: sortedPresets,
             };
           }
+        } else if (effectiveCfg.host && sid) {
+          // 重装后 AsyncStorage prefs 丢失但钥匙串仍保留会话与自愈后的 NAS 配置：自动续接 NAS 相册
+          const fallbackSession: CullSessionContext = {
+            source: 'synology',
+            scope: 'nas_folder',
+            monthKey: null,
+            nasSpace: 'personal',
+            nasBrowseMode: 'timeline',
+            nasFolder: null,
+            nasAlbum: null,
+            nasRatingFilter: 'unrated',
+            activePresetId: null,
+          };
+          setSource('synology');
+          setScope('nas_folder');
+          setActiveMonthKey(null);
+          setNasSpace('personal');
+          setNasBrowseMode('timeline');
+          setNasSelectedFolder(null);
+          setNasSelectedAlbum(null);
+          setNasRatingFilter('unrated');
+          setActivePresetId(null);
+          pendingAutoRestoreRef.current = {
+            session: fallbackSession,
+            cfg: effectiveCfg,
+            sid,
+            presets: sortedPresets,
+          };
         }
       } catch {
         // 保持内存安全默认态
@@ -1658,6 +1700,7 @@ export default function PhotoCullScreen() {
         );
       }
 
+      let activeNasCfg = effectiveCfg;
       try {
         let loaded: CullAsset[] = [];
         let nextOffset = 0;
@@ -1685,7 +1728,22 @@ export default function PhotoCullScreen() {
           nextOffset = page.nextOffset;
           more = page.hasMore;
         } else if (active === 'synology') {
-          if (!effectiveCfg.host || !effectiveSid) {
+          if (
+            !activeNasCfg.host.trim() &&
+            activeNasCfg.connectionMode === 'quickconnect' &&
+            activeNasCfg.quickConnectId.trim() &&
+            effectiveSid
+          ) {
+            try {
+              activeNasCfg = await resolveQuickConnectConfig(activeNasCfg);
+              await saveNasConfig(activeNasCfg);
+              if (reqEpoch !== requestEpochRef.current) return;
+              setNasCfg(activeNasCfg);
+            } catch {
+              // keep recovered quickConnectId/account for UI
+            }
+          }
+          if (!activeNasCfg.host.trim() || !effectiveSid) {
             openNasModal();
             clearCandidatePool(
               'synology',
@@ -1695,9 +1753,15 @@ export default function PhotoCullScreen() {
               effectiveRatingFilter,
               scopeOverridesForKey,
             );
-            throw new Error('请先连接群晖 NAS 相册账号');
+            throw new Error(
+              effectiveSid &&
+                activeNasCfg.connectionMode === 'quickconnect' &&
+                activeNasCfg.quickConnectId.trim()
+                ? 'QuickConnect 暂未解析到可用地址，请在登录面板重新连接群晖 NAS'
+                : '请先连接群晖 NAS 相册账号',
+            );
           }
-          const page = await executeNasPageFetchWithRecovery(effectiveCfg, effectiveSid, {
+          const page = await executeNasPageFetchWithRecovery(activeNasCfg, effectiveSid, {
             space: effectiveSpace,
             browseMode: effectiveBrowseMode,
             folderPath: effectiveFolderPath || undefined,
@@ -1753,7 +1817,7 @@ export default function PhotoCullScreen() {
               break;
             }
             if (active === 'synology') {
-              const extraPage = await executeNasPageFetchWithRecovery(effectiveCfg, effectiveSid!, {
+              const extraPage = await executeNasPageFetchWithRecovery(activeNasCfg, effectiveSid!, {
                 space: effectiveSpace,
                 browseMode: effectiveBrowseMode,
                 folderPath: effectiveFolderPath || undefined,
@@ -1833,7 +1897,7 @@ export default function PhotoCullScreen() {
           setNasSelectedFolder(null);
           try {
             const personalPage = await executeNasPageFetchWithRecovery(
-              effectiveCfg,
+              activeNasCfg,
               effectiveSid!,
               {
                 space: 'personal',
