@@ -69,3 +69,8 @@ scripts/npm-binary-mirrors.env
 .workbuddy/
 .codebuddy/
 /bin/validate_template_compliance.py
+
+# local-only AI rules (personal device targets & preferences, never committed)
+.agents/rules/*.local.md
+.cursor/rules/*.local.mdc
+CLAUDE.local.md
