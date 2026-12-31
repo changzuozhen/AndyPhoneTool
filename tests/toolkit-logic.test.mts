@@ -1431,7 +1431,7 @@ test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双
     { action: 'step', delta: 1, side: 'right' },
   );
 
-  // ② & ③ 边缘双击放大后（currentScale > 1.02）、视口锁定态、捏合态、拖拽态与底层卡严格禁用边缘单击切图
+  // ② & ③ 手动放大态支持全高贴边 0ms 切图；捏合态、拖拽态与底层卡严格禁用边缘单击切图
   const edgeDoubleTapZoom = computeDoubleTapTransform({
     currentScale: 1,
     targetZoomScale: 2.4,
@@ -1454,7 +1454,7 @@ test('PhotoCull P1-①..④: 左右边缘单击无标记快速翻看热区、双
       canStepPrev: true,
       canStepNext: true,
     }),
-    { action: 'ignore' },
+    { action: 'step', delta: -1, side: 'left' },
   );
   assert.deepEqual(
     evaluateEdgeTapNavigation({
@@ -2008,11 +2008,24 @@ test('PhotoCull P4-①..④: 贴边 26% 0ms 快翻空间分治双击仲裁、拇
     false,
   );
 
-  // ② 普通放大态全区域保留双击一键还原 1x（不 fail doubleTap）；单人脸验脸放大态贴边允许 0ms 切图，中间区保留双击退出
+  // ② 手动放大态与验脸放大态贴边 26% 均立即 fail 掉 doubleTap，确保 0ms 切图；中间 48% 安全区保留双击还原 1x
   assert.equal(
     shouldFailDoubleTapOnTouchDown({
       isTop: true,
       tapX: 40,
+      viewportW: W,
+      currentScale: 2.5,
+      isPinching: false,
+      panMode: 0,
+      faceInspectActive: false,
+      faceCount: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 200,
       viewportW: W,
       currentScale: 2.5,
       isPinching: false,

@@ -84,7 +84,7 @@ test('single-face inspect uses full-height edges for 0ms photo stepping and pres
     }),
     false,
   );
-  // Non-face-inspect 2.5x zoom keeps double-tap exit on edges
+  // Non-face-inspect 2.5x manual zoom also fails doubleTap on edges for 0ms photo stepping
   assert.equal(
     shouldFailDoubleTapOnTouchDown({
       isTop: true,
@@ -96,9 +96,9 @@ test('single-face inspect uses full-height edges for 0ms photo stepping and pres
       faceInspectActive: false,
       faceCount: 0,
     }),
-    false,
+    true,
   );
-  // Face inspect with faceCount 0 or pinching / non-top keeps normal arbitration
+  // Face inspect with faceCount 0 also fails doubleTap on edges for 0ms photo stepping
   assert.equal(
     shouldFailDoubleTapOnTouchDown({
       isTop: true,
@@ -106,6 +106,20 @@ test('single-face inspect uses full-height edges for 0ms photo stepping and pres
       viewportW: W,
       currentScale: 2.5,
       isPinching: false,
+      panMode: 0,
+      faceInspectActive: true,
+      faceCount: 0,
+    }),
+    true,
+  );
+  // Pinching / non-top / active pan still preserve normal double-tap arbitration
+  assert.equal(
+    shouldFailDoubleTapOnTouchDown({
+      isTop: true,
+      tapX: 40,
+      viewportW: W,
+      currentScale: 2.5,
+      isPinching: true,
       panMode: 0,
       faceInspectActive: true,
       faceCount: 0,
@@ -317,7 +331,7 @@ test('multi-face inspect splits upper-half step_face vs lower-half photo step an
     { action: 'boundary', side: 'right' },
   );
 
-  // Ordinary zoom without faceInspectActive stays ignored
+  // Manual zoom without faceInspectActive supports full-height 0ms photo stepping on edges
   assert.deepEqual(
     evaluateEdgeTapNavigation({
       isTop: true,
@@ -333,12 +347,13 @@ test('multi-face inspect splits upper-half step_face vs lower-half photo step an
       faceInspectActive: false,
       faceCount: 3,
     }),
-    { action: 'ignore' },
+    { action: 'step', delta: 1, side: 'right' },
   );
 });
 
 test('gestureGuideModel builds mode-aware Chinese guide copy and layout ratios', () => {
   assert.equal(resolveInitialGuideTab(true), 'face_inspect');
+  assert.equal(resolveInitialGuideTab(false, true), 'manual_zoom');
   assert.equal(resolveInitialGuideTab(false), 'deck_1x');
 
   const multiFace = buildGestureGuideContentModel({

@@ -7,7 +7,7 @@ import type { CullGestureMode } from './types';
 export const PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY =
   'andyphonetool.photo_cull.face_guide_seen.v1';
 
-export type GestureGuideTab = 'face_inspect' | 'deck_1x';
+export type GestureGuideTab = 'face_inspect' | 'manual_zoom' | 'deck_1x';
 
 export type MinimalKeyValueStorage = {
   getItem: (key: string) => Promise<string | null>;
@@ -40,8 +40,13 @@ export type GestureGuideContentModel = {
 
 export function resolveInitialGuideTab(
   faceInspectActive: boolean,
+  manualZoomActive?: boolean,
 ): GestureGuideTab {
-  return faceInspectActive ? 'face_inspect' : 'deck_1x';
+  return faceInspectActive
+    ? 'face_inspect'
+    : manualZoomActive
+      ? 'manual_zoom'
+      : 'deck_1x';
 }
 
 export function buildGestureGuideContentModel(params: {
@@ -141,6 +146,49 @@ export function buildGestureGuideContentModel(params: {
           icon: '🎯',
           title: '追脸锁连拍稳稳跟焦',
           detail: `连拍切图或筛选后自动匹配同位置人脸。${decisionRuleLabel}`,
+        },
+      ],
+    };
+  }
+
+  if (tab === 'manual_zoom') {
+    return {
+      activeTab: 'manual_zoom',
+      edgeRatioPercent: 26,
+      centerRatioPercent: 48,
+      splitYPercent: 50,
+      headline: '手动放大同位对比：整边贴边 0ms 切前后张',
+      summary:
+        '当端侧未检出人脸或需要手动放大局部对焦时，双指捏合或双击中央放大后，轻点左右 26% 整边即可 0ms 切换上/下一张；若前后照片体积与构图相近，将自动保持同一放大位置继续对比（差异较大时自动还原 1x）。',
+      edgeZones: [
+        {
+          id: 'full_left',
+          title: '上一张',
+          subtitle: '整边贴边 · 同位保持',
+          tone: 'photo',
+        },
+        {
+          id: 'full_right',
+          title: '下一张',
+          subtitle: '整边贴边 · 同位保持',
+          tone: 'photo',
+        },
+      ],
+      centerTips: [
+        {
+          icon: '👆',
+          title: '拖动细节 / 双击中央 48% 还原 1x',
+          detail: '放大态可自由平移查看合焦与细节，双击中间安全区即可一键复位。',
+        },
+        {
+          icon: '🔍',
+          title: '相似体积自动同位对比',
+          detail: `连拍或体积、画幅相近的照片切换时自动保留当前放大位置；差异较大时还原 1x。${decisionRuleLabel}`,
+        },
+        {
+          icon: '🔒',
+          title: '右上角「同位锁」支持跨场景强制锁定',
+          detail: '开启同位锁后，即使切换跨场景或不同体积照片也会强制保持当前缩放焦点。',
         },
       ],
     };

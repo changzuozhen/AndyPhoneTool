@@ -243,6 +243,11 @@ import type {
   SynologyPhotosSpace,
   ZoomLockMode,
 } from '@/lib/photo-cull/types';
+import {
+  evaluateManualZoomCarryOver,
+  type ComparableAssetMeta,
+  type ManualZoomAnchor,
+} from '@/lib/photo-cull/zoomMath';
 import VisionFaceDetector from 'vision-face-detector';
 import {
   classifyNasNetworkError,
@@ -393,6 +398,18 @@ interface OwnedDeckState {
   scopeKey: string;
   mutationSeq: number;
   deck: CullDeckState;
+}
+
+function toComparableAssetMeta(asset: CullAsset): ComparableAssetMeta {
+  return {
+    id: asset.id,
+    mediaType: asset.mediaType,
+    width: asset.width,
+    height: asset.height,
+    fileSize: asset.fileSize,
+    createdAt: asset.createdAt,
+    burstGroupId: asset.burstGroupId,
+  };
 }
 
 export default function PhotoCullScreen() {
@@ -677,6 +694,17 @@ export default function PhotoCullScreen() {
     }, [refreshQuickCacheUsage]),
   );
 
+  const showBoundaryNotice = useCallback((message: string, durationMs: number) => {
+    setBoundaryNotice(message);
+    if (boundaryTimerRef.current) {
+      clearTimeout(boundaryTimerRef.current);
+    }
+    boundaryTimerRef.current = setTimeout(() => {
+      boundaryTimerRef.current = null;
+      setBoundaryNotice(null);
+    }, durationMs);
+  }, []);
+
   const triggerEdgeTapFeedback = useCallback(
     (side: 'left' | 'right', kind: 'step' | 'boundary', intent?: 'photo' | 'face') => {
       setEdgeFlashIntent(intent ?? null);
@@ -687,16 +715,16 @@ export default function PhotoCullScreen() {
         withTiming(0, { duration: 180 }),
       );
       if (kind === 'boundary') {
-        setBoundaryNotice(side === 'left' ? '已是第 1 张' : '已是最后 1 张');
-        if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
-        boundaryTimerRef.current = setTimeout(() => {
-          setBoundaryNotice(null);
-        }, 950);
+        showBoundaryNotice(side === 'left' ? '已是第 1 张' : '已是最后 1 张', 950);
       } else {
+        if (boundaryTimerRef.current) {
+          clearTimeout(boundaryTimerRef.current);
+          boundaryTimerRef.current = null;
+        }
         setBoundaryNotice(null);
       }
     },
-    [leftEdgeFlashOpacity, rightEdgeFlashOpacity],
+    [leftEdgeFlashOpacity, rightEdgeFlashOpacity, showBoundaryNotice],
   );
 
   const leftEdgeFlashAnim = useAnimatedStyle(() => ({
@@ -1141,6 +1169,13 @@ export default function PhotoCullScreen() {
   const [pendingFaceLatchId, setPendingFaceLatchId] = useState<string | null>(null);
   const [showDetectingPill, setShowDetectingPill] = useState(false);
   const [zoomLockMode, setZoomLockMode] = useState<ZoomLockMode>('off');
+  const [manualZoomAnchor, setManualZoomAnchor] = useState<ManualZoomAnchor | null>(null);
+  const manualZoomAnchorRef = useRef<ManualZoomAnchor | null>(null);
+  const lastEvaluatedManualAssetIdRef = useRef<string | null>(null);
+  const clearManualZoomAnchor = useCallback(() => {
+    manualZoomAnchorRef.current = null;
+    setManualZoomAnchor(null);
+  }, []);
   const trackedFaceAnchorRef = useRef<{ x: number; y: number; boxWidth?: number } | null>(null);
   const preserveFaceInspectAcrossStepRef = useRef(false);
   const [guideHasSeen, setGuideHasSeen] = useState(false);
@@ -1370,6 +1405,10 @@ export default function PhotoCullScreen() {
     dragX.value = 0;
     dragY.value = 0;
     pendingCapsuleRef.current = null;
+    if (boundaryTimerRef.current) {
+      clearTimeout(boundaryTimerRef.current);
+      boundaryTimerRef.current = null;
+    }
     setBoundaryNotice(null);
   }, [currentDeckAssetId, dragX, dragY, viewMode]);
 
@@ -1429,6 +1468,59 @@ export default function PhotoCullScreen() {
     }
     setFaceInspectState({ active: false, faceIndex: 0 });
   }, [currentAssetFaces, currentDeckAssetId, isCurrentDetecting, viewMode, zoomLockMode]);
+
+  // 手动放大态跨图切卡智能同位延续（连拍/相似构图自动保持局部位置；差异较大时自动还原 1x 并轻提示）
+  useEffect(() => {
+    if (viewMode !== 'deck' || !currentDeckAsset) {
+      if (manualZoomAnchorRef.current) {
+        clearManualZoomAnchor();
+      }
+      lastEvaluatedManualAssetIdRef.current = null;
+      return;
+    }
+
+    if (faceInspectState.active) {
+      if (manualZoomAnchorRef.current) {
+        clearManualZoomAnchor();
+      }
+      lastEvaluatedManualAssetIdRef.current = currentDeckAsset.id;
+      return;
+    }
+
+    if (currentDeckAsset.id !== lastEvaluatedManualAssetIdRef.current) {
+      lastEvaluatedManualAssetIdRef.current = currentDeckAsset.id;
+      const prevAnchor = manualZoomAnchorRef.current;
+      if (prevAnchor && prevAnchor.scale > 1.05) {
+        const isManualLocked = deckState.zoomLocked && zoomLockMode !== 'face_track';
+        const { shouldCarryOver } = evaluateManualZoomCarryOver({
+          anchor: prevAnchor,
+          nextAsset: toComparableAssetMeta(currentDeckAsset),
+          zoomLocked: isManualLocked,
+        });
+        if (shouldCarryOver) {
+          const carried: ManualZoomAnchor = {
+            ...prevAnchor,
+            ...(isManualLocked ? { scale: deckState.zoomScale } : {}),
+            sourceAsset: toComparableAssetMeta(currentDeckAsset),
+          };
+          manualZoomAnchorRef.current = carried;
+          setManualZoomAnchor(carried);
+        } else {
+          clearManualZoomAnchor();
+          showBoundaryNotice('前后照片规格差异较大，已自动还原 1x', 1400);
+        }
+      }
+    }
+  }, [
+    clearManualZoomAnchor,
+    currentDeckAsset,
+    deckState.zoomLocked,
+    deckState.zoomScale,
+    faceInspectState.active,
+    showBoundaryNotice,
+    viewMode,
+    zoomLockMode,
+  ]);
 
   useEffect(() => {
     let mounted = true;
@@ -1919,6 +2011,8 @@ export default function PhotoCullScreen() {
       faceQueueRef.current?.clear();
       inFlightThumbKeysRef.current.clear();
       prefetchControllerRef.current?.reset();
+      clearManualZoomAnchor();
+      lastEvaluatedManualAssetIdRef.current = null;
       rebuildDeckForSource(
         targetSource,
         targetServerKey,
@@ -1930,7 +2024,7 @@ export default function PhotoCullScreen() {
         scopeOverrides,
       );
     },
-    [rebuildDeckForSource, sortOrder],
+    [clearManualZoomAnchor, rebuildDeckForSource, sortOrder],
   );
 
   const executeNasPageFetchWithRecovery = useCallback(
@@ -3091,6 +3185,7 @@ export default function PhotoCullScreen() {
     dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: next.zoomLocked, scale: next.zoomScale });
 
     if (next.mode === 'face_track') {
+      clearManualZoomAnchor();
       if (currentAssetFaces.length > 0) {
         const matched = matchFaceAcrossFrames(trackedFaceAnchorRef.current, currentAssetFaces);
         const idx = matched ? Math.max(0, matched.index - 1) : 0;
@@ -3104,6 +3199,7 @@ export default function PhotoCullScreen() {
         setFaceInspectState({ active: true, faceIndex: idx });
       }
     } else if (next.mode === 'off') {
+      clearManualZoomAnchor();
       preserveFaceInspectAcrossStepRef.current = false;
       trackedFaceAnchorRef.current = null;
       setFaceInspectState({ active: false, faceIndex: 0 });
@@ -3111,6 +3207,71 @@ export default function PhotoCullScreen() {
       setFaceInspectState({ active: false, faceIndex: 0 });
     }
   };
+
+  const handleManualZoomChange = useCallback(
+    (rawAnchor: { scale: number; focusX: number; focusY: number } | null) => {
+      if (!rawAnchor || rawAnchor.scale <= 1.05) {
+        clearManualZoomAnchor();
+        if (deckState.zoomLocked && zoomLockMode !== 'face_track') {
+          setZoomLockMode('off');
+          dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+        }
+        return;
+      }
+      const nextAnchor: ManualZoomAnchor = {
+        scale: rawAnchor.scale,
+        focusX: rawAnchor.focusX,
+        focusY: rawAnchor.focusY,
+        ...(currentDeckAsset ? { sourceAsset: toComparableAssetMeta(currentDeckAsset) } : {}),
+      };
+      manualZoomAnchorRef.current = nextAnchor;
+      setManualZoomAnchor(nextAnchor);
+      if (
+        deckState.zoomLocked &&
+        zoomLockMode !== 'face_track' &&
+        Math.abs(rawAnchor.scale - deckState.zoomScale) > 0.02
+      ) {
+        setZoomLockMode(rawAnchor.scale >= 3.0 ? 'fixed_3_6' : 'fixed_2_4');
+        dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: rawAnchor.scale });
+      }
+    },
+    [
+      clearManualZoomAnchor,
+      currentDeckAsset,
+      deckState.zoomLocked,
+      deckState.zoomScale,
+      dispatchDeck,
+      zoomLockMode,
+    ],
+  );
+
+  const handleToggleManualZoomLock = useCallback(
+    (currentScale: number, rawAnchor: { scale: number; focusX: number; focusY: number }) => {
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      lockedViewportRef.current = null;
+      const currentlyManualLocked = deckState.zoomLocked && zoomLockMode !== 'face_track';
+      const anchorScale = rawAnchor.scale > 1.05 ? rawAnchor.scale : currentScale;
+      const nextAnchor: ManualZoomAnchor = {
+        scale: anchorScale,
+        focusX: rawAnchor.focusX,
+        focusY: rawAnchor.focusY,
+        ...(currentDeckAsset ? { sourceAsset: toComparableAssetMeta(currentDeckAsset) } : {}),
+      };
+      manualZoomAnchorRef.current = nextAnchor;
+      setManualZoomAnchor(nextAnchor);
+
+      if (currentlyManualLocked) {
+        setZoomLockMode('off');
+        dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+        return;
+      }
+      setZoomLockMode(currentScale >= 3.0 ? 'fixed_3_6' : 'fixed_2_4');
+      dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: currentScale });
+    },
+    [currentDeckAsset, deckState.zoomLocked, dispatchDeck, zoomLockMode],
+  );
 
   const handleEnterFaceInspect = useCallback(
     (zeroBasedIdx: number) => {
@@ -4974,6 +5135,7 @@ export default function PhotoCullScreen() {
     }
     const faceTrackAvailable = source === 'demo' || VisionFaceDetector.isSupported();
     if (!faceTrackAvailable) return;
+    clearManualZoomAnchor();
     const chosen = currentAssetFaces[faceInspectState.faceIndex] ?? currentAssetFaces[0];
     if (chosen) {
       trackedFaceAnchorRef.current = {
@@ -4983,7 +5145,7 @@ export default function PhotoCullScreen() {
     }
     setZoomLockMode('face_track');
     dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 2.5 });
-  }, [currentAssetFaces, dispatchDeck, faceInspectState.faceIndex, source, zoomLockMode]);
+  }, [clearManualZoomAnchor, currentAssetFaces, dispatchDeck, faceInspectState.faceIndex, source, zoomLockMode]);
 
   const handleRequestExitDeck = useCallback(() => {
     if (Object.keys(deckState.pendingMutations).length > 0) {
@@ -5402,7 +5564,10 @@ export default function PhotoCullScreen() {
                 if (Platform.OS !== 'web') void Haptics.selectionAsync();
                 setGuideModalState({
                   open: true,
-                  tab: resolveInitialGuideTab(faceInspectState.active),
+                  tab: resolveInitialGuideTab(
+                    faceInspectState.active,
+                    Boolean(manualZoomAnchor && manualZoomAnchor.scale > 1.05),
+                  ),
                   autoTriggered: false,
                 });
               }}
@@ -5586,6 +5751,7 @@ export default function PhotoCullScreen() {
                 faceInspectActive={faceInspectState.active}
                 activeFaceIndex={faceInspectState.faceIndex}
                 heldFaceAnchor={faceInspectState.active ? trackedFaceAnchorRef.current : null}
+                manualZoomAnchor={!faceInspectState.active ? manualZoomAnchor : null}
                 gestureMode={gestureMode}
                 canStepPrev={canStepPrev}
                 canStepNext={canStepNext}
@@ -5607,6 +5773,8 @@ export default function PhotoCullScreen() {
                 onEnterFaceInspect={handleEnterFaceInspect}
                 onStepFace={handleStepFace}
                 onExitFaceInspect={handleExitFaceInspect}
+                onManualZoomChange={handleManualZoomChange}
+                onToggleManualZoomLock={handleToggleManualZoomLock}
               />
               <FaceInspectFloatingPill
                 faces={currentAssetFaces}
@@ -5641,7 +5809,9 @@ export default function PhotoCullScreen() {
                   edgeFlashIntent === 'face'
                     ? '26%'
                     : edgeFlashIntent === 'photo'
-                      ? '68%'
+                      ? faceInspectState.active
+                        ? '68%'
+                        : '44%'
                       : '44%';
                 return (
                   <Animated.View

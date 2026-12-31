@@ -52,11 +52,14 @@ import {
   DEFAULT_DOUBLE_TAP_ZOOM,
   DOUBLE_TAP_MAX_DELAY_MS,
   evaluateEdgeTapNavigation,
+  extractNormalizedZoomAnchor,
   MAX_ZOOM,
   MIN_ZOOM,
+  resolveManualAnchorTransform,
   shouldFailDoubleTapOnTouchDown,
   SINGLE_EDGE_TAP_MAX_DISTANCE_PT,
   SINGLE_EDGE_TAP_MAX_DURATION_MS,
+  type ManualZoomAnchor,
 } from '@/lib/photo-cull/zoomMath';
 
 const FLING_VELOCITY = 740;
@@ -87,6 +90,7 @@ interface Props {
   faceInspectActive?: boolean;
   activeFaceIndex?: number;
   heldFaceAnchor?: { x: number; y: number; boxWidth?: number } | null;
+  manualZoomAnchor?: ManualZoomAnchor | null;
   gestureMode?: CullGestureMode;
   canStepPrev?: boolean;
   canStepNext?: boolean;
@@ -99,6 +103,11 @@ interface Props {
   onEnterFaceInspect?: (zeroBasedIdx: number) => void;
   onStepFace?: (delta: -1 | 1, side: 'left' | 'right') => void;
   onExitFaceInspect?: () => void;
+  onManualZoomChange?: (anchor: { scale: number; focusX: number; focusY: number } | null) => void;
+  onToggleManualZoomLock?: (
+    currentScale: number,
+    anchor: { scale: number; focusX: number; focusY: number },
+  ) => void;
 }
 
 export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
@@ -115,6 +124,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       faceInspectActive = false,
       activeFaceIndex = 0,
       heldFaceAnchor = null,
+      manualZoomAnchor = null,
       gestureMode = 'four_way',
       canStepPrev = false,
       canStepNext = false,
@@ -127,6 +137,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onEnterFaceInspect,
       onStepFace,
       onExitFaceInspect,
+      onManualZoomChange,
+      onToggleManualZoomLock,
     },
     ref,
   ) => {
@@ -203,6 +215,33 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     onStepFaceRef.current = onStepFace;
     const onExitFaceInspectRef = useRef(onExitFaceInspect);
     onExitFaceInspectRef.current = onExitFaceInspect;
+    const onManualZoomChangeRef = useRef(onManualZoomChange);
+    onManualZoomChangeRef.current = onManualZoomChange;
+    const onToggleManualZoomLockRef = useRef(onToggleManualZoomLock);
+    onToggleManualZoomLockRef.current = onToggleManualZoomLock;
+    const faceInspectActiveRef = useRef(faceInspectActive);
+    faceInspectActiveRef.current = faceInspectActive;
+
+    const emitManualZoomSnapshot = useCallback(
+      (scale: number, nextPanX: number, nextPanY: number) => {
+        if (faceInspectActiveRef.current) return;
+        if (scale <= 1.05) {
+          onManualZoomChangeRef.current?.(null);
+          return;
+        }
+        const anchor = extractNormalizedZoomAnchor({
+          scale,
+          panX: nextPanX,
+          panY: nextPanY,
+          viewportW: viewportW.value,
+          viewportH: viewportH.value,
+          imageW: imgW.value,
+          imageH: imgH.value,
+        });
+        onManualZoomChangeRef.current?.(anchor);
+      },
+      [imgH, imgW, viewportH, viewportW],
+    );
 
     const recordLockedViewport = useCallback(
       (scale: number, nextPanX: number, nextPanY: number) => {
@@ -394,6 +433,30 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         return;
       }
 
+      if (!faceInspectActive && manualZoomAnchor && manualZoomAnchor.scale > 1.05) {
+        wasHoldingFaceAnchorRef.current = false;
+        const target = resolveManualAnchorTransform({
+          anchor: manualZoomAnchor,
+          viewportW: viewportW.value,
+          viewportH: viewportH.value,
+          imageW: asset.width || imgW.value,
+          imageH: asset.height || imgH.value,
+          overrideScale: zoomLocked && zoomLockMode !== 'face_track' ? zoomScale : undefined,
+        });
+        if (assetChanged || becameTop) {
+          scaleSV.value = target.scale;
+          panX.value = target.panX;
+          panY.value = target.panY;
+        } else {
+          scaleSV.value = withTiming(target.scale, { duration: 180 });
+          panX.value = withTiming(target.panX, { duration: 180 });
+          panY.value = withTiming(target.panY, { duration: 180 });
+        }
+        lastReportedZoomSV.value = target.scale;
+        setDisplayZoom(Number(target.scale.toFixed(2)));
+        return;
+      }
+
       wasHoldingFaceAnchorRef.current = false;
 
       if (inspectToggledOff && zoomLockMode !== 'face_track' && !zoomLocked) {
@@ -478,6 +541,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       isTop,
       lastReportedZoomSV,
       lockedViewportRef,
+      manualZoomAnchor,
       panMode,
       panX,
       panY,
@@ -539,10 +603,28 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       panY.value = withTiming(0, { duration: 180 });
       lastReportedZoomSV.value = MIN_ZOOM;
       setDisplayZoom(MIN_ZOOM);
+      emitManualZoomSnapshot(MIN_ZOOM, 0, 0);
       if (faceInspectActive) {
         onExitFaceInspectRef.current?.();
       }
-    }, [faceInspectActive, lastReportedZoomSV, lockedViewportRef, panX, panY, scaleSV]);
+    }, [emitManualZoomSnapshot, faceInspectActive, lastReportedZoomSV, lockedViewportRef, panX, panY, scaleSV]);
+
+    const handleToggleLockPress = useCallback(() => {
+      if (!onToggleManualZoomLockRef.current) return;
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      const anchor = extractNormalizedZoomAnchor({
+        scale: scaleSV.value > 1.05 ? scaleSV.value : displayZoom,
+        panX: panX.value,
+        panY: panY.value,
+        viewportW: viewportW.value,
+        viewportH: viewportH.value,
+        imageW: imgW.value,
+        imageH: imgH.value,
+      });
+      onToggleManualZoomLockRef.current(displayZoom, anchor);
+    }, [displayZoom, imgH, imgW, panX, panY, scaleSV, viewportH, viewportW]);
 
     const pinchGesture = useMemo(
       () =>
@@ -598,6 +680,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               panY.value = withTiming(0, { duration: 180 });
               lastReportedZoomSV.value = MIN_ZOOM;
               runOnJS(setDisplayZoom)(MIN_ZOOM);
+              runOnJS(emitManualZoomSnapshot)(MIN_ZOOM, 0, 0);
               if (faceInspectActiveSV.value) {
                 runOnJS(notifyExitFaceInspect)();
               }
@@ -621,16 +704,20 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             lastReportedZoomSV.value = clampedScale;
             runOnJS(setDisplayZoom)(Number(clampedScale.toFixed(2)));
             runOnJS(recordLockedViewport)(clampedScale, clamped.panX, clamped.panY);
+            runOnJS(emitManualZoomSnapshot)(clampedScale, clamped.panX, clamped.panY);
           }),
       [
         dragX,
         dragY,
+        emitManualZoomSnapshot,
+        faceInspectActiveSV,
         hadActiveDragOrPinchSV,
         imgH,
         imgW,
         isPinching,
         isTop,
         lastReportedZoomSV,
+        notifyExitFaceInspect,
         panMode,
         panX,
         panY,
@@ -708,6 +795,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           .onEnd((e) => {
             if (panMode.value === 2 && scaleSV.value > 1.02) {
               runOnJS(recordLockedViewport)(scaleSV.value, panX.value, panY.value);
+              runOnJS(emitManualZoomSnapshot)(scaleSV.value, panX.value, panY.value);
             }
             if (panMode.value !== 1 || isPinching.value || scaleSV.value > 1.02) {
               if (translateX.value !== 0 || translateY.value !== 0) {
@@ -782,6 +870,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         completeStep,
         dragX,
         dragY,
+        emitManualZoomSnapshot,
         hadActiveDragOrPinchSV,
         horizontalThreshold,
         imgH,
@@ -879,11 +968,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             panY.value = withTiming(target.panY, { duration: 220 });
             lastReportedZoomSV.value = target.scale;
             runOnJS(setDisplayZoom)(Number(target.scale.toFixed(2)));
+            runOnJS(emitManualZoomSnapshot)(target.scale, target.panX, target.panY);
             if (wasZoomed && faceInspectActiveSV.value) {
               runOnJS(notifyExitFaceInspect)();
             }
           }),
       [
+        emitManualZoomSnapshot,
         faceCountSV,
         faceInspectActiveSV,
         facesSV,
@@ -939,10 +1030,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             if (verdict.action === 'step_face') {
               runOnJS(notifyStepFace)(verdict.delta, verdict.side);
             } else if (verdict.action === 'step') {
-              const intent = faceInspectActiveSV.value ? 'photo' : undefined;
+              const intent = faceInspectActiveSV.value || scaleSV.value > 1.05 ? 'photo' : undefined;
               runOnJS(completeStep)(verdict.delta, verdict.side, intent);
             } else if (verdict.action === 'boundary') {
-              const intent = faceInspectActiveSV.value ? 'photo' : undefined;
+              const intent = faceInspectActiveSV.value || scaleSV.value > 1.05 ? 'photo' : undefined;
               runOnJS(completeBoundaryTap)(verdict.side, intent);
             }
           }),
@@ -1287,24 +1378,80 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               </View>
 
               <View style={styles.rightPills}>
-                {zoomLocked && (
-                  <View style={styles.lockBadge}>
-                    <Ionicons
-                      name={zoomLockMode === 'face_track' ? 'happy-outline' : 'lock-closed'}
-                      size={10}
-                      color="#090D14"
-                    />
-                    <Text style={styles.lockBadgeText}>
-                      {zoomLockMode === 'face_track' ? '追脸' : `${zoomScale.toFixed(1)}x`}
-                    </Text>
-                  </View>
-                )}
-                {displayZoom > 1.05 && (
+                {zoomLocked &&
+                  !(
+                    displayZoom > 1.05 &&
+                    !faceInspectActive &&
+                    Boolean(onToggleManualZoomLock) &&
+                    zoomLockMode !== 'face_track'
+                  ) && (
+                    <View style={styles.lockBadge}>
+                      <Ionicons
+                        name={zoomLockMode === 'face_track' ? 'happy-outline' : 'lock-closed'}
+                        size={10}
+                        color="#090D14"
+                      />
+                      <Text style={styles.lockBadgeText}>
+                        {zoomLockMode === 'face_track' ? '追脸' : `${zoomScale.toFixed(1)}x`}
+                      </Text>
+                    </View>
+                  )}
+                {displayZoom > 1.05 && !faceInspectActive ? (
+                  onToggleManualZoomLock ? (
+                    <View style={styles.manualZoomSplitPill}>
+                      {(() => {
+                        const isManualLocked = zoomLocked && zoomLockMode !== 'face_track';
+                        return (
+                          <Pressable
+                            onPress={handleToggleLockPress}
+                            style={[
+                              styles.manualZoomLockSegment,
+                              isManualLocked && styles.manualZoomLockSegmentActive,
+                            ]}
+                            hitSlop={6}
+                            accessibilityRole="button"
+                            accessibilityLabel={isManualLocked ? '已锁同位，点击切换为智能同位' : '智能同位，点击锁定同位倍率'}
+                          >
+                            <Ionicons
+                              name={isManualLocked ? 'lock-closed' : 'lock-open-outline'}
+                              size={11}
+                              color={isManualLocked ? '#090D14' : AppTheme.accentWarm}
+                            />
+                            <Text
+                              style={[
+                                styles.manualZoomLockText,
+                                isManualLocked && styles.manualZoomLockTextActive,
+                              ]}
+                            >
+                              {isManualLocked ? '已锁同位' : '智能同位'}
+                            </Text>
+                          </Pressable>
+                        );
+                      })()}
+                      <View style={styles.manualZoomDivider} />
+                      <Pressable
+                        onPress={resetZoom}
+                        style={styles.manualZoomResetSegment}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="还原 1x 视图"
+                      >
+                        <Ionicons name="contract-outline" size={11} color="#090D14" />
+                        <Text style={styles.resetZoomText}>{displayZoom.toFixed(1)}x · 还原</Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <Pressable onPress={resetZoom} style={styles.resetZoomPill} hitSlop={8}>
+                      <Ionicons name="contract-outline" size={11} color="#090D14" />
+                      <Text style={styles.resetZoomText}>{displayZoom.toFixed(1)}x · 还原</Text>
+                    </Pressable>
+                  )
+                ) : displayZoom > 1.05 && faceInspectActive ? (
                   <Pressable onPress={resetZoom} style={styles.resetZoomPill} hitSlop={8}>
                     <Ionicons name="contract-outline" size={11} color="#090D14" />
                     <Text style={styles.resetZoomText}>{displayZoom.toFixed(1)}x · 重置</Text>
                   </Pressable>
-                )}
+                ) : null}
               </View>
             </View>
 
@@ -1538,6 +1685,47 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     paddingHorizontal: 8,
     paddingVertical: 3,
+  },
+  manualZoomSplitPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 8,
+    overflow: 'hidden',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.72)',
+    backgroundColor: 'rgba(10,12,16,0.88)',
+  },
+  manualZoomLockSegment: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    backgroundColor: 'rgba(10,12,16,0.88)',
+  },
+  manualZoomLockSegmentActive: {
+    backgroundColor: AppTheme.accentWarm,
+  },
+  manualZoomLockText: {
+    color: AppTheme.accentWarm,
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  manualZoomLockTextActive: {
+    color: '#090D14',
+  },
+  manualZoomDivider: {
+    width: StyleSheet.hairlineWidth,
+    alignSelf: 'stretch',
+    backgroundColor: 'rgba(9,13,20,0.28)',
+  },
+  manualZoomResetSegment: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    backgroundColor: AppTheme.accentWarm,
   },
   resetZoomText: {
     color: '#090D14',

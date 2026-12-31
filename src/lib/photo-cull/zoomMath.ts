@@ -53,12 +53,39 @@ export function resolveFaceInspectEdgeBand(
   return tapY >= viewportH * FACE_INSPECT_EDGE_SPLIT_Y_RATIO ? 'lower' : 'upper';
 }
 
+export interface ComparableAssetMeta {
+  id: string;
+  mediaType: 'photo' | 'video';
+  width: number;
+  height: number;
+  fileSize: number;
+  createdAt: number;
+  burstGroupId?: string;
+}
+
+export interface ManualZoomAnchor {
+  scale: number;
+  focusX: number;
+  focusY: number;
+  sourceAsset?: ComparableAssetMeta;
+}
+
+export type ZoomCarryOverReason =
+  | 'explicit_lock'
+  | 'same_burst'
+  | 'similar_size_and_frame'
+  | 'not_zoomed'
+  | 'video_asset'
+  | 'orientation_mismatch'
+  | 'aspect_mismatch'
+  | 'filesize_diverged';
+
 /**
  * 空间分治双击仲裁：
- * - 在未放大态（scale <= 1.02）或验脸巡检放大态（faceInspectActive && faceCount >= 1）下，
- *   只要触点落在左右 26% 贴边热区，doubleTap 必须在 onTouchesDown 立即主动 fail()，
+ * - 只要 `isTop`、视口有效、非捏合且 `panMode === 0`，在任意缩放态（1x、验脸巡检态、手动放大态）下，
+ *   触点落在左右 26% 贴边热区时 doubleTap 都在 onTouchesDown 立即主动 fail()，
  *   让 singleEdgeTap 抬手 0ms 无延迟触发，支持高频连点且绝不误放大/误退出；
- * - 中间 26%–74% 安全区与普通非验脸放大态返回 false，保留双击放大/退出还原 1x。
+ * - 中间 26%–74% 安全区返回 false，保留双击放大/退出还原 1x。
  */
 export function shouldFailDoubleTapOnTouchDown(params: {
   isTop: boolean;
@@ -79,13 +106,7 @@ export function shouldFailDoubleTapOnTouchDown(params: {
   ) {
     return false;
   }
-  if (!isTapInEdgeZone(params.tapX, params.viewportW)) {
-    return false;
-  }
-  if (Boolean(params.faceInspectActive) && (params.faceCount ?? 0) >= 1) {
-    return true;
-  }
-  return params.currentScale <= 1.02;
+  return isTapInEdgeZone(params.tapX, params.viewportW);
 }
 
 /**
@@ -93,10 +114,11 @@ export function shouldFailDoubleTapOnTouchDown(params: {
  * - 左边缘 [0, 26%) -> 上一张 / 上一张脸 (-1)；
  * - 右边缘 (74%, 100%] -> 下一张 / 下一张脸 (+1)；
  * - 中间安全区 [26%, 74%] -> 忽略；
- * - 验脸放大态（faceInspectActive）：
- *   - 单人脸（faceCount <= 1）：全高贴边均直接切上/下一张照片（step / boundary）；
- *   - 多人脸（faceCount >= 2）：上半区（< 50%）返回 step_face，下半区（>= 50%）返回 step / boundary；
- * - 普通放大态、多指捏合或拖拽中自动禁用。
+ * - 验脸放大态（faceInspectActive）且多人脸（faceCount >= 2）：
+ *   上半区（< 50%）返回 step_face，下半区（>= 50%）返回 step / boundary；
+ * - 其余全部场景（1x、验脸单脸/无脸、以及手动放大态 currentScale > 1.02）：
+ *   全高左右 26% 贴边均直接切上/下一张照片（step / boundary）；
+ * - 多指捏合、拖拽中或底层卡自动禁用。
  */
 export function evaluateEdgeTapNavigation(params: {
   isTop: boolean;
@@ -142,25 +164,11 @@ export function evaluateEdgeTapNavigation(params: {
     return { action: 'ignore' };
   }
 
-  if (Boolean(params.faceInspectActive)) {
-    if ((params.faceCount ?? 0) >= 2) {
-      const band = resolveFaceInspectEdgeBand(params.tapY, params.viewportH);
-      if (band === 'upper') {
-        return { action: 'step_face', delta, side };
-      }
+  if (Boolean(params.faceInspectActive) && (params.faceCount ?? 0) >= 2) {
+    const band = resolveFaceInspectEdgeBand(params.tapY, params.viewportH);
+    if (band === 'upper') {
+      return { action: 'step_face', delta, side };
     }
-    if (delta === -1) {
-      return params.canStepPrev
-        ? { action: 'step', delta: -1, side: 'left' }
-        : { action: 'boundary', side: 'left' };
-    }
-    return params.canStepNext
-      ? { action: 'step', delta: 1, side: 'right' }
-      : { action: 'boundary', side: 'right' };
-  }
-
-  if (params.currentScale > 1.02) {
-    return { action: 'ignore' };
   }
 
   if (delta === -1) {
@@ -357,4 +365,118 @@ export function computeFocusPointTransform(params: {
     panX: clamped.panX,
     panY: clamped.panY,
   };
+}
+
+/**
+ * 从当前缩放与平移状态反解归一化焦点锚点（focusX/focusY ∈ [0, 1]）。
+ */
+export function extractNormalizedZoomAnchor(params: {
+  scale: number;
+  panX: number;
+  panY: number;
+  viewportW: number;
+  viewportH: number;
+  imageW: number;
+  imageH: number;
+}): { scale: number; focusX: number; focusY: number } {
+  'worklet';
+  if (params.scale <= 1.02) {
+    return { scale: MIN_ZOOM, focusX: 0.5, focusY: 0.5 };
+  }
+  const { fitW, fitH } = computeFittedImageSize(
+    params.viewportW,
+    params.viewportH,
+    params.imageW,
+    params.imageH,
+  );
+  const focusX = clampValue(0.5 - params.panX / Math.max(1, params.scale * fitW), 0, 1);
+  const focusY = clampValue(0.5 - params.panY / Math.max(1, params.scale * fitH), 0, 1);
+  const scale = clampValue(params.scale, MIN_ZOOM, MAX_ZOOM);
+  return { scale, focusX, focusY };
+}
+
+/**
+ * 将归一化焦点锚点映射回目标视口与图片分辨率下的安全缩放平移变换。
+ */
+export function resolveManualAnchorTransform(params: {
+  anchor: Pick<ManualZoomAnchor, 'scale' | 'focusX' | 'focusY'>;
+  viewportW: number;
+  viewportH: number;
+  imageW: number;
+  imageH: number;
+  overrideScale?: number;
+}): { scale: number; panX: number; panY: number } {
+  'worklet';
+  return computeFocusPointTransform({
+    targetZoomScale: params.overrideScale ?? params.anchor.scale,
+    focusX: params.anchor.focusX,
+    focusY: params.anchor.focusY,
+    viewportW: params.viewportW,
+    viewportH: params.viewportH,
+    imageW: params.imageW,
+    imageH: params.imageH,
+  });
+}
+
+/**
+ * 评估切到下一张照片时是否应自动继承手动放大锚点。
+ */
+export function evaluateManualZoomCarryOver(params: {
+  anchor: ManualZoomAnchor | null | undefined;
+  nextAsset: ComparableAssetMeta | null | undefined;
+  zoomLocked?: boolean;
+}): { shouldCarryOver: boolean; reason: ZoomCarryOverReason } {
+  'worklet';
+  if (!params.anchor || params.anchor.scale <= 1.05 || !params.nextAsset) {
+    return { shouldCarryOver: false, reason: 'not_zoomed' };
+  }
+  if (params.zoomLocked) {
+    return { shouldCarryOver: true, reason: 'explicit_lock' };
+  }
+  if (
+    params.nextAsset.mediaType !== 'photo' ||
+    (params.anchor.sourceAsset && params.anchor.sourceAsset.mediaType !== 'photo')
+  ) {
+    return { shouldCarryOver: false, reason: 'video_asset' };
+  }
+  if (!params.anchor.sourceAsset) {
+    return { shouldCarryOver: true, reason: 'similar_size_and_frame' };
+  }
+
+  const src = params.anchor.sourceAsset;
+  if (src.burstGroupId && src.burstGroupId === params.nextAsset.burstGroupId) {
+    return { shouldCarryOver: true, reason: 'same_burst' };
+  }
+
+  if (
+    src.width > 0 &&
+    src.height > 0 &&
+    params.nextAsset.width > 0 &&
+    params.nextAsset.height > 0
+  ) {
+    const r1 = src.width / src.height;
+    const r2 = params.nextAsset.width / params.nextAsset.height;
+    if ((r1 < 0.92 && r2 > 1.08) || (r1 > 1.08 && r2 < 0.92)) {
+      return { shouldCarryOver: false, reason: 'orientation_mismatch' };
+    }
+    if (Math.abs(Math.log(r1 / r2)) > 0.2) {
+      return { shouldCarryOver: false, reason: 'aspect_mismatch' };
+    }
+  }
+
+  if (src.fileSize > 0 && params.nextAsset.fileSize > 0) {
+    const sizeRatio =
+      Math.max(src.fileSize, params.nextAsset.fileSize) /
+      Math.min(src.fileSize, params.nextAsset.fileSize);
+    const dtMs =
+      src.createdAt > 0 && params.nextAsset.createdAt > 0
+        ? Math.abs(src.createdAt - params.nextAsset.createdAt)
+        : Number.POSITIVE_INFINITY;
+    const maxAllowedRatio = dtMs <= 90_000 ? 2.35 : 1.8;
+    if (sizeRatio > maxAllowedRatio) {
+      return { shouldCarryOver: false, reason: 'filesize_diverged' };
+    }
+  }
+
+  return { shouldCarryOver: true, reason: 'similar_size_and_frame' };
 }

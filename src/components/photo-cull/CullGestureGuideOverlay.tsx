@@ -39,6 +39,7 @@ export interface CullGestureGuideOverlayProps {
 
 const TAB_ITEMS: ReadonlyArray<{ id: GestureGuideTab; label: string }> = [
   { id: 'face_inspect', label: '🙂 验脸连拍模式' },
+  { id: 'manual_zoom', label: '🔍 缩放同位对比' },
   { id: 'deck_1x', label: '🖐️ 1x 滑卡快筛' },
 ];
 
@@ -89,6 +90,7 @@ export function CullGestureGuideOverlay({
   const upperRatio = Math.max(20, Math.min(80, model.splitYPercent));
   const lowerRatio = Math.max(20, 100 - upperRatio);
   const isFaceTab = model.activeTab === 'face_inspect';
+  const isManualZoomTab = model.activeTab === 'manual_zoom';
   const hasFaceEdgeZone = isFaceTab && model.edgeZones.some((z) => z.tone === 'face');
 
   const handleSelectTab = (nextTab: GestureGuideTab) => {
@@ -235,6 +237,8 @@ export function CullGestureGuideOverlay({
                       active && styles.segmentedTabTextActive,
                     ]}
                     numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.78}
                   >
                     {item.label}
                   </Text>
@@ -305,7 +309,11 @@ export function CullGestureGuideOverlay({
 
                 <View style={[styles.centerStage, { flex: model.centerRatioPercent }]}>
                   <Text style={styles.centerStageBadge}>
-                    {isFaceTab ? '中心操作区' : '滑动 / 验脸区'}
+                    {isFaceTab
+                      ? '中心操作区'
+                      : isManualZoomTab
+                        ? '同位放大操作区'
+                        : '滑动 / 验脸区'}
                   </Text>
                   <View style={styles.centerTipsList}>
                     {model.centerTips.map((tip, index) => (
@@ -373,6 +381,13 @@ export function CullGestureGuideOverlay({
                       上下 {model.splitYPercent}% / {100 - model.splitYPercent}%
                     </Text>
                   ) : null}
+                </View>
+              ) : isManualZoomTab ? (
+                <View style={styles.legendRow}>
+                  <View style={styles.legendItem}>
+                    <View style={[styles.legendDot, styles.legendDotPhoto]} />
+                    <Text style={styles.legendText}>两侧 26% 整边 0ms 切图 · 同位保持</Text>
+                  </View>
                 </View>
               ) : (
                 <View style={styles.legendRow}>
@@ -481,7 +496,7 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 8,
+    paddingHorizontal: 4,
   },
   segmentedTabActive: {
     backgroundColor: AppTheme.surfaceElevated,
@@ -490,7 +505,7 @@ const styles = StyleSheet.create({
   },
   segmentedTabText: {
     color: AppTheme.textSecondary,
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '700',
   },
   segmentedTabTextActive: {
