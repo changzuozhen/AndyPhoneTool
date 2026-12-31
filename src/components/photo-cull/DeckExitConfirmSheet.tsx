@@ -24,6 +24,7 @@ interface Props {
   visible: boolean;
   isNasMode: boolean;
   pendingCount: number;
+  annotatedCount?: number;
   trashBytes: number;
   scopeTitle: string;
   progressLabel: string;
@@ -39,6 +40,7 @@ export function DeckExitConfirmSheet({
   visible,
   isNasMode,
   pendingCount,
+  annotatedCount,
   trashBytes,
   scopeTitle,
   progressLabel,
@@ -50,7 +52,6 @@ export function DeckExitConfirmSheet({
   onCancel,
 }: Props) {
   const insets = useSafeAreaInsets();
-  const unit = isNasMode ? '组' : '项';
 
   return (
     <Modal
@@ -90,11 +91,15 @@ export function DeckExitConfirmSheet({
             <View style={{ flex: 1 }}>
               <Text style={styles.title}>
                 {isNasMode
-                  ? `还有 ${pendingCount} 组星标草稿未同步`
-                  : `还有 ${pendingCount} 项待结算记录未提交`}
+                  ? `还有 ${pendingCount} 张星标草稿未同步`
+                  : `还有 ${pendingCount} 张待结算照片未提交`}
               </Text>
               <Text style={styles.subtitle} numberOfLines={2}>
-                已自动保存当前断点（{scopeTitle} · {progressLabel}
+                已自动保存当前断点（
+                {typeof annotatedCount === 'number' && annotatedCount > 0
+                  ? `当前已标注 ${annotatedCount} 张 · `
+                  : ''}
+                {scopeTitle} · {progressLabel}
                 {!isNasMode && trashBytes > 0 ? ` · 预计释放 ${formatBytes(trashBytes)}` : ''}）
               </Text>
             </View>
@@ -112,8 +117,8 @@ export function DeckExitConfirmSheet({
               accessibilityRole="button"
               accessibilityLabel={
                 isNasMode
-                  ? `立即同步 ${pendingCount} 组星标并退出`
-                  : `立即结算 ${pendingCount} 项变更并退出`
+                  ? `立即同步 ${pendingCount} 张星标并退出`
+                  : `立即结算 ${pendingCount} 张并退出`
               }
               style={({ pressed }) => [
                 styles.primaryBtn,
@@ -136,8 +141,8 @@ export function DeckExitConfirmSheet({
                     ? '正在写回群晖星标...'
                     : '正在提交结算...'
                   : isNasMode
-                    ? `立即同步 ${pendingCount} 组星标并退出`
-                    : `立即结算 ${pendingCount} ${unit}并退出`}
+                    ? `立即同步 ${pendingCount} 张星标并退出`
+                    : `立即结算 ${pendingCount} 张并退出`}
               </Text>
             </Pressable>
 

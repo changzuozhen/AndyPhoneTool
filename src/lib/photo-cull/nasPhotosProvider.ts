@@ -314,6 +314,7 @@ export interface FetchNasPhotoOptions {
   offset?: number;
   limit?: number;
   enableStemGrouping?: boolean;
+  includeTotalCount?: boolean;
 }
 
 export interface NasPhotosPageResult {
@@ -323,6 +324,7 @@ export interface NasPhotosPageResult {
   hasMore: boolean;
   resolvedFolderId?: number;
   autoSelectedFolder?: { id: number; path: string };
+  totalCount?: number | null;
 }
 
 export async function fetchNasPhotoAssetsPage(
@@ -438,6 +440,53 @@ export async function fetchNasPhotoAssetsPage(
     }
     return r;
   };
+
+  const fetchScopeTotalCount = async (opts?: {
+    preferPassphraseOnly?: boolean;
+    folderOverride?: number;
+  }): Promise<number | null> => {
+    try {
+      const p: Record<string, string> = {
+        api: itemApi,
+        version: '1',
+        method: 'count',
+        _sid: sid,
+      };
+      const effectiveFolder = opts?.folderOverride ?? resolvedFolderId;
+      if (
+        options.browseMode === 'album' &&
+        (options.albumId !== undefined || Boolean(options.albumPassphrase?.trim()))
+      ) {
+        Object.assign(
+          p,
+          buildSynologyAlbumBrowseKeyParams({
+            albumId: options.albumId,
+            albumPassphrase: options.albumPassphrase,
+            preferPassphraseOnly: opts?.preferPassphraseOnly,
+          }),
+        );
+      } else if (effectiveFolder !== undefined && effectiveFolder > 0) {
+        p.folder_id = String(effectiveFolder);
+      }
+      const r = await postSynologyForm<{ count?: number }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        p,
+      );
+      if (
+        r.success &&
+        typeof r.data?.count === 'number' &&
+        Number.isFinite(r.data.count)
+      ) {
+        return Math.max(0, Math.floor(r.data.count));
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const initialCountPromise = options.includeTotalCount ? fetchScopeTotalCount() : null;
 
   let resp = await executeItemList(buildBrowseParams());
   let usedPassphraseFallback = false;
@@ -568,6 +617,16 @@ export async function fetchNasPhotoAssetsPage(
     enableStemGrouping: options.enableStemGrouping ?? true,
   });
 
+  let totalCount: number | null | undefined;
+  if (options.includeTotalCount) {
+    totalCount = await initialCountPromise;
+    if (usedPassphraseFallback && (totalCount === null || totalCount === undefined)) {
+      totalCount = await fetchScopeTotalCount({ preferPassphraseOnly: true });
+    } else if (autoSelectedFolder) {
+      totalCount = await fetchScopeTotalCount({ folderOverride: autoSelectedFolder.id });
+    }
+  }
+
   return {
     assets: grouped,
     rawCount: rawList.length,
@@ -575,6 +634,7 @@ export async function fetchNasPhotoAssetsPage(
     hasMore: rawList.length >= limit,
     resolvedFolderId,
     autoSelectedFolder,
+    ...(options.includeTotalCount ? { totalCount: totalCount ?? null } : {}),
   };
 }
 

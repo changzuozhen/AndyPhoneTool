@@ -88,6 +88,7 @@ export function formatDeckProgressDisplay(params: {
   windowStartOffset: number;
   hasMoreAssets: boolean;
   knownTotalCount?: number | null;
+  annotatedCount?: number;
 }): {
   chipLabel: string;
   detailLabel: string;
@@ -103,6 +104,13 @@ export function formatDeckProgressDisplay(params: {
     params.knownTotalCount > 0
       ? Math.floor(params.knownTotalCount)
       : null;
+  const annotatedSuffix =
+    typeof params.annotatedCount === 'number' &&
+    Number.isFinite(params.annotatedCount) &&
+    params.annotatedCount > 0 &&
+    deckCount > 0
+      ? ` · 已标注 ${Math.floor(params.annotatedCount)} 张`
+      : '';
 
   if (windowStartOffset > 0) {
     const currentGlobalNumber =
@@ -116,7 +124,7 @@ export function formatDeckProgressDisplay(params: {
       : params.hasMoreAssets
         ? '+'
         : '';
-    const detailLabel = `第 ${currentGlobalNumber} 张（当前分段自 #${windowStartOffset + 1} 起，共 ${deckCount} 组${totalSuffix}）`;
+    const detailLabel = `第 ${currentGlobalNumber} 张（当前分段自 #${windowStartOffset + 1} 起，共 ${deckCount} 张${totalSuffix}）${annotatedSuffix}`;
     const denom = knownTotalCount || windowStartOffset + Math.max(deckCount, 1);
     const progressRatio = Math.min(1, Math.max(0, currentGlobalNumber / Math.max(1, denom)));
     return {
@@ -140,7 +148,7 @@ export function formatDeckProgressDisplay(params: {
         : '';
   const detailLabel =
     deckCount > 0
-      ? `第 ${currentGlobalNumber} / ${deckCount}${detailSuffix} 组`
+      ? `第 ${currentGlobalNumber} / ${deckCount}${detailSuffix} 张${annotatedSuffix}`
       : '暂无可审照片';
   const denom =
     deckCount > 0

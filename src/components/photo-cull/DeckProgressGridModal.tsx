@@ -26,6 +26,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
+import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
 import {
   buildProgressGridItemsAndRows,
   buildProgressQuickJumpSegments,
@@ -57,11 +58,13 @@ export interface DeckProgressGridModalProps {
   scopeTitle: string;
   source: PhotoSourceKind;
   assets: CullAsset[];
+  allLoadedAssets?: CullAsset[];
   currentIndex: number;
   windowStartOffset: number;
   nextPageOffset: number;
   hasMoreAssets: boolean;
   knownTotalCount?: number | null;
+  serverRawTotalCount?: number | null;
   loadingWindow: boolean;
   loadingEarlier: boolean;
   loadingMore: boolean;
@@ -90,9 +93,9 @@ const THUMB_RESOLVE_THROTTLE_MS = 120;
 
 const FILTER_DEFS: ReadonlyArray<{ id: ProgressGridFilterId; label: string }> = [
   { id: 'all', label: '全部' },
-  { id: 'unreviewed', label: '未审' },
-  { id: 'reviewed', label: '已标星/已审' },
-  { id: 'burst_or_group', label: '连拍/组' },
+  { id: 'unreviewed', label: '未标注' },
+  { id: 'reviewed', label: '已标注' },
+  { id: 'burst_or_group', label: '连拍/RAW同拍' },
 ];
 
 interface BadgeAppearance {
@@ -306,11 +309,13 @@ export function DeckProgressGridModal({
   scopeTitle,
   source,
   assets,
+  allLoadedAssets,
   currentIndex,
   windowStartOffset,
   nextPageOffset,
   hasMoreAssets,
   knownTotalCount,
+  serverRawTotalCount,
   loadingWindow,
   loadingEarlier,
   loadingMore,
@@ -382,6 +387,34 @@ export function DeckProgressGridModal({
   }, [windowWidth]);
   const rowHeight = cellSize + ROW_BOTTOM_GAP;
 
+  const breakdown = useMemo(
+    () =>
+      computeCullAnnotationBreakdown({
+        source,
+        loadedAssets: allLoadedAssets ?? assets,
+        deckAssets: assets,
+        currentIndex,
+        windowStartOffset,
+        hasMoreAssets,
+        knownTotalCount,
+        serverRawTotalCount,
+        reviewedIds,
+        pendingMutations,
+      }),
+    [
+      source,
+      allLoadedAssets,
+      assets,
+      currentIndex,
+      windowStartOffset,
+      hasMoreAssets,
+      knownTotalCount,
+      serverRawTotalCount,
+      reviewedIds,
+      pendingMutations,
+    ],
+  );
+
   const progressDisplay = useMemo(
     () =>
       formatDeckProgressDisplay({
@@ -390,9 +423,85 @@ export function DeckProgressGridModal({
         windowStartOffset,
         hasMoreAssets,
         knownTotalCount,
+        annotatedCount: breakdown.loadedAnnotatedCount,
       }),
-    [currentIndex, assets.length, windowStartOffset, hasMoreAssets, knownTotalCount],
+    [
+      currentIndex,
+      assets.length,
+      windowStartOffset,
+      hasMoreAssets,
+      knownTotalCount,
+      breakdown.loadedAnnotatedCount,
+    ],
   );
+
+  const annotationPills = useMemo(() => {
+    if (breakdown.loadedAnnotatedCount <= 0) return [];
+    if (source === 'synology') {
+      const items = [
+        {
+          key: 'star5',
+          label: `★5 ${breakdown.nasStars.star5}`,
+          count: breakdown.nasStars.star5,
+          color: AppTheme.accentWarm,
+          bgColor: 'rgba(255,179,71,0.14)',
+          borderColor: 'rgba(255,179,71,0.42)',
+        },
+        {
+          key: 'star4',
+          label: `★4 ${breakdown.nasStars.star4}`,
+          count: breakdown.nasStars.star4,
+          color: AppTheme.accent,
+          bgColor: 'rgba(77,163,255,0.14)',
+          borderColor: 'rgba(77,163,255,0.42)',
+        },
+        {
+          key: 'star3',
+          label: `★3 ${breakdown.nasStars.star3}`,
+          count: breakdown.nasStars.star3,
+          color: AppTheme.success,
+          bgColor: 'rgba(74,222,128,0.14)',
+          borderColor: 'rgba(74,222,128,0.42)',
+        },
+        {
+          key: 'star1',
+          label: `1★ ${breakdown.nasStars.star1}`,
+          count: breakdown.nasStars.star1,
+          color: AppTheme.danger,
+          bgColor: 'rgba(255,107,107,0.14)',
+          borderColor: 'rgba(255,107,107,0.42)',
+        },
+      ];
+      return items.filter((it) => it.count > 0);
+    }
+    const items = [
+      {
+        key: 'keep',
+        label: `留 ${breakdown.localDecisions.keep}`,
+        count: breakdown.localDecisions.keep,
+        color: AppTheme.success,
+        bgColor: 'rgba(74,222,128,0.14)',
+        borderColor: 'rgba(74,222,128,0.42)',
+      },
+      {
+        key: 'favorite',
+        label: `选 ${breakdown.localDecisions.favorite}`,
+        count: breakdown.localDecisions.favorite,
+        color: AppTheme.accentWarm,
+        bgColor: 'rgba(255,179,71,0.14)',
+        borderColor: 'rgba(255,179,71,0.42)',
+      },
+      {
+        key: 'trash',
+        label: `删 ${breakdown.localDecisions.trash}`,
+        count: breakdown.localDecisions.trash,
+        color: AppTheme.danger,
+        bgColor: 'rgba(255,107,107,0.14)',
+        borderColor: 'rgba(255,107,107,0.42)',
+      },
+    ];
+    return items.filter((it) => it.count > 0);
+  }, [breakdown, source]);
 
   const gridModel = useMemo(
     () =>
@@ -729,7 +838,7 @@ export function DeckProgressGridModal({
       return (
         <View style={styles.listEndCaptionBox}>
           <Text style={styles.listEndCaption}>
-            已加载当前范围全部缩略图（共 {assets.length} 组）
+            已加载当前范围全部缩略图（共 {assets.length} 张照片）
           </Text>
         </View>
       );
@@ -839,6 +948,43 @@ export function DeckProgressGridModal({
         {/* Thin progress bar */}
         <View style={styles.progressTrack}>
           <View style={[styles.progressFill, { width: `${progressPercent}%` }]} />
+        </View>
+
+        {/* Compact annotation breakdown strip */}
+        <View style={styles.annotationStrip}>
+          <View style={styles.annotationPrimaryRow}>
+            <Text style={styles.annotationHeadline} numberOfLines={1}>
+              {breakdown.labels.annotationHeadlineText}
+            </Text>
+            {annotationPills.length > 0 ? (
+              <View style={styles.annotationPillsRow}>
+                {annotationPills.map((pill) => (
+                  <View
+                    key={pill.key}
+                    style={[
+                      styles.annotationPill,
+                      {
+                        backgroundColor: pill.bgColor,
+                        borderColor: pill.borderColor,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.annotationPillText, { color: pill.color }]}
+                      numberOfLines={1}
+                    >
+                      {pill.label}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+          {breakdown.labels.multiFileNoteText ? (
+            <Text style={styles.annotationMultiFileNote} numberOfLines={1}>
+              {breakdown.labels.multiFileNoteText}
+            </Text>
+          ) : null}
         </View>
 
         {/* Quick Jump Bar: Segments + Inline Numeric Input */}
@@ -1122,6 +1268,54 @@ const styles = StyleSheet.create({
     height: '100%',
     backgroundColor: AppTheme.accentWarm,
     borderRadius: 999,
+  },
+
+  annotationStrip: {
+    marginHorizontal: 12,
+    marginBottom: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    gap: 3,
+  },
+  annotationPrimaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  annotationHeadline: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  annotationPillsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 4,
+  },
+  annotationPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  annotationPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  annotationMultiFileNote: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
 
   controlsCard: {

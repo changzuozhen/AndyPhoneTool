@@ -278,9 +278,19 @@ test('formatDeckProgressDisplay formats offset=0, sparse window, empty, and know
     knownTotalCount: 300,
   });
   assert.equal(head.chipLabel, '5/60+');
-  assert.equal(head.detailLabel, '第 5 / 60（全库约 300） 组');
+  assert.equal(head.detailLabel, '第 5 / 60（全库约 300） 张');
   assert.equal(head.currentGlobalNumber, 5);
   assert.equal(head.progressRatio, 5 / 300);
+
+  const headWithAnnotated = formatDeckProgressDisplay({
+    currentIndex: 4,
+    deckCount: 60,
+    windowStartOffset: 0,
+    hasMoreAssets: true,
+    knownTotalCount: 300,
+    annotatedCount: 12,
+  });
+  assert.equal(headWithAnnotated.detailLabel, '第 5 / 60（全库约 300） 张 · 已标注 12 张');
 
   const sparse = formatDeckProgressDisplay({
     currentIndex: 9,
@@ -290,9 +300,22 @@ test('formatDeckProgressDisplay formats offset=0, sparse window, empty, and know
     knownTotalCount: 1000,
   });
   assert.equal(sparse.chipLabel, '#410/1000');
-  assert.equal(sparse.detailLabel, '第 410 张（当前分段自 #401 起，共 120 组 / 总计约 1000）');
+  assert.equal(sparse.detailLabel, '第 410 张（当前分段自 #401 起，共 120 张 / 总计约 1000）');
   assert.equal(sparse.currentGlobalNumber, 410);
   assert.equal(sparse.progressRatio, 410 / 1000);
+
+  const sparseWithAnnotated = formatDeckProgressDisplay({
+    currentIndex: 9,
+    deckCount: 120,
+    windowStartOffset: 400,
+    hasMoreAssets: true,
+    knownTotalCount: 1000,
+    annotatedCount: 25.9,
+  });
+  assert.equal(
+    sparseWithAnnotated.detailLabel,
+    '第 410 张（当前分段自 #401 起，共 120 张 / 总计约 1000） · 已标注 25 张',
+  );
 
   const sparseUnknownTotal = formatDeckProgressDisplay({
     currentIndex: 0,
@@ -301,7 +324,16 @@ test('formatDeckProgressDisplay formats offset=0, sparse window, empty, and know
     hasMoreAssets: true,
   });
   assert.equal(sparseUnknownTotal.chipLabel, '#201+');
-  assert.equal(sparseUnknownTotal.detailLabel, '第 201 张（当前分段自 #201 起，共 50 组+）');
+  assert.equal(sparseUnknownTotal.detailLabel, '第 201 张（当前分段自 #201 起，共 50 张+）');
+
+  const emptyWithAnnotated = formatDeckProgressDisplay({
+    currentIndex: 0,
+    deckCount: 0,
+    windowStartOffset: 0,
+    hasMoreAssets: false,
+    annotatedCount: 5,
+  });
+  assert.equal(emptyWithAnnotated.detailLabel, '暂无可审照片');
 });
 
 test('buildProgressGridItemsAndRows computes badges, filters, counts, rows, and activeRowIndex', () => {

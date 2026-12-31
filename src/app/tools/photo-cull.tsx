@@ -146,6 +146,7 @@ import {
   upsertRecentNasScope,
   upsertResumeBookmark,
 } from '@/lib/photo-cull/cullPersistence';
+import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
 import {
   computeDirectSeekWindowOffset,
   estimateBookmarkRawAnchorOffset,
@@ -483,6 +484,7 @@ export default function PhotoCullScreen() {
   const windowStartOffsetRef = useRef(0);
   windowStartOffsetRef.current = windowStartOffset;
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
+  const [serverTotalItemCount, setServerTotalItemCount] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadingMoreRef = useRef(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
@@ -1912,6 +1914,7 @@ export default function PhotoCullScreen() {
       setWindowStartOffset(0);
       windowStartOffsetRef.current = 0;
       setHasMoreAssets(false);
+      setServerTotalItemCount(null);
       setFaceDetectionMap({});
       faceQueueRef.current?.clear();
       inFlightThumbKeysRef.current.clear();
@@ -2133,6 +2136,7 @@ export default function PhotoCullScreen() {
         let nextOffset = 0;
         let more = false;
         let startOffset = 0;
+        let nasTotalCount: number | null = null;
         let autoSelectedNotice: string | null = null;
         const bookmarkForScope = resumeBookmarksRef.current[expectedScopeKey] ?? null;
         const pageSize =
@@ -2237,6 +2241,7 @@ export default function PhotoCullScreen() {
             offset: startOffset,
             limit: NAS_PAGE_SIZE,
             enableStemGrouping: effectiveStemGrouping,
+            includeTotalCount: true,
           });
           if (reqEpoch !== requestEpochRef.current) {
             logActionEvent('cull.refresh.stale_dropped', '丢弃过期的 NAS 评审范围请求结果', {
@@ -2259,12 +2264,14 @@ export default function PhotoCullScreen() {
               offset: 0,
               limit: NAS_PAGE_SIZE,
               enableStemGrouping: effectiveStemGrouping,
+              includeTotalCount: true,
             });
             if (reqEpoch !== requestEpochRef.current) return;
           }
           loaded = page.assets;
           nextOffset = page.nextOffset;
           more = page.hasMore;
+          nasTotalCount = page.totalCount ?? null;
           if (page.autoSelectedFolder) {
             setNasBrowseMode('folder');
             setNasSelectedFolder(page.autoSelectedFolder);
@@ -2427,6 +2434,7 @@ export default function PhotoCullScreen() {
         setAllAssets(loaded);
         setNextPageOffset(nextOffset);
         setHasMoreAssets(more);
+        setServerTotalItemCount(nasTotalCount);
         const filteredDeck = rebuildDeckForSource(
           active,
           targetServerKey,
@@ -2446,7 +2454,7 @@ export default function PhotoCullScreen() {
             ),
           });
         }
-        logActionEvent('cull.refresh.done', `评审范围加载完成：共 ${loaded.length} 组，当前待筛 ${filteredDeck.length}`, {
+        logActionEvent('cull.refresh.done', `评审范围加载完成：共 ${loaded.length} 张，当前待筛 ${filteredDeck.length}`, {
           durationMs: Date.now() - refreshStartedAt,
           meta: {
             reqEpoch,
@@ -2483,12 +2491,14 @@ export default function PhotoCullScreen() {
                 offset: 0,
                 limit: NAS_PAGE_SIZE,
                 enableStemGrouping: effectiveStemGrouping,
+                includeTotalCount: true,
               },
             );
             if (reqEpoch !== requestEpochRef.current) return;
             setAllAssets(personalPage.assets);
             setNextPageOffset(personalPage.nextOffset);
             setHasMoreAssets(personalPage.hasMore);
+            setServerTotalItemCount(personalPage.totalCount ?? null);
             setActiveMonthKey(null);
             rebuildDeckForSource(
               'synology',
@@ -3019,8 +3029,8 @@ export default function PhotoCullScreen() {
         const globalPos = windowStartOffset + ownedDeck.deck.currentIndex + 1;
         setResumedBannerText(
           windowStartOffset > 0
-            ? `已接续第 ${globalPos} ${source === 'synology' ? '组' : '项'}`
-            : `已接续第 ${globalPos}/${ownedDeck.deck.assets.length} ${source === 'synology' ? '组' : '项'}`,
+            ? `已接续第 ${globalPos} 张`
+            : `已接续第 ${globalPos}/${ownedDeck.deck.assets.length} 张`,
         );
       } else {
         setResumedBannerText(null);
@@ -3044,8 +3054,8 @@ export default function PhotoCullScreen() {
       const globalPos = windowStartOffset + resumedIdx + 1;
       setResumedBannerText(
         windowStartOffset > 0
-          ? `已恢复上次断点：第 ${globalPos} ${source === 'synology' ? '组' : '项'}`
-          : `已恢复上次断点：第 ${globalPos}/${filtered.length} ${source === 'synology' ? '组' : '项'}`,
+          ? `已恢复上次断点：第 ${globalPos} 张`
+          : `已恢复上次断点：第 ${globalPos}/${filtered.length} 张`,
       );
     } else {
       setResumedBannerText(null);
@@ -3918,10 +3928,10 @@ export default function PhotoCullScreen() {
         const res = await commitLocalFavoritesAndAlbums(localAlbums);
         committedIds.push(...res.succeeded);
         if (res.succeeded.length > 0) {
-          successNotes.push(`归入相册/精选 ${res.succeeded.length} 项`);
+          successNotes.push(`归入相册/精选 ${res.succeeded.length} 张`);
         }
         if (res.failed.length > 0) {
-          failureNotes.push(`相册写入失败 ${res.failed.length} 项`);
+          failureNotes.push(`相册写入失败 ${res.failed.length} 张`);
         }
       }
 
@@ -3930,7 +3940,7 @@ export default function PhotoCullScreen() {
         if (ok) {
           committedIds.push(...localTrashIds);
           for (const id of localTrashIds) removedLocalTrashIds.add(id);
-          successNotes.push(`移入系统「最近删除」${localTrashIds.length} 项`);
+          successNotes.push(`移入系统「最近删除」${localTrashIds.length} 张`);
         } else {
           failureNotes.push('已取消系统删除确认');
         }
@@ -3939,7 +3949,7 @@ export default function PhotoCullScreen() {
       if (synoItems.length > 0) {
         if (!fotoSid) {
           setNasCommitFailedCount(synoItems.length);
-          failureNotes.push(`NAS 未登录，保留待同步星标 ${synoItems.length} 组`);
+          failureNotes.push(`NAS 未登录，保留待同步星标 ${synoItems.length} 张`);
         } else {
           const updatesPayload = synoItems.map((m) => {
             const rating =
@@ -3998,18 +4008,18 @@ export default function PhotoCullScreen() {
           if (res.succeededCount > 0) {
             setPostCommitStarBatchDone(true);
             setPostCommitOneStarAssets(justCommittedOneStar);
-            successNotes.push(`同步群晖星标 ${res.succeededCount} 组（未删除原文件）`);
+            successNotes.push(`同步群晖星标 ${res.succeededCount} 张（未删除原文件）`);
           }
           if (res.failedCount > 0) {
             setNasCommitFailedCount(res.failedCount);
-            failureNotes.push(`群晖星标失败 ${res.failedCount} 组，已保留可一键重试`);
+            failureNotes.push(`群晖星标失败 ${res.failedCount} 张，已保留可一键重试`);
           }
         }
       }
 
       if (demoItems.length > 0) {
         committedIds.push(...demoItems.map((m) => m.assetId));
-        successNotes.push(`演示结算 ${demoItems.length} 项`);
+        successNotes.push(`演示结算 ${demoItems.length} 张`);
       }
 
       if (committedNasRatings.size > 0) {
@@ -4146,10 +4156,10 @@ export default function PhotoCullScreen() {
             };
           });
           setCommitNotice(
-            `已清理 ${res.succeededCount} 组（${res.succeededFileCount} 个文件），释放 ${formatBytes(res.freedBytes)}`,
+            `已清理 ${res.succeededCount} 张（${res.succeededFileCount} 个文件），释放 ${formatBytes(res.freedBytes)}`,
           );
         }
-        logActionEvent('cull.nas.cleanup_done', `1★ 淘汰清理完成：成功 ${res.succeededCount} 组，失败 ${res.failedCount} 组`, {
+        logActionEvent('cull.nas.cleanup_done', `1★ 淘汰清理完成：成功 ${res.succeededCount} 张，失败 ${res.failedCount} 张`, {
           level: res.failedCount > 0 ? 'warn' : 'info',
           meta: {
             succeededCount: res.succeededCount,
@@ -4360,10 +4370,6 @@ export default function PhotoCullScreen() {
             .reduce((a, m) => a + m.asset.fileSize, 0),
     [isNasMode, pendingItems],
   );
-  const nasRatedCount = useMemo(
-    () => allAssets.filter((a) => a.source === 'synology' && (a.rating ?? 0) > 0).length,
-    [allAssets],
-  );
   const nasPrimaryDeckCount = useMemo(
     () =>
       source === 'synology'
@@ -4484,7 +4490,7 @@ export default function PhotoCullScreen() {
     dispatchDeck({ type: 'RESCUE_BATCH', assetIds: ids });
     setSelectedReviewIds({});
     setMultiSelectMode(false);
-    setCommitNotice(`已批量撤回 ${ids.length} 项变更`);
+    setCommitNotice(`已批量撤回 ${ids.length} 张变更`);
   };
 
   const handleFilmstripSelect = (assetId: string, inDeck: boolean) => {
@@ -4670,7 +4676,7 @@ export default function PhotoCullScreen() {
 
           logActionEvent(
             'cull.nas.auto_sync',
-            `NAS 星标后台自动上云 (${reason})：成功 ${res.succeededCount} 组`,
+            `NAS 星标后台自动上云 (${reason})：成功 ${res.succeededCount} 张`,
             {
               meta: {
                 reason,
@@ -5109,6 +5115,34 @@ export default function PhotoCullScreen() {
     windowStartOffset,
   ]);
 
+  const annotationBreakdown = useMemo(
+    () =>
+      computeCullAnnotationBreakdown({
+        source,
+        loadedAssets: allAssets,
+        deckAssets: deckState.assets,
+        currentIndex: deckState.currentIndex,
+        windowStartOffset,
+        hasMoreAssets,
+        knownTotalCount,
+        serverRawTotalCount: serverTotalItemCount,
+        reviewedIds,
+        pendingMutations: activeSourcePending,
+      }),
+    [
+      activeSourcePending,
+      allAssets,
+      deckState.assets,
+      deckState.currentIndex,
+      hasMoreAssets,
+      knownTotalCount,
+      reviewedIds,
+      serverTotalItemCount,
+      source,
+      windowStartOffset,
+    ],
+  );
+
   const progressDisplay = useMemo(
     () =>
       formatDeckProgressDisplay({
@@ -5117,8 +5151,10 @@ export default function PhotoCullScreen() {
         windowStartOffset,
         hasMoreAssets,
         knownTotalCount,
+        annotatedCount: annotationBreakdown.loadedAnnotatedCount,
       }),
     [
+      annotationBreakdown.loadedAnnotatedCount,
       deckState.assets.length,
       deckState.currentIndex,
       hasMoreAssets,
@@ -5265,11 +5301,13 @@ export default function PhotoCullScreen() {
       scopeTitle={activeScopeTitle}
       source={source}
       assets={deckState.assets}
+      allLoadedAssets={allAssets}
       currentIndex={deckState.currentIndex}
       windowStartOffset={windowStartOffset}
       nextPageOffset={nextPageOffset}
       hasMoreAssets={hasMoreAssets}
       knownTotalCount={knownTotalCount}
+      serverRawTotalCount={serverTotalItemCount}
       loadingWindow={loading}
       loadingEarlier={loadingEarlier}
       loadingMore={loadingMore}
@@ -5413,11 +5451,17 @@ export default function PhotoCullScreen() {
                 setProgressGridOpen(true);
               }}
               accessibilityRole="button"
-              accessibilityLabel="打开全屏缩略图进度定位"
+              accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${Math.max(annotationBreakdown.loadedAnnotatedCount, annotationBreakdown.deckAnnotatedCount)} 张`}
               style={styles.deckProgressChip}
             >
               <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
-              <Text style={styles.deckProgressChipText}>{progressDisplay.chipLabel}</Text>
+              <Text style={styles.deckProgressChipText} numberOfLines={1}>
+                {progressDisplay.chipLabel}
+              </Text>
+              <View style={styles.deckProgressChipSep} />
+              <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
+                已标 {Math.max(annotationBreakdown.loadedAnnotatedCount, annotationBreakdown.deckAnnotatedCount)}
+              </Text>
             </Pressable>
             <Pressable
               onPress={handleCycleZoomLock}
@@ -5644,8 +5688,8 @@ export default function PhotoCullScreen() {
               <Text style={styles.emptyTitle}>本切片已整理完毕</Text>
               <Text style={styles.emptyDesc}>
                 {isNasMode
-                  ? `待同步星标 ${pendingItems.length} 组 · 仅标星不删除原文件`
-                  : `待结算 ${pendingItems.length} 项 · 预计释放 ${formatBytes(trashBytes)}`}
+                  ? `待同步星标 ${pendingItems.length} 张 · 仅标星不删除原文件`
+                  : `待结算 ${pendingItems.length} 张 · 预计释放 ${formatBytes(trashBytes)}`}
               </Text>
               {lastHistoryEntry && (
                 <Text style={styles.emptyLastAction} numberOfLines={1}>
@@ -5677,7 +5721,7 @@ export default function PhotoCullScreen() {
                   <Text style={styles.emptyUndoBtnText}>
                     {loadingMore
                       ? '正在加载下一页...'
-                      : `继续加载下一批（已载入 ${allAssets.length} ${isNasMode ? '组' : '项'}）`}
+                      : `继续加载下一批（已载入 ${allAssets.length} 张）`}
                   </Text>
                 </Pressable>
               )}
@@ -5977,8 +6021,8 @@ export default function PhotoCullScreen() {
                 accessibilityRole="button"
                 accessibilityLabel={
                   isNasMode
-                    ? `打开待同步星标队列，共 ${pendingItems.length} 组，长按可立即同步`
-                    : `打开待结算队列，共 ${pendingItems.length} 项`
+                    ? `打开待同步星标队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}，长按可立即同步`
+                    : `打开待结算队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}${trashBytes > 0 ? `，预计释放 ${formatCompactSize(trashBytes)}` : ''}`
                 }
                 style={({ pressed }) => [
                   styles.liveTrashPill,
@@ -5987,20 +6031,14 @@ export default function PhotoCullScreen() {
                 ]}
               >
                 <View style={styles.liveTrashTextCol}>
-                  <Text style={styles.liveTrashCount}>
-                    {String(pendingItems.length).padStart(2, '0')}
+                  <Text style={styles.liveTrashCount} numberOfLines={1}>
+                    {annotationBreakdown.labels.deckCornerPrimaryText}
                   </Text>
-                  {isNasMode ? (
-                    <Text style={styles.liveTrashBytes} numberOfLines={1}>
-                      待标星
-                    </Text>
-                  ) : (
-                    trashBytes > 0 && (
-                      <Text style={styles.liveTrashBytes} numberOfLines={1}>
-                        {formatCompactSize(trashBytes)}
-                      </Text>
-                    )
-                  )}
+                  <Text style={styles.liveTrashBytes} numberOfLines={1}>
+                    {!isNasMode && trashBytes > 0
+                      ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
+                      : annotationBreakdown.labels.deckCornerSubText}
+                  </Text>
                 </View>
                 <Ionicons
                   name={isNasMode ? 'star-outline' : 'trash-outline'}
@@ -6032,11 +6070,12 @@ export default function PhotoCullScreen() {
           visible={exitSheetOpen}
           isNasMode={isNasMode}
           pendingCount={pendingItems.length}
+          annotatedCount={annotationBreakdown.loadedAnnotatedCount}
           trashBytes={trashBytes}
           scopeTitle={activeScopeTitle}
           progressLabel={
             total > 0
-              ? `第 ${Math.min(deckState.currentIndex + 1, total)}/${total} ${isNasMode ? '组' : '项'}`
+              ? `第 ${Math.min(deckState.currentIndex + 1, total)}/${total} 张`
               : '已完成本页'
           }
           hasRemainingCards={deckState.currentIndex < total}
@@ -6075,7 +6114,7 @@ export default function PhotoCullScreen() {
         <ScreenHeader
           title={
             multiSelectMode
-              ? `已选 ${selectedReviewList.length} ${isNasMode ? '组' : '项'}`
+              ? `已选 ${selectedReviewList.length} 张`
               : isNasMode
                 ? `待同步星标 (${pendingItems.length})`
                 : `待结算 (${pendingItems.length})`
@@ -6122,7 +6161,7 @@ export default function PhotoCullScreen() {
         <View style={styles.reviewTopMeta}>
           {isNasMode ? (
             <Text style={styles.reviewFreedHeadline}>
-              待同步星标 <Text style={{ color: AppTheme.accentWarm }}>{pendingItems.length} 组</Text>
+              待同步星标 <Text style={{ color: AppTheme.accentWarm }}>{pendingItems.length} 张</Text>
               <Text style={{ color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' }}>
                 {' '}
                 · 不删除原文件
@@ -6199,7 +6238,7 @@ export default function PhotoCullScreen() {
                 >
                   <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
                   <Text style={styles.stageTwoEntryText}>
-                    前往清理 1★ 淘汰照片（{postCommitOneStarAssets.length} 组）
+                    前往清理 1★ 淘汰照片（{postCommitOneStarAssets.length} 张）
                   </Text>
                   <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
                 </Pressable>
@@ -6403,10 +6442,10 @@ export default function PhotoCullScreen() {
                           ? '正在同步星标...'
                           : '正在提交...'
                         : isNasMode && nasCommitFailedCount > 0
-                          ? `一键重试失败项（${pendingItems.length} 组 · 不删除原文件）`
+                          ? `一键重试失败（${pendingItems.length} 张 · 不删除原文件）`
                           : isNasMode
-                            ? `同步提交星标（${pendingItems.length} 组 · 不删除原文件）`
-                            : `一次性确认提交 (${pendingItems.length} 项)`
+                            ? `同步提交星标（${pendingItems.length} 张 · 不删除原文件）`
+                            : `一次性确认提交 (${pendingItems.length} 张)`
                     }
                     onPress={() => void handleCommitBatch()}
                     disabled={submitting}
@@ -6426,7 +6465,7 @@ export default function PhotoCullScreen() {
                       >
                         <Ionicons name="play" size={16} color="#090D14" />
                         <Text style={styles.batchPrimaryText}>
-                          继续评审（剩余 {remainingDeckCount} {isNasMode ? '组' : '项'}）
+                          继续评审（剩余 {remainingDeckCount} 张）
                         </Text>
                       </Pressable>
                     </View>
@@ -6947,7 +6986,7 @@ export default function PhotoCullScreen() {
                   <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
                   <View style={{ flex: 1 }}>
                     <Text style={styles.stageTwoEntryText}>
-                      前往清理 1★ 淘汰照片（{committedOneStarAssets.length} 组）
+                      前往清理 1★ 淘汰照片（{committedOneStarAssets.length} 张）
                     </Text>
                     <Text style={styles.stageTwoEntrySub}>
                       展开成组 RAW/JPG/XML 文件清单并经二次确认后清理
@@ -6960,7 +6999,7 @@ export default function PhotoCullScreen() {
                   <View style={styles.warnNoticeBox}>
                     <Ionicons name="information-circle-outline" size={16} color={AppTheme.accentWarm} />
                     <Text style={styles.noticeText}>
-                      当前有 {reviewTabCounts.star_1} 组 1★ 草稿尚未写回群晖，请先进入待同步星标提交后再执行清理。
+                      当前有 {reviewTabCounts.star_1} 张 1★ 草稿尚未写回群晖，请先进入待同步星标提交后再执行清理。
                     </Text>
                   </View>
                 )
@@ -7106,20 +7145,145 @@ export default function PhotoCullScreen() {
                   ? isNasMode
                     ? '正在从群晖加载当前评审范围…'
                     : '正在加载媒体库…'
-                  : isNasMode
-                    ? `已载入 ${allAssets.length} 组${hasMoreAssets ? '+' : ''} · 服务端已标星 ${nasRatedCount} 组`
-                    : `已载入 ${allAssets.length} 项${hasMoreAssets ? '+' : ''} · 已审 ${Object.keys(reviewedIds).length} 项`}
+                  : annotationBreakdown.labels.scopeScaleText}
               </Text>
+              {!loading && annotationBreakdown.labels.multiFileNoteText && (
+                <Text style={styles.heroMultiFileNote} numberOfLines={1}>
+                  {annotationBreakdown.labels.multiFileNoteText}
+                </Text>
+              )}
             </View>
             {loading ? (
               <ActivityIndicator size="small" color={AppTheme.accentWarm} />
             ) : (
-              <Text style={styles.heroCount}>
-                {isNasMode ? nasPrimaryDeckCount : scopeCounts.all}
-              </Text>
+              <View style={styles.heroCountCol}>
+                <Text style={styles.heroCount}>
+                  {isNasMode ? nasPrimaryDeckCount : scopeCounts.all}
+                </Text>
+                <Text style={styles.heroCountCaption}>待审张数</Text>
+              </View>
             )}
             <Ionicons name="chevron-forward" size={18} color={AppTheme.textSecondary} />
           </Pressable>
+
+          {!loading && annotationBreakdown.loadedPhotoCount > 0 && (
+            <>
+              <View style={styles.heroDivider} />
+              <View style={styles.heroBreakdownSection}>
+                <View style={styles.heroBreakdownHeader}>
+                  <Text style={styles.heroBreakdownLeft} numberOfLines={1}>
+                    已标注 {annotationBreakdown.loadedAnnotatedCount} 张
+                    {isNasMode &&
+                      (annotationBreakdown.syncedOrPersistedAnnotatedCount > 0 ||
+                        annotationBreakdown.pendingDraftCount > 0) && (
+                        <Text style={styles.heroBreakdownCloudMeta}>
+                          {`（☁️ 已上云 ${annotationBreakdown.syncedOrPersistedAnnotatedCount} · 待上云 ${annotationBreakdown.pendingDraftCount}）`}
+                        </Text>
+                      )}
+                  </Text>
+                  <Text style={styles.heroBreakdownRight} numberOfLines={1}>
+                    待标注 {annotationBreakdown.loadedUnannotatedCount}
+                    {hasMoreAssets ? '+' : ''} 张
+                  </Text>
+                </View>
+
+                <View style={styles.heroProgressTrack}>
+                  <View
+                    style={[
+                      styles.heroProgressFill,
+                      {
+                        width: `${Math.min(
+                          100,
+                          Math.max(0, Math.round(annotationBreakdown.loadedAnnotationRatio * 100)),
+                        )}%`,
+                      },
+                    ]}
+                  />
+                </View>
+
+                {annotationBreakdown.loadedAnnotatedCount > 0 && (
+                  <View style={styles.heroChipRow}>
+                    {(isNasMode
+                      ? [
+                          {
+                            key: 'star5',
+                            label: `★5 精选 ${annotationBreakdown.nasStars.star5}`,
+                            count: annotationBreakdown.nasStars.star5,
+                            color: AppTheme.accentWarm,
+                            bg: 'rgba(255,179,71,0.14)',
+                            border: 'rgba(255,179,71,0.42)',
+                          },
+                          {
+                            key: 'star4',
+                            label: `★4 优选 ${annotationBreakdown.nasStars.star4}`,
+                            count: annotationBreakdown.nasStars.star4,
+                            color: AppTheme.accent,
+                            bg: 'rgba(77,163,255,0.14)',
+                            border: 'rgba(77,163,255,0.42)',
+                          },
+                          {
+                            key: 'star3',
+                            label: `★3 入库 ${annotationBreakdown.nasStars.star3}`,
+                            count: annotationBreakdown.nasStars.star3,
+                            color: AppTheme.success,
+                            bg: 'rgba(74,222,128,0.14)',
+                            border: 'rgba(74,222,128,0.42)',
+                          },
+                          {
+                            key: 'star1',
+                            label: `1★ 淘汰 ${annotationBreakdown.nasStars.star1}`,
+                            count: annotationBreakdown.nasStars.star1,
+                            color: AppTheme.danger,
+                            bg: 'rgba(255,107,107,0.14)',
+                            border: 'rgba(255,107,107,0.42)',
+                          },
+                        ]
+                      : [
+                          {
+                            key: 'keep',
+                            label: `保留 ${annotationBreakdown.localDecisions.keep}`,
+                            count: annotationBreakdown.localDecisions.keep,
+                            color: AppTheme.success,
+                            bg: 'rgba(74,222,128,0.14)',
+                            border: 'rgba(74,222,128,0.42)',
+                          },
+                          {
+                            key: 'favorite',
+                            label: `精选 ${annotationBreakdown.localDecisions.favorite}`,
+                            count: annotationBreakdown.localDecisions.favorite,
+                            color: AppTheme.accentWarm,
+                            bg: 'rgba(255,179,71,0.14)',
+                            border: 'rgba(255,179,71,0.42)',
+                          },
+                          {
+                            key: 'trash',
+                            label: `待删 ${annotationBreakdown.localDecisions.trash}`,
+                            count: annotationBreakdown.localDecisions.trash,
+                            color: AppTheme.danger,
+                            bg: 'rgba(255,107,107,0.14)',
+                            border: 'rgba(255,107,107,0.42)',
+                          },
+                        ]
+                    )
+                      .filter((chip) => chip.count > 0)
+                      .map((chip) => (
+                        <View
+                          key={chip.key}
+                          style={[
+                            styles.heroStatChip,
+                            { backgroundColor: chip.bg, borderColor: chip.border },
+                          ]}
+                        >
+                          <Text style={[styles.heroStatChipText, { color: chip.color }]}>
+                            {chip.label}
+                          </Text>
+                        </View>
+                      ))}
+                  </View>
+                )}
+              </View>
+            </>
+          )}
 
           <View style={styles.heroDivider} />
 
@@ -7138,8 +7302,8 @@ export default function PhotoCullScreen() {
               />
               <Text style={styles.heroPendingText}>
                 {isNasMode
-                  ? `待同步星标 ${pendingItems.length} 组`
-                  : `待结算 ${pendingItems.length} 项 · ${formatBytes(trashBytes)}`}
+                  ? `待同步星标 ${pendingItems.length} 张`
+                  : `待结算 ${pendingItems.length} 张 · ${formatBytes(trashBytes)}`}
               </Text>
               <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
             </Pressable>
@@ -7239,7 +7403,7 @@ export default function PhotoCullScreen() {
             <Text style={styles.loadMoreText}>
               {loadingMore
                 ? '正在加载下一批媒体...'
-                : `加载更多媒体（已载入 ${allAssets.length} ${isNasMode ? '组' : '项'}，滑卡末尾亦自动续载）`}
+                : `加载更多媒体（已载入 ${allAssets.length} 张照片，滑卡末尾亦自动续载）`}
             </Text>
           </Pressable>
         )}
@@ -7383,8 +7547,8 @@ export default function PhotoCullScreen() {
             accessibilityRole="button"
             accessibilityLabel={
               isNasMode
-                ? `一键同步 ${pendingItems.length} 组星标草稿`
-                : `前往待结算队列，共 ${pendingItems.length} 项`
+                ? `一键同步 ${pendingItems.length} 张星标草稿`
+                : `前往待结算队列，共 ${pendingItems.length} 张`
             }
             style={({ pressed }) => [
               styles.stickySyncBtn,
@@ -7402,7 +7566,7 @@ export default function PhotoCullScreen() {
               />
             )}
             <Text style={styles.stickySyncText} numberOfLines={1}>
-              {isNasMode ? `同步 ${pendingItems.length} 组` : `结算 ${pendingItems.length}`}
+              {isNasMode ? `同步 ${pendingItems.length} 张` : `结算 ${pendingItems.length} 张`}
             </Text>
           </Pressable>
         )}
@@ -7441,11 +7605,11 @@ export default function PhotoCullScreen() {
                 ? '正在加载当前范围...'
                 : activePrimaryPool.length > 0
                   ? activePrimaryResumeIndex > 0
-                    ? `继续评审 · 第 ${activePrimaryResumeIndex + 1}/${activePrimaryPool.length} ${isNasMode ? '组' : '项'}`
-                    : `开始评审（${activePrimaryPool.length} ${isNasMode ? '组' : '项'}）`
+                    ? `继续评审 · 第 ${activePrimaryResumeIndex + 1}/${activePrimaryPool.length} 张`
+                    : `开始评审（待审 ${activePrimaryPool.length} 张）`
                   : pendingItems.length > 0
                     ? `前往同步草稿 (${pendingItems.length})`
-                    : '当前范围暂无待审项'}
+                    : '当前范围暂无待审照片'}
           </Text>
         </Pressable>
       </View>
@@ -8379,10 +8543,85 @@ const styles = StyleSheet.create({
   },
   heroTitle: { color: AppTheme.textPrimary, fontSize: 16, fontWeight: '800' },
   heroSubtitle: { color: AppTheme.textSecondary, fontSize: 12, marginTop: 2, fontVariant: ['tabular-nums'] },
+  heroMultiFileNote: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    marginTop: 2,
+    opacity: 0.82,
+    fontVariant: ['tabular-nums'],
+  },
+  heroCountCol: {
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
   heroCount: {
     color: AppTheme.accentWarm,
     fontSize: 22,
     fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    lineHeight: 24,
+  },
+  heroCountCaption: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  heroBreakdownSection: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+    backgroundColor: 'rgba(255,255,255,0.015)',
+  },
+  heroBreakdownHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  heroBreakdownLeft: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  heroBreakdownCloudMeta: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  heroBreakdownRight: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  heroProgressTrack: {
+    height: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    overflow: 'hidden',
+  },
+  heroProgressFill: {
+    height: '100%',
+    borderRadius: 999,
+    backgroundColor: AppTheme.accentWarm,
+  },
+  heroChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  heroStatChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  heroStatChipText: {
+    fontSize: 11,
+    fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
   heroDivider: { height: StyleSheet.hairlineWidth, backgroundColor: 'rgba(255,255,255,0.08)' },
@@ -8593,7 +8832,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.14)',
     flexDirection: 'row',
-    gap: 4,
+    gap: 5,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -8601,6 +8840,17 @@ const styles = StyleSheet.create({
     color: AppTheme.textPrimary,
     fontSize: 11,
     fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  deckProgressChipSep: {
+    width: StyleSheet.hairlineWidth,
+    height: 11,
+    backgroundColor: 'rgba(255,255,255,0.22)',
+  },
+  deckProgressChipAnnotated: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
   resumedBanner: {
@@ -8881,7 +9131,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.12)',
     flexShrink: 0,
-    maxWidth: 96,
+    maxWidth: 124,
   },
   liveTrashPillActive: {
     borderColor: 'rgba(255,179,71,0.55)',
