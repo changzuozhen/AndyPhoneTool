@@ -43,6 +43,7 @@ export interface QualityScanProgress {
   estimatedBytes: number;
   errorMessage?: string;
   unsupported?: boolean;
+  nimaModelReady?: boolean;
   failedCount?: number;
   skippedCacheCount?: number;
 }

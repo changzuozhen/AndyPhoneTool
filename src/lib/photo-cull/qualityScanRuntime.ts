@@ -20,6 +20,10 @@ import type { NasServerConfig } from '@/lib/synology/nasKeychain';
 import { getDemoQualityAnalysisResult } from './demoProvider';
 import { resolveNasVisionCacheUri } from './nasPhotosProvider';
 import {
+  resolveQualityEngineFlagsForScan,
+} from './nimaModelPolicy';
+import { inspectNimaModelsStatus } from './nimaModelStore';
+import {
   QUALITY_ENGINE_VERSION,
   buildAssetQualityFingerprint,
   type QualityAnalysisResult,
@@ -92,6 +96,8 @@ export interface QualityScanRunnerOptions {
   initialBatchNumber?: number;
   /** 是否跳过索引中已有且指纹匹配的照片（默认 true） */
   skipCached?: boolean;
+  /** 显式覆盖 NIMA 模型是否就绪（未传入且引擎含 nima/compare 时会自动读取沙盒状态） */
+  nimaModelReady?: boolean;
   /** 当前卡片高优检测占用时返回 true，后台扫描会让出并发 */
   shouldYieldToCurrentCard?: () => boolean;
   /** 可选人脸检测结果提供器，用于提取主体区域（1.3x 外扩 clamp） */
@@ -121,12 +127,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function resolveNativeEngineFlags(aestheticsSupported: boolean): QualityEngineFlag[] {
-  const flags: QualityEngineFlag[] = ['system'];
-  if (aestheticsSupported) {
-    flags.push('aesthetics');
-  }
-  return flags;
+function resolveNativeEngineFlags(
+  aestheticsSupported: boolean,
+  engine: QualityScanEngine,
+  nimaModelReady: boolean,
+): QualityEngineFlag[] {
+  return resolveQualityEngineFlagsForScan({
+    engine,
+    aestheticsSupported,
+    nimaModelReady,
+  });
 }
 
 function buildSanitizedErrorSummary(err: unknown): string {
@@ -347,7 +357,16 @@ export function createQualityScanRunner(options: QualityScanRunnerOptions): Qual
         : Boolean(analyzeOverride)
           ? false
           : ImageQualityAnalyzer.isAestheticsSupported();
-    const engineFlags = resolveNativeEngineFlags(aestheticsSupported);
+    let nimaModelReady = false;
+    if (source !== 'demo') {
+      if (typeof options.nimaModelReady === 'boolean') {
+        nimaModelReady = options.nimaModelReady;
+      } else if (engine === 'nima' || engine === 'compare') {
+        const nimaStatus = await inspectNimaModelsStatus().catch(() => null);
+        nimaModelReady = Boolean(nimaStatus?.ready);
+      }
+    }
+    const engineFlags = resolveNativeEngineFlags(aestheticsSupported, engine, nimaModelReady);
 
     if (source !== 'demo') {
       await ensureQualityIndexHydrated();
@@ -368,6 +387,7 @@ export function createQualityScanRunner(options: QualityScanRunnerOptions): Qual
       estimatedBytes: remainingBytes,
       errorMessage: undefined,
       unsupported: false,
+      nimaModelReady,
       failedCount,
       skippedCacheCount,
     });
@@ -376,6 +396,7 @@ export function createQualityScanRunner(options: QualityScanRunnerOptions): Qual
       meta: {
         source,
         engine,
+        nimaModelReady,
         batchSize: String(batchSize),
         concurrency,
         routeKind: routeKind ?? 'none',

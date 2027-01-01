@@ -9,12 +9,23 @@ import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { SectionHeader } from '@/components/SectionHeader';
 import {
   SettingsSubPageShell,
+  SettingsWebConfirmModal,
   SwitchRow,
   navigateSettingsBack,
   settingsSharedStyles as styles,
   useSettingsFeedback,
 } from '@/components/settings/SettingsSectionPrimitives';
 import { AppTheme } from '@/constants/theme';
+import {
+  createEmptyNimaModelsStatus,
+  type NimaModelsStatus,
+} from '@/lib/photo-cull/nimaModelPolicy';
+import {
+  deleteNimaModels,
+  inspectNimaModelsStatus,
+  isNimaSandboxSupported,
+  subscribeNimaModelsStatus,
+} from '@/lib/photo-cull/nimaModelStore';
 import {
   enforceImageCacheQuotaAsync,
   getCachedQuickImageCacheUsage,
@@ -89,9 +100,13 @@ async function readDeviceAvailableBytes(): Promise<number | null> {
 export default function SettingsStorageScreen() {
   const router = useRouter();
   const layout = useResponsiveLayout();
-  const { banner, showBanner, haptic, isMountedRef } = useSettingsFeedback();
+  const { banner, showBanner, webConfirm, setWebConfirm, haptic, isMountedRef } =
+    useSettingsFeedback();
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [nimaStatus, setNimaStatus] = useState<NimaModelsStatus>(() =>
+    createEmptyNimaModelsStatus(isNimaSandboxSupported()),
+  );
   const [storagePolicy, setStoragePolicy] = useState<StorageCachePolicyPrefs>(
     DEFAULT_STORAGE_CACHE_POLICY,
   );
@@ -116,9 +131,10 @@ export default function SettingsStorageScreen() {
   );
 
   const refreshAll = useCallback(async () => {
-    const [policy, usage] = await Promise.all([
+    const [policy, usage, nextNima] = await Promise.all([
       loadStorageCachePolicy().catch(() => null),
       measureQuickImageCacheUsageAsync({ maxAgeMs: 10_000 }).catch(() => null),
+      inspectNimaModelsStatus().catch(() => null),
     ]);
     if (!isMountedRef.current) return;
     if (policy) {
@@ -126,6 +142,7 @@ export default function SettingsStorageScreen() {
       setCustomMbInput(String(policy.maxImageCacheMb));
     }
     if (usage) setCacheUsage(usage);
+    if (nextNima) setNimaStatus(nextNima);
   }, [isMountedRef]);
 
   useEffect(() => {
@@ -134,7 +151,13 @@ export default function SettingsStorageScreen() {
       setStoragePolicy(next);
       setCustomMbInput(String(next.maxImageCacheMb));
     });
-    return unsub;
+    const unsubNima = subscribeNimaModelsStatus((next) => {
+      if (isMountedRef.current) setNimaStatus(next);
+    });
+    return () => {
+      unsub();
+      unsubNima();
+    };
   }, [isMountedRef]);
 
   useFocusEffect(
@@ -284,6 +307,48 @@ export default function SettingsStorageScreen() {
     }
   }, [haptic, isMountedRef, showBanner, storagePolicy.maxImageCacheMb]);
 
+  const runDeleteNimaModels = useCallback(async () => {
+    setBusyKey('nima');
+    try {
+      const { removedBytes } = await deleteNimaModels();
+      const nextNima = await inspectNimaModelsStatus();
+      if (isMountedRef.current) setNimaStatus(nextNima);
+      haptic('success');
+      showBanner(
+        'success',
+        removedBytes > 0
+          ? `已删除 NIMA 模型，释放 ${formatBytesHuman(removedBytes)}`
+          : '已清理 NIMA 模型缓存目录',
+      );
+    } catch {
+      showBanner('danger', '删除 NIMA 模型时发生异常');
+    } finally {
+      if (isMountedRef.current) setBusyKey(null);
+    }
+  }, [haptic, isMountedRef, showBanner]);
+
+  const handleConfirmDeleteNima = useCallback(() => {
+    const title = '删除 NIMA 模型？';
+    const message =
+      '将从 App 沙盒中永久删除已安装的 NIMA 技术/美学模型权重，可随时在「相册与审片」设置中重新下载或导入。';
+    if (Platform.OS === 'web') {
+      setWebConfirm({
+        title,
+        message,
+        confirmLabel: '删除模型',
+        destructive: true,
+        onConfirm: runDeleteNimaModels,
+      });
+      return;
+    }
+    Alert.alert(title, message, [
+      { text: '取消', style: 'cancel' },
+      { text: '删除模型', style: 'destructive', onPress: () => void runDeleteNimaModels() },
+    ]);
+  }, [runDeleteNimaModels, setWebConfirm]);
+
+  const hasNimaFiles =
+    nimaStatus.totalBytes > 0 || nimaStatus.technical.present || nimaStatus.aesthetic.present;
   const isBusy = busyKey !== null;
 
   return (
@@ -486,8 +551,45 @@ export default function SettingsStorageScreen() {
               <Ionicons name="chevron-forward" size={15} color={AppTheme.textSecondary} />
             </Pressable>
           </View>
+          <View style={styles.divider} />
+
+          <View style={styles.subBlock}>
+            <Text style={styles.subLabel}>NIMA 质量模型缓存（按需下载 · Apache-2.0）</Text>
+            <Text style={styles.metaCaption}>
+              {!nimaStatus.platformSupported
+                ? '当前平台不支持本地模型缓存'
+                : nimaStatus.ready
+                  ? `已就绪 · 占用 ${formatBytesHuman(nimaStatus.totalBytes)}（tech + aes）`
+                  : hasNimaFiles
+                    ? `部分安装 · 占用 ${formatBytesHuman(nimaStatus.totalBytes)}`
+                    : '未下载（0 B）'}
+            </Text>
+            {hasNimaFiles ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.dangerBtn,
+                  pressed && styles.pressed,
+                  isBusy && styles.disabledOpacity,
+                ]}
+                disabled={isBusy}
+                onPress={handleConfirmDeleteNima}
+              >
+                {busyKey === 'nima' ? (
+                  <ActivityIndicator size="small" color={AppTheme.danger} />
+                ) : (
+                  <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
+                )}
+                <Text style={styles.dangerBtnText}>删除 NIMA 模型</Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
       </View>
+
+      <SettingsWebConfirmModal
+        webConfirm={webConfirm}
+        onClose={() => setWebConfirm(null)}
+      />
     </SettingsSubPageShell>
   );
 }

@@ -10,6 +10,9 @@ declare class NativeImageQualityAnalyzerModule extends NativeModule<ImageQuality
   isSupported(): boolean;
   isAestheticsSupported(): boolean;
   analyzeQualityAsync(options: AnalyzeQualityOptions): Promise<QualityAnalysisResult>;
+  computeFileSha256Async?(fileUri: string): Promise<string>;
+  compileNimaModelAsync?(sourceUri: string, destDirUri: string): Promise<string>;
+  invalidateNimaCache?(): void;
 }
 
 const nativeModule = requireOptionalNativeModule<NativeImageQualityAnalyzerModule>(
@@ -100,6 +103,35 @@ const safeImageQualityAnalyzer = {
     }
 
     return result;
+  },
+
+  async computeFileSha256Async(fileUri: string): Promise<string> {
+    if (!nativeModule || typeof nativeModule.computeFileSha256Async !== 'function') {
+      throw new Error('当前原生包不支持端侧 SHA-256 校验，请重新构建安装 App 后重试');
+    }
+    const digest = await nativeModule.computeFileSha256Async(fileUri);
+    if (typeof digest !== 'string' || !/^[0-9a-fA-F]{64}$/.test(digest.trim())) {
+      throw new Error('端侧 SHA-256 计算结果无效');
+    }
+    return digest.trim().toLowerCase();
+  },
+
+  async compileNimaModelAsync(sourceUri: string, destDirUri: string): Promise<string> {
+    if (!nativeModule || typeof nativeModule.compileNimaModelAsync !== 'function') {
+      throw new Error('当前原生包不支持 CoreML 模型编译校验，请重新构建安装 App 后重试');
+    }
+    return nativeModule.compileNimaModelAsync(sourceUri, destDirUri);
+  },
+
+  invalidateNimaCache(): void {
+    if (!nativeModule || typeof nativeModule.invalidateNimaCache !== 'function') {
+      return;
+    }
+    try {
+      nativeModule.invalidateNimaCache();
+    } catch {
+      // 忽略旧原生包或释放异常
+    }
   },
 };
 

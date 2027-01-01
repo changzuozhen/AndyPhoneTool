@@ -1,19 +1,52 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Alert,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 
 import { DeckHudBlueprintPreview } from '@/components/photo-cull/DeckHudBlueprintPreview';
 import { TimeAnchorModal } from '@/components/photo-cull/TimeAnchorModal';
 import { SectionHeader } from '@/components/SectionHeader';
 import {
   SettingsSubPageShell,
+  SettingsWebConfirmModal,
   SwitchRow,
   navigateSettingsBack,
   settingsSharedStyles as styles,
   useSettingsFeedback,
 } from '@/components/settings/SettingsSectionPrimitives';
 import { AppTheme, Primitives } from '@/constants/theme';
+import {
+  NIMA_MODEL_LICENSE_NOTICE,
+  createEmptyNimaModelsStatus,
+  formatShortSha256,
+  getNimaModelSpec,
+  hasConfiguredNimaDownload,
+  type NimaModelKind,
+  type NimaModelsStatus,
+} from '@/lib/photo-cull/nimaModelPolicy';
+import {
+  deleteNimaModels,
+  downloadNimaModel,
+  getNimaPlatformKey,
+  importNimaModelFromFile,
+  inspectNimaModelsStatus,
+  isNimaSandboxSupported,
+  loadQualityEnginePref,
+  saveQualityEnginePref,
+  subscribeNimaModelsStatus,
+  subscribeQualityEnginePref,
+} from '@/lib/photo-cull/nimaModelStore';
+import type { QualityEngineMode } from '@/lib/photo-cull/qualityScoring';
+import { formatBytesHuman } from '@/lib/storage/storagePolicy';
 import {
   DEFAULT_TIME_ANCHOR_CONFIG,
   TIME_ANCHOR_OVER_YEAR_LABELS,
@@ -138,10 +171,21 @@ const DECK_ACTION_DOCK_OPTIONS: readonly { value: DeckActionDockMode; label: str
   { value: 'hidden', label: '纯手势' },
 ];
 
+const QUALITY_ENGINE_OPTIONS: readonly {
+  value: QualityEngineMode;
+  label: string;
+  hint: string;
+}[] = [
+  { value: 'system', label: '系统引擎（默认）', hint: 'Laplacian + 曝光 + 闭眼' },
+  { value: 'nima', label: 'NIMA', hint: 'idealo 双模型评分' },
+  { value: 'compare', label: '双引擎对比', hint: '并排分数与一致率' },
+];
+
 export default function SettingsCullScreen() {
   const router = useRouter();
   const layout = useResponsiveLayout();
-  const { banner, showBanner, haptic, isMountedRef } = useSettingsFeedback();
+  const { banner, showBanner, webConfirm, setWebConfirm, haptic, isMountedRef } =
+    useSettingsFeedback();
 
   const [photoCullUi, setPhotoCullUi] = useState<GlobalPhotoCullUiPrefs>({
     prefs: {
@@ -165,6 +209,16 @@ export default function SettingsCullScreen() {
     open: boolean;
     editing: TimeAnchor | null;
   }>({ open: false, editing: null });
+  const [qualityEngine, setQualityEngine] = useState<QualityEngineMode>('system');
+  const [nimaStatus, setNimaStatus] = useState<NimaModelsStatus>(() =>
+    createEmptyNimaModelsStatus(isNimaSandboxSupported()),
+  );
+  const [nimaExpanded, setNimaExpanded] = useState(false);
+  const [nimaTargetKind, setNimaTargetKind] = useState<NimaModelKind>('technical');
+  const [nimaUrlInput, setNimaUrlInput] = useState('');
+  const [nimaShaInput, setNimaShaInput] = useState('');
+  const [nimaBusyAction, setNimaBusyAction] = useState<'download' | 'import' | 'delete' | null>(null);
+  const [nimaProgressText, setNimaProgressText] = useState<string | null>(null);
 
   const applyDeckDisplayState = useCallback((next: DeckDisplayConfig) => {
     deckDisplayRef.current = next;
@@ -172,15 +226,20 @@ export default function SettingsCullScreen() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [cullUi, nextDeckDisplay, nextAnchorCfg] = await Promise.all([
-      loadGlobalPhotoCullUiPrefs().catch(() => null),
-      loadDeckDisplayConfig().catch(() => null),
-      loadTimeAnchorConfig().catch(() => null),
-    ]);
+    const [cullUi, nextDeckDisplay, nextAnchorCfg, nextEngine, nextNimaStatus] =
+      await Promise.all([
+        loadGlobalPhotoCullUiPrefs().catch(() => null),
+        loadDeckDisplayConfig().catch(() => null),
+        loadTimeAnchorConfig().catch(() => null),
+        loadQualityEnginePref().catch(() => null),
+        inspectNimaModelsStatus().catch(() => null),
+      ]);
     if (!isMountedRef.current) return;
     if (cullUi) setPhotoCullUi(cullUi);
     if (nextDeckDisplay) applyDeckDisplayState(nextDeckDisplay);
     if (nextAnchorCfg) setTimeAnchorConfig(nextAnchorCfg);
+    if (nextEngine) setQualityEngine(nextEngine);
+    if (nextNimaStatus) setNimaStatus(nextNimaStatus);
   }, [applyDeckDisplayState, isMountedRef]);
 
   useEffect(() => {
@@ -193,10 +252,18 @@ export default function SettingsCullScreen() {
     const unsubAnchors = subscribeTimeAnchorConfig((next) => {
       if (isMountedRef.current) setTimeAnchorConfig(next);
     });
+    const unsubEngine = subscribeQualityEnginePref((next) => {
+      if (isMountedRef.current) setQualityEngine(next);
+    });
+    const unsubNima = subscribeNimaModelsStatus((next) => {
+      if (isMountedRef.current) setNimaStatus(next);
+    });
     return () => {
       unsubCull();
       unsubDeck();
       unsubAnchors();
+      unsubEngine();
+      unsubNima();
     };
   }, [applyDeckDisplayState, isMountedRef]);
 
@@ -346,6 +413,151 @@ export default function SettingsCullScreen() {
     },
     [haptic, isMountedRef, showBanner],
   );
+
+  const handleChangeQualityEngine = useCallback(
+    async (mode: QualityEngineMode) => {
+      haptic('selection');
+      setQualityEngine(mode);
+      try {
+        const saved = await saveQualityEnginePref(mode);
+        if (isMountedRef.current) setQualityEngine(saved);
+        if ((saved === 'nima' || saved === 'compare') && !nimaStatus.ready) {
+          showBanner(
+            'warn',
+            '已保存引擎偏好；NIMA 模型尚未就绪，扫描时将自动回退系统引擎，请先下载或导入模型',
+          );
+          setNimaExpanded(true);
+        } else {
+          const label =
+            saved === 'system' ? '系统引擎' : saved === 'nima' ? 'NIMA' : '双引擎对比';
+          showBanner('success', `智能初筛引擎已切换为「${label}」`);
+        }
+      } catch {
+        showBanner('danger', '保存智能初筛引擎偏好失败');
+      }
+    },
+    [haptic, isMountedRef, nimaStatus.ready, showBanner],
+  );
+
+  const handleDownloadNima = useCallback(async () => {
+    haptic('selection');
+    setNimaBusyAction('download');
+    setNimaProgressText('正在下载并校验…');
+    try {
+      const installed = await downloadNimaModel({
+        kind: nimaTargetKind,
+        url: nimaUrlInput.trim() || undefined,
+        expectedSha256: nimaShaInput.trim() || undefined,
+        onProgress: (written, total) => {
+          if (!isMountedRef.current) return;
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((written / total) * 100));
+            setNimaProgressText(`下载中 ${pct}%（${formatBytesHuman(written)}）`);
+          } else {
+            setNimaProgressText(`下载中 ${formatBytesHuman(written)}…`);
+          }
+        },
+      });
+      const updated = await inspectNimaModelsStatus();
+      if (isMountedRef.current) setNimaStatus(updated);
+      haptic('success');
+      showBanner(
+        'success',
+        `已校验并安装 NIMA ${nimaTargetKind === 'technical' ? '技术' : '美学'}模型（${formatBytesHuman(installed.sizeBytes)}）`,
+      );
+    } catch (err) {
+      haptic('warn');
+      showBanner(
+        'danger',
+        err instanceof Error ? err.message : '下载或校验 NIMA 模型失败',
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setNimaBusyAction(null);
+        setNimaProgressText(null);
+      }
+    }
+  }, [haptic, isMountedRef, nimaShaInput, nimaTargetKind, nimaUrlInput, showBanner]);
+
+  const handleImportNima = useCallback(async () => {
+    haptic('selection');
+    setNimaBusyAction('import');
+    setNimaProgressText('正在校验并导入…');
+    try {
+      const installed = await importNimaModelFromFile({
+        kind: nimaTargetKind,
+        expectedSha256: nimaShaInput.trim() || undefined,
+      });
+      if (!installed) return;
+      const updated = await inspectNimaModelsStatus();
+      if (isMountedRef.current) setNimaStatus(updated);
+      haptic('success');
+      showBanner(
+        'success',
+        nimaShaInput.trim()
+          ? `已校验 SHA-256 并导入 NIMA ${nimaTargetKind === 'technical' ? '技术' : '美学'}模型`
+          : `已导入 NIMA ${nimaTargetKind === 'technical' ? '技术' : '美学'}模型（${formatBytesHuman(installed.sizeBytes)}）`,
+      );
+    } catch (err) {
+      haptic('warn');
+      showBanner(
+        'danger',
+        err instanceof Error ? err.message : '导入 NIMA 模型失败',
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setNimaBusyAction(null);
+        setNimaProgressText(null);
+      }
+    }
+  }, [haptic, isMountedRef, nimaShaInput, nimaTargetKind, showBanner]);
+
+  const runDeleteNimaModels = useCallback(async () => {
+    setNimaBusyAction('delete');
+    try {
+      const { removedBytes } = await deleteNimaModels();
+      const updated = await inspectNimaModelsStatus();
+      if (isMountedRef.current) setNimaStatus(updated);
+      haptic('success');
+      showBanner(
+        'success',
+        removedBytes > 0
+          ? `已删除 NIMA 模型，释放 ${formatBytesHuman(removedBytes)}`
+          : '已清理 NIMA 模型目录',
+      );
+    } catch {
+      showBanner('danger', '删除 NIMA 模型失败');
+    } finally {
+      if (isMountedRef.current) setNimaBusyAction(null);
+    }
+  }, [haptic, isMountedRef, showBanner]);
+
+  const handleConfirmDeleteNima = useCallback(() => {
+    const title = '删除 NIMA 模型？';
+    const message =
+      '将从 App 沙盒中永久移除已安装的 NIMA 技术/美学模型权重，可随时重新下载或导入。不影响照片与质量索引。';
+    if (Platform.OS === 'web') {
+      setWebConfirm({
+        title,
+        message,
+        confirmLabel: '删除模型',
+        destructive: true,
+        onConfirm: runDeleteNimaModels,
+      });
+      return;
+    }
+    Alert.alert(title, message, [
+      { text: '取消', style: 'cancel' },
+      { text: '删除模型', style: 'destructive', onPress: () => void runDeleteNimaModels() },
+    ]);
+  }, [runDeleteNimaModels, setWebConfirm]);
+
+  const nimaPlatform = getNimaPlatformKey();
+  const activeNimaSpec = getNimaModelSpec(nimaPlatform, nimaTargetKind);
+  const activeManifestConfigured = hasConfiguredNimaDownload(activeNimaSpec);
+  const hasAnyNimaFiles =
+    nimaStatus.totalBytes > 0 || nimaStatus.technical.present || nimaStatus.aesthetic.present;
+  const nimaBusy = nimaBusyAction !== null;
 
   return (
     <SettingsSubPageShell
@@ -1017,6 +1229,283 @@ export default function SettingsCullScreen() {
       </View>
 
       <View style={styles.section}>
+        <SectionHeader title="智能初筛引擎" />
+        <View style={styles.card}>
+          <View style={styles.optionGroup}>
+            <Text style={styles.subLabel}>初筛检测引擎</Text>
+            <View style={styles.pillRow}>
+              {QUALITY_ENGINE_OPTIONS.map((item) => {
+                const active = qualityEngine === item.value;
+                return (
+                  <Pressable
+                    key={item.value}
+                    style={({ pressed }) => [
+                      styles.wideOptionPill,
+                      active && styles.optionPillActive,
+                      pressed && styles.pressed,
+                    ]}
+                    onPress={() => void handleChangeQualityEngine(item.value)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text
+                      style={[
+                        styles.optionPillText,
+                        active && styles.optionPillTextActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {item.label}
+                    </Text>
+                    <Text style={styles.optionPillHint} numberOfLines={1}>
+                      {item.hint}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={styles.metaCaption}>
+              {qualityEngine === 'compare'
+                ? '双引擎对比会在审片角标与疑点总览中并排显示系统与 NIMA 分数及一致率（两模型均就绪时生效）。'
+                : qualityEngine === 'nima'
+                  ? '优先使用 NIMA 模型评分；模型未就绪时扫描自动回退至系统引擎，不会中断初筛。'
+                  : '默认仅使用系统能力（灰度 Laplacian 清晰度、曝光直方图、端侧闭眼，iOS 18+ 附加系统美学分）。'}
+            </Text>
+          </View>
+
+          <View style={styles.divider} />
+
+          <View style={nimaStyles.statusBox}>
+            <View style={nimaStyles.statusHead}>
+              <Text style={styles.deckSubTitle}>NIMA 模型（idealo · Apache-2.0）</Text>
+              <View
+                style={[
+                  styles.statusBadge,
+                  {
+                    backgroundColor: nimaStatus.ready
+                      ? 'rgba(74,222,128,0.14)'
+                      : hasAnyNimaFiles
+                        ? 'rgba(255,179,71,0.14)'
+                        : 'rgba(148,163,184,0.14)',
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.statusBadgeText,
+                    {
+                      color: nimaStatus.ready
+                        ? AppTheme.success
+                        : hasAnyNimaFiles
+                          ? AppTheme.accentWarm
+                          : AppTheme.textSecondary,
+                    },
+                  ]}
+                >
+                  {!nimaStatus.platformSupported
+                    ? '当前平台不可用'
+                    : nimaStatus.ready
+                      ? '已就绪'
+                      : hasAnyNimaFiles
+                        ? '部分已安装'
+                        : '未下载'}
+                </Text>
+              </View>
+            </View>
+
+            <Text style={styles.metaCaption}>
+              技术模型：{nimaStatus.technical.present ? `已安装（${formatBytesHuman(nimaStatus.technical.sizeBytes)}）` : '未安装'}
+              {' · '}
+              美学模型：{nimaStatus.aesthetic.present ? `已安装（${formatBytesHuman(nimaStatus.aesthetic.sizeBytes)}）` : '未安装'}
+              {nimaStatus.totalBytes > 0 ? ` · 共 ${formatBytesHuman(nimaStatus.totalBytes)}` : ''}
+            </Text>
+
+            {nimaStatus.technical.sha256 || nimaStatus.aesthetic.sha256 ? (
+              <Text style={nimaStyles.shaCaption}>
+                已校验摘要：tech {formatShortSha256(nimaStatus.technical.sha256)} · aes{' '}
+                {formatShortSha256(nimaStatus.aesthetic.sha256)}
+              </Text>
+            ) : null}
+
+            {nimaStatus.platformSupported ? (
+              <>
+                <View style={[styles.dualBtnRow, layout.isCompact && styles.dualBtnColumn]}>
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.primaryOutlineBtn,
+                      !layout.isCompact && styles.flexBtn,
+                      pressed && styles.pressed,
+                    ]}
+                    onPress={() => {
+                      haptic('selection');
+                      setNimaExpanded((prev) => !prev);
+                    }}
+                  >
+                    <Ionicons
+                      name={nimaExpanded ? 'chevron-up' : 'cloud-download-outline'}
+                      size={15}
+                      color={AppTheme.accent}
+                    />
+                    <Text style={styles.primaryOutlineBtnText}>
+                      {nimaExpanded ? '收起下载/导入' : '按需下载 / 导入模型'}
+                    </Text>
+                  </Pressable>
+                  {hasAnyNimaFiles ? (
+                    <Pressable
+                      disabled={nimaBusy}
+                      style={({ pressed }) => [
+                        styles.dangerBtn,
+                        !layout.isCompact && styles.flexBtn,
+                        pressed && styles.pressed,
+                        nimaBusy && styles.disabledOpacity,
+                      ]}
+                      onPress={handleConfirmDeleteNima}
+                    >
+                      {nimaBusyAction === 'delete' ? (
+                        <ActivityIndicator size="small" color={AppTheme.danger} />
+                      ) : (
+                        <Ionicons name="trash-outline" size={15} color={AppTheme.danger} />
+                      )}
+                      <Text style={styles.dangerBtnText}>删除 NIMA 模型</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {nimaExpanded ? (
+                  <View style={nimaStyles.panel}>
+                    <Text style={styles.metaCaption}>
+                      {activeManifestConfigured
+                        ? '已检测到清单直连配置，点击即可经 HTTPS 下载并强制校验 SHA-256。'
+                        : `当前未预置官方 CDN 直链（避免内置未校验权重）。请填入自建 HTTPS 镜像 URL 与期望 64 位 SHA-256 下载，或从本地导入 ${nimaPlatform === 'ios' ? '.mlmodel' : '.tflite'} 文件。`}
+                    </Text>
+
+                    <View style={styles.pillRow}>
+                      {(['technical', 'aesthetic'] as const).map((kind) => {
+                        const active = nimaTargetKind === kind;
+                        return (
+                          <Pressable
+                            key={kind}
+                            style={({ pressed }) => [
+                              styles.compactOptionPill,
+                              active && styles.optionPillActive,
+                              pressed && styles.pressed,
+                            ]}
+                            onPress={() => {
+                              haptic('selection');
+                              setNimaTargetKind(kind);
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.optionPillText,
+                                active && styles.optionPillTextActive,
+                              ]}
+                            >
+                              {kind === 'technical' ? '技术模型 (Technical)' : '美学模型 (Aesthetic)'}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+
+                    <View style={nimaStyles.inputGroup}>
+                      <Text style={styles.subLabel}>
+                        HTTPS 下载地址（仅允许公网 HTTPS，禁私网/localhost）
+                      </Text>
+                      <TextInput
+                        style={nimaStyles.input}
+                        value={nimaUrlInput}
+                        onChangeText={setNimaUrlInput}
+                        placeholder={
+                          activeManifestConfigured
+                            ? '留空使用预置 manifest 地址'
+                            : `https://.../nima_${nimaTargetKind}.${nimaPlatform === 'ios' ? 'mlmodel' : 'tflite'}`
+                        }
+                        placeholderTextColor={AppTheme.textSecondary}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!nimaBusy}
+                      />
+                    </View>
+
+                    <View style={nimaStyles.inputGroup}>
+                      <Text style={styles.subLabel}>
+                        期望 SHA-256（下载必填；本地导入填写后将强制校验）
+                      </Text>
+                      <TextInput
+                        style={[nimaStyles.input, styles.mono]}
+                        value={nimaShaInput}
+                        onChangeText={setNimaShaInput}
+                        placeholder="64 位十六进制 SHA-256 摘要"
+                        placeholderTextColor={AppTheme.textSecondary}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!nimaBusy}
+                      />
+                    </View>
+
+                    {nimaProgressText ? (
+                      <Text style={nimaStyles.progressText}>{nimaProgressText}</Text>
+                    ) : null}
+
+                    <View style={[styles.dualBtnRow, layout.isCompact && styles.dualBtnColumn]}>
+                      <Pressable
+                        disabled={
+                          nimaBusy || (!activeManifestConfigured && (!nimaUrlInput.trim() || !nimaShaInput.trim()))
+                        }
+                        style={({ pressed }) => [
+                          styles.primaryOutlineBtn,
+                          !layout.isCompact && styles.flexBtn,
+                          pressed && styles.pressed,
+                          (nimaBusy ||
+                            (!activeManifestConfigured &&
+                              (!nimaUrlInput.trim() || !nimaShaInput.trim()))) &&
+                            styles.disabledOpacity,
+                        ]}
+                        onPress={() => void handleDownloadNima()}
+                      >
+                        {nimaBusyAction === 'download' ? (
+                          <ActivityIndicator size="small" color={AppTheme.accent} />
+                        ) : (
+                          <Ionicons name="download-outline" size={15} color={AppTheme.accent} />
+                        )}
+                        <Text style={styles.primaryOutlineBtnText}>校验并下载</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={nimaBusy}
+                        style={({ pressed }) => [
+                          styles.secondaryBtn,
+                          !layout.isCompact && styles.flexBtn,
+                          pressed && styles.pressed,
+                          nimaBusy && styles.disabledOpacity,
+                        ]}
+                        onPress={() => void handleImportNima()}
+                      >
+                        {nimaBusyAction === 'import' ? (
+                          <ActivityIndicator size="small" color={AppTheme.textPrimary} />
+                        ) : (
+                          <Ionicons name="folder-open-outline" size={15} color={AppTheme.textPrimary} />
+                        )}
+                        <Text style={styles.secondaryBtnText}>从本地导入</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
+              </>
+            ) : (
+              <Text style={styles.metaCaption}>
+                Web 端不支持端侧模型沙盒与 CoreML/LiteRT 推理，仅可使用演示沙盒或系统模式。
+              </Text>
+            )}
+          </View>
+
+          <View style={nimaStyles.licenseBox}>
+            <Text style={nimaStyles.licenseText}>{NIMA_MODEL_LICENSE_NOTICE}</Text>
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.section}>
         <SectionHeader title="时间基准（宝宝月龄 / 纪念日）" />
         <View style={styles.card}>
           <Text style={styles.metaCaption}>
@@ -1135,6 +1624,11 @@ export default function SettingsCullScreen() {
         onDelete={(id) => void handleDeleteTimeAnchor(id)}
         onClose={() => setAnchorModalState({ open: false, editing: null })}
       />
+
+      <SettingsWebConfirmModal
+        webConfirm={webConfirm}
+        onClose={() => setWebConfirm(null)}
+      />
     </SettingsSubPageShell>
   );
 }
@@ -1195,5 +1689,62 @@ const anchorStyles = StyleSheet.create({
   addBtn: {
     borderColor: Primitives.amber.border,
     backgroundColor: Primitives.amber.softBg,
+  },
+});
+
+const nimaStyles = StyleSheet.create({
+  statusBox: {
+    gap: 10,
+  },
+  statusHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  shaCaption: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  panel: {
+    gap: 10,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: AppTheme.background,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppTheme.border,
+  },
+  inputGroup: {
+    gap: 5,
+  },
+  input: {
+    height: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surface,
+    color: AppTheme.textPrimary,
+    paddingHorizontal: 10,
+    fontSize: 12.5,
+  },
+  progressText: {
+    color: AppTheme.accent,
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  licenseBox: {
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: AppTheme.background,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppTheme.border,
+  },
+  licenseText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
   },
 });

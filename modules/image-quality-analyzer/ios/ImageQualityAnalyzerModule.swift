@@ -1,5 +1,7 @@
 import Accelerate
 import CoreGraphics
+import CoreML
+import CryptoKit
 import ExpoModulesCore
 import Foundation
 import ImageIO
@@ -13,6 +15,12 @@ private let kMaxMaxDimension = 2048
 private let kRegionTargetLongSide = 256
 private let kClipHighThreshold = 250
 private let kClipLowThreshold = 5
+private let kNimaModelsDirName = "nima-models"
+private let kNimaTechnicalRawName = "nima_technical.mlmodel"
+private let kNimaTechnicalCompiledName = "nima_technical.mlmodelc"
+private let kNimaAestheticRawName = "nima_aesthetic.mlmodel"
+private let kNimaAestheticCompiledName = "nima_aesthetic.mlmodelc"
+private let kSha256ChunkBytes = 1024 * 1024
 
 /// Rec.601 luma weights summing to 256 for RGBA8888 byte order [R, G, B, A].
 private let kLumaMatrixRGBA: [Int16] = [77, 150, 29, 0]
@@ -28,6 +36,8 @@ private enum QualityAnalyzerError: Error {
   case permissionDenied(String)
   case assetNotFound(String)
   case decodeFailed(String)
+  case hashFailed(String)
+  case modelCompileFailed(String)
 
   var code: String {
     switch self {
@@ -35,6 +45,8 @@ private enum QualityAnalyzerError: Error {
     case .permissionDenied: return "ERR_PERMISSION_DENIED"
     case .assetNotFound: return "ERR_ASSET_NOT_FOUND"
     case .decodeFailed: return "ERR_IMAGE_DECODE"
+    case .hashFailed: return "ERR_HASH_FAILED"
+    case .modelCompileFailed: return "ERR_MODEL_COMPILE"
     }
   }
 
@@ -43,9 +55,318 @@ private enum QualityAnalyzerError: Error {
     case .invalidArgument(let msg),
          .permissionDenied(let msg),
          .assetNotFound(let msg),
-         .decodeFailed(let msg):
+         .decodeFailed(let msg),
+         .hashFailed(let msg),
+         .modelCompileFailed(let msg):
       return msg
     }
+  }
+}
+
+private func resolveLocalFileURL(from rawUri: String) -> URL? {
+  let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return nil }
+  if let parsed = URL(string: trimmed), parsed.isFileURL {
+    return parsed
+  }
+  if trimmed.hasPrefix("/") {
+    return URL(fileURLWithPath: trimmed)
+  }
+  return nil
+}
+
+private func computeStreamingFileSha256(at url: URL) -> Result<String, QualityAnalyzerError> {
+  var isDir: ObjCBool = false
+  guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+    return .failure(.assetNotFound("Target file does not exist for SHA-256 computation."))
+  }
+  guard let stream = InputStream(url: url) else {
+    return .failure(.hashFailed("Failed to open input stream for SHA-256 computation."))
+  }
+  stream.open()
+  defer { stream.close() }
+
+  var hasher = SHA256()
+  var buffer = [UInt8](repeating: 0, count: kSha256ChunkBytes)
+
+  while true {
+    let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+      guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+      return stream.read(ptr, maxLength: kSha256ChunkBytes)
+    }
+    if bytesRead > 0 {
+      buffer.withUnsafeBytes { rawBuf in
+        let slice = UnsafeRawBufferPointer(start: rawBuf.baseAddress, count: bytesRead)
+        hasher.update(bufferPointer: slice)
+      }
+    } else if bytesRead == 0 {
+      break
+    } else {
+      return .failure(.hashFailed("Stream read error while computing SHA-256."))
+    }
+  }
+
+  let digest = hasher.finalize()
+  let hex = digest.map { String(format: "%02x", $0) }.joined()
+  return .success(hex)
+}
+
+private func compileCoreMLModel(sourceURL: URL, destDirURL: URL) -> Result<String, QualityAnalyzerError> {
+  let fm = FileManager.default
+  guard fm.fileExists(atPath: sourceURL.path) else {
+    return .failure(.assetNotFound("Source model file does not exist."))
+  }
+
+  do {
+    let ext = sourceURL.pathExtension.lowercased()
+    let config = MLModelConfiguration()
+    config.computeUnits = .all
+
+    let compiledTempURL: URL
+    var ownsTempURL = false
+
+    if ext == "mlmodelc" {
+      compiledTempURL = sourceURL
+    } else {
+      compiledTempURL = try MLModel.compileModel(at: sourceURL)
+      ownsTempURL = true
+    }
+
+    // Validate model can be loaded before swapping into destination.
+    _ = try MLModel(contentsOf: compiledTempURL, configuration: config)
+
+    let parentDir = destDirURL.deletingLastPathComponent()
+    if !fm.fileExists(atPath: parentDir.path) {
+      try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+    }
+
+    let backupURL = parentDir.appendingPathComponent("\(destDirURL.lastPathComponent).bak")
+    if fm.fileExists(atPath: backupURL.path) {
+      try? fm.removeItem(at: backupURL)
+    }
+
+    if sourceURL.standardizedFileURL != destDirURL.standardizedFileURL {
+      if fm.fileExists(atPath: destDirURL.path) {
+        try fm.moveItem(at: destDirURL, to: backupURL)
+      }
+      do {
+        if ownsTempURL {
+          try fm.moveItem(at: compiledTempURL, to: destDirURL)
+        } else {
+          try fm.copyItem(at: compiledTempURL, to: destDirURL)
+        }
+        if fm.fileExists(atPath: backupURL.path) {
+          try? fm.removeItem(at: backupURL)
+        }
+      } catch {
+        if fm.fileExists(atPath: backupURL.path) && !fm.fileExists(atPath: destDirURL.path) {
+          try? fm.moveItem(at: backupURL, to: destDirURL)
+        }
+        if ownsTempURL {
+          try? fm.removeItem(at: compiledTempURL)
+        }
+        throw error
+      }
+    }
+
+    return .success(destDirURL.absoluteString)
+  } catch {
+    return .failure(.modelCompileFailed("CoreML model compilation failed: \(error.localizedDescription)"))
+  }
+}
+
+private func computeNimaExpectedScore(from rawScores: [Double]) -> Double? {
+  guard !rawScores.isEmpty else { return nil }
+  if rawScores.count == 1 {
+    let v = rawScores[0]
+    guard v.isFinite else { return nil }
+    return min(10.0, max(1.0, v))
+  }
+  guard rawScores.count == 10 else { return nil }
+  guard rawScores.allSatisfy({ $0.isFinite }) else { return nil }
+
+  let allNonNegative = rawScores.allSatisfy { $0 >= 0.0 }
+  let sum = rawScores.reduce(0.0, +)
+  let probs: [Double]
+  if allNonNegative && sum > 0.98 && sum < 1.02 {
+    probs = rawScores.map { $0 / sum }
+  } else {
+    guard let maxLogit = rawScores.max() else { return nil }
+    let exps = rawScores.map { exp($0 - maxLogit) }
+    let expSum = exps.reduce(0.0, +)
+    guard expSum.isFinite, expSum > 0 else { return nil }
+    probs = exps.map { $0 / expSum }
+  }
+
+  var expected = 0.0
+  for i in 0..<10 {
+    expected += Double(i + 1) * probs[i]
+  }
+  guard expected.isFinite else { return nil }
+  return min(10.0, max(1.0, expected))
+}
+
+private func extractDoubleArray(from multiArray: MLMultiArray) -> [Double] {
+  let count = multiArray.count
+  guard count > 0, count <= 1024 else { return [] }
+  var values = [Double]()
+  values.reserveCapacity(count)
+  for idx in 0..<count {
+    values.append(multiArray[idx].doubleValue)
+  }
+  return values
+}
+
+private final class NimaModelRuntime {
+  static let shared = NimaModelRuntime()
+
+  private struct CachedEntry {
+    let model: VNCoreMLModel
+    let modifiedAt: Date?
+  }
+
+  private let lock = NSLock()
+  private var technicalEntry: CachedEntry?
+  private var aestheticEntry: CachedEntry?
+
+  private func modelsDirectoryURL() -> URL? {
+    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+      .appendingPathComponent(kNimaModelsDirName, isDirectory: true)
+  }
+
+  func invalidate() {
+    lock.lock()
+    technicalEntry = nil
+    aestheticEntry = nil
+    lock.unlock()
+  }
+
+  private func resolveCompiledURL(rawName: String, compiledName: String) -> URL? {
+    guard let dir = modelsDirectoryURL() else { return nil }
+    let fm = FileManager.default
+    let compiledURL = dir.appendingPathComponent(compiledName, isDirectory: true)
+    if fm.fileExists(atPath: compiledURL.path) {
+      return compiledURL
+    }
+    let rawURL = dir.appendingPathComponent(rawName, isDirectory: false)
+    if fm.fileExists(atPath: rawURL.path) {
+      if case .success = compileCoreMLModel(sourceURL: rawURL, destDirURL: compiledURL) {
+        try? fm.removeItem(at: rawURL)
+        return compiledURL
+      }
+    }
+    return nil
+  }
+
+  private func loadModel(
+    rawName: String,
+    compiledName: String,
+    cached: inout CachedEntry?
+  ) -> VNCoreMLModel? {
+    guard let compiledURL = resolveCompiledURL(rawName: rawName, compiledName: compiledName) else {
+      cached = nil
+      return nil
+    }
+    let attrs = try? FileManager.default.attributesOfItem(atPath: compiledURL.path)
+    let modDate = attrs?[.modificationDate] as? Date
+    if let existing = cached, existing.modifiedAt == modDate {
+      return existing.model
+    }
+    do {
+      let config = MLModelConfiguration()
+      config.computeUnits = .all
+      let mlModel = try MLModel(contentsOf: compiledURL, configuration: config)
+      let vnModel = try VNCoreMLModel(for: mlModel)
+      cached = CachedEntry(model: vnModel, modifiedAt: modDate)
+      return vnModel
+    } catch {
+      cached = nil
+      return nil
+    }
+  }
+
+  private func runSingleScore(model: VNCoreMLModel, cgImage: CGImage) -> Double? {
+    let request = VNCoreMLRequest(model: model)
+    request.imageCropAndScaleOption = .scaleFill
+    let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+    do {
+      try handler.perform([request])
+    } catch {
+      return nil
+    }
+
+    if let observations = request.results as? [VNCoreMLFeatureValueObservation],
+       let multiArray = observations.first?.featureValue.multiArrayValue {
+      return computeNimaExpectedScore(from: extractDoubleArray(from: multiArray))
+    }
+
+    if let classifications = request.results as? [VNClassificationObservation], !classifications.isEmpty {
+      let ordered = classifications.sorted { a, b in
+        (Int(a.identifier) ?? 0) < (Int(b.identifier) ?? 0)
+      }
+      let scores = ordered.map { Double($0.confidence) }
+      return computeNimaExpectedScore(from: scores)
+    }
+
+    return nil
+  }
+
+  func evaluate(cgImage: CGImage, regions: [QualityRegionInput]) -> [String: Any]? {
+    lock.lock()
+    let techModel = loadModel(
+      rawName: kNimaTechnicalRawName,
+      compiledName: kNimaTechnicalCompiledName,
+      cached: &technicalEntry
+    )
+    let aesModel = loadModel(
+      rawName: kNimaAestheticRawName,
+      compiledName: kNimaAestheticCompiledName,
+      cached: &aestheticEntry
+    )
+    lock.unlock()
+
+    guard let techModel, let aesModel else {
+      return nil
+    }
+    guard let technical = runSingleScore(model: techModel, cgImage: cgImage),
+          let aesthetic = runSingleScore(model: aesModel, cgImage: cgImage) else {
+      return nil
+    }
+
+    var payload: [String: Any] = [
+      "technical": technical,
+      "aesthetic": aesthetic,
+    ]
+
+    if !regions.isEmpty {
+      let imgW = cgImage.width
+      let imgH = cgImage.height
+      var regionScores: [Double] = []
+      regionScores.reserveCapacity(regions.count)
+      var allSucceeded = true
+      for region in regions {
+        let rx = clamp01(region.x)
+        let ry = clamp01(region.y)
+        let rw = clamp01(min(region.width, 1.0 - rx))
+        let rh = clamp01(min(region.height, 1.0 - ry))
+        let x0 = max(0, min(imgW - 1, Int((rx * Double(imgW)).rounded(.down))))
+        let y0 = max(0, min(imgH - 1, Int((ry * Double(imgH)).rounded(.down))))
+        let x1 = max(x0, min(imgW, Int(((rx + rw) * Double(imgW)).rounded(.up))))
+        let y1 = max(y0, min(imgH, Int(((ry + rh) * Double(imgH)).rounded(.up))))
+        let cropRect = CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+        guard let cropped = cgImage.cropping(to: cropRect),
+              let score = runSingleScore(model: techModel, cgImage: cropped) else {
+          allSucceeded = false
+          break
+        }
+        regionScores.append(score)
+      }
+      if allSucceeded, regionScores.count == regions.count {
+        payload["regionTechnical"] = regionScores
+      }
+    }
+
+    return payload
   }
 }
 
@@ -631,6 +952,48 @@ public final class ImageQualityAnalyzerModule: Module {
       return false
     }
 
+    Function("invalidateNimaCache") {
+      NimaModelRuntime.shared.invalidate()
+    }
+
+    AsyncFunction("computeFileSha256Async") { (fileUri: String, promise: Promise) in
+      guard let fileURL = resolveLocalFileURL(from: fileUri) else {
+        promise.reject(
+          QualityAnalyzerError.invalidArgument("Unsupported fileUri for SHA-256 computation.").code,
+          "Unsupported fileUri for SHA-256 computation."
+        )
+        return
+      }
+      self.analysisQueue.async {
+        switch computeStreamingFileSha256(at: fileURL) {
+        case .success(let hex):
+          promise.resolve(hex)
+        case .failure(let err):
+          promise.reject(err.code, err.message)
+        }
+      }
+    }
+
+    AsyncFunction("compileNimaModelAsync") { (sourceUri: String, destDirUri: String, promise: Promise) in
+      guard let sourceURL = resolveLocalFileURL(from: sourceUri),
+            let destDirURL = resolveLocalFileURL(from: destDirUri) else {
+        promise.reject(
+          QualityAnalyzerError.invalidArgument("Invalid sourceUri or destDirUri for CoreML compilation.").code,
+          "Invalid sourceUri or destDirUri for CoreML compilation."
+        )
+        return
+      }
+      self.analysisQueue.async {
+        switch compileCoreMLModel(sourceURL: sourceURL, destDirURL: destDirURL) {
+        case .success(let destAbsolute):
+          NimaModelRuntime.shared.invalidate()
+          promise.resolve(destAbsolute)
+        case .failure(let err):
+          promise.reject(err.code, err.message)
+        }
+      }
+    }
+
     AsyncFunction("analyzeQualityAsync") { (options: [String: Any], promise: Promise) in
       let assetId = (options["assetId"] as? String) ?? ""
       let fileUri = (options["fileUri"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -640,6 +1003,7 @@ public final class ImageQualityAnalyzerModule: Module {
       let regions = parseRegions(from: options["regions"])
       let engines = Set((options["engines"] as? [String]) ?? [])
       let wantAesthetics = engines.contains("aesthetics")
+      let wantNima = engines.contains("nima")
 
       let hasFileUri = !(fileUri?.isEmpty ?? true)
       let hasLocalId = !(localIdentifier?.isEmpty ?? true)
@@ -681,18 +1045,18 @@ public final class ImageQualityAnalyzerModule: Module {
           return
         }
 
-        let needCGImageForAesthetics: Bool
+        let needCGImage: Bool
         if #available(iOS 18.0, *) {
-          needCGImageForAesthetics = wantAesthetics
+          needCGImage = wantAesthetics || wantNima
         } else {
-          needCGImageForAesthetics = false
+          needCGImage = wantNima
         }
 
         let upright: UprightRGBAImage
         switch renderUprightRGBA(
           source: loadedSource,
           maxDimension: maxDimension,
-          includeCGImage: needCGImageForAesthetics
+          includeCGImage: needCGImage
         ) {
         case .success(let img):
           upright = img
@@ -733,7 +1097,7 @@ public final class ImageQualityAnalyzerModule: Module {
           height: upright.height
         )
 
-        let basePayload: [String: Any] = [
+        var basePayload: [String: Any] = [
           "assetId": assetId,
           "globalSharpness": globalSharpness,
           "regionSharpness": regionSharpness,
@@ -742,16 +1106,16 @@ public final class ImageQualityAnalyzerModule: Module {
           "meanLuma": exposure.meanLuma,
         ]
 
+        // NIMA inference is optional: silently omit `nima` if models are absent or fail.
+        if wantNima, let cgImage = upright.cgImage,
+           let nimaPayload = NimaModelRuntime.shared.evaluate(cgImage: cgImage, regions: regions) {
+          basePayload["nima"] = nimaPayload
+        }
+
         if #available(iOS 18.0, *), wantAesthetics, let cgImage = upright.cgImage {
+          let payloadSnapshot = basePayload
           Task.detached(priority: .userInitiated) {
-            var finalPayload: [String: Any] = [
-              "assetId": assetId,
-              "globalSharpness": globalSharpness,
-              "regionSharpness": regionSharpness,
-              "clipHigh": exposure.clipHigh,
-              "clipLow": exposure.clipLow,
-              "meanLuma": exposure.meanLuma,
-            ]
+            var finalPayload = payloadSnapshot
             do {
               let request = CalculateImageAestheticsScoresRequest()
               let observation = try await request.perform(on: cgImage, orientation: .up)

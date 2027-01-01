@@ -14,9 +14,13 @@ import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import kotlin.math.ceil
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -30,6 +34,11 @@ private const val CLIP_LOW_LUMA_THRESHOLD = 5
 private const val LUMA_WEIGHT_R = 0.299f
 private const val LUMA_WEIGHT_G = 0.587f
 private const val LUMA_WEIGHT_B = 0.114f
+private const val NIMA_MODELS_DIR_NAME = "nima-models"
+private const val NIMA_TECHNICAL_FILE = "nima_technical.tflite"
+private const val NIMA_AESTHETIC_FILE = "nima_aesthetic.tflite"
+private const val NIMA_INPUT_SIZE = 224
+private const val SHA256_BUFFER_BYTES = 64 * 1024
 
 private data class NormalizedRegion(
   val x: Double,
@@ -66,6 +75,29 @@ class ImageQualityAnalyzerModule : Module() {
       false
     }
 
+    Function("invalidateNimaCache") {
+      nimaRunner.invalidate()
+    }
+
+    AsyncFunction("computeFileSha256Async") { fileUri: String, promise: Promise ->
+      try {
+        workerExecutor.execute {
+          handleComputeSha256(fileUri, promise)
+        }
+      } catch (e: RejectedExecutionException) {
+        promise.reject(
+          "IMAGE_QUALITY_EXECUTOR_ERROR",
+          "Image quality analyzer executor is unavailable.",
+          e,
+        )
+      }
+    }
+
+    AsyncFunction("compileNimaModelAsync") { sourceUri: String, _destDirUri: String, promise: Promise ->
+      // Android LiteRT/TFLite models do not require ahead-of-time CoreML compilation.
+      promise.resolve(sourceUri)
+    }
+
     AsyncFunction("analyzeQualityAsync") { options: Map<String, Any?>, promise: Promise ->
       val assetId = (options["assetId"] as? String) ?: ""
       val fileUri = (options["fileUri"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
@@ -73,6 +105,11 @@ class ImageQualityAnalyzerModule : Module() {
       val maxDimension = ((options["maxDimension"] as? Number)?.toInt() ?: DEFAULT_MAX_DIMENSION)
         .coerceIn(MIN_MAX_DIMENSION, MAX_MAX_DIMENSION)
       val regions = parseRegions(options["regions"])
+      val engines = (options["engines"] as? List<*>)
+        ?.mapNotNull { it as? String }
+        ?.toSet()
+        ?: emptySet()
+      val wantNima = engines.contains("nima")
 
       if (fileUri == null && localIdentifier == null) {
         promise.reject(
@@ -91,6 +128,7 @@ class ImageQualityAnalyzerModule : Module() {
             localIdentifier = localIdentifier,
             maxDimension = maxDimension,
             regions = regions,
+            wantNima = wantNima,
             promise = promise,
           )
         }
@@ -104,7 +142,43 @@ class ImageQualityAnalyzerModule : Module() {
     }
 
     OnDestroy {
+      nimaRunner.invalidate()
       workerExecutor.shutdownNow()
+    }
+  }
+
+  private val nimaRunner = NimaReflectiveRunner()
+
+  private fun handleComputeSha256(rawUri: String, promise: Promise) {
+    try {
+      val trimmed = rawUri.trim()
+      val path = when {
+        trimmed.startsWith("file://") -> Uri.parse(trimmed).path
+        trimmed.startsWith("/") -> trimmed
+        else -> null
+      }
+      if (path.isNullOrBlank()) {
+        promise.reject("ERR_INVALID_ARGUMENT", "Unsupported fileUri for SHA-256 computation.", null)
+        return
+      }
+      val file = File(path)
+      if (!file.exists() || !file.isFile) {
+        promise.reject("ERR_ASSET_NOT_FOUND", "Target file does not exist for SHA-256 computation.", null)
+        return
+      }
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(SHA256_BUFFER_BYTES)
+      FileInputStream(file).use { input ->
+        while (true) {
+          val read = input.read(buffer)
+          if (read <= 0) break
+          digest.update(buffer, 0, read)
+        }
+      }
+      val hex = digest.digest().joinToString("") { "%02x".format(it) }
+      promise.resolve(hex)
+    } catch (t: Throwable) {
+      promise.reject("ERR_HASH_FAILED", t.message ?: "Failed to compute SHA-256.", t)
     }
   }
 
@@ -114,6 +188,7 @@ class ImageQualityAnalyzerModule : Module() {
     localIdentifier: String?,
     maxDimension: Int,
     regions: List<NormalizedRegion>,
+    wantNima: Boolean,
     promise: Promise,
   ) {
     val startedAtNs = System.nanoTime()
@@ -134,19 +209,28 @@ class ImageQualityAnalyzerModule : Module() {
 
       val globalAnalysis = analyzeBitmapLumaAndSharpness(loadedBitmap)
       val regionSharpness = computeRegionSharpnessList(loadedBitmap, regions)
+      val nimaPayload = if (wantNima) {
+        appContext.reactContext?.filesDir?.let { filesDir ->
+          nimaRunner.evaluate(filesDir, loadedBitmap, regions)
+        }
+      } else {
+        null
+      }
       val elapsedMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).toInt().coerceAtLeast(0)
 
-      promise.resolve(
-        mapOf(
-          "assetId" to assetId,
-          "globalSharpness" to globalAnalysis.sharpness,
-          "regionSharpness" to regionSharpness,
-          "clipHigh" to globalAnalysis.clipHigh,
-          "clipLow" to globalAnalysis.clipLow,
-          "meanLuma" to globalAnalysis.meanLuma,
-          "durationMs" to elapsedMs,
-        ),
+      val payload = mutableMapOf<String, Any>(
+        "assetId" to assetId,
+        "globalSharpness" to globalAnalysis.sharpness,
+        "regionSharpness" to regionSharpness,
+        "clipHigh" to globalAnalysis.clipHigh,
+        "clipLow" to globalAnalysis.clipLow,
+        "meanLuma" to globalAnalysis.meanLuma,
+        "durationMs" to elapsedMs,
       )
+      if (nimaPayload != null) {
+        payload["nima"] = nimaPayload
+      }
+      promise.resolve(payload)
     } catch (oom: OutOfMemoryError) {
       promise.reject(
         "IMAGE_QUALITY_OOM_ERROR",
@@ -471,5 +555,223 @@ class ImageQualityAnalyzerModule : Module() {
     val mean = sum / count.toDouble()
     val variance = (sumSq / count.toDouble()) - (mean * mean)
     return if (variance.isFinite() && variance > 0.0) variance else 0.0
+  }
+}
+
+/**
+ * Optional reflective LiteRT / TFLite interpreter loader.
+ * Adds zero compile-time dependency and zero APK bloat; silently returns null when
+ * no interpreter runtime is bundled or when model files are absent in sandbox.
+ */
+private class NimaReflectiveRunner {
+  private class CachedInterpreter(
+    val instance: Any,
+    val runMethod: java.lang.reflect.Method,
+    val closeMethod: java.lang.reflect.Method?,
+    val lastModified: Long,
+  )
+
+  private val lock = Any()
+  private var technicalCached: CachedInterpreter? = null
+  private var aestheticCached: CachedInterpreter? = null
+  private var interpreterClassChecked = false
+  private var interpreterClass: Class<*>? = null
+
+  fun invalidate() {
+    synchronized(lock) {
+      closeQuietly(technicalCached)
+      closeQuietly(aestheticCached)
+      technicalCached = null
+      aestheticCached = null
+    }
+  }
+
+  private fun closeQuietly(entry: CachedInterpreter?) {
+    if (entry == null) return
+    try {
+      entry.closeMethod?.invoke(entry.instance)
+    } catch (_: Throwable) {
+      // ignore close errors
+    }
+  }
+
+  private fun resolveInterpreterClass(): Class<*>? {
+    if (interpreterClassChecked) return interpreterClass
+    interpreterClassChecked = true
+    val candidates = listOf(
+      "org.tensorflow.lite.Interpreter",
+      "com.google.ai.edge.litert.Interpreter",
+    )
+    for (name in candidates) {
+      try {
+        interpreterClass = Class.forName(name)
+        break
+      } catch (_: Throwable) {
+        // runtime not installed
+      }
+    }
+    return interpreterClass
+  }
+
+  private fun getOrLoad(file: File, isTechnical: Boolean): CachedInterpreter? {
+    if (!file.exists() || !file.isFile) {
+      if (isTechnical) {
+        closeQuietly(technicalCached)
+        technicalCached = null
+      } else {
+        closeQuietly(aestheticCached)
+        aestheticCached = null
+      }
+      return null
+    }
+    val existing = if (isTechnical) technicalCached else aestheticCached
+    val lastMod = file.lastModified()
+    if (existing != null && existing.lastModified == lastMod) {
+      return existing
+    }
+    val cls = resolveInterpreterClass() ?: return null
+    return try {
+      closeQuietly(existing)
+      val ctor = cls.getConstructor(File::class.java)
+      val instance = ctor.newInstance(file)
+      val runMethod = cls.getMethod("run", Any::class.java, Any::class.java)
+      val closeMethod = try {
+        cls.getMethod("close")
+      } catch (_: Throwable) {
+        null
+      }
+      val loaded = CachedInterpreter(instance, runMethod, closeMethod, lastMod)
+      if (isTechnical) {
+        technicalCached = loaded
+      } else {
+        aestheticCached = loaded
+      }
+      loaded
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun bitmapToInputBuffer(bitmap: Bitmap): ByteBuffer {
+    val scaled = if (bitmap.width == NIMA_INPUT_SIZE && bitmap.height == NIMA_INPUT_SIZE) {
+      bitmap
+    } else {
+      Bitmap.createScaledBitmap(bitmap, NIMA_INPUT_SIZE, NIMA_INPUT_SIZE, true)
+    }
+    val buffer = ByteBuffer.allocateDirect(4 * NIMA_INPUT_SIZE * NIMA_INPUT_SIZE * 3)
+      .order(ByteOrder.nativeOrder())
+    val pixels = IntArray(NIMA_INPUT_SIZE * NIMA_INPUT_SIZE)
+    scaled.getPixels(pixels, 0, NIMA_INPUT_SIZE, 0, 0, NIMA_INPUT_SIZE, NIMA_INPUT_SIZE)
+    if (scaled !== bitmap && !scaled.isRecycled) {
+      scaled.recycle()
+    }
+    for (pixel in pixels) {
+      val r = ((pixel ushr 16) and 0xFF).toFloat()
+      val g = ((pixel ushr 8) and 0xFF).toFloat()
+      val b = (pixel and 0xFF).toFloat()
+      buffer.putFloat((r - 127.5f) / 127.5f)
+      buffer.putFloat((g - 127.5f) / 127.5f)
+      buffer.putFloat((b - 127.5f) / 127.5f)
+    }
+    buffer.rewind()
+    return buffer
+  }
+
+  private fun runSingle(cached: CachedInterpreter, bitmap: Bitmap): Double? {
+    return try {
+      val input = bitmapToInputBuffer(bitmap)
+      val output = Array(1) { FloatArray(10) }
+      cached.runMethod.invoke(cached.instance, input, output)
+      computeExpectedScore(output[0])
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun computeExpectedScore(raw: FloatArray): Double? {
+    if (raw.size != 10) return null
+    val vals = DoubleArray(10) { raw[it].toDouble() }
+    if (vals.any { !it.isFinite() }) return null
+    val allNonNeg = vals.all { it >= 0.0 }
+    val sum = vals.sum()
+    val probs = if (allNonNeg && sum > 0.98 && sum < 1.02) {
+      DoubleArray(10) { vals[it] / sum }
+    } else {
+      val maxLogit = vals.maxOrNull() ?: return null
+      val exps = DoubleArray(10) { exp(vals[it] - maxLogit) }
+      val expSum = exps.sum()
+      if (!expSum.isFinite() || expSum <= 0.0) return null
+      DoubleArray(10) { exps[it] / expSum }
+    }
+    var expected = 0.0
+    for (i in 0 until 10) {
+      expected += (i + 1).toDouble() * probs[i]
+    }
+    return if (expected.isFinite()) expected.coerceIn(1.0, 10.0) else null
+  }
+
+  fun evaluate(
+    filesDir: File,
+    bitmap: Bitmap,
+    regions: List<NormalizedRegion>,
+  ): Map<String, Any>? {
+    val cls = resolveInterpreterClass() ?: return null
+    if (cls.name.isEmpty()) return null
+    val modelsDir = File(filesDir, NIMA_MODELS_DIR_NAME)
+    val techFile = File(modelsDir, NIMA_TECHNICAL_FILE)
+    val aesFile = File(modelsDir, NIMA_AESTHETIC_FILE)
+    if (!techFile.exists() || !aesFile.exists()) return null
+
+    val (tech, aes) = synchronized(lock) {
+      Pair(getOrLoad(techFile, true), getOrLoad(aesFile, false))
+    }
+    if (tech == null || aes == null) return null
+
+    val technical = runSingle(tech, bitmap) ?: return null
+    val aesthetic = runSingle(aes, bitmap) ?: return null
+    val result = mutableMapOf<String, Any>(
+      "technical" to technical,
+      "aesthetic" to aesthetic,
+    )
+
+    if (regions.isNotEmpty()) {
+      val imgW = bitmap.width
+      val imgH = bitmap.height
+      val regionScores = ArrayList<Double>(regions.size)
+      var allOk = true
+      for (region in regions) {
+        val rx = region.x.coerceIn(0.0, 1.0)
+        val ry = region.y.coerceIn(0.0, 1.0)
+        val rw = region.width.coerceAtLeast(0.0).coerceAtMost(1.0 - rx)
+        val rh = region.height.coerceAtLeast(0.0).coerceAtMost(1.0 - ry)
+        val x0 = floor(rx * imgW).toInt().coerceIn(0, imgW - 1)
+        val y0 = floor(ry * imgH).toInt().coerceIn(0, imgH - 1)
+        val x1 = ceil((rx + rw) * imgW).toInt().coerceIn(x0, imgW)
+        val y1 = ceil((ry + rh) * imgH).toInt().coerceIn(y0, imgH)
+        if (x1 - x0 < 3 || y1 - y0 < 3) {
+          allOk = false
+          break
+        }
+        var crop: Bitmap? = null
+        try {
+          crop = Bitmap.createBitmap(bitmap, x0, y0, x1 - x0, y1 - y0)
+          val score = runSingle(tech, crop)
+          if (score == null) {
+            allOk = false
+            break
+          }
+          regionScores.add(score)
+        } finally {
+          if (crop != null && crop !== bitmap && !crop.isRecycled) {
+            crop.recycle()
+          }
+        }
+      }
+      if (allOk && regionScores.size == regions.size) {
+        result["regionTechnical"] = regionScores
+      }
+    }
+
+    return result
   }
 }

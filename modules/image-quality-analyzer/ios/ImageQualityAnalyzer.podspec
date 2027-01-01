@@ -15,7 +15,7 @@ Pod::Spec.new do |s|
 
   s.dependency 'ExpoModulesCore'
 
-  s.frameworks = 'Foundation', 'Accelerate', 'Vision', 'Photos', 'ImageIO', 'CoreGraphics', 'UIKit'
+  s.frameworks = 'Foundation', 'Accelerate', 'Vision', 'Photos', 'ImageIO', 'CoreGraphics', 'CoreML', 'CryptoKit', 'UIKit'
 
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
