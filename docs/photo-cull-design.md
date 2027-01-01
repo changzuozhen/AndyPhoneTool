@@ -824,7 +824,7 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
 
 ---
 
-## 16. 智能初筛、疑点队列与对比复核台（Q1–Q5 已落地 · Q6 待启动）
+## 16. 智能初筛、疑点队列与对比复核台（Q1–Q6 已全部落地）
 
 > 目标：把「逐张滑卡」改成「机器初筛 → 人工复核」。先用端侧模型批量找出失焦、闭眼、曝光异常、连拍次选等疑点，再直接跳到疑点照片和参照照片对比，快速淘汰明显废片。**所有检测结果只是提示，不自动改星标、不直接删除**，最终仍走现有两阶段提交（§6）。
 
@@ -952,7 +952,7 @@ export interface QualityAnalysisResult {
 | Q3 | ✅ 已合入（`c780784`、`42f17c8`） | `qualityScanPlan.ts`、`qualityScanRuntime.ts`（本机并发 2 / NAS 分批与 `relay` 降并发 1 + 断点续扫）、`QualityScanSheet.tsx` 及 `photo-cull.tsx` 挂载 | `tests/quality-scan-runtime.test.mts` 与 `npm run verify`（282/282）通过；真机 1000 张与 NAS 杀进程续扫待用户实机核验 |
 | Q4 | ✅ 已合入（`42f17c8`） | `SuspectTriageModal.tsx`（原因 Tab、compare 一致率分组、高置信默认全选批量 `RETAG_ASSET` 可撤销） | `npm run verify`（282/282）通过；待真机手势与撤销核验 |
 | Q5 | ✅ 已合入（`42f17c8`） | `CompareReviewStage.tsx`（iPad `≥ 700pt` 分屏联动缩放 + 默认追脸放大；手机按住看参照 / A/B 切换；胶片条标红/绿；误报标记） | `npm run verify`（282/282）通过；待 iPad 横/竖屏与手机真机验收 |
-| Q6 | ⏳ 待启动 | NIMA 按需下载、`qualityEngine` 设置项与 `compare` 模式（两引擎并排分数与一致率） | 待下一轮实施（不打包模型入仓） |
+| Q6 | ✅ 已合入（`f0edaa2`） | NIMA（idealo, Apache-2.0）按需下载/导入与 SHA-256 校验（不入仓）、CoreML / 可选 LiteRT 推理路径、`qualityEngine` 设置项（`settings/cull.tsx`）、存储页清理入口（`settings/storage.tsx`）与 `compare` 双引擎双向同步 | `npm run verify`（288/288）与 `swiftc -typecheck` 通过；模型未就绪时自动回退 `'system'` |
 
 ---
 

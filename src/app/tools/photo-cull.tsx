@@ -216,6 +216,13 @@ import {
   markQualityFalsePositive,
 } from '@/lib/photo-cull/qualityIndexStore';
 import {
+  inspectNimaModelsStatus,
+  loadQualityEnginePref,
+  saveQualityEnginePref,
+  subscribeNimaModelsStatus,
+  subscribeQualityEnginePref,
+} from '@/lib/photo-cull/nimaModelStore';
+import {
   createIdleQualityScanProgress,
   createQualityScanRunner,
   type QualityScanBatchSize,
@@ -609,6 +616,7 @@ export default function PhotoCullScreen() {
   // 智能初筛 Q3–Q5 状态与扫描控制器
   const [qualityScanSheetOpen, setQualityScanSheetOpen] = useState(false);
   const [qualityEngineMode, setQualityEngineMode] = useState<QualityEngineMode>('system');
+  const [nimaModelReady, setNimaModelReady] = useState(false);
   const [qualityScanBatchSize, setQualityScanBatchSize] = useState<QualityScanBatchSize>(200);
   const [qualityKeepPreviewCached, setQualityKeepPreviewCached] = useState(false);
   const [qualityCheckpointOffset, setQualityCheckpointOffset] = useState<number | null>(null);
@@ -1080,6 +1088,14 @@ export default function PhotoCullScreen() {
     void loadQualityFalsePositiveIds().then((ids) => {
       setQualityFalsePositiveIds(ids);
     });
+    void loadQualityEnginePref().then(setQualityEngineMode).catch(() => {});
+    void inspectNimaModelsStatus()
+      .then((status) => setNimaModelReady(status.ready))
+      .catch(() => {});
+    const unsubQualityEngine = subscribeQualityEnginePref(setQualityEngineMode);
+    const unsubNimaModels = subscribeNimaModelsStatus((status) =>
+      setNimaModelReady(status.ready),
+    );
     const unsubPolicy = subscribeStorageCachePolicy(setStoragePolicy);
     void loadStorageCachePolicy().then(setStoragePolicy).catch(() => {});
     const unsubFaceReset = registerFaceMemoryCacheResetHook((prefix) => {
@@ -1128,6 +1144,8 @@ export default function PhotoCullScreen() {
       .catch(() => {});
     return () => {
       mounted = false;
+      unsubQualityEngine();
+      unsubNimaModels();
       unsubPolicy();
       unsubFaceReset();
       appStateSub.remove();
@@ -2055,6 +2073,7 @@ export default function PhotoCullScreen() {
         assets: allAssets,
         source: sourceRef.current,
         engine: qualityEngineMode,
+        nimaModelReady,
         batchSize: qualityScanBatchSize,
         keepPreviewCached: qualityKeepPreviewCached,
         nasCfg: sourceRef.current === 'synology' ? nasCfgRef.current : null,
@@ -2087,6 +2106,7 @@ export default function PhotoCullScreen() {
       deckState.assets,
       deckState.currentIndex,
       faceDetectionMap,
+      nimaModelReady,
       qualityEngineMode,
       qualityKeepPreviewCached,
       qualityScanBatchSize,
@@ -8863,8 +8883,11 @@ export default function PhotoCullScreen() {
         checkpointOffset={qualityCheckpointOffset}
         suspectCount={suspectAssetIds.size}
         engine={qualityEngineMode}
-        onChangeEngine={setQualityEngineMode}
-        nimaModelReady={false}
+        onChangeEngine={(nextEngine) => {
+          setQualityEngineMode(nextEngine);
+          void saveQualityEnginePref(nextEngine);
+        }}
+        nimaModelReady={nimaModelReady}
         batchSize={qualityScanBatchSize}
         onChangeBatchSize={setQualityScanBatchSize}
         keepPreviewCached={qualityKeepPreviewCached}
