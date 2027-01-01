@@ -630,7 +630,7 @@ export default function NetSpeedToolScreen() {
         ) : null}
 
         <Pressable
-          onPress={() => router.push('/settings' as Href)}
+          onPress={() => router.navigate('/settings' as Href)}
           accessibilityRole="button"
           accessibilityLabel="打开应用内性能 HUD 设置"
           style={({ pressed }) => [
@@ -721,11 +721,11 @@ export default function NetSpeedToolScreen() {
       <Stack.Screen options={{ title: '网速悬浮窗', headerShown: false }} />
       <ScreenHeader
         title="网速悬浮窗"
-        onBack={() => router.back()}
+        onBack={() => (router.canGoBack() ? router.back() : router.replace('/'))}
         rightSlot={
           <Pressable
             style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.78 }]}
-            onPress={() => router.push('/settings' as Href)}
+            onPress={() => router.navigate('/settings' as Href)}
             hitSlop={8}
             accessibilityRole="button"
             accessibilityLabel="打开全局设置"

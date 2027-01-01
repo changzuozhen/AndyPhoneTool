@@ -312,7 +312,7 @@ export default function RootLayout() {
           />
           <Stack.Screen
             name="settings"
-            options={{ headerShown: false, presentation: 'modal' }}
+            options={{ headerShown: false }}
           />
         </Stack>
         <FloatingDebugOverlay />

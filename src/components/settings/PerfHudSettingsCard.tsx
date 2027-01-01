@@ -143,7 +143,11 @@ export function PerfHudSettingsCard() {
           ) : null}
         </View>
         <Text style={styles.previewCaption}>
-          {config.passThrough ? '穿透模式：手势直透底层页面' : '可交互：拖动贴边 · 单击切看板 · 双击换形态'}
+          {config.enabled
+            ? config.passThrough
+              ? '已开启 · 穿透模式：手势直透底层页面'
+              : '已开启 · 可交互：拖动贴边 · 单击切看板 · 双击换形态'
+            : '当前未开启：点击上方或底部按钮即可开启实时浮窗'}
         </Text>
       </View>
 
@@ -439,6 +443,36 @@ export function PerfHudSettingsCard() {
           trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
         />
       </View>
+
+      <Pressable
+        onPress={() => {
+          triggerSelectionHaptic();
+          void updatePerfHudPreferences({ enabled: !config.enabled });
+        }}
+        disabled={!supported}
+        accessibilityRole="button"
+        accessibilityLabel={config.enabled ? '关闭应用内性能 HUD' : '立即开启应用内性能 HUD'}
+        style={({ pressed }) => [
+          styles.footerToggleBtn,
+          config.enabled && styles.footerToggleBtnStop,
+          !supported && styles.footerToggleBtnDisabled,
+          pressed && supported && styles.pressed,
+        ]}
+      >
+        <Ionicons
+          name={config.enabled ? 'eye-off-outline' : 'eye-outline'}
+          size={15}
+          color={config.enabled ? AppTheme.danger : AppTheme.background}
+        />
+        <Text
+          style={[
+            styles.footerToggleText,
+            config.enabled && styles.footerToggleTextStop,
+          ]}
+        >
+          {config.enabled ? '关闭性能 HUD' : '立即开启性能 HUD'}
+        </Text>
+      </Pressable>
     </View>
   );
 }
@@ -675,5 +709,31 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     lineHeight: 15,
+  },
+  footerToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: AppTheme.accent,
+    marginTop: 2,
+  },
+  footerToggleBtnStop: {
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+  },
+  footerToggleBtnDisabled: {
+    opacity: 0.45,
+  },
+  footerToggleText: {
+    color: AppTheme.background,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  footerToggleTextStop: {
+    color: AppTheme.danger,
   },
 });

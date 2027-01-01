@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 
 import PerfHudOverlay, { type NativePerfHudConfig } from 'perf-hud-overlay';
 
+import { logActionEvent } from './appLogger';
 import {
   DEFAULT_PERF_HUD_CONFIG,
   PERF_HUD_PREFS_KEY,
@@ -141,6 +142,23 @@ export async function updatePerfHudPreferences(
   hydrated = true;
   syncNative(currentConfig);
   notifyListeners();
+  logActionEvent(
+    'perfHud.update',
+    `性能 HUD 配置更新：${currentConfig.enabled ? '开启' : '关闭'} (${currentConfig.layout}/${currentConfig.theme})`,
+    {
+      meta: {
+        enabled: currentConfig.enabled,
+        layout: currentConfig.layout,
+        theme: currentConfig.theme,
+        size: currentConfig.size,
+        opacity: currentConfig.opacity,
+        intervalMs: currentConfig.intervalMs,
+        passThrough: currentConfig.passThrough,
+        metrics: currentConfig.metrics,
+        nativeRunning: PerfHudOverlay.isRunning(),
+      },
+    },
+  );
   try {
     await AsyncStorage.setItem(PERF_HUD_PREFS_KEY, JSON.stringify(currentConfig));
   } catch {

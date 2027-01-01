@@ -839,7 +839,7 @@ export default function GlobalSettingsScreen() {
       <Stack.Screen options={{ headerShown: false }} />
       <ScreenHeader
         title="全局设置中心"
-        onBack={() => router.back()}
+        onBack={() => (router.canGoBack() ? router.back() : router.replace('/'))}
         maxWidth={960}
         rightSlot={
           <Pressable
@@ -2195,7 +2195,7 @@ export default function GlobalSettingsScreen() {
                   <ShortcutChip
                     icon="speedometer-outline"
                     label="前往网速悬浮窗控制"
-                    onPress={() => router.push('/tools/net-speed')}
+                    onPress={() => router.navigate('/tools/net-speed')}
                   />
                 </View>
               </View>
