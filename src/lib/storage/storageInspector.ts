@@ -50,6 +50,8 @@ import {
 import { loadNasConfig, saveNasConfig } from '@/lib/synology/nasKeychain';
 import {
   DEFAULT_STORAGE_CACHE_POLICY,
+  IMAGE_CACHE_ENGINE_DIR_NAMES,
+  IMAGE_CACHE_MAX_SCAN_DEPTH,
   STORAGE_CACHE_POLICY_KEY,
   classifyAsyncStorageEntry,
   classifySandboxTopEntry,
@@ -72,7 +74,7 @@ import type {
 const NAS_CONFIG_STORAGE_KEY = 'andy_nas_server_config_v1';
 const NAS_CONFIG_BACKUP_KEY = 'andy_nas_server_config_backup_v1';
 
-const MAX_SANDBOX_SCAN_DEPTH = 6;
+const MAX_SANDBOX_SCAN_DEPTH = IMAGE_CACHE_MAX_SCAN_DEPTH;
 const MAX_SAMPLE_PATHS_PER_BUCKET = 5;
 
 const DEBUG_BRIDGE_FILES = [
@@ -92,12 +94,7 @@ const TEMP_EXPORT_DIR_NAMES = [
   'exports',
 ] as const;
 
-const ENGINE_CACHE_DIR_NAMES = [
-  'com.hackemist.SDImageCache',
-  'image_manager_disk_cache',
-  'ExpoImage',
-  'com.bumptech.glide',
-] as const;
+const ENGINE_CACHE_DIR_NAMES = IMAGE_CACHE_ENGINE_DIR_NAMES;
 
 const PROTECTED_KEYS_NEVER_DELETE = new Set<string>([
   LOCAL_PENDING_V2_KEY,

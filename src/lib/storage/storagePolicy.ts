@@ -35,6 +35,22 @@ export const DEFAULT_STORAGE_CACHE_POLICY: StorageCachePolicyPrefs = {
   updatedAt: 0,
 };
 
+export const IMAGE_CACHE_TLS_DIR_NAME = 'nas-tls-cache';
+
+export const IMAGE_CACHE_ENGINE_DIR_NAMES = [
+  'com.hackemist.SDImageCache',
+  'image_manager_disk_cache',
+  'ExpoImage',
+  'com.bumptech.glide',
+] as const;
+
+export const IMAGE_CACHE_BUCKET_DIR_NAMES = [
+  IMAGE_CACHE_TLS_DIR_NAME,
+  ...IMAGE_CACHE_ENGINE_DIR_NAMES,
+] as const;
+
+export const IMAGE_CACHE_MAX_SCAN_DEPTH = 6;
+
 const BYTES_PER_MB = 1024 * 1024;
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const DEFAULT_ORPHAN_TMP_MAX_AGE_MS = 10 * 60 * 1000;
@@ -141,7 +157,109 @@ export function computeImageCacheByteBudgets(
     targetPruneBytes: Math.round(0.8 * maxTotalBytes),
     iosExpoImageMaxDiskBytes: Math.round(0.45 * maxTotalBytes),
     tlsCacheSoftMaxBytes: Math.round(0.55 * maxTotalBytes),
-    maxTotalFiles: Math.max(80, Math.min(2400, Math.round(clampedMb * 1.5))),
+    maxTotalFiles: Math.max(1200, Math.round(clampedMb * 3)),
+  };
+}
+
+export interface CacheLeaseRegistry {
+  acquire(key: string, ttlMs?: number, nowMs?: number): () => void;
+  getActiveKeys(nowMs?: number): string[];
+  hasActiveKey(key: string, nowMs?: number): boolean;
+  size(nowMs?: number): number;
+  clear(): void;
+}
+
+/**
+ * 纯内存引用计数 + 安全 TTL 租约注册表，用于保护活跃视图与 Vision 验脸正在读取的缓存文件/键，
+ * 避免后台 GC 误删；忘记释放的租约会在 TTL 到期后自动失效。
+ */
+export function createCacheLeaseRegistry(defaultTtlMs = 30_000): CacheLeaseRegistry {
+  interface LeaseToken {
+    id: number;
+    expiresAt: number;
+  }
+
+  let nextId = 1;
+  const leases = new Map<string, LeaseToken[]>();
+
+  const pruneExpiredForKey = (key: string, nowMs: number): LeaseToken[] | undefined => {
+    const tokens = leases.get(key);
+    if (!tokens || tokens.length === 0) {
+      leases.delete(key);
+      return undefined;
+    }
+    const live = tokens.filter((token) => token.expiresAt > nowMs);
+    if (live.length === 0) {
+      leases.delete(key);
+      return undefined;
+    }
+    if (live.length !== tokens.length) {
+      leases.set(key, live);
+      return live;
+    }
+    return tokens;
+  };
+
+  const pruneAllExpired = (nowMs: number): void => {
+    for (const key of leases.keys()) {
+      pruneExpiredForKey(key, nowMs);
+    }
+  };
+
+  return {
+    acquire(key: string, ttlMs = defaultTtlMs, nowMs = Date.now()): () => void {
+      const normalized = typeof key === 'string' ? key.trim() : '';
+      if (!normalized) {
+        return () => {};
+      }
+      const safeTtlMs = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : defaultTtlMs;
+      const tokenId = nextId;
+      nextId += 1;
+      const token: LeaseToken = {
+        id: tokenId,
+        expiresAt: nowMs + safeTtlMs,
+      };
+      const existing = pruneExpiredForKey(normalized, nowMs);
+      if (existing) {
+        existing.push(token);
+      } else {
+        leases.set(normalized, [token]);
+      }
+
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const current = leases.get(normalized);
+        if (!current) return;
+        const remaining = current.filter((item) => item.id !== tokenId);
+        if (remaining.length === 0) {
+          leases.delete(normalized);
+        } else {
+          leases.set(normalized, remaining);
+        }
+      };
+    },
+
+    getActiveKeys(nowMs = Date.now()): string[] {
+      pruneAllExpired(nowMs);
+      return [...leases.keys()];
+    },
+
+    hasActiveKey(key: string, nowMs = Date.now()): boolean {
+      const normalized = typeof key === 'string' ? key.trim() : '';
+      if (!normalized) return false;
+      return Boolean(pruneExpiredForKey(normalized, nowMs));
+    },
+
+    size(nowMs = Date.now()): number {
+      pruneAllExpired(nowMs);
+      return leases.size;
+    },
+
+    clear(): void {
+      leases.clear();
+    },
   };
 }
 

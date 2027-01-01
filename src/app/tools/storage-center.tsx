@@ -23,6 +23,13 @@ import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
+  type CacheGcStatus,
+  getCacheGcStatus,
+  runBackgroundCacheGcNow,
+  scheduleBackgroundCacheGc,
+  subscribeCacheGcStatus,
+} from '@/lib/storage/cacheGcScheduler';
+import {
   executeStorageCleanup,
   inspectLocalStorageSnapshot,
   reconcileStorageKeychainMirrors,
@@ -197,6 +204,7 @@ export default function StorageCenterScreen() {
   const layout = useResponsiveLayout();
 
   const [snapshot, setSnapshot] = useState<LocalStorageSnapshot | null>(null);
+  const [gcStatus, setGcStatus] = useState<CacheGcStatus>(() => getCacheGcStatus());
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -217,6 +225,7 @@ export default function StorageCenterScreen() {
   const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef(true);
   const hasLoadedOnceRef = useRef(false);
+  const prevGcRunningRef = useRef<boolean>(gcStatus.running);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -273,6 +282,19 @@ export default function StorageCenterScreen() {
   );
 
   useEffect(() => {
+    const unsub = subscribeCacheGcStatus((next) => {
+      if (!isMountedRef.current) return;
+      const wasRunning = prevGcRunningRef.current;
+      prevGcRunningRef.current = next.running;
+      setGcStatus(next);
+      if (wasRunning && !next.running) {
+        void loadSnapshot('silent');
+      }
+    });
+    return unsub;
+  }, [loadSnapshot]);
+
+  useEffect(() => {
     const unsub = subscribeStorageCachePolicy((nextPolicy) => {
       if (!isMountedRef.current) return;
       setSnapshot((prev) =>
@@ -299,8 +321,55 @@ export default function StorageCenterScreen() {
     }, [loadSnapshot]),
   );
 
+  const runManualPrune = useCallback(async () => {
+    if (busyAction) return;
+    setBusyAction('prune_quota');
+    try {
+      const result = await runBackgroundCacheGcNow('manual', {
+        force: true,
+        useBackgroundTask: true,
+      });
+      await loadSnapshot('silent');
+      if (!isMountedRef.current) return;
+      if (!result) {
+        triggerHaptic('warn');
+        showBanner('warn', '后台缓存裁剪暂不可用，请稍后重试');
+        return;
+      }
+      if (result.skipped) {
+        triggerHaptic('selection');
+        showBanner(
+          'warn',
+          result.reason === 'already_running'
+            ? '后台清理正在执行中，完成后将自动刷新占用'
+            : '当前缓存已在目标水位以内，无需裁剪',
+        );
+        return;
+      }
+      triggerHaptic('success');
+      if (result.deletedCount > 0) {
+        showBanner(
+          'success',
+          `配额裁剪完成，释放 ${formatBytesHuman(Math.max(0, result.freedBytes))}，删除 ${result.deletedCount} 个文件${result.cancelled ? '（已响应系统中断）' : ''}`,
+        );
+      } else {
+        showBanner('warn', '当前缓存已低于目标水位，无需裁剪');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '执行裁剪失败';
+      triggerHaptic('warn');
+      showBanner('danger', `清理失败：${msg}`);
+    } finally {
+      if (isMountedRef.current) setBusyAction(null);
+    }
+  }, [busyAction, loadSnapshot, showBanner, triggerHaptic]);
+
   const runCleanup = useCallback(
     async (tier: CleanupTierId, overrideL3?: L3CleanupSelection) => {
+      if (tier === 'prune_quota') {
+        void runManualPrune();
+        return;
+      }
       if (busyAction) return;
       setBusyAction(tier);
       setPendingConfirm(null);
@@ -316,11 +385,7 @@ export default function StorageCenterScreen() {
         triggerHaptic('success');
         const freedLabel = formatBytesHuman(Math.max(0, receipt.freedBytes));
         const tierLabel =
-          tier === 'prune_quota'
-            ? '配额裁剪'
-            : tier === 'face_cache_only'
-              ? '验脸缓存清理'
-              : `${tier} 清理`;
+          tier === 'face_cache_only' ? '验脸缓存清理' : `${tier} 清理`;
         showBanner(
           'success',
           `${tierLabel}完成，释放 ${freedLabel}，删除 ${receipt.deletedFilesCount} 个文件`,
@@ -333,7 +398,7 @@ export default function StorageCenterScreen() {
         if (isMountedRef.current) setBusyAction(null);
       }
     },
-    [busyAction, l3Selection, showBanner, triggerHaptic],
+    [busyAction, l3Selection, runManualPrune, showBanner, triggerHaptic],
   );
 
   const requestCleanupWithConfirm = useCallback(
@@ -402,27 +467,24 @@ export default function StorageCenterScreen() {
         const nextBudget = computeImageCacheByteBudgets(updatedPolicy.maxImageCacheMb);
         if (!isMountedRef.current) return;
         setCustomMbInput(String(updatedPolicy.maxImageCacheMb));
+        setSnapshot((prev) => (prev ? { ...prev, policy: updatedPolicy } : prev));
 
-        if (snapshot.totalImageCacheBytes > nextBudget.maxTotalBytes) {
-          const receipt = await executeStorageCleanup({ tier: 'prune_quota' });
-          if (!isMountedRef.current) return;
-          setLastReceipt(receipt);
-          setSnapshot(receipt.postSnapshot);
-          triggerHaptic('success');
-          showBanner(
-            'success',
-            `上限已设为 ${formatPresetLabel(updatedPolicy.maxImageCacheMb)}，并自动裁剪释放 ${formatBytesHuman(Math.max(0, receipt.freedBytes))}`,
-          );
-        } else {
-          const refreshed = await inspectLocalStorageSnapshot();
-          if (!isMountedRef.current) return;
-          setSnapshot(refreshed);
-          triggerHaptic('selection');
-          showBanner(
-            'success',
-            `图片缓存上限已更新为 ${formatPresetLabel(updatedPolicy.maxImageCacheMb)}`,
-          );
-        }
+        const exceedsNewPolicy =
+          snapshot.totalImageCacheBytes > nextBudget.maxTotalBytes ||
+          snapshot.totalImageCacheFiles > nextBudget.maxTotalFiles;
+
+        scheduleBackgroundCacheGc('policy_update', {
+          useBackgroundTask: true,
+          maxImageCacheMb: updatedPolicy.maxImageCacheMb,
+        });
+
+        triggerHaptic('selection');
+        showBanner(
+          'success',
+          exceedsNewPolicy
+            ? `上限已设为 ${formatPresetLabel(updatedPolicy.maxImageCacheMb)}，正在后台自动回收超额缓存（不影响正常使用）`
+            : `图片缓存上限已更新为 ${formatPresetLabel(updatedPolicy.maxImageCacheMb)}`,
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : '更新配额失败';
         showBanner('danger', `配额更新失败：${msg}`);
@@ -457,6 +519,9 @@ export default function StorageCenterScreen() {
         const updated = await saveStorageCachePolicy({ autoEnforceOnBackground: next });
         if (!isMountedRef.current) return;
         setSnapshot((prev) => (prev ? { ...prev, policy: updated } : prev));
+        if (next) {
+          scheduleBackgroundCacheGc('policy_update', { useBackgroundTask: true });
+        }
         triggerHaptic('selection');
         showBanner(
           'success',
@@ -604,8 +669,14 @@ export default function StorageCenterScreen() {
     const sortedAsyncKeys = [...snapshot.asyncStorageKeys].sort((a, b) => b.bytes - a.bytes);
     const presentKeychainCount = snapshot.keychainSlots.filter((s) => s.present).length;
 
+    const filesOverLimit = snapshot.totalImageCacheFiles > budgets.maxTotalFiles;
+    const isOverPolicy =
+      snapshot.totalImageCacheBytes > budgets.maxTotalBytes || filesOverLimit;
+
     return {
       budgets,
+      filesOverLimit,
+      isOverPolicy,
       totalLocalBytes,
       imageCacheBytes,
       faceIndexBytes,
@@ -811,7 +882,7 @@ export default function StorageCenterScreen() {
                   <MetricTile
                     label="其中图片缓存"
                     primary={formatBytesHuman(snapshot.totalImageCacheBytes)}
-                    sub={`上限 ${formatBytesHuman(derived.budgets.maxTotalBytes)} · ${snapshot.totalImageCacheFiles} 个文件`}
+                    sub={`上限 ${formatBytesHuman(derived.budgets.maxTotalBytes)} · ${snapshot.totalImageCacheFiles} / ${derived.budgets.maxTotalFiles} 个文件`}
                     accentColor={derived.quotaColor}
                     barRatio={Math.min(1, derived.quotaRatio)}
                     barColor={derived.quotaColor}
@@ -1032,32 +1103,67 @@ export default function StorageCenterScreen() {
                         </Text>
                         <Text style={styles.cardSubMeta}>
                           占比 {Math.round(derived.quotaRatio * 100)}% · 目标回收线{' '}
-                          {formatBytesHuman(derived.budgets.targetPruneBytes)} · 文件上限{' '}
-                          {derived.budgets.maxTotalFiles} 个
+                          {formatBytesHuman(derived.budgets.targetPruneBytes)} · 文件{' '}
+                          {snapshot.totalImageCacheFiles} / {derived.budgets.maxTotalFiles}
                         </Text>
                       </View>
-                      <View
-                        style={[
-                          styles.quotaStatusPill,
-                          {
-                            backgroundColor:
-                              derived.quotaRatio > 1
-                                ? 'rgba(255,107,107,0.16)'
-                                : derived.quotaRatio >= 0.8
-                                  ? 'rgba(255,179,71,0.16)'
-                                  : 'rgba(77,163,255,0.16)',
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.quotaStatusText, { color: derived.quotaColor }]}>
-                          {derived.quotaRatio > 1
-                            ? '已超额'
-                            : derived.quotaRatio >= 0.8
-                              ? '接近上限'
-                              : '健康'}
-                        </Text>
+                      <View style={styles.quotaBadgesCol}>
+                        {gcStatus.running ? (
+                          <View
+                            style={[
+                              styles.quotaStatusPill,
+                              styles.gcStatusPillRunning,
+                            ]}
+                          >
+                            <ActivityIndicator size="small" color={AppTheme.accent} />
+                            <Text style={[styles.quotaStatusText, { color: AppTheme.accent }]}>
+                              后台清理中…
+                            </Text>
+                          </View>
+                        ) : derived.isOverPolicy ? (
+                          <View
+                            style={[
+                              styles.quotaStatusPill,
+                              styles.gcStatusPillPending,
+                            ]}
+                          >
+                            <Ionicons
+                              name="time-outline"
+                              size={12}
+                              color={AppTheme.accentWarm}
+                            />
+                            <Text
+                              style={[styles.quotaStatusText, { color: AppTheme.accentWarm }]}
+                            >
+                              超额 · 待后台回收
+                            </Text>
+                          </View>
+                        ) : (
+                          <View
+                            style={[
+                              styles.quotaStatusPill,
+                              {
+                                backgroundColor:
+                                  derived.quotaRatio >= 0.8
+                                    ? 'rgba(255,179,71,0.16)'
+                                    : 'rgba(77,163,255,0.16)',
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.quotaStatusText, { color: derived.quotaColor }]}>
+                              {derived.quotaRatio >= 0.8 ? '接近上限' : '健康'}
+                            </Text>
+                          </View>
+                        )}
                       </View>
                     </View>
+                    {gcStatus.running || derived.isOverPolicy ? (
+                      <Text style={styles.gcNoticeText}>
+                        {gcStatus.running
+                          ? '正在低优先级后台线程安全回收缓存，正常看图与审片不受影响'
+                          : '当前字节或文件数暂时超出策略上限，将在空闲或切入后台时自动回收，正常使用不受影响'}
+                      </Text>
+                    ) : null}
 
                     <View style={styles.quotaTrack}>
                       <View
@@ -2443,9 +2549,27 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   quotaStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 999,
+  },
+  quotaBadgesCol: {
+    alignItems: 'flex-end',
+    flexShrink: 0,
+  },
+  gcStatusPillRunning: {
+    backgroundColor: 'rgba(77,163,255,0.16)',
+  },
+  gcStatusPillPending: {
+    backgroundColor: 'rgba(255,179,71,0.16)',
+  },
+  gcNoticeText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
   },
   quotaStatusText: {
     fontSize: 11,

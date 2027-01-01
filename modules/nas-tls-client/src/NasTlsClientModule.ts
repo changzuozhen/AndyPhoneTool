@@ -2,6 +2,8 @@ import { NativeModule, requireOptionalNativeModule } from 'expo';
 
 import type {
   NasTlsClientModuleEvents,
+  NativeCacheGcOptions,
+  NativeCacheGcResult,
   NativeCacheScanOptions,
   NativeCacheScanResult,
   NativeTlsDownloadOptions,
@@ -12,6 +14,23 @@ import type {
   NativeTlsPostFormOptions,
 } from './NasTlsClient.types';
 
+function makeSkippedGcResult(reason: string): NativeCacheGcResult {
+  return {
+    ran: false,
+    skipped: true,
+    cancelled: false,
+    reason,
+    scannedBytes: 0,
+    scannedFiles: 0,
+    deletedCount: 0,
+    freedBytes: 0,
+    remainingBytes: 0,
+    remainingFiles: 0,
+    deletedUris: [],
+    durationMs: 0,
+  };
+}
+
 declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
   isSupported(): boolean;
   getTextAsync(options: NativeTlsGetOptions): Promise<NativeTlsHttpResponse>;
@@ -21,6 +40,7 @@ declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEv
   getExternalCacheDirUri(): string | null;
   launchAppPackageAsync(packageName: string): Promise<boolean>;
   scanImageCachesAsync(options?: NativeCacheScanOptions): Promise<NativeCacheScanResult>;
+  pruneImageCachesBackgroundAsync(options: NativeCacheGcOptions): Promise<NativeCacheGcResult>;
 }
 
 const nativeModule = requireOptionalNativeModule<NativeNasTlsClientModule>('NasTlsClient');
@@ -140,6 +160,19 @@ const safeNasTlsClient = {
       return await nativeModule.scanImageCachesAsync(options ?? {});
     } catch {
       return null;
+    }
+  },
+
+  async pruneImageCachesBackgroundAsync(
+    options: NativeCacheGcOptions,
+  ): Promise<NativeCacheGcResult> {
+    if (!nativeModule || typeof nativeModule.pruneImageCachesBackgroundAsync !== 'function') {
+      return makeSkippedGcResult('unsupported');
+    }
+    try {
+      return await nativeModule.pruneImageCachesBackgroundAsync(options);
+    } catch (err) {
+      return makeSkippedGcResult(err instanceof Error && err.message ? err.message : 'error');
     }
   },
 };

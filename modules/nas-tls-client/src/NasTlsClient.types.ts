@@ -82,3 +82,32 @@ export type NativeCacheScanResult = {
   duplicateImgCount: number;
   entries?: NativeCacheScanEntry[];
 };
+
+export interface NativeCacheGcOptions {
+  softLimitBytes: number;
+  targetBytes: number;
+  softLimitFiles: number;
+  targetFiles: number;
+  orphanTmpMinAgeMs?: number;
+  minDeleteAgeMs?: number;
+  tlsOnly?: boolean;
+  force?: boolean;
+  protectedKeys?: string[];
+  protectedUris?: string[];
+  useBackgroundTask?: boolean;
+}
+
+export interface NativeCacheGcResult {
+  ran: boolean;
+  skipped: boolean;
+  cancelled: boolean;
+  reason?: string;
+  scannedBytes: number;
+  scannedFiles: number;
+  deletedCount: number;
+  freedBytes: number;
+  remainingBytes: number;
+  remainingFiles: number;
+  deletedUris: string[];
+  durationMs: number;
+}

@@ -2,6 +2,8 @@ import { NativeModule, registerWebModule } from 'expo';
 
 import type {
   NasTlsClientModuleEvents,
+  NativeCacheGcOptions,
+  NativeCacheGcResult,
   NativeCacheScanOptions,
   NativeCacheScanResult,
   NativeTlsDownloadOptions,
@@ -49,6 +51,25 @@ class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
     _options?: NativeCacheScanOptions,
   ): Promise<NativeCacheScanResult | null> {
     return null;
+  }
+
+  async pruneImageCachesBackgroundAsync(
+    _options: NativeCacheGcOptions,
+  ): Promise<NativeCacheGcResult> {
+    return {
+      ran: false,
+      skipped: true,
+      cancelled: false,
+      reason: 'unsupported',
+      scannedBytes: 0,
+      scannedFiles: 0,
+      deletedCount: 0,
+      freedBytes: 0,
+      remainingBytes: 0,
+      remainingFiles: 0,
+      deletedUris: [],
+      durationMs: 0,
+    };
   }
 }
 

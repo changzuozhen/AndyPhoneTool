@@ -17,7 +17,7 @@ import {
   logNavEvent,
 } from '@/lib/diagnostics/appLogger';
 import { hydratePerfMonitorPreferences } from '@/lib/diagnostics/perfMonitorPrefs';
-import { enforceImageCacheQuotaAsync } from '@/lib/photo-cull/imageCacheManager';
+import { scheduleBackgroundCacheGc } from '@/lib/storage/cacheGcScheduler';
 import {
   getCachedStorageCachePolicy,
   loadStorageCachePolicy,
@@ -93,7 +93,7 @@ function AppDiagnosticsObserver() {
       if (nextState === 'background') {
         try {
           if (getCachedStorageCachePolicy().autoEnforceOnBackground) {
-            void enforceImageCacheQuotaAsync();
+            scheduleBackgroundCacheGc('app_background', { useBackgroundTask: true });
           }
         } catch {
           // 后台缓存配额裁剪异常不阻塞生命周期

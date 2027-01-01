@@ -4,6 +4,9 @@ import test from 'node:test';
 
 import {
   DEFAULT_STORAGE_CACHE_POLICY,
+  IMAGE_CACHE_BUCKET_DIR_NAMES,
+  IMAGE_CACHE_ENGINE_DIR_NAMES,
+  IMAGE_CACHE_MAX_SCAN_DEPTH,
   IMAGE_CACHE_PRESETS_MB,
   MAX_IMAGE_CACHE_MB,
   MIN_IMAGE_CACHE_MB,
@@ -13,6 +16,7 @@ import {
   classifyAsyncStorageEntry,
   classifySandboxTopEntry,
   computeImageCacheByteBudgets,
+  createCacheLeaseRegistry,
   createEmptyBucketReports,
   evaluateStorageHealthFindings,
   formatBytesHuman,
@@ -60,15 +64,175 @@ test('quota clamping, sanitization, and byte budget derivation', () => {
   assert.equal(budget512.targetPruneBytes, Math.round(0.8 * 512 * MB));
   assert.equal(budget512.iosExpoImageMaxDiskBytes, Math.round(0.45 * 512 * MB));
   assert.equal(budget512.tlsCacheSoftMaxBytes, Math.round(0.55 * 512 * MB));
-  assert.equal(budget512.maxTotalFiles, 768);
+  assert.equal(budget512.maxTotalFiles, 1536);
 
   const budget32 = computeImageCacheByteBudgets(1);
   assert.equal(budget32.maxTotalBytes, 32 * MB);
-  assert.equal(budget32.maxTotalFiles, 80);
+  assert.equal(budget32.maxTotalFiles, 1200);
 
   const budget2048 = computeImageCacheByteBudgets(5000);
   assert.equal(budget2048.maxTotalBytes, 2048 * MB);
-  assert.equal(budget2048.maxTotalFiles, 2400);
+  assert.equal(budget2048.maxTotalFiles, 6144);
+});
+
+test('unified 5-bucket image cache constants and scan depth stay aligned across policy, inspector, and cache manager', () => {
+  assert.deepEqual([...IMAGE_CACHE_BUCKET_DIR_NAMES], [
+    'nas-tls-cache',
+    'com.hackemist.SDImageCache',
+    'image_manager_disk_cache',
+    'ExpoImage',
+    'com.bumptech.glide',
+  ]);
+  assert.deepEqual([...IMAGE_CACHE_ENGINE_DIR_NAMES], [
+    'com.hackemist.SDImageCache',
+    'image_manager_disk_cache',
+    'ExpoImage',
+    'com.bumptech.glide',
+  ]);
+  assert.equal(IMAGE_CACHE_MAX_SCAN_DEPTH, 6);
+
+  for (const dirName of IMAGE_CACHE_ENGINE_DIR_NAMES) {
+    assert.equal(classifySandboxTopEntry('cache', dirName, true), 'image_cache_engine');
+  }
+  assert.equal(classifySandboxTopEntry('cache', 'nas-tls-cache', true), 'image_cache_tls');
+
+  const inspectorSource = readFileSync(
+    new URL('../src/lib/storage/storageInspector.ts', import.meta.url),
+    'utf8',
+  );
+  const managerSource = readFileSync(
+    new URL('../src/lib/photo-cull/imageCacheManager.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(inspectorSource, /IMAGE_CACHE_ENGINE_DIR_NAMES/);
+  assert.match(inspectorSource, /IMAGE_CACHE_MAX_SCAN_DEPTH/);
+  assert.match(managerSource, /IMAGE_CACHE_ENGINE_DIR_NAMES/);
+  assert.match(managerSource, /IMAGE_CACHE_MAX_SCAN_DEPTH/);
+  assert.match(managerSource, /scheduleBackgroundCacheGc\('foreground_watermark'/);
+  assert.match(managerSource, /tlsOnly:\s*false/);
+});
+
+test('planDiskCachePruning includes ExpoImage and com.bumptech.glide buckets alongside nas-tls-cache and SDImageCache', () => {
+  const nowMs = 1_700_000_000_000;
+  const files: ScannedFileSummary[] = [
+    {
+      uri: 'file:///cache/ExpoImage/old-expo.webp',
+      name: 'old-expo.webp',
+      relativePath: 'cache/ExpoImage/old-expo.webp',
+      bucketId: 'image_cache_engine',
+      sizeBytes: 5 * MB,
+      modifiedAt: nowMs - 100 * 60 * 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/com.bumptech.glide/old-glide.0',
+      name: 'old-glide.0',
+      relativePath: 'cache/com.bumptech.glide/old-glide.0',
+      bucketId: 'image_cache_engine',
+      sizeBytes: 5 * MB,
+      modifiedAt: nowMs - 90 * 60 * 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/com.hackemist.SDImageCache/mid-sd.jpg',
+      name: 'mid-sd.jpg',
+      relativePath: 'cache/com.hackemist.SDImageCache/mid-sd.jpg',
+      bucketId: 'image_cache_engine',
+      sizeBytes: 5 * MB,
+      modifiedAt: nowMs - 50 * 60 * 1000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+    {
+      uri: 'file:///cache/nas-tls-cache/new-tls.jpg',
+      name: 'new-tls.jpg',
+      relativePath: 'cache/nas-tls-cache/new-tls.jpg',
+      bucketId: 'image_cache_tls',
+      sizeBytes: 5 * MB,
+      modifiedAt: nowMs - 10_000,
+      isOrphanTmp: false,
+      isDuplicateLocalImg: false,
+    },
+  ];
+
+  // 20 MB total, max 12 MB, target 10 MB => evicts ExpoImage (5 MB) + Glide (5 MB) => 10 MB remaining
+  const plan = planDiskCachePruning({
+    files,
+    maxBytes: 12 * MB,
+    targetBytes: 10 * MB,
+    maxFiles: 20,
+    nowMs,
+  });
+
+  assert.deepEqual(plan.toDeleteUris, [
+    'file:///cache/ExpoImage/old-expo.webp',
+    'file:///cache/com.bumptech.glide/old-glide.0',
+  ]);
+  assert.equal(plan.projectedRemainingBytes, 10 * MB);
+  assert.equal(plan.projectedRemainingFiles, 2);
+});
+
+test('createCacheLeaseRegistry supports ref-counted leases, idempotent release, and TTL expiry protection', () => {
+  const registry = createCacheLeaseRegistry(30_000);
+  const t0 = 1_700_000_000_000;
+  const activeUri = 'file:///cache/nas-tls-cache/active.jpg';
+  const expiredUri = 'file:///cache/nas-tls-cache/expired.jpg';
+
+  const releaseA = registry.acquire(activeUri, 30_000, t0);
+  const releaseB = registry.acquire(activeUri, 45_000, t0);
+  registry.acquire(expiredUri, 5_000, t0);
+
+  // At t0 + 1_000 both URIs are live
+  assert.equal(registry.hasActiveKey(activeUri, t0 + 1_000), true);
+  assert.equal(registry.hasActiveKey(expiredUri, t0 + 1_000), true);
+  assert.equal(registry.size(t0 + 1_000), 2);
+
+  // Double-releasing lease A must not drop lease B
+  releaseA();
+  releaseA();
+  assert.equal(registry.hasActiveKey(activeUri, t0 + 2_000), true);
+
+  // At t0 + 10_000 expiredUri self-expires while activeUri stays protected
+  assert.deepEqual(registry.getActiveKeys(t0 + 10_000), [activeUri]);
+
+  // Verify expiredUri can be pruned while activeUri remains protected
+  const plan = planDiskCachePruning({
+    files: [
+      {
+        uri: activeUri,
+        name: 'active.jpg',
+        relativePath: 'cache/nas-tls-cache/active.jpg',
+        bucketId: 'image_cache_tls',
+        sizeBytes: 6 * MB,
+        modifiedAt: t0 - 120_000,
+        isOrphanTmp: false,
+        isDuplicateLocalImg: false,
+      },
+      {
+        uri: expiredUri,
+        name: 'expired.jpg',
+        relativePath: 'cache/nas-tls-cache/expired.jpg',
+        bucketId: 'image_cache_tls',
+        sizeBytes: 6 * MB,
+        modifiedAt: t0 - 60_000,
+        isOrphanTmp: false,
+        isDuplicateLocalImg: false,
+      },
+    ],
+    maxBytes: 8 * MB,
+    targetBytes: 6 * MB,
+    maxFiles: 10,
+    protectedFileUris: registry.getActiveKeys(t0 + 10_000),
+    nowMs: t0 + 10_000,
+  });
+  assert.deepEqual(plan.toDeleteUris, [expiredUri]);
+  assert.equal(plan.skippedProtectedCount, 1);
+
+  // Releasing lease B removes activeUri immediately
+  releaseB();
+  assert.deepEqual(registry.getActiveKeys(t0 + 10_000), []);
 });
 
 test('anti-double-caching helpers for nas-tls-cache URIs and prefetch', () => {

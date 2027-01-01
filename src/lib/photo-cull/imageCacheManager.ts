@@ -1,7 +1,7 @@
 /**
  * 相册整理图片缓存配置、NAS TLS 磁盘缓存淘汰与滑动窗口预取控制器（Expo SDK v58）。
  * - iOS 端按动态配额配置 expo-image（SDImageCache）磁盘与内存对象上限；
- * - 统一扫描与按配额裁剪 `nas-tls-cache`、`SDImageCache` 与 `image_manager_disk_cache`；
+ * - 统一扫描与按配额裁剪 5 个图片缓存桶（`nas-tls-cache`、`SDImageCache`、`image_manager_disk_cache`、`ExpoImage`、`com.bumptech.glide`）；
  * - 统一调度已固定自签名 HTTPS、HTTP/公信 HTTPS 与本机相册三条预取管线，
  *   并在本地已落盘时避免双重写入磁盘缓存，出队时复核窗口归属以取消过期请求。
  */
@@ -11,7 +11,19 @@ import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
 
 import {
+  getActiveCacheLeaseKeys,
+  notifyCacheWrite,
+  registerCacheGcRuntime,
+  runBackgroundCacheGcNow,
+  scheduleBackgroundCacheGc,
+  type NativeCacheGcOptions,
+  type NativeCacheGcResult,
+} from '@/lib/storage/cacheGcScheduler';
+import {
   DEFAULT_STORAGE_CACHE_POLICY,
+  IMAGE_CACHE_ENGINE_DIR_NAMES,
+  IMAGE_CACHE_MAX_SCAN_DEPTH,
+  IMAGE_CACHE_TLS_DIR_NAME,
   clampImageCacheMb,
   computeImageCacheByteBudgets,
   planDiskCachePruning,
@@ -31,16 +43,15 @@ import {
 import type { CullAsset, PhotoSourceKind } from './types';
 
 const IOS_IMAGE_MAX_MEMORY_COUNT = 48;
-const DEFAULT_PRUNE_INTERVAL_MS = 30_000;
-const MAX_CACHE_SCAN_DEPTH = 4;
+const DEFAULT_PRUNE_INTERVAL_MS = 25_000;
+const MAX_CACHE_SCAN_DEPTH = IMAGE_CACHE_MAX_SCAN_DEPTH;
 const QUICK_CACHE_USAGE_TTL_MS = 15_000;
 const ASYNC_DELETE_CHUNK_SIZE = 24;
 const ASYNC_SCAN_CHUNK_SIZE = 32;
+const APPROX_THUMB_WRITE_BYTES = 256 * 1024;
+const APPROX_PREVIEW_WRITE_BYTES = Math.round(1.5 * 1024 * 1024);
 
-const ENGINE_CACHE_DIR_NAMES = [
-  'com.hackemist.SDImageCache',
-  'image_manager_disk_cache',
-] as const;
+const ENGINE_CACHE_DIR_NAMES = IMAGE_CACHE_ENGINE_DIR_NAMES;
 
 let activeQuotaMb = DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb;
 let configuredQuotaMb: number | null = null;
@@ -297,9 +308,9 @@ function scanAllImageCacheEntries(): ScannedCacheEntry[] {
 
   try {
     collectCacheDirEntries(
-      new Directory(Paths.cache, 'nas-tls-cache'),
+      new Directory(Paths.cache, IMAGE_CACHE_TLS_DIR_NAME),
       'image_cache_tls',
-      'cache/nas-tls-cache',
+      `cache/${IMAGE_CACHE_TLS_DIR_NAME}`,
       0,
       collected,
       visited,
@@ -492,9 +503,9 @@ export async function measureQuickImageCacheUsageAsync(options?: {
 
       const specs: Array<{ dir: Directory; bucketId: SandboxBucketId; relBase: string }> = [
         {
-          dir: new Directory(Paths.cache, 'nas-tls-cache'),
+          dir: new Directory(Paths.cache, IMAGE_CACHE_TLS_DIR_NAME),
           bucketId: 'image_cache_tls',
-          relBase: 'cache/nas-tls-cache',
+          relBase: `cache/${IMAGE_CACHE_TLS_DIR_NAME}`,
         },
         ...ENGINE_CACHE_DIR_NAMES.map((engineDirName) => ({
           dir: new Directory(Paths.cache, engineDirName),
@@ -552,16 +563,16 @@ async function listCacheSummariesAsync(tlsOnly: boolean): Promise<ScannedFileSum
   const specs: Array<{ dir: Directory; bucketId: SandboxBucketId; relBase: string }> = tlsOnly
     ? [
         {
-          dir: new Directory(Paths.cache, 'nas-tls-cache'),
+          dir: new Directory(Paths.cache, IMAGE_CACHE_TLS_DIR_NAME),
           bucketId: 'image_cache_tls',
-          relBase: 'cache/nas-tls-cache',
+          relBase: `cache/${IMAGE_CACHE_TLS_DIR_NAME}`,
         },
       ]
     : [
         {
-          dir: new Directory(Paths.cache, 'nas-tls-cache'),
+          dir: new Directory(Paths.cache, IMAGE_CACHE_TLS_DIR_NAME),
           bucketId: 'image_cache_tls',
-          relBase: 'cache/nas-tls-cache',
+          relBase: `cache/${IMAGE_CACHE_TLS_DIR_NAME}`,
         },
         ...ENGINE_CACHE_DIR_NAMES.map((engineDirName) => ({
           dir: new Directory(Paths.cache, engineDirName),
@@ -610,6 +621,174 @@ async function deleteUrisChunkedAsync(
   };
 }
 
+function collectProtectedUrisForFallback(
+  summaries: readonly ScannedFileSummary[],
+  protectedUris?: readonly string[],
+  protectedKeys?: readonly string[],
+): string[] {
+  const out = new Set<string>();
+  if (protectedUris) {
+    for (const uri of protectedUris) {
+      if (uri) out.add(uri);
+    }
+  }
+  const keyList = (protectedKeys ?? [])
+    .filter((k) => typeof k === 'string' && k.length > 0)
+    .map((k) => k.toLowerCase());
+  if (keyList.length > 0) {
+    for (const item of summaries) {
+      const lowerUri = item.uri.toLowerCase();
+      const lowerName = item.name.toLowerCase();
+      const lowerRel = item.relativePath.toLowerCase();
+      for (const key of keyList) {
+        if (
+          lowerUri === key ||
+          lowerName === key ||
+          lowerName.startsWith(`${key}.`) ||
+          (key.length >= 12 && (lowerUri.includes(key) || lowerRel.includes(key)))
+        ) {
+          out.add(item.uri);
+          break;
+        }
+      }
+    }
+  }
+  return [...out];
+}
+
+async function runJsFallbackCacheGcAsync(
+  options: NativeCacheGcOptions,
+): Promise<NativeCacheGcResult> {
+  const startedAt = Date.now();
+  if (Platform.OS === 'web') {
+    return {
+      ran: false,
+      skipped: true,
+      cancelled: false,
+      reason: 'web_unsupported',
+      scannedBytes: 0,
+      scannedFiles: 0,
+      deletedCount: 0,
+      freedBytes: 0,
+      remainingBytes: 0,
+      remainingFiles: 0,
+      deletedUris: [],
+      durationMs: 0,
+    };
+  }
+
+  try {
+    const tlsOnly = Boolean(options.tlsOnly);
+    const summaries = await listCacheSummariesAsync(tlsOnly);
+    if (summaries.length === 0) {
+      if (!tlsOnly) {
+        setCachedQuickImageCacheUsage({ ...EMPTY_QUICK_USAGE });
+      }
+      return {
+        ran: true,
+        skipped: false,
+        cancelled: false,
+        scannedBytes: 0,
+        scannedFiles: 0,
+        deletedCount: 0,
+        freedBytes: 0,
+        remainingBytes: 0,
+        remainingFiles: 0,
+        deletedUris: [],
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    const sizeByUri = new Map<string, number>();
+    let scannedBytes = 0;
+    for (const item of summaries) {
+      sizeByUri.set(item.uri, item.sizeBytes);
+      scannedBytes += item.sizeBytes;
+    }
+
+    const effectiveMaxBytes = options.force
+      ? options.targetBytes
+      : options.softLimitBytes;
+    const protectedFileUris = collectProtectedUrisForFallback(
+      summaries,
+      options.protectedUris,
+      options.protectedKeys,
+    );
+
+    const plan = planDiskCachePruning({
+      files: summaries,
+      maxBytes: effectiveMaxBytes,
+      targetBytes: options.targetBytes,
+      maxFiles: options.softLimitFiles,
+      protectedFileUris,
+      orphanTmpMaxAgeMs: options.orphanTmpMinAgeMs,
+    });
+
+    if (plan.toDeleteUris.length === 0) {
+      return {
+        ran: true,
+        skipped: false,
+        cancelled: false,
+        scannedBytes,
+        scannedFiles: summaries.length,
+        deletedCount: 0,
+        freedBytes: 0,
+        remainingBytes: scannedBytes,
+        remainingFiles: summaries.length,
+        deletedUris: [],
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    const deleted = await deleteUrisChunkedAsync(
+      plan.toDeleteUris,
+      sizeByUri,
+      scannedBytes,
+      summaries.length,
+    );
+    const freedBytes = Math.max(0, scannedBytes - deleted.remainingBytes);
+    if (deleted.deletedCount > 0) {
+      invalidateQuickImageCacheUsage();
+    }
+    return {
+      ran: true,
+      skipped: false,
+      cancelled: false,
+      scannedBytes,
+      scannedFiles: summaries.length,
+      deletedCount: deleted.deletedCount,
+      freedBytes,
+      remainingBytes: deleted.remainingBytes,
+      remainingFiles: deleted.remainingFiles,
+      deletedUris: deleted.deletedFileUris,
+      durationMs: Math.max(0, Date.now() - startedAt),
+    };
+  } catch {
+    return {
+      ran: false,
+      skipped: true,
+      cancelled: false,
+      reason: 'js_fallback_error',
+      scannedBytes: 0,
+      scannedFiles: 0,
+      deletedCount: 0,
+      freedBytes: 0,
+      remainingBytes: 0,
+      remainingFiles: 0,
+      deletedUris: [],
+      durationMs: Math.max(0, Date.now() - startedAt),
+    };
+  }
+}
+
+registerCacheGcRuntime({
+  getQuotaMb: getActiveImageCacheQuotaMb,
+  fallbackPrune: runJsFallbackCacheGcAsync,
+  onDidDeleteUris: () => {
+    invalidateQuickImageCacheUsage();
+  },
+});
+
 export async function enforceImageCacheQuotaAsync(
   options: EnforceImageCacheQuotaOptions = {},
 ): Promise<EnforceImageCacheQuotaResult> {
@@ -623,53 +802,16 @@ export async function enforceImageCacheQuotaAsync(
   }
 
   const quotaMb = options.maxImageCacheMb ?? activeQuotaMb;
-  const budgets = computeImageCacheByteBudgets(quotaMb);
+  const reason = options.forceToTarget ? 'manual' : 'app_background';
+  const result = await runBackgroundCacheGcNow(reason, {
+    force: Boolean(options.forceToTarget),
+    tlsOnly: false,
+    maxImageCacheMb: quotaMb,
+    protectedUris: options.protectedFileUris ? [...options.protectedFileUris] : undefined,
+    useBackgroundTask: true,
+  });
 
-  try {
-    const summaries = await listCacheSummariesAsync(false);
-    if (summaries.length === 0) {
-      setCachedQuickImageCacheUsage({ ...EMPTY_QUICK_USAGE });
-      return {
-        deletedFileUris: [],
-        deletedCount: 0,
-        remainingBytes: 0,
-        remainingFiles: 0,
-      };
-    }
-
-    const sizeByUri = new Map<string, number>();
-    let totalBytes = 0;
-    for (const item of summaries) {
-      sizeByUri.set(item.uri, item.sizeBytes);
-      totalBytes += item.sizeBytes;
-    }
-
-    const plan = planDiskCachePruning({
-      files: summaries,
-      maxBytes: options.forceToTarget ? budgets.targetPruneBytes : budgets.maxTotalBytes,
-      targetBytes: budgets.targetPruneBytes,
-      maxFiles: budgets.maxTotalFiles,
-      protectedFileUris: options.protectedFileUris,
-    });
-
-    if (plan.toDeleteUris.length === 0) {
-      return {
-        deletedFileUris: [],
-        deletedCount: 0,
-        remainingBytes: totalBytes,
-        remainingFiles: summaries.length,
-      };
-    }
-
-    const result = await deleteUrisChunkedAsync(
-      plan.toDeleteUris,
-      sizeByUri,
-      totalBytes,
-      summaries.length,
-    );
-    invalidateQuickImageCacheUsage();
-    return result;
-  } catch {
+  if (!result) {
     return {
       deletedFileUris: [],
       deletedCount: 0,
@@ -677,6 +819,13 @@ export async function enforceImageCacheQuotaAsync(
       remainingFiles: 0,
     };
   }
+
+  return {
+    deletedFileUris: result.deletedUris,
+    deletedCount: result.deletedCount,
+    remainingBytes: result.remainingBytes,
+    remainingFiles: result.remainingFiles,
+  };
 }
 
 export async function pruneNasTlsDiskCacheAsync(
@@ -693,6 +842,11 @@ export async function pruneNasTlsDiskCacheAsync(
     Math.max(0, options.targetBytes ?? Math.round(budgets.tlsCacheSoftMaxBytes * 0.8)),
   );
   const maxFiles = Math.max(0, Math.floor(options.maxFiles ?? budgets.maxTotalFiles));
+
+  const protectedUrisWithLeases = [
+    ...(options.protectedFileUris ?? []),
+    ...getActiveCacheLeaseKeys().filter((k) => k.startsWith('file://') || k.startsWith('/')),
+  ];
 
   try {
     const summaries = await listCacheSummariesAsync(true);
@@ -712,7 +866,7 @@ export async function pruneNasTlsDiskCacheAsync(
       maxBytes,
       targetBytes,
       maxFiles,
-      protectedFileUris: options.protectedFileUris,
+      protectedFileUris: protectedUrisWithLeases,
     });
 
     if (plan.toDeleteUris.length === 0) {
@@ -836,9 +990,9 @@ export function pruneNasTlsDiskCache(
   try {
     const collected: ScannedCacheEntry[] = [];
     collectCacheDirEntries(
-      new Directory(Paths.cache, 'nas-tls-cache'),
+      new Directory(Paths.cache, IMAGE_CACHE_TLS_DIR_NAME),
       'image_cache_tls',
-      'cache/nas-tls-cache',
+      `cache/${IMAGE_CACHE_TLS_DIR_NAME}`,
       0,
       collected,
       new Set<string>(),
@@ -938,7 +1092,6 @@ export function createSlidingWindowPrefetchController(
   let pendingQueue: PlannedPrefetchTask[] = [];
   let inFlightKeys = new Set<string>();
   let prefetchedPolicyByKey = new Map<string, 'memory-disk' | 'disk'>();
-  let pruning = false;
 
   const stats: PrefetchControllerStats = {
     enqueuedCount: 0,
@@ -997,6 +1150,11 @@ export function createSlidingWindowPrefetchController(
       if (ok && taskEpoch === epoch) {
         prefetchedPolicyByKey.set(key, 'memory-disk');
         stats.completedCount += 1;
+        notifyCacheWrite(
+          task.variant === 'thumb'
+            ? APPROX_THUMB_WRITE_BYTES
+            : APPROX_PREVIEW_WRITE_BYTES,
+        );
       } else if (!ok) {
         stats.failedCount += 1;
       }
@@ -1036,6 +1194,11 @@ export function createSlidingWindowPrefetchController(
     if (pinnedLocalUri) {
       latestResolvedMap = { ...latestResolvedMap, [key]: pinnedLocalUri };
       latestOnResolvedPatch?.({ [key]: pinnedLocalUri });
+      notifyCacheWrite(
+        task.variant === 'thumb'
+          ? APPROX_THUMB_WRITE_BYTES
+          : APPROX_PREVIEW_WRITE_BYTES,
+      );
       await prefetchLocalDiskFile(pinnedLocalUri, task, key, taskEpoch);
       return;
     }
@@ -1045,6 +1208,13 @@ export function createSlidingWindowPrefetchController(
     if (ok && taskEpoch === epoch) {
       prefetchedPolicyByKey.set(key, task.cachePolicy);
       stats.completedCount += 1;
+      if (task.cachePolicy === 'memory-disk' || task.cachePolicy === 'disk') {
+        notifyCacheWrite(
+          task.variant === 'thumb'
+            ? APPROX_THUMB_WRITE_BYTES
+            : APPROX_PREVIEW_WRITE_BYTES,
+        );
+      }
     } else if (!ok) {
       stats.failedCount += 1;
     }
@@ -1095,30 +1265,32 @@ export function createSlidingWindowPrefetchController(
     protectedAssetIds: readonly string[],
     pinnedAssetIds: readonly string[],
   ): void => {
-    if (Platform.OS === 'web' || pruning || currentSource !== 'synology') return;
+    if (Platform.OS === 'web' || currentSource === 'demo') return;
     const now = Date.now();
     if (stats.lastPruneAt > 0 && now - stats.lastPruneAt < pruneIntervalMs) {
       return;
     }
-
-    pruning = true;
     stats.lastPruneAt = now;
 
     const keepIds = new Set<string>([...protectedAssetIds, ...pinnedAssetIds]);
-    const protectedFileUris: string[] = [];
+    const protectedUris: string[] = [];
+    const protectedKeys: string[] = [];
     for (const [key, uri] of Object.entries(latestResolvedMap)) {
       if (keepIds.has(stripVariantSuffix(key))) {
-        protectedFileUris.push(uri);
+        protectedUris.push(uri);
+        protectedKeys.push(key);
       }
     }
 
-    void pruneNasTlsDiskCacheAsync({
-      ...options.cachePruneOptions,
-      protectedFileUris,
-    })
-      .then((result) => {
-        if (disposed || result.deletedFileUris.length === 0) return;
-        const deletedSet = new Set<string>(result.deletedFileUris);
+    // 非阻塞委托给后台 GC 调度器，覆盖全部 5 个缓存桶并自动合并活跃租约
+    scheduleBackgroundCacheGc('foreground_watermark', {
+      tlsOnly: false,
+      minCooldownMs: pruneIntervalMs,
+      protectedKeys,
+      protectedUris,
+      onDeletedUris: (deletedUris) => {
+        if (disposed || deletedUris.length === 0) return;
+        const deletedSet = new Set<string>(deletedUris);
         const evictedKeys: string[] = [];
         for (const [key, uri] of Object.entries(latestResolvedMap)) {
           if (deletedSet.has(uri)) {
@@ -1135,11 +1307,8 @@ export function createSlidingWindowPrefetchController(
           stats.evictedCount += evictedKeys.length;
           latestOnEvictResolvedKeys?.(evictedKeys);
         }
-      })
-      .catch(() => {})
-      .finally(() => {
-        pruning = false;
-      });
+      },
+    });
   };
 
   return {

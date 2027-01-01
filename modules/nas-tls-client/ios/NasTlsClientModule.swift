@@ -2,6 +2,9 @@ import CryptoKit
 import ExpoModulesCore
 import Foundation
 import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 
 internal struct RejectedCertificate {
   let fingerprint: String
@@ -202,7 +205,229 @@ private func escapeMultipartValue(_ value: String) -> String {
     .replacingOccurrences(of: "\n", with: "")
 }
 
+private let maxScanDepth = 6
+private let maxDeletedUris = 2000
+private let cacheHitLruTouchSec: TimeInterval = 300.0
+private let defaultOrphanTmpMinAgeMs: Int64 = 5 * 60 * 1000
+private let defaultMinDeleteAgeMs: Int64 = 60 * 1000
+
+private let tlsOnlyCacheSpecs: [(name: String, bucketId: String)] = [
+  ("nas-tls-cache", "image_cache_tls")
+]
+
+private let allCacheSpecs: [(name: String, bucketId: String)] = [
+  ("nas-tls-cache", "image_cache_tls"),
+  ("com.hackemist.SDImageCache", "image_cache_engine"),
+  ("image_manager_disk_cache", "image_cache_engine"),
+  ("ExpoImage", "image_cache_engine"),
+  ("com.bumptech.glide", "image_cache_engine"),
+]
+
+private func makeSkippedGcResult(reason: String) -> [String: Any] {
+  [
+    "ran": false,
+    "skipped": true,
+    "cancelled": false,
+    "reason": reason,
+    "scannedBytes": Int64(0),
+    "scannedFiles": 0,
+    "deletedCount": 0,
+    "freedBytes": Int64(0),
+    "remainingBytes": Int64(0),
+    "remainingFiles": 0,
+    "deletedUris": [String](),
+    "durationMs": Int64(0),
+  ]
+}
+
+private func normalizePathForMatch(_ raw: String) -> String {
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.hasSuffix("/") && trimmed.count > 1 {
+    return String(trimmed.dropLast())
+  }
+  return trimmed
+}
+
+private func buildProtectedUriSet(_ rawUris: [String]) -> Set<String> {
+  var result = Set<String>()
+  for raw in rawUris {
+    let trimmed = normalizePathForMatch(raw)
+    guard !trimmed.isEmpty else { continue }
+    result.insert(trimmed)
+    if let url = URL(string: trimmed), url.isFileURL {
+      result.insert(normalizePathForMatch(url.path))
+    }
+  }
+  return result
+}
+
+private func buildProtectedKeyList(_ rawKeys: [String]) -> [String] {
+  rawKeys
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    .filter { !$0.isEmpty }
+}
+
+private func isCacheFileProtected(
+  uri: String,
+  path: String,
+  relativePath: String,
+  name: String,
+  protectedUris: Set<String>,
+  protectedKeys: [String]
+) -> Bool {
+  if !protectedUris.isEmpty {
+    if protectedUris.contains(normalizePathForMatch(uri))
+      || protectedUris.contains(normalizePathForMatch(path))
+    {
+      return true
+    }
+  }
+  if !protectedKeys.isEmpty {
+    let lowerName = name.lowercased()
+    let lowerRel = relativePath.lowercased()
+    let lowerPath = path.lowercased()
+    for key in protectedKeys {
+      if lowerName == key || lowerName.hasPrefix("\(key).") {
+        return true
+      }
+      if key.count >= 12 && (lowerRel.contains(key) || (key.contains("/") && lowerPath.contains(key))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+private struct ScannedCacheFile {
+  let url: URL
+  let uri: String
+  let path: String
+  let relativePath: String
+  let name: String
+  let bucketId: String
+  let sizeBytes: Int64
+  let modifiedMs: Int64
+  let isOrphanTmp: Bool
+  let isProtected: Bool
+}
+
+private final class CacheGcBackgroundTask: @unchecked Sendable {
+  private let lock = NSLock()
+  private var isFinished = false
+  private var isCancelled = false
+  #if canImport(UIKit)
+  private var taskId: UIBackgroundTaskIdentifier = .invalid
+  #endif
+
+  var cancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return isCancelled
+  }
+
+  func begin(enabled: Bool) {
+    #if canImport(UIKit)
+    guard enabled else { return }
+    let startBlock = { [weak self] in
+      guard let self else { return }
+      self.lock.lock()
+      if self.isFinished {
+        self.lock.unlock()
+        return
+      }
+      self.lock.unlock()
+
+      let id = UIApplication.shared.beginBackgroundTask(withName: "AndyPhoneTool.CacheGC") {
+        [weak self] in
+        self?.markCancelledAndEnd()
+      }
+
+      self.lock.lock()
+      if self.isFinished || self.isCancelled {
+        self.lock.unlock()
+        if id != .invalid {
+          UIApplication.shared.endBackgroundTask(id)
+        }
+        return
+      }
+      self.taskId = id
+      self.lock.unlock()
+    }
+    if Thread.isMainThread {
+      startBlock()
+    } else {
+      DispatchQueue.main.async(execute: startBlock)
+    }
+    #endif
+  }
+
+  private func markCancelledAndEnd() {
+    #if canImport(UIKit)
+    lock.lock()
+    isCancelled = true
+    isFinished = true
+    let id = taskId
+    taskId = .invalid
+    lock.unlock()
+    if id != .invalid {
+      if Thread.isMainThread {
+        UIApplication.shared.endBackgroundTask(id)
+      } else {
+        DispatchQueue.main.async {
+          UIApplication.shared.endBackgroundTask(id)
+        }
+      }
+    }
+    #endif
+  }
+
+  func end() {
+    #if canImport(UIKit)
+    lock.lock()
+    isFinished = true
+    let id = taskId
+    taskId = .invalid
+    lock.unlock()
+    guard id != .invalid else { return }
+    if Thread.isMainThread {
+      UIApplication.shared.endBackgroundTask(id)
+    } else {
+      DispatchQueue.main.async {
+        UIApplication.shared.endBackgroundTask(id)
+      }
+    }
+    #else
+    lock.lock()
+    isFinished = true
+    lock.unlock()
+    #endif
+  }
+}
+
 public final class NasTlsClientModule: Module {
+  private static let cacheGcQueue = DispatchQueue(
+    label: "com.andyphonetool.nas.cachegc",
+    qos: .utility
+  )
+  private static let cacheGcStateLock = NSLock()
+  private static var cacheGcRunning = false
+
+  private static func tryAcquireCacheGc() -> Bool {
+    cacheGcStateLock.lock()
+    defer { cacheGcStateLock.unlock() }
+    if cacheGcRunning {
+      return false
+    }
+    cacheGcRunning = true
+    return true
+  }
+
+  private static func releaseCacheGc() {
+    cacheGcStateLock.lock()
+    cacheGcRunning = false
+    cacheGcStateLock.unlock()
+  }
+
   public func definition() -> ModuleDefinition {
     Name("NasTlsClient")
 
@@ -454,6 +679,11 @@ public final class NasTlsClientModule: Module {
         let fileSize = attrs[.size] as? NSNumber,
         fileSize.intValue > 0
       {
+        let now = Date()
+        let modifiedAt = attrs[.modificationDate] as? Date
+        if modifiedAt == nil || now.timeIntervalSince(modifiedAt!) > cacheHitLruTouchSec {
+          try? fm.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+        }
         promise.resolve([
           "ok": true,
           "status": 200,
@@ -525,13 +755,7 @@ public final class NasTlsClientModule: Module {
           return
         }
 
-        let specs: [(name: String, bucketId: String)] = tlsOnly
-          ? [("nas-tls-cache", "image_cache_tls")]
-          : [
-              ("nas-tls-cache", "image_cache_tls"),
-              ("com.hackemist.SDImageCache", "image_cache_engine"),
-              ("image_manager_disk_cache", "image_cache_engine"),
-            ]
+        let specs = tlsOnly ? tlsOnlyCacheSpecs : allCacheSpecs
 
         let keys: [URLResourceKey] = [
           .isRegularFileKey,
@@ -565,7 +789,7 @@ public final class NasTlsClientModule: Module {
 
           for case let fileURL as URL in enumerator {
             let depth = fileURL.pathComponents.count - baseDepth
-            if depth > 5 {
+            if depth > maxScanDepth {
               enumerator.skipDescendants()
               continue
             }
@@ -621,6 +845,248 @@ public final class NasTlsClientModule: Module {
         ]
         if includeEntries {
           result["entries"] = entries
+        }
+        promise.resolve(result)
+      }
+    }
+
+    AsyncFunction("pruneImageCachesBackgroundAsync") { (options: [String: Any], promise: Promise) in
+      guard Self.tryAcquireCacheGc() else {
+        promise.resolve(makeSkippedGcResult("already_running"))
+        return
+      }
+
+      let softLimitBytes = max(0, (options["softLimitBytes"] as? NSNumber)?.int64Value ?? 0)
+      let targetBytes = max(0, (options["targetBytes"] as? NSNumber)?.int64Value ?? 0)
+      let softLimitFiles = max(0, (options["softLimitFiles"] as? NSNumber)?.intValue ?? 0)
+      let targetFiles = max(0, (options["targetFiles"] as? NSNumber)?.intValue ?? 0)
+      let orphanTmpMinAgeMs = max(
+        0,
+        (options["orphanTmpMinAgeMs"] as? NSNumber)?.int64Value ?? defaultOrphanTmpMinAgeMs
+      )
+      let minDeleteAgeMs = max(
+        0,
+        (options["minDeleteAgeMs"] as? NSNumber)?.int64Value ?? defaultMinDeleteAgeMs
+      )
+      let tlsOnly = (options["tlsOnly"] as? Bool) ?? false
+      let force = (options["force"] as? Bool) ?? false
+      let protectedKeys = buildProtectedKeyList(options["protectedKeys"] as? [String] ?? [])
+      let protectedUris = buildProtectedUriSet(options["protectedUris"] as? [String] ?? [])
+      let useBackgroundTask = (options["useBackgroundTask"] as? Bool) ?? true
+
+      let bgTask = CacheGcBackgroundTask()
+      bgTask.begin(enabled: useBackgroundTask)
+
+      Self.cacheGcQueue.async {
+        defer {
+          bgTask.end()
+          Self.releaseCacheGc()
+        }
+
+        let startedMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let fm = FileManager.default
+        guard let cachesRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+          promise.resolve(makeSkippedGcResult("cache_unavailable"))
+          return
+        }
+
+        let specs = tlsOnly ? tlsOnlyCacheSpecs : allCacheSpecs
+        let keys: [URLResourceKey] = [
+          .isRegularFileKey,
+          .isDirectoryKey,
+          .fileSizeKey,
+          .contentModificationDateKey,
+        ]
+
+        var files: [ScannedCacheFile] = []
+        var scannedBytes: Int64 = 0
+        var scannedFiles = 0
+        var cancelled = bgTask.cancelled
+
+        for spec in specs {
+          if bgTask.cancelled {
+            cancelled = true
+            break
+          }
+          let rootURL = cachesRoot.appendingPathComponent(spec.name, isDirectory: true)
+          var isDir: ObjCBool = false
+          guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
+            continue
+          }
+          let basePath = rootURL.path
+          let baseDepth = rootURL.pathComponents.count
+          guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+          ) else {
+            continue
+          }
+
+          for case let fileURL as URL in enumerator {
+            if bgTask.cancelled {
+              cancelled = true
+              break
+            }
+            let depth = fileURL.pathComponents.count - baseDepth
+            if depth > maxScanDepth {
+              enumerator.skipDescendants()
+              continue
+            }
+            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+              values.isRegularFile == true
+            else {
+              continue
+            }
+
+            let name = fileURL.lastPathComponent
+            let lowerName = name.lowercased()
+            let sizeBytes = Int64(max(0, values.fileSize ?? 0))
+            let modifiedMs = Int64(((values.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000)
+            let isOrphanTmp = lowerName.hasSuffix(".tmp") || lowerName.hasSuffix(".part")
+            let fullPath = fileURL.path
+            let suffix = fullPath.hasPrefix(basePath)
+              ? String(fullPath.dropFirst(basePath.count))
+              : "/\(name)"
+            let cleanSuffix = suffix.hasPrefix("/") ? String(suffix.dropFirst()) : suffix
+            let relativePath = "cache/\(spec.name)/\(cleanSuffix)"
+            let uri = fileURL.absoluteString
+            let isProtected = isCacheFileProtected(
+              uri: uri,
+              path: fullPath,
+              relativePath: relativePath,
+              name: name,
+              protectedUris: protectedUris,
+              protectedKeys: protectedKeys
+            )
+
+            scannedFiles += 1
+            scannedBytes += sizeBytes
+            files.append(
+              ScannedCacheFile(
+                url: fileURL,
+                uri: uri,
+                path: fullPath,
+                relativePath: relativePath,
+                name: name,
+                bucketId: spec.bucketId,
+                sizeBytes: sizeBytes,
+                modifiedMs: modifiedMs,
+                isOrphanTmp: isOrphanTmp,
+                isProtected: isProtected
+              )
+            )
+          }
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var remainingBytes = scannedBytes
+        var remainingFiles = scannedFiles
+        var deletedCount = 0
+        var freedBytes: Int64 = 0
+        var deletedUris: [String] = []
+        var deletedIndices = Set<Int>()
+
+        // 1) Delete orphan .tmp/.part files in nas-tls-cache older than orphanTmpMinAgeMs
+        if !cancelled {
+          for idx in files.indices {
+            if bgTask.cancelled {
+              cancelled = true
+              break
+            }
+            let entry = files[idx]
+            guard entry.bucketId == "image_cache_tls",
+              entry.isOrphanTmp,
+              !entry.isProtected,
+              entry.modifiedMs > 0,
+              (nowMs - entry.modifiedMs) >= orphanTmpMinAgeMs
+            else {
+              continue
+            }
+            do {
+              try fm.removeItem(at: entry.url)
+              deletedIndices.insert(idx)
+              deletedCount += 1
+              freedBytes += entry.sizeBytes
+              remainingBytes = max(0, remainingBytes - entry.sizeBytes)
+              remainingFiles = max(0, remainingFiles - 1)
+              if deletedUris.count < maxDeletedUris {
+                deletedUris.append(entry.uri)
+              }
+            } catch {
+              continue
+            }
+          }
+        }
+
+        // 2) Duplicate .img files are skipped safely to avoid deleting active content.
+
+        // 3) LRU eviction oldest-first by mtime when forced or over soft limits.
+        if !cancelled
+          && (force || scannedBytes > softLimitBytes || scannedFiles > softLimitFiles)
+          && (remainingBytes > targetBytes || remainingFiles > targetFiles)
+        {
+          let minAllowedMtimeMs = nowMs - minDeleteAgeMs
+          let candidates = files.indices
+            .filter { idx in
+              guard !deletedIndices.contains(idx) else { return false }
+              let entry = files[idx]
+              guard !entry.isProtected else { return false }
+              if entry.modifiedMs > minAllowedMtimeMs {
+                return false
+              }
+              return true
+            }
+            .sorted { lhs, rhs in
+              let a = files[lhs]
+              let b = files[rhs]
+              if a.modifiedMs != b.modifiedMs {
+                return a.modifiedMs < b.modifiedMs
+              }
+              return a.relativePath < b.relativePath
+            }
+
+          for idx in candidates {
+            if bgTask.cancelled {
+              cancelled = true
+              break
+            }
+            if remainingBytes <= targetBytes && remainingFiles <= targetFiles {
+              break
+            }
+            let entry = files[idx]
+            do {
+              try fm.removeItem(at: entry.url)
+              deletedIndices.insert(idx)
+              deletedCount += 1
+              freedBytes += entry.sizeBytes
+              remainingBytes = max(0, remainingBytes - entry.sizeBytes)
+              remainingFiles = max(0, remainingFiles - 1)
+              if deletedUris.count < maxDeletedUris {
+                deletedUris.append(entry.uri)
+              }
+            } catch {
+              continue
+            }
+          }
+        }
+
+        let durationMs = max(0, Int64(Date().timeIntervalSince1970 * 1000) - startedMs)
+        var result: [String: Any] = [
+          "ran": true,
+          "skipped": false,
+          "cancelled": cancelled,
+          "scannedBytes": scannedBytes,
+          "scannedFiles": scannedFiles,
+          "deletedCount": deletedCount,
+          "freedBytes": freedBytes,
+          "remainingBytes": remainingBytes,
+          "remainingFiles": remainingFiles,
+          "deletedUris": deletedUris,
+          "durationMs": durationMs,
+        ]
+        if cancelled {
+          result["reason"] = "background_expired"
         }
         promise.resolve(result)
       }

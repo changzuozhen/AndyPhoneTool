@@ -12,6 +12,7 @@
 | --- | --- | --- |
 | `src/lib/storage/storageTypes.ts` | 纯 TS，零 RN / `expo-*` 依赖 | 定义 `ImageCachePresetMb`、`StorageCachePolicyPrefs`、`SandboxBucketId`、`CleanupTierId`、`AsyncStorageKeyReport`、`KeychainSlotReport`、`StorageFindingCode`、`LocalStorageSnapshot`、`TieredCleanupPlan`、`StorageCleanupReceipt` 等共用契约类型 |
 | `src/lib/storage/storagePolicy.ts` | 纯 TS，零 RN / `expo-*` 依赖（仅 `import type`） | 提供配额夹逼与预算拆分（`clampImageCacheMb`、`computeImageCacheByteBudgets`）、防双重落盘判定（`resolveImageViewCachePolicy`、`resolvePrefetchActionForLocalFile`）、沙盒顶层分类（`classifySandboxTopEntry`）、`AsyncStorage` 分类与脱敏摘要（`classifyAsyncStorageEntry`）、LRU 裁剪规划（`planDiskCachePruning`）、11 项健康诊断（`evaluateStorageHealthFindings`）与分级清理计划（`buildTieredCleanupPlans`） |
+| `src/lib/storage/cacheGcScheduler.ts` | RN / Expo 运行时 | 非阻塞、fail-open 的后台图片缓存 GC 调度器（`scheduleBackgroundCacheGc`、`runBackgroundCacheGcNow`、`notifyCacheWrite`、`getCacheGcStatus`、`subscribeCacheGcStatus`）与活跃 URI/资产租约注册表（`acquireCacheLease`、`getActiveCacheLeaseKeys`），支持 single-flight 与合并请求并向 `logActionEvent` 上报 `storage.gc.*` 指标 |
 | `src/lib/storage/storageInspector.ts` | RN / Expo 运行时 | 持久化与订阅缓存策略（`loadStorageCachePolicy`、`saveStorageCachePolicy`、`subscribeStorageCachePolicy`）；全量扫描沙盒（`Paths.cache`、Android 外部缓存 `NasTlsClient.getExternalCacheDirUri()`、`Paths.document`，最大深度 `6`）、`AsyncStorage` 与 8 个 `SecureStore` 槽位（`inspectLocalStorageSnapshot`）；执行双写镜像对齐（`reconcileStorageKeychainMirrors`）；执行 `prune_quota` / `face_cache_only` / `L1` / `L2` / `L3` 分级清理（`executeStorageCleanup`） |
 | `src/app/tools/storage-center.tsx` | Modal 页面路由 | 呈现总览 KPI 与空间分布条、图片缓存配额切换（含自定义 MB 与后台自动裁剪开关）、异常健康发现卡片与一键修复、分层明细 Tab（沙盒分桶 / `AsyncStorage` / `Keychain`）及 L1–L3 分级清理交互；顶部 `ScreenHeader` 右侧提供跳转 `/settings` 与重新扫描快捷按钮 |
 
@@ -139,6 +140,43 @@
 
 ---
 
+### 1.5 原生后台 Utility 队列 LRU GC、活跃租约与非阻塞触发矩阵
+
+为避免大容量看图/审片场景下在前台触发全盘同步扫删卡顿或误删 Vision 正在读取的图片，图片缓存回收统一由原生模块 `modules/nas-tls-client` 与 `src/lib/storage/cacheGcScheduler.ts` 协作执行：
+
+1. **原生后台 Utility 队列与系统后台保活（`pruneImageCachesBackgroundAsync`）**
+   - **iOS**：在独立的串行 utility 队列 `com.andyphonetool.nas.cachegc`（`qos: .utility`）执行；当 `useBackgroundTask !== false` 时，通过 `UIApplication.shared.beginBackgroundTask(withName: "AndyPhoneTool.CacheGC")` 申请系统后台时间窗口（主线程安全配对 `endBackgroundTask` 并保证仅调用一次），到期回调原子置位 `cancelled = true` 安全中止循环。
+   - **Android**：在独立单线程执行器（`Process.THREAD_PRIORITY_BACKGROUND`、`Thread.MIN_PRIORITY`）执行，以 `AtomicBoolean` 守卫 single-flight；若已有回收任务在跑，立即返回 `skipped: true, reason: 'already_running'`（合并重试由 JS 调度器负责）。
+   - **真 LRU 访问续期**：`downloadToCacheAsync` 命中已有 `.img` 缓存（`size > 0`）且修改时间早于 `300s` 时，节流 best-effort 更新 `mtime` 至当前时间，不阻塞读取。
+   - **统一 5 桶与扫描深度 `6`**：`storagePolicy.ts`、`storageInspector.ts`、`imageCacheManager.ts` 与原生两端统一覆盖 `nas-tls-cache`、`com.hackemist.SDImageCache`、`image_manager_disk_cache`、`ExpoImage`、`com.bumptech.glide` 五个目录，`IMAGE_CACHE_MAX_SCAN_DEPTH = 6`。
+   - **优雅降级**：Web 端或尚未包含 `pruneImageCachesBackgroundAsync` 的旧包自动退回至注册的 JS fallback pruner，不抛错、不崩溃。
+
+2. **删除优先级与 `maxTotalFiles` 缩放**
+   - 先删除 `nas-tls-cache` 中超过 `orphanTmpMinAgeMs`（原生默认 `5 min`）且未受保护的孤儿 `.tmp`/`.part`；
+   - 仅当 `force`、总字节 `> softLimitBytes` 或文件数 `> softLimitFiles` 时，跳过受保护文件与 `minDeleteAgeMs`（默认 `60s`）内新写入文件，按 `mtime` 从旧到新 LRU 回收至 `targetBytes`（`80%`）与 `targetFiles`（`80%`）以内；
+   - `computeImageCacheByteBudgets` 将文件上限缩放为 `Math.max(1200, Math.round(clampedMb * 3))`（如 `32 MB -> 1200`、`512 MB -> 1536`、`2048 MB -> 6144`），避免单图双文件（缩略图 + 预览图）在大相册场景下过早抖动裁剪。
+
+3. **活跃 URI/资产租约保护（Active Vision Lease Registry）**
+   - `createCacheLeaseRegistry`（`storagePolicy.ts`）与 `acquireCacheLease(key, ttlMs = 30_000)`（`cacheGcScheduler.ts`）实现纯内存引用计数 + 安全 TTL 自动过期；
+   - 每次后台 GC 自动将全部未过期租约注入 `protectedKeys` / `protectedUris`；
+   - `src/app/tools/photo-cull.tsx` 的 `runAssetFaceDetection` 在调用 `VisionFaceDetector.detectFacesAsync`（含粗检缩略图与高清图）前申请 `localFileUri` 与 `asset.id` 双租约，并在 `finally` 中成对释放，杜绝验脸前文件被后台 GC 删除。
+
+4. **fail-open 非阻塞触发矩阵与遥测事件**
+
+   | 触发原因（`reason`） | 入口 | 行为与冷却策略 |
+   | --- | --- | --- |
+   | `write_threshold` | `notifyCacheWrite(approxBytes)`（`imageCacheManager.ts`） | 每累计 `40` 次写入或 `32 MB` 写入量触发；前台经 `requestIdleCallback`（`350 ms` 降级让帧）延后调度 |
+   | `foreground_watermark` | `maybePruneDiskCache`（`imageCacheManager.ts`） | 全 5 桶非阻塞检查；受 `25_000 ms` 冷却节流保护 |
+   | `foreground_idle` | `src/app/tools/photo-cull.tsx` | 退出 `deck -> home` 或进入 `review` 视图时异步回收重度审片缓存 |
+   | `policy_update` | `src/app/settings.tsx`、`src/app/tools/storage-center.tsx` | 调整配额或开启后台自动裁剪时 fire-and-forget 调度（`useBackgroundTask: true`），绕过冷却，保存提示即时返回 |
+   | `app_background` | `src/app/_layout.tsx` | `AppState === 'background'` 且 `autoEnforceOnBackground` 为真时触发（`useBackgroundTask: true`），绕过冷却 |
+   | `manual` | `src/app/tools/storage-center.tsx` | 显式「仅裁剪超额/异常缓存」按钮调用 `runBackgroundCacheGcNow('manual', { force: true })`，完成后刷新统计 |
+
+   - **UI 非阻塞状态**：`storage-center.tsx` 订阅 `subscribeCacheGcStatus`，运行中展示「后台清理中…」，字节或文件临时超限时展示「超额 · 待后台回收」（明确提示正常使用不受影响），并在 `running` 由 `true -> false` 时静默刷新快照；同时在总览卡片与配额卡片并列展示 `totalFiles / maxTotalFiles`。
+   - **日志事件**：每次执行通过 `logActionEvent` 上报 `storage.gc.done`、`storage.gc.skip` 或 `storage.gc.fail`，仅含脱敏计数与耗时（`reason`、`deletedCount`、`freedBytes`、`remainingBytes`、`remainingFiles`、`cancelled`、`durationMs`），不含任何本机路径、IP、域名或图片 URL。
+
+---
+
 ## 2. 全局设置中心（`/settings`）与图片缓存五档限额
 
 ### 2.1 模块职责分工
@@ -179,15 +217,15 @@
 
 | 预设值 | 显示标签 | 定位标签 | 预算拆分规则（`computeImageCacheByteBudgets`） |
 | --- | --- | --- | --- |
-| `128` | `128 MB` | 省空间 | `targetPruneBytes = 80%`、`iosExpoImageMaxDiskBytes = 45%`、`tlsCacheSoftMaxBytes = 55%`、`maxTotalFiles = clamp(round(mb * 1.5), 80, 2400)` |
+| `128` | `128 MB` | 省空间 | `targetPruneBytes = 80%`、`iosExpoImageMaxDiskBytes = 45%`、`tlsCacheSoftMaxBytes = 55%`、`maxTotalFiles = Math.max(1200, Math.round(clampedMb * 3))` |
 | `256` | `256 MB` | 均衡 | 同上（按比例实时计算） |
 | `512` | `512 MB` | 默认推荐 | 同上（默认推荐档位） |
 | `1024` | `1 GB` | 大相册 | 同上 |
 | `2048` | `2 GB` | 连拍极速 | 同上 |
 
 - **自定义 MB 输入**：允许 `32–2048 MB`（`MIN_IMAGE_CACHE_MB = 32`、`MAX_IMAGE_CACHE_MB = 2048`），`parseCustomQuotaMbInput` 校验纯正整数并将越界值夹逼修正并提示 `wasClamped`。
-- **下调限额即时 LRU 裁剪**：在 `/settings`（`applyQuotaMb`）或 `/tools/storage-center`（`handleApplyQuotaMb`）应用新限额后，若当前图片缓存占用超过新上限 `maxTotalBytes`，立即执行裁剪释放空间（`/settings` 调用 `enforceImageCacheQuota({ maxImageCacheMb, forceToTarget: true })`；`/tools/storage-center` 调用 `executeStorageCleanup({ tier: 'prune_quota' })`）。
-- **切入后台自动裁剪开关**：`src/app/_layout.tsx` 监听 `AppState` 变化；进入 `background` 时检查 `getCachedStorageCachePolicy().autoEnforceOnBackground`，为 `true` 时触发 `enforceImageCacheQuota()`。
+- **下调限额后台非阻塞回收**：在 `/settings`（`applyQuotaMb`）或 `/tools/storage-center`（`handleApplyQuotaMb`）应用新限额后立即保存并确认，同时 fire-and-forget 调用 `scheduleBackgroundCacheGc('policy_update', { useBackgroundTask: true })` 在后台低优先级队列回收超额部分；`/tools/storage-center` 的显式手动裁剪按钮通过 `runBackgroundCacheGcNow('manual', { force: true })` 执行并刷新快照。
+- **切入后台自动裁剪开关**：`src/app/_layout.tsx` 监听 `AppState` 变化；进入 `background` 时检查 `getCachedStorageCachePolicy().autoEnforceOnBackground`，为 `true` 时 fire-and-forget 调用 `scheduleBackgroundCacheGc('app_background', { useBackgroundTask: true })`。
 - **使用率状态档位**（`computeQuotaUsageTone`）：`< 80%` 为 `normal`，`80%–100%` 为 `warn`，`> 100%` 为 `danger`。
 
 #### `/settings` 与 `/tools/storage-center` 的职责边界

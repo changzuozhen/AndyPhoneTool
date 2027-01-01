@@ -211,6 +211,10 @@ import {
   subscribeGlobalPhotoCullUiPrefs,
 } from '@/lib/settings/settingsSync';
 import {
+  acquireCacheLease,
+  scheduleBackgroundCacheGc,
+} from '@/lib/storage/cacheGcScheduler';
+import {
   getCachedStorageCachePolicy,
   loadStorageCachePolicy,
   subscribeStorageCachePolicy,
@@ -653,6 +657,7 @@ export default function PhotoCullScreen() {
   const syncAppStateRef = useRef(AppState.currentState);
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
+  const prevViewModeForGcRef = useRef(viewMode);
   const [nasLoginStep, setNasLoginStep] = useState<'credentials' | 'otp'>('credentials');
   const [connectionMode, setConnectionMode] = useState<'direct' | 'quickconnect'>('direct');
   const [qcIdInput, setQcIdInput] = useState('');
@@ -1508,6 +1513,8 @@ export default function PhotoCullScreen() {
           }
 
           if (cachedThumbUri && emitStage) {
+            const releaseThumbUri = acquireCacheLease(cachedThumbUri, 30_000);
+            const releaseThumbId = acquireCacheLease(rawAsset.id, 30_000);
             try {
               const coarseRes = await VisionFaceDetector.detectFacesAsync({
                 assetId: rawAsset.id,
@@ -1520,6 +1527,9 @@ export default function PhotoCullScreen() {
               }
             } catch {
               // 缩略图粗检失败静默跳过，继续等待高清图完整验脸
+            } finally {
+              releaseThumbUri();
+              releaseThumbId();
             }
           }
 
@@ -1539,6 +1549,8 @@ export default function PhotoCullScreen() {
           );
         }
 
+        const releaseUri = localFileUri ? acquireCacheLease(localFileUri, 30_000) : null;
+        const releaseId = acquireCacheLease(rawAsset.id, 30_000);
         try {
           const fullRes = await VisionFaceDetector.detectFacesAsync({
             assetId: rawAsset.id,
@@ -1554,12 +1566,24 @@ export default function PhotoCullScreen() {
             meta: { source: 'synology' },
           });
           throw err;
+        } finally {
+          releaseUri?.();
+          releaseId?.();
         }
       }
       return null;
     },
     [],
   );
+
+  // 退出滑卡台返回首页或进入待结算复查视图时，非阻塞触发后台全 5 桶缓存回收
+  useEffect(() => {
+    const prev = prevViewModeForGcRef.current;
+    prevViewModeForGcRef.current = viewMode;
+    if ((prev === 'deck' && viewMode === 'home') || (prev !== 'review' && viewMode === 'review')) {
+      scheduleBackgroundCacheGc('foreground_idle', { tlsOnly: false });
+    }
+  }, [viewMode]);
 
   // 滑卡台预检测队列：按步进方向调度当前卡及前后预热窗口，切卡自动取消过期低优请求
   useEffect(() => {

@@ -92,6 +92,7 @@ import {
   subscribeGlobalPhotoCullUiPrefs,
   type GlobalPhotoCullUiPrefs,
 } from '@/lib/settings/settingsSync';
+import { scheduleBackgroundCacheGc } from '@/lib/storage/cacheGcScheduler';
 import {
   loadStorageCachePolicy,
   saveStorageCachePolicy,
@@ -465,45 +466,36 @@ export default function GlobalSettingsScreen() {
       haptic('selection');
       try {
         const saved = await saveStorageCachePolicy({ maxImageCacheMb });
-        const currentUsage = await measureQuickImageCacheUsageAsync({ force: true });
         const nextBudget = computeImageCacheByteBudgets(saved.maxImageCacheMb);
+        const exceedsNewPolicy =
+          cacheUsage.totalBytes > nextBudget.maxTotalBytes ||
+          cacheUsage.totalFiles > nextBudget.maxTotalFiles;
 
-        if (currentUsage.totalBytes > nextBudget.maxTotalBytes) {
-          const beforeBytes = currentUsage.totalBytes;
-          const pruneResult = await enforceImageCacheQuotaAsync({
-            maxImageCacheMb: saved.maxImageCacheMb,
-            forceToTarget: true,
-          });
-          const afterUsage = await measureQuickImageCacheUsageAsync({ force: true });
-          const freedBytes = Math.max(0, beforeBytes - afterUsage.totalBytes);
-          if (isMountedRef.current) {
-            setStoragePolicy(saved);
-            setCustomMbInput(String(saved.maxImageCacheMb));
-            setCacheUsage(afterUsage);
-          }
-          haptic('success');
-          showBanner(
-            'success',
-            `已切换至 ${formatStorageQuotaMbLabel(saved.maxImageCacheMb)}${clampedNote ?? ''}，并立即裁剪释放 ${formatBytesHuman(freedBytes)}（清理 ${pruneResult.deletedCount} 个文件）`,
-          );
-        } else {
-          if (isMountedRef.current) {
-            setStoragePolicy(saved);
-            setCustomMbInput(String(saved.maxImageCacheMb));
-            setCacheUsage(currentUsage);
-          }
-          showBanner(
-            'success',
-            `已将图片缓存限额更新为 ${formatStorageQuotaMbLabel(saved.maxImageCacheMb)}${clampedNote ?? ''}`,
-          );
+        if (isMountedRef.current) {
+          setStoragePolicy(saved);
+          setCustomMbInput(String(saved.maxImageCacheMb));
         }
+
+        // 非阻塞调度后台 GC，立即确认保存结果
+        scheduleBackgroundCacheGc('policy_update', {
+          useBackgroundTask: true,
+          maxImageCacheMb: saved.maxImageCacheMb,
+        });
+
+        haptic('success');
+        showBanner(
+          'success',
+          exceedsNewPolicy
+            ? `已切换至 ${formatStorageQuotaMbLabel(saved.maxImageCacheMb)}${clampedNote ?? ''}，超额部分将在后台自动回收`
+            : `已将图片缓存限额更新为 ${formatStorageQuotaMbLabel(saved.maxImageCacheMb)}${clampedNote ?? ''}`,
+        );
       } catch {
         showBanner('danger', '保存缓存限额失败，请稍后重试');
       } finally {
         if (isMountedRef.current) setBusyKey(null);
       }
     },
-    [haptic, showBanner],
+    [cacheUsage.totalBytes, cacheUsage.totalFiles, haptic, showBanner],
   );
 
   const handleApplyCustomMb = useCallback(() => {
@@ -526,6 +518,9 @@ export default function GlobalSettingsScreen() {
       setStoragePolicy((prev) => ({ ...prev, autoEnforceOnBackground: value }));
       const saved = await saveStorageCachePolicy({ autoEnforceOnBackground: value });
       if (isMountedRef.current) setStoragePolicy(saved);
+      if (value) {
+        scheduleBackgroundCacheGc('policy_update', { useBackgroundTask: true });
+      }
       showBanner('success', value ? '已开启切入后台自动按限额裁剪' : '已关闭切入后台自动裁剪');
     },
     [haptic, showBanner],
@@ -1057,7 +1052,7 @@ export default function GlobalSettingsScreen() {
 
                 {/* 五档预设胶囊 */}
                 <View style={styles.subBlock}>
-                  <Text style={styles.subLabel}>快捷容量档位（调低后超额部分将立即按目标水位裁剪）</Text>
+                  <Text style={styles.subLabel}>快捷容量档位（调低后超额部分将在后台自动回收，不阻塞操作）</Text>
                   <View style={styles.presetGrid}>
                     {STORAGE_QUOTA_PRESET_OPTIONS.map((option) => {
                       const active = storagePolicy.maxImageCacheMb === option.mb;

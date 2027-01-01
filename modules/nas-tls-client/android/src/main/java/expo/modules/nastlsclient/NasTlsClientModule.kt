@@ -2,6 +2,8 @@ package expo.modules.nastlsclient
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Process
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.DataOutputStream
@@ -18,6 +20,8 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
@@ -120,6 +124,127 @@ private class TrustPinningContext(pinnedSha256: String?) {
 }
 
 class NasTlsClientModule : Module() {
+  companion object {
+    private const val MAX_SCAN_DEPTH = 6
+    private const val MAX_DELETED_URIS = 2000
+    private const val CACHE_HIT_LRU_TOUCH_MS = 300_000L
+    private const val DEFAULT_ORPHAN_TMP_MIN_AGE_MS = 5L * 60L * 1000L
+    private const val DEFAULT_MIN_DELETE_AGE_MS = 60L * 1000L
+
+    private val TLS_ONLY_SPECS = listOf("nas-tls-cache" to "image_cache_tls")
+    private val ALL_CACHE_SPECS = listOf(
+      "nas-tls-cache" to "image_cache_tls",
+      "com.hackemist.SDImageCache" to "image_cache_engine",
+      "image_manager_disk_cache" to "image_cache_engine",
+      "ExpoImage" to "image_cache_engine",
+      "com.bumptech.glide" to "image_cache_engine",
+    )
+
+    private val cacheGcRunning = AtomicBoolean(false)
+    private val cacheGcExecutor = Executors.newSingleThreadExecutor { runnable ->
+      Thread({
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        runnable.run()
+      }, "andy-nas-cache-gc").apply {
+        isDaemon = true
+        priority = Thread.MIN_PRIORITY
+      }
+    }
+  }
+
+  private data class ScannedCacheFile(
+    val file: File,
+    val uri: String,
+    val path: String,
+    val relativePath: String,
+    val name: String,
+    val bucketId: String,
+    val sizeBytes: Long,
+    val modifiedMs: Long,
+    val isOrphanTmp: Boolean,
+    val isProtected: Boolean,
+  )
+
+  private fun makeSkippedGcResult(reason: String): Map<String, Any?> = linkedMapOf(
+    "ran" to false,
+    "skipped" to true,
+    "cancelled" to false,
+    "reason" to reason,
+    "scannedBytes" to 0L,
+    "scannedFiles" to 0,
+    "deletedCount" to 0,
+    "freedBytes" to 0L,
+    "remainingBytes" to 0L,
+    "remainingFiles" to 0,
+    "deletedUris" to emptyList<String>(),
+    "durationMs" to 0L,
+  )
+
+  private fun normalizePathForMatch(raw: String): String {
+    val trimmed = raw.trim()
+    return if (trimmed.endsWith("/") && trimmed.length > 1) {
+      trimmed.dropLast(1)
+    } else {
+      trimmed
+    }
+  }
+
+  private fun buildProtectedUriSet(rawList: List<*>?): Set<String> {
+    if (rawList.isNullOrEmpty()) return emptySet()
+    val result = HashSet<String>()
+    for (item in rawList) {
+      val raw = item as? String ?: continue
+      val normalized = normalizePathForMatch(raw)
+      if (normalized.isEmpty()) continue
+      result.add(normalized)
+      if (normalized.startsWith("file://")) {
+        val parsedPath = runCatching { Uri.parse(normalized).path }.getOrNull()
+        if (!parsedPath.isNullOrEmpty()) {
+          result.add(normalizePathForMatch(parsedPath))
+        }
+      }
+    }
+    return result
+  }
+
+  private fun buildProtectedKeyList(rawList: List<*>?): List<String> {
+    if (rawList.isNullOrEmpty()) return emptyList()
+    return rawList.mapNotNull { item ->
+      (item as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    }
+  }
+
+  private fun isCacheFileProtected(
+    uri: String,
+    path: String,
+    relativePath: String,
+    name: String,
+    protectedUris: Set<String>,
+    protectedKeys: List<String>,
+  ): Boolean {
+    if (protectedUris.isNotEmpty()) {
+      if (protectedUris.contains(normalizePathForMatch(uri)) ||
+        protectedUris.contains(normalizePathForMatch(path))
+      ) {
+        return true
+      }
+    }
+    if (protectedKeys.isNotEmpty()) {
+      val lowerName = name.lowercase()
+      val lowerRel = relativePath.lowercase()
+      val lowerPath = path.lowercase()
+      for (key in protectedKeys) {
+        if (lowerName == key || lowerName.startsWith("$key.")) {
+          return true
+        }
+        if (key.length >= 12 && (lowerRel.contains(key) || (key.contains("/") && lowerPath.contains(key)))) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   override fun definition() = ModuleDefinition {
     Name("NasTlsClient")
 
@@ -168,6 +293,190 @@ class NasTlsClientModule : Module() {
     AsyncFunction("scanImageCachesAsync") { options: Map<String, Any?>? ->
       handleScanImageCaches(options)
     }
+
+    AsyncFunction("pruneImageCachesBackgroundAsync") { options: Map<String, Any?>, promise: Promise ->
+      handlePruneImageCachesBackground(options, promise)
+    }
+  }
+
+  private fun handlePruneImageCachesBackground(options: Map<String, Any?>, promise: Promise) {
+    if (!cacheGcRunning.compareAndSet(false, true)) {
+      promise.resolve(makeSkippedGcResult("already_running"))
+      return
+    }
+
+    val softLimitBytes = ((options["softLimitBytes"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+    val targetBytes = ((options["targetBytes"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+    val softLimitFiles = ((options["softLimitFiles"] as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+    val targetFiles = ((options["targetFiles"] as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+    val orphanTmpMinAgeMs = ((options["orphanTmpMinAgeMs"] as? Number)?.toLong() ?: DEFAULT_ORPHAN_TMP_MIN_AGE_MS).coerceAtLeast(0L)
+    val minDeleteAgeMs = ((options["minDeleteAgeMs"] as? Number)?.toLong() ?: DEFAULT_MIN_DELETE_AGE_MS).coerceAtLeast(0L)
+    val tlsOnly = options["tlsOnly"] as? Boolean ?: false
+    val force = options["force"] as? Boolean ?: false
+    val protectedKeys = buildProtectedKeyList(options["protectedKeys"] as? List<*>)
+    val protectedUris = buildProtectedUriSet(options["protectedUris"] as? List<*>)
+    val cacheRoot = appContext.reactContext?.cacheDir
+
+    try {
+      cacheGcExecutor.execute {
+        try {
+          val startedMs = System.currentTimeMillis()
+          if (cacheRoot == null) {
+            promise.resolve(makeSkippedGcResult("cache_unavailable"))
+            return@execute
+          }
+
+          val specs = if (tlsOnly) TLS_ONLY_SPECS else ALL_CACHE_SPECS
+          val files = mutableListOf<ScannedCacheFile>()
+          var scannedBytes = 0L
+          var scannedFiles = 0
+
+          fun walk(dir: File, rootDir: File, dirName: String, bucketId: String, depth: Int) {
+            if (depth > MAX_SCAN_DEPTH || !dir.exists() || !dir.isDirectory) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+              if (child.isDirectory) {
+                walk(child, rootDir, dirName, bucketId, depth + 1)
+              } else if (child.isFile) {
+                val name = child.name
+                val lower = name.lowercase()
+                val sizeBytes = child.length().coerceAtLeast(0L)
+                val modifiedMs = child.lastModified().coerceAtLeast(0L)
+                val isOrphanTmp = lower.endsWith(".tmp") || lower.endsWith(".part")
+                val relSuffix = runCatching { child.relativeTo(rootDir).path }.getOrDefault(name)
+                val relativePath = "cache/$dirName/$relSuffix"
+                val uri = Uri.fromFile(child).toString()
+                val fullPath = child.absolutePath
+                val isProtected = isCacheFileProtected(
+                  uri = uri,
+                  path = fullPath,
+                  relativePath = relativePath,
+                  name = name,
+                  protectedUris = protectedUris,
+                  protectedKeys = protectedKeys,
+                )
+
+                scannedFiles += 1
+                scannedBytes += sizeBytes
+                files.add(
+                  ScannedCacheFile(
+                    file = child,
+                    uri = uri,
+                    path = fullPath,
+                    relativePath = relativePath,
+                    name = name,
+                    bucketId = bucketId,
+                    sizeBytes = sizeBytes,
+                    modifiedMs = modifiedMs,
+                    isOrphanTmp = isOrphanTmp,
+                    isProtected = isProtected,
+                  ),
+                )
+              }
+            }
+          }
+
+          for ((dirName, bucketId) in specs) {
+            val rootDir = File(cacheRoot, dirName)
+            walk(rootDir, rootDir, dirName, bucketId, 0)
+          }
+
+          val nowMs = System.currentTimeMillis()
+          var remainingBytes = scannedBytes
+          var remainingFiles = scannedFiles
+          var deletedCount = 0
+          var freedBytes = 0L
+          val deletedUris = mutableListOf<String>()
+          val deletedIndices = HashSet<Int>()
+
+          // 1) Delete orphan .tmp/.part files in nas-tls-cache older than orphanTmpMinAgeMs
+          for (idx in files.indices) {
+            val entry = files[idx]
+            if (entry.bucketId != "image_cache_tls" || !entry.isOrphanTmp || entry.isProtected) {
+              continue
+            }
+            if (entry.modifiedMs <= 0L || (nowMs - entry.modifiedMs) < orphanTmpMinAgeMs) {
+              continue
+            }
+            val deleted = runCatching { entry.file.delete() }.getOrDefault(false)
+            if (deleted) {
+              deletedIndices.add(idx)
+              deletedCount += 1
+              freedBytes += entry.sizeBytes
+              remainingBytes = (remainingBytes - entry.sizeBytes).coerceAtLeast(0L)
+              remainingFiles = (remainingFiles - 1).coerceAtLeast(0)
+              if (deletedUris.size < MAX_DELETED_URIS) {
+                deletedUris.add(entry.uri)
+              }
+            }
+          }
+
+          // 2) Duplicate .img files are skipped safely to avoid deleting active content.
+
+          // 3) LRU eviction oldest-first by mtime when forced or over soft limits.
+          if ((force || scannedBytes > softLimitBytes || scannedFiles > softLimitFiles) &&
+            (remainingBytes > targetBytes || remainingFiles > targetFiles)
+          ) {
+            val minAllowedMtimeMs = nowMs - minDeleteAgeMs
+            val candidates = files.indices
+              .filter { idx ->
+                if (deletedIndices.contains(idx)) return@filter false
+                val entry = files[idx]
+                if (entry.isProtected) return@filter false
+                entry.modifiedMs <= minAllowedMtimeMs
+              }
+              .sortedWith(
+                compareBy<Int>(
+                  { files[it].modifiedMs },
+                  { files[it].relativePath },
+                ),
+              )
+
+            for (idx in candidates) {
+              if (remainingBytes <= targetBytes && remainingFiles <= targetFiles) {
+                break
+              }
+              val entry = files[idx]
+              val deleted = runCatching { entry.file.delete() }.getOrDefault(false)
+              if (deleted) {
+                deletedIndices.add(idx)
+                deletedCount += 1
+                freedBytes += entry.sizeBytes
+                remainingBytes = (remainingBytes - entry.sizeBytes).coerceAtLeast(0L)
+                remainingFiles = (remainingFiles - 1).coerceAtLeast(0)
+                if (deletedUris.size < MAX_DELETED_URIS) {
+                  deletedUris.add(entry.uri)
+                }
+              }
+            }
+          }
+
+          val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+          promise.resolve(
+            linkedMapOf<String, Any?>(
+              "ran" to true,
+              "skipped" to false,
+              "cancelled" to false,
+              "scannedBytes" to scannedBytes,
+              "scannedFiles" to scannedFiles,
+              "deletedCount" to deletedCount,
+              "freedBytes" to freedBytes,
+              "remainingBytes" to remainingBytes,
+              "remainingFiles" to remainingFiles,
+              "deletedUris" to deletedUris,
+              "durationMs" to durationMs,
+            ),
+          )
+        } catch (e: Throwable) {
+          promise.resolve(makeSkippedGcResult(e.message ?: "gc_error"))
+        } finally {
+          cacheGcRunning.set(false)
+        }
+      }
+    } catch (e: Throwable) {
+      cacheGcRunning.set(false)
+      promise.resolve(makeSkippedGcResult(e.message ?: "executor_error"))
+    }
   }
 
   private fun handleScanImageCaches(options: Map<String, Any?>?): Map<String, Any?> {
@@ -183,15 +492,7 @@ class NasTlsClientModule : Module() {
       "duplicateImgCount" to 0,
     )
 
-    val specs = if (tlsOnly) {
-      listOf("nas-tls-cache" to "image_cache_tls")
-    } else {
-      listOf(
-        "nas-tls-cache" to "image_cache_tls",
-        "com.hackemist.SDImageCache" to "image_cache_engine",
-        "image_manager_disk_cache" to "image_cache_engine",
-      )
-    }
+    val specs = if (tlsOnly) TLS_ONLY_SPECS else ALL_CACHE_SPECS
 
     var tlsBytes = 0L
     var engineBytes = 0L
@@ -201,7 +502,7 @@ class NasTlsClientModule : Module() {
     val entries = if (includeEntries) mutableListOf<Map<String, Any?>>() else null
 
     fun walk(dir: File, rootDir: File, dirName: String, bucketId: String, depth: Int) {
-      if (depth > 4 || !dir.exists() || !dir.isDirectory) return
+      if (depth > MAX_SCAN_DEPTH || !dir.exists() || !dir.isDirectory) return
       val children = dir.listFiles() ?: return
       for (child in children) {
         if (child.isDirectory) {
@@ -498,6 +799,11 @@ class NasTlsClientModule : Module() {
     val rawKey = (options["cacheKey"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: urlStr
     val destFile = File(cacheDir, "${sha256HexCompact(rawKey)}.img")
     if (destFile.exists() && destFile.length() > 0L) {
+      val now = System.currentTimeMillis()
+      val modifiedAt = destFile.lastModified()
+      if (modifiedAt <= 0L || (now - modifiedAt) > CACHE_HIT_LRU_TOUCH_MS) {
+        runCatching { destFile.setLastModified(now) }
+      }
       return mapOf(
         "ok" to true,
         "status" to 200,
