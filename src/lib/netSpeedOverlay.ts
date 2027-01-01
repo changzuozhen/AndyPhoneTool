@@ -11,6 +11,7 @@ import {
   type LatencyProbeResult,
   type SpeedUnitMode,
 } from './net-speed/speedMetrics';
+import { emitLocalSyncDomainEdited } from './synology/syncChangeBus';
 
 const PREFS_STORAGE_KEY = 'andy_net_speed_overlay_prefs_v1';
 
@@ -123,13 +124,24 @@ function notifyOverlayPrefsListeners(config: OverlayConfig): void {
   }
 }
 
-export async function saveOverlayPrefs(config: OverlayConfig): Promise<void> {
+export async function saveOverlayPrefs(
+  config: OverlayConfig,
+  options?: { fromRemoteSync?: boolean },
+): Promise<void> {
+  let changed = false;
+  if (!options?.fromRemoteSync) {
+    const prev = await loadOverlayPrefs();
+    changed = JSON.stringify(prev) !== JSON.stringify(config);
+  }
   try {
     await AsyncStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(config));
   } catch {
     // 忽略本地存储写入异常
   } finally {
     notifyOverlayPrefsListeners(config);
+    if (changed && !options?.fromRemoteSync) {
+      emitLocalSyncDomainEdited('netSpeedOverlay');
+    }
   }
 }
 

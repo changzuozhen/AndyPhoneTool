@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { emitLocalSyncDomainEdited } from '@/lib/synology/syncChangeBus';
+
 const STORAGE_KEY = 'andyphonetool:tool-hub-prefs:v1';
 
 export type ToolHubPreferences = {
@@ -70,17 +72,26 @@ function notifyToolHubPrefsListeners(prefs: ToolHubPreferences): void {
 
 export async function saveToolHubPreferences(
   prefs: ToolHubPreferences,
+  options?: { fromRemoteSync?: boolean },
 ): Promise<void> {
   const payload: ToolHubPreferences = {
     pinnedIds: sanitizeStringArray(prefs.pinnedIds, 24),
     recentIds: sanitizeStringArray(prefs.recentIds, 12),
   };
+  let pinnedChanged = false;
+  if (!options?.fromRemoteSync) {
+    const prev = await loadToolHubPreferences();
+    pinnedChanged = JSON.stringify(prev.pinnedIds) !== JSON.stringify(payload.pinnedIds);
+  }
   try {
     await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // 存储不可用时静默降级为内存状态，避免阻断首页浏览
   } finally {
     notifyToolHubPrefsListeners(payload);
+    if (pinnedChanged && !options?.fromRemoteSync) {
+      emitLocalSyncDomainEdited('toolHubPinnedIds');
+    }
   }
 }
 

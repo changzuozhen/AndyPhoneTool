@@ -26,7 +26,9 @@ export const LEGACY_REVIEWED_V1_KEY = 'andy_tool_photo_cull_reviewed_v1';
 export const LOCAL_REVIEWED_V2_KEY = 'andy_tool_photo_cull_local_reviewed_v2';
 export const LOCAL_PENDING_V2_KEY = 'andy_tool_photo_cull_local_pending_v2';
 export const SYNO_PENDING_V2_KEY = 'andy_tool_photo_cull_syno_pending_v2';
+export const SYNO_PENDING_TOMBSTONES_V1_KEY = 'andy_tool_photo_cull_syno_pending_tombstones_v1';
 export const CAMERA_PRESETS_V1_KEY = 'andy_tool_photo_cull_camera_presets_v1';
+export const CAMERA_PRESET_TOMBSTONES_V1_KEY = 'andy_tool_photo_cull_camera_preset_tombstones_v1';
 export const CAPSULES_V1_KEY = 'andy_tool_photo_cull_capsules_v1';
 export const PREFS_V1_KEY = 'andy_tool_photo_cull_prefs_v1';
 export const RESUME_BOOKMARKS_V1_KEY = 'andy_tool_photo_cull_resume_bookmarks_v1';
@@ -338,11 +340,110 @@ export function sanitizeRecentNasScopes(raw: unknown): RecentNasScopeEntry[] {
   return result.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+export interface SynoPendingTombstoneEntry {
+  assetId: string;
+  space: SynologyPhotosSpace;
+  itemIds: number[];
+  decision: CullDecision;
+  rating: number;
+  updatedAt: number;
+  clearedAt: number;
+}
+
+export function sanitizeCameraPresetTombstones(raw: unknown): CameraReviewPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, CameraReviewPreset>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const p = item as Partial<CameraReviewPreset>;
+    if (typeof p.id !== 'string' || !p.id.trim()) continue;
+    if (typeof p.folderPath !== 'string' || !p.folderPath.trim()) continue;
+    const deletedAt = toOptionalNonNegInt(p.deletedAt);
+    const updatedAt = toOptionalNonNegInt(p.updatedAt) ?? 0;
+    if (!deletedAt || deletedAt <= 0 || deletedAt < updatedAt) continue;
+    const normalizedPath = normalizePresetFolderPath(p.folderPath);
+    const clean: CameraReviewPreset = {
+      id: p.id.trim(),
+      name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : normalizedPath,
+      space: p.space === 'personal' ? 'personal' : 'shared',
+      folderPath: normalizedPath,
+      enableStemGrouping: Boolean(p.enableStemGrouping),
+      defaultFilter:
+        p.defaultFilter && VALID_NAS_FILTERS.has(p.defaultFilter) ? p.defaultFilter : 'unrated',
+      starOnlyGuard: Boolean(p.starOnlyGuard),
+      ...(p.pinned ? { pinned: true } : {}),
+      updatedAt,
+      deletedAt,
+    };
+    const prev = byId.get(clean.id);
+    if (!prev || (clean.deletedAt ?? 0) >= (prev.deletedAt ?? 0)) {
+      byId.set(clean.id, clean);
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0))
+    .slice(0, 64);
+}
+
+export function sanitizeSynoPendingTombstonesByServer(
+  raw: unknown,
+): Record<string, Record<string, SynoPendingTombstoneEntry>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, Record<string, SynoPendingTombstoneEntry>> = {};
+  for (const [serverKey, rawMap] of Object.entries(raw as Record<string, unknown>)) {
+    if (!serverKey || !rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) continue;
+    const entries: SynoPendingTombstoneEntry[] = [];
+    for (const [assetId, rawEntry] of Object.entries(rawMap as Record<string, unknown>)) {
+      if (!assetId.startsWith('syno:') || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        continue;
+      }
+      const c = rawEntry as Partial<SynoPendingTombstoneEntry>;
+      const clearedAt = toOptionalNonNegInt(c.clearedAt);
+      if (!clearedAt || clearedAt <= 0) continue;
+      const updatedAt = toOptionalNonNegInt(c.updatedAt) ?? 0;
+      const itemIds = Array.isArray(c.itemIds)
+        ? c.itemIds
+            .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+            .map((n) => Math.floor(n))
+            .slice(0, 16)
+        : [];
+      const rating =
+        typeof c.rating === 'number' && Number.isFinite(c.rating)
+          ? Math.min(5, Math.max(0, Math.floor(c.rating)))
+          : 0;
+      const decision: CullDecision =
+        c.decision === 'keep' || c.decision === 'trash' || c.decision === 'favorite' || c.decision === 'skip'
+          ? c.decision
+          : 'skip';
+      entries.push({
+        assetId,
+        space: c.space === 'personal' ? 'personal' : 'shared',
+        itemIds,
+        decision,
+        rating,
+        updatedAt,
+        clearedAt,
+      });
+    }
+    if (entries.length > 0) {
+      entries.sort((a, b) => b.clearedAt - a.clearedAt);
+      const map: Record<string, SynoPendingTombstoneEntry> = {};
+      for (const item of entries.slice(0, 300)) {
+        map[item.assetId] = item;
+      }
+      result[serverKey] = map;
+    }
+  }
+  return result;
+}
+
 export interface HydratedPhotoCullStorage {
   localReviewed: Record<string, CullDecision>;
   localPending: Record<string, PendingMutation>;
   synoPendingByServer: Record<string, Record<string, PendingMutation>>;
+  synoPendingTombstonesByServer?: Record<string, Record<string, SynoPendingTombstoneEntry>>;
   cameraPresets: CameraReviewPreset[];
+  cameraPresetTombstones?: CameraReviewPreset[];
   capsules: QuickCapsule[] | null;
   prefs: PhotoCullPrefs;
   resumeBookmarks: Record<string, CullResumeBookmark>;
@@ -360,7 +461,9 @@ export async function hydratePhotoCullStorage(
     localReviewedV2Raw,
     localPendingV2Raw,
     synoPendingV2Raw,
+    synoPendingTombstonesRaw,
     presetsRaw,
+    presetTombstonesRaw,
     capsulesRaw,
     prefsRaw,
     resumeBookmarksRaw,
@@ -370,7 +473,9 @@ export async function hydratePhotoCullStorage(
     storage.getItem(LOCAL_REVIEWED_V2_KEY),
     storage.getItem(LOCAL_PENDING_V2_KEY),
     storage.getItem(SYNO_PENDING_V2_KEY),
+    storage.getItem(SYNO_PENDING_TOMBSTONES_V1_KEY),
     storage.getItem(CAMERA_PRESETS_V1_KEY),
+    storage.getItem(CAMERA_PRESET_TOMBSTONES_V1_KEY),
     storage.getItem(CAPSULES_V1_KEY),
     storage.getItem(PREFS_V1_KEY),
     storage.getItem(RESUME_BOOKMARKS_V1_KEY),
@@ -399,12 +504,16 @@ export async function hydratePhotoCullStorage(
   }
 
   const synoPendingByServer = sanitizeSynoPendingByServer(safeJsonParse(synoPendingV2Raw));
+  const synoPendingTombstonesByServer = sanitizeSynoPendingTombstonesByServer(
+    safeJsonParse(synoPendingTombstonesRaw),
+  );
+  const cameraPresetTombstones = sanitizeCameraPresetTombstones(safeJsonParse(presetTombstonesRaw));
 
   let cameraPresets: CameraReviewPreset[] = [];
   let migratedLegacyPreset = false;
   const parsedPresets = safeJsonParse(presetsRaw);
   if (Array.isArray(parsedPresets)) {
-    cameraPresets = parsedPresets as CameraReviewPreset[];
+    cameraPresets = sanitizeCameraPresets(parsedPresets);
   } else if (presetsRaw === null) {
     const migratedPreset = buildMigratedPresetFromLegacyNasConfig(legacyNasCfg);
     if (migratedPreset) {
@@ -442,7 +551,9 @@ export async function hydratePhotoCullStorage(
     localReviewed,
     localPending,
     synoPendingByServer,
+    synoPendingTombstonesByServer,
     cameraPresets,
+    cameraPresetTombstones,
     capsules,
     prefs,
     resumeBookmarks,
@@ -476,11 +587,36 @@ export async function saveSynoPendingV2(
   await storage.setItem(SYNO_PENDING_V2_KEY, JSON.stringify(clean));
 }
 
+export async function saveSynoPendingTombstonesV1(
+  storage: StorageLike,
+  byServer: Record<string, Record<string, SynoPendingTombstoneEntry>>,
+): Promise<void> {
+  const clean = sanitizeSynoPendingTombstonesByServer(byServer);
+  await storage.setItem(SYNO_PENDING_TOMBSTONES_V1_KEY, JSON.stringify(clean));
+}
+
 export async function saveCameraPresetsV1(
   storage: StorageLike,
   presets: CameraReviewPreset[],
 ): Promise<void> {
-  await storage.setItem(CAMERA_PRESETS_V1_KEY, JSON.stringify(presets));
+  await storage.setItem(CAMERA_PRESETS_V1_KEY, JSON.stringify(sanitizeCameraPresets(presets)));
+}
+
+export async function saveCameraPresetTombstonesV1(
+  storage: StorageLike,
+  tombstones: readonly CameraReviewPreset[],
+): Promise<void> {
+  await storage.setItem(
+    CAMERA_PRESET_TOMBSTONES_V1_KEY,
+    JSON.stringify(sanitizeCameraPresetTombstones(tombstones)),
+  );
+}
+
+export async function saveCapsulesV1(
+  storage: StorageLike,
+  capsules: readonly QuickCapsule[],
+): Promise<void> {
+  await storage.setItem(CAPSULES_V1_KEY, JSON.stringify(capsules));
 }
 
 export async function savePhotoCullPrefsV1(
@@ -512,10 +648,13 @@ export function upsertCameraPreset(
   existing: readonly CameraReviewPreset[],
   draft: Omit<CameraReviewPreset, 'id' | 'folderPath'> & { id?: string; folderPath: string },
   nowId?: string,
+  nowTs = Date.now(),
 ): CameraReviewPreset[] {
   const normalizedPath = normalizePresetFolderPath(draft.folderPath);
   const cleanName = draft.name.trim() || normalizedPath;
-  const targetId = draft.id && draft.id.trim() ? draft.id.trim() : nowId ?? `preset-${Date.now()}`;
+  const targetId = draft.id && draft.id.trim() ? draft.id.trim() : nowId ?? `preset-${nowTs}`;
+  const prev = existing.find((p) => p.id === targetId);
+  const stampedTs = Math.max(nowTs, (prev?.updatedAt ?? 0) + 1);
   const item: CameraReviewPreset = {
     id: targetId,
     name: cleanName,
@@ -525,6 +664,7 @@ export function upsertCameraPreset(
     defaultFilter: draft.defaultFilter,
     starOnlyGuard: draft.starOnlyGuard,
     pinned: Boolean(draft.pinned),
+    updatedAt: stampedTs,
   };
   const idx = existing.findIndex((p) => p.id === targetId);
   const next = idx >= 0 ? existing.map((p, i) => (i === idx ? item : p)) : [...existing, item];
@@ -538,12 +678,45 @@ export function deleteCameraPreset(
   return existing.filter((p) => p.id !== presetId);
 }
 
+export function deleteCameraPresetWithTombstone(
+  existing: readonly CameraReviewPreset[],
+  existingTombstones: readonly CameraReviewPreset[],
+  presetId: string,
+  nowTs = Date.now(),
+): { presets: CameraReviewPreset[]; tombstones: CameraReviewPreset[] } {
+  const target = existing.find((p) => p.id === presetId);
+  const presets = existing.filter((p) => p.id !== presetId);
+  if (!target) {
+    return {
+      presets,
+      tombstones: sanitizeCameraPresetTombstones(existingTombstones),
+    };
+  }
+  const prevTs = Math.max(target.updatedAt ?? 0, target.deletedAt ?? 0);
+  const deletedAt = Math.max(nowTs, prevTs + 1);
+  const tombstone: CameraReviewPreset = {
+    ...target,
+    updatedAt: target.updatedAt ?? 0,
+    deletedAt,
+  };
+  const tombstones = sanitizeCameraPresetTombstones([
+    tombstone,
+    ...existingTombstones.filter((t) => t.id !== presetId),
+  ]);
+  return { presets, tombstones };
+}
+
 export function togglePinCameraPreset(
   existing: readonly CameraReviewPreset[],
   presetId: string,
+  nowTs = Date.now(),
 ): CameraReviewPreset[] {
   return sortCameraPresets(
-    existing.map((p) => (p.id === presetId ? { ...p, pinned: !p.pinned } : p)),
+    existing.map((p) => {
+      if (p.id !== presetId) return p;
+      const stampedTs = Math.max(nowTs, (p.updatedAt ?? 0) + 1);
+      return { ...p, pinned: !p.pinned, updatedAt: stampedTs };
+    }),
   );
 }
 
@@ -711,6 +884,11 @@ function sanitizeCameraPresets(raw: unknown): CameraReviewPreset[] {
     const p = item as Partial<CameraReviewPreset>;
     if (typeof p.id !== 'string' || !p.id.trim()) continue;
     if (typeof p.folderPath !== 'string' || !p.folderPath.trim()) continue;
+    const updatedAt = toOptionalNonNegInt(p.updatedAt);
+    const deletedAt = toOptionalNonNegInt(p.deletedAt);
+    if (deletedAt !== undefined && deletedAt > 0 && deletedAt >= (updatedAt ?? 0)) {
+      continue;
+    }
     const normalizedPath = normalizePresetFolderPath(p.folderPath);
     result.push({
       id: p.id.trim(),
@@ -722,6 +900,7 @@ function sanitizeCameraPresets(raw: unknown): CameraReviewPreset[] {
         p.defaultFilter && VALID_NAS_FILTERS.has(p.defaultFilter) ? p.defaultFilter : 'unrated',
       starOnlyGuard: Boolean(p.starOnlyGuard),
       ...(p.pinned ? { pinned: true } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
     });
   }
   return sortCameraPresets(result);
@@ -876,9 +1055,16 @@ export function mergeHydratedWithCompactBackup(
   }
 
   const presetIds = new Set(hydrated.cameraPresets.map((p) => p.id));
+  const tombstoneById = new Map(
+    (hydrated.cameraPresetTombstones ?? []).map((t) => [t.id, t.deletedAt ?? 0] as const),
+  );
   const nextPresets = [...hydrated.cameraPresets];
   let presetsChanged = false;
   for (const bp of backup.cameraPresets) {
+    const tombDeletedAt = tombstoneById.get(bp.id) ?? 0;
+    if (tombDeletedAt > 0 && tombDeletedAt >= (bp.updatedAt ?? 0)) {
+      continue;
+    }
     if (!presetIds.has(bp.id)) {
       presetIds.add(bp.id);
       nextPresets.push(bp);

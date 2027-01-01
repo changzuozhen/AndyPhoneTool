@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { resolveResumeDeckIndex } from '../src/lib/photo-cull/cullPersistence.ts';
+import {
+  createInitialDeckState,
+  cullDeckReducer,
+} from '../src/lib/photo-cull/cullEngine.ts';
+import {
+  buildCompactCullContextBackup,
+  deleteCameraPresetWithTombstone,
+  hydratePhotoCullStorage,
+  mergeHydratedWithCompactBackup,
+  parseCompactCullContextBackup,
+  resolveResumeDeckIndex,
+  saveCameraPresetsV1,
+  saveCameraPresetTombstonesV1,
+  togglePinCameraPreset,
+  upsertCameraPreset,
+  type StorageLike,
+} from '../src/lib/photo-cull/cullPersistence.ts';
+import { DECK_LAYOUT_PRESETS } from '../src/lib/photo-cull/deckDisplayModel.ts';
 import {
   MAX_SYNC_BOOKMARKS,
   MAX_SYNC_RECENT_SCOPES,
@@ -9,6 +26,7 @@ import {
   NAS_SYNC_DEVICES_DIR,
   SYNC_DEVICE_IDENTITY_KEY,
   buildLocalNasDeviceSyncShard,
+  buildSyncablePendingNasRatings,
   mergeRemoteDeviceShards,
   parseNasDeviceSyncShard,
   resolveAutoJumpDecision,
@@ -17,8 +35,10 @@ import {
   type SyncableCameraPreset,
 } from '../src/lib/photo-cull/nasCullSync.ts';
 import type {
+  CullAsset,
   CullResumeBookmark,
   CullSessionContext,
+  PendingMutation,
   RecentNasScopeEntry,
 } from '../src/lib/photo-cull/types.ts';
 
@@ -454,5 +474,444 @@ test('resolveAutoJumpDecision handles newer/older/equal, anchorAssetId vs anchor
       currentLocalIndex: 3,
     }),
     { shouldAutoJump: false },
+  );
+});
+
+test('0★ sessionSkippedIds cross-device union deduplicates and preserves skips across devices + hot deck merge', () => {
+  const scopeKey = 'syno:qc:demo-nas:alice:shared:album:7:unrated:nas_folder:all:newest';
+
+  // Case 1: Remote cursor is newer (T=5000 > T=2000), local skips must NOT be lost
+  const localBm = makeBookmark({
+    scopeKey,
+    currentIndex: 3,
+    sessionSkippedIds: ['syno:shared:1', 'syno:shared:2', 'syno:shared:3'],
+    updatedAt: 2000,
+  });
+  const remoteShard = buildLocalNasDeviceSyncShard({
+    deviceId: 'ipad-pro',
+    deviceLabel: 'iPad Pro',
+    serverKey: SERVER_A,
+    updatedAt: 5000,
+    bookmarks: [
+      makeBookmark({
+        scopeKey,
+        currentIndex: 8,
+        sessionSkippedIds: ['syno:shared:2', 'syno:shared:4', 'syno:shared:5'],
+        updatedAt: 5000,
+      }),
+    ],
+    cameraPresets: [],
+    recentNasScopes: [],
+  });
+
+  const merged1 = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'iphone-13',
+    localBookmarks: { [scopeKey]: localBm },
+    localCameraPresets: [],
+    localRecentNasScopes: [],
+    remoteShards: [remoteShard],
+  });
+
+  assert.equal(merged1.changed.bookmarks, true);
+  assert.equal(merged1.bookmarks[scopeKey].currentIndex, 8);
+  assert.deepEqual(merged1.bookmarks[scopeKey].sessionSkippedIds, [
+    'syno:shared:1',
+    'syno:shared:3',
+    'syno:shared:2',
+    'syno:shared:4',
+    'syno:shared:5',
+  ]);
+
+  // Case 2: Local cursor is newer (T=9000 > T=5000), remote unique skips still enrich local bookmark
+  const newerLocalBm = makeBookmark({
+    scopeKey,
+    currentIndex: 12,
+    sessionSkippedIds: ['syno:shared:10'],
+    updatedAt: 9000,
+  });
+  const merged2 = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'iphone-13',
+    localBookmarks: { [scopeKey]: newerLocalBm },
+    localCameraPresets: [],
+    localRecentNasScopes: [],
+    remoteShards: [remoteShard],
+  });
+  assert.equal(merged2.changed.bookmarks, true);
+  assert.equal(merged2.bookmarks[scopeKey].currentIndex, 12);
+  assert.deepEqual(merged2.bookmarks[scopeKey].sessionSkippedIds, [
+    'syno:shared:2',
+    'syno:shared:4',
+    'syno:shared:5',
+    'syno:shared:10',
+  ]);
+
+  // Case 3: Active deck APPLY_REMOTE_SYNC_STATE merges skips without overriding already rated items
+  const deckAssets: CullAsset[] = [1, 2, 3, 4, 5].map((n) => ({
+    id: `syno:shared:${n}`,
+    source: 'synology',
+    mediaType: 'photo',
+    filename: `IMG_${n}.JPG`,
+    uri: `https://nas.example.test/${n}`,
+    width: 100,
+    height: 100,
+    createdAt: n * 100,
+    fileSize: 1024,
+    synologyItemIds: [n],
+    rating: 0,
+  }));
+  const initialDeck = createInitialDeckState(
+    deckAssets,
+    { 'syno:shared:4': 'favorite' },
+    {},
+    ['syno:shared:1'],
+    0,
+  );
+  const syncedDeck = cullDeckReducer(initialDeck, {
+    type: 'APPLY_REMOTE_SYNC_STATE',
+    mergedSessionSkippedIds: merged1.bookmarks[scopeKey].sessionSkippedIds,
+  });
+  // syno:shared:4 already rated favorite locally, so excluded from sessionSkippedIds
+  assert.deepEqual(syncedDeck.sessionSkippedIds, [
+    'syno:shared:1',
+    'syno:shared:3',
+    'syno:shared:2',
+    'syno:shared:5',
+  ]);
+});
+
+test('pendingNasRatings strips _sid/passphrase URIs completely and resolves LWW + clearedAt tombstones', () => {
+  const dirtyAsset: CullAsset = {
+    id: 'syno:personal:8801',
+    source: 'synology',
+    mediaType: 'photo',
+    filename: 'PRIVATE_FAMILY.JPG',
+    uri: 'https://nas.example.test:5001/webapi/entry.cgi?_sid=TOP_SECRET_SID_TOKEN&passphrase=ALBUM_SECRET_PASSPHRASE',
+    thumbUri: 'https://nas.example.test:5001/thumb?_sid=TOP_SECRET_SID_TOKEN&passphrase=ALBUM_SECRET_PASSPHRASE',
+    previewUri: 'https://nas.example.test:5001/prev?_sid=TOP_SECRET_SID_TOKEN',
+    width: 4000,
+    height: 3000,
+    createdAt: 1700000000,
+    fileSize: 5_000_000,
+    synologyItemIds: [8801, 8802],
+    rating: 0,
+  };
+  const pendingMap: Record<string, PendingMutation> = {
+    [dirtyAsset.id]: {
+      assetId: dirtyAsset.id,
+      asset: dirtyAsset,
+      decision: 'favorite',
+      starRating: 5,
+      createdAt: 3000,
+    },
+    'syno:shared:9901': {
+      assetId: 'syno:shared:9901',
+      asset: {
+        ...dirtyAsset,
+        id: 'syno:shared:9901',
+        synologyItemIds: [9901],
+      },
+      decision: 'trash',
+      starRating: 1,
+      createdAt: 2000,
+    },
+  };
+
+  const extracted = buildSyncablePendingNasRatings(pendingMap);
+  const shard = buildLocalNasDeviceSyncShard({
+    deviceId: 'iphone-13',
+    deviceLabel: 'Andy iPhone13',
+    serverKey: SERVER_A,
+    updatedAt: 4000,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    pendingNasRatings: extracted,
+  });
+
+  const serialized = JSON.stringify(shard);
+  assert.equal(serialized.includes('TOP_SECRET_SID_TOKEN'), false);
+  assert.equal(serialized.includes('ALBUM_SECRET_PASSPHRASE'), false);
+  assert.equal(serialized.includes('PRIVATE_FAMILY.JPG'), false);
+  assert.equal(serialized.includes('nas.example.test'), false);
+  assert.equal(shard.pendingNasRatings?.length, 2);
+  assert.deepEqual(shard.pendingNasRatings?.[0], {
+    assetId: 'syno:personal:8801',
+    space: 'personal',
+    itemIds: [8801, 8802],
+    decision: 'favorite',
+    rating: 5,
+    updatedAt: 3000,
+  });
+
+  // Remote iPad already flushed syno:shared:9901 at T=3500 (tombstone clearedAt=3500)
+  // and added a new offline 3-star draft syno:shared:9902 at T=3600
+  const ipadShard = buildLocalNasDeviceSyncShard({
+    deviceId: 'ipad-1',
+    deviceLabel: 'changzuozhen的iPad',
+    serverKey: SERVER_A,
+    updatedAt: 4500,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    pendingNasRatings: [
+      {
+        assetId: 'syno:shared:9901',
+        space: 'shared',
+        itemIds: [9901],
+        decision: 'trash',
+        rating: 1,
+        updatedAt: 2000,
+        clearedAt: 3500,
+      },
+      {
+        assetId: 'syno:shared:9902',
+        space: 'shared',
+        itemIds: [9902],
+        decision: 'keep',
+        rating: 3,
+        updatedAt: 3600,
+      },
+    ],
+  });
+
+  const merged = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'iphone-13',
+    localBookmarks: {},
+    localCameraPresets: [],
+    localRecentNasScopes: [],
+    localPendingNasRatings: extracted,
+    remoteShards: [ipadShard],
+  });
+
+  assert.equal(merged.changed.pendingNasRatings, true);
+  assert.equal(merged.changed.pendingNasRatingTombstones, true);
+  // 9901 cleared by remote tombstone, 8801 kept, 9902 added from remote
+  assert.equal('syno:shared:9901' in merged.pendingNasRatings, false);
+  assert.equal(merged.pendingNasRatingTombstones['syno:shared:9901']?.clearedAt, 3500);
+  assert.equal(merged.pendingNasRatings['syno:personal:8801']?.rating, 5);
+  assert.equal(merged.pendingNasRatings['syno:shared:9902']?.rating, 3);
+});
+
+test('cameraPresets persistence stamps updatedAt/deletedAt tombstones and prevents resurrection from remote or compact backup', async () => {
+  const mem = new Map<string, string>();
+  const storage: StorageLike = {
+    async getItem(k) {
+      return mem.get(k) ?? null;
+    },
+    async setItem(k, v) {
+      mem.set(k, v);
+    },
+    async removeItem(k) {
+      mem.delete(k);
+    },
+  };
+
+  let presets = upsertCameraPreset(
+    [],
+    {
+      name: 'GR3 Street',
+      space: 'shared',
+      folderPath: '/Camera/GR3',
+      enableStemGrouping: true,
+      defaultFilter: 'unrated',
+      starOnlyGuard: true,
+      pinned: false,
+    },
+    'preset-gr3',
+    1000,
+  );
+  assert.equal(presets[0].updatedAt, 1000);
+
+  presets = togglePinCameraPreset(presets, 'preset-gr3', 1500);
+  assert.equal(presets[0].pinned, true);
+  assert.equal(presets[0].updatedAt, 1500);
+
+  // Build old Keychain compact backup before deleting
+  const compactJson = buildCompactCullContextBackup({
+    prefs: {
+      gestureMode: 'four_way',
+      sortOrder: 'newest',
+      activePresetId: null,
+      nasSpace: 'shared',
+      autoSyncNasRatings: true,
+    },
+    recentNasScopes: [],
+    resumeBookmarks: {},
+    cameraPresets: presets,
+  });
+
+  // Delete preset locally -> generates tombstone with deletedAt=2000
+  const deleted = deleteCameraPresetWithTombstone(presets, [], 'preset-gr3', 2000);
+  assert.equal(deleted.presets.length, 0);
+  assert.equal(deleted.tombstones.length, 1);
+  assert.equal(deleted.tombstones[0].deletedAt, 2000);
+
+  await saveCameraPresetsV1(storage, deleted.presets);
+  await saveCameraPresetTombstonesV1(storage, deleted.tombstones);
+
+  const hydrated = await hydratePhotoCullStorage(storage);
+  assert.equal(hydrated.cameraPresets.length, 0);
+  assert.equal(hydrated.cameraPresetTombstones?.length, 1);
+
+  // Compact backup must NOT resurrect tombstoned preset
+  const backup = parseCompactCullContextBackup(compactJson);
+  const healed = mergeHydratedWithCompactBackup(hydrated, backup);
+  assert.equal(healed.merged.cameraPresets.length, 0);
+
+  // Stale remote shard with updatedAt=1500 must NOT resurrect deletedAt=2000 tombstone
+  const staleRemote = buildLocalNasDeviceSyncShard({
+    deviceId: 'ipad-1',
+    deviceLabel: 'iPad',
+    serverKey: SERVER_A,
+    updatedAt: 2500,
+    bookmarks: [],
+    cameraPresets: [makePreset({ id: 'preset-gr3', updatedAt: 1500 })],
+    recentNasScopes: [],
+  });
+  const merged = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'iphone-1',
+    localBookmarks: {},
+    localCameraPresets: [
+      ...hydrated.cameraPresets,
+      ...(hydrated.cameraPresetTombstones ?? []),
+    ],
+    localRecentNasScopes: [],
+    remoteShards: [staleRemote],
+  });
+  assert.equal(merged.cameraPresets.length, 0);
+  assert.equal(merged.cameraPresetTombstones.length, 1);
+  assert.equal(merged.cameraPresetTombstones[0].id, 'preset-gr3');
+});
+
+test('versioned preferences LWW syncs global/tool configs while isolating phone vs tablet DeckDisplayConfig slots', () => {
+  const iphoneShard = buildLocalNasDeviceSyncShard({
+    deviceId: 'andy-iphone13',
+    deviceLabel: 'Andy iPhone13',
+    formFactorSlot: 'phone',
+    serverKey: SERVER_A,
+    updatedAt: 9000,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    preferences: {
+      photoCullPrefs: {
+        value: {
+          gestureMode: 'phoom_up',
+          sortOrder: 'oldest',
+          activePresetId: null,
+          nasSpace: 'personal',
+          autoSyncNasRatings: true,
+        },
+        updatedAt: 9000,
+      },
+      capsules: {
+        value: [
+          {
+            id: 'cap-travel',
+            label: '旅行精选',
+            icon: 'airplane',
+            actionKind: 'album',
+            targetAlbumName: '旅行精选',
+            decision: 'keep',
+            accentColor: '#38BDF8',
+          },
+        ],
+        updatedAt: 9000,
+      },
+      toolHubPinnedIds: {
+        value: ['photo-cull', 'net-speed'],
+        updatedAt: 9000,
+      },
+      netSpeedOverlay: {
+        value: {
+          style: 'minimal',
+          unitMode: 'bit',
+          intervalMs: 500,
+          idleFade: false,
+          edgeSnap: true,
+          mixAudio: true,
+        },
+        updatedAt: 9000,
+      },
+      deckDisplayByFormFactor: {
+        phone: {
+          value: DECK_LAYOUT_PRESETS.immersive,
+          updatedAt: 9000,
+        },
+      },
+    },
+  });
+
+  // 1) Merge on iPad (tablet slot with existing professional layout at T=8000):
+  //    Global prefs update from iPhone (T=9000), but iPad's tablet DeckDisplayConfig stays untouched!
+  const ipadMerged = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'changzuozhen-ipad',
+    localFormFactorSlot: 'tablet',
+    localBookmarks: {},
+    localCameraPresets: [],
+    localRecentNasScopes: [],
+    localPreferences: {
+      toolHubPinnedIds: {
+        value: ['device-info'],
+        updatedAt: 5000,
+      },
+      deckDisplayByFormFactor: {
+        tablet: {
+          value: DECK_LAYOUT_PRESETS.professional,
+          updatedAt: 8000,
+        },
+      },
+    },
+    remoteShards: [iphoneShard],
+  });
+
+  assert.equal(ipadMerged.changed.photoCullPrefs, true);
+  assert.equal(ipadMerged.preferences.photoCullPrefs?.value.gestureMode, 'phoom_up');
+  assert.equal(ipadMerged.changed.capsules, true);
+  assert.equal(ipadMerged.preferences.capsules?.value[0].label, '旅行精选');
+  assert.equal(ipadMerged.changed.toolHubPinnedIds, true);
+  assert.deepEqual(ipadMerged.preferences.toolHubPinnedIds?.value, ['photo-cull', 'net-speed']);
+  assert.equal(ipadMerged.changed.netSpeedOverlay, true);
+  assert.equal(ipadMerged.preferences.netSpeedOverlay?.value.style, 'minimal');
+
+  // Phone layout NEVER overwrites tablet slot!
+  assert.equal(ipadMerged.changed.deckDisplayForLocalSlot, false);
+  assert.equal(ipadMerged.changed.deckDisplaySlotsMeta, true);
+  assert.equal(
+    ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.presetId,
+    'professional',
+  );
+  assert.equal(
+    ipadMerged.preferences.deckDisplayByFormFactor?.phone?.value.presetId,
+    'immersive',
+  );
+
+  // 2) Merge on another phone (localFormFactorSlot: 'phone') -> phone slot DOES apply!
+  const secondPhoneMerged = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'iphone-backup',
+    localFormFactorSlot: 'phone',
+    localBookmarks: {},
+    localCameraPresets: [],
+    localRecentNasScopes: [],
+    localPreferences: {
+      deckDisplayByFormFactor: {
+        phone: {
+          value: DECK_LAYOUT_PRESETS.balanced,
+          updatedAt: 1000,
+        },
+      },
+    },
+    remoteShards: [iphoneShard],
+  });
+  assert.equal(secondPhoneMerged.changed.deckDisplayForLocalSlot, true);
+  assert.equal(
+    secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.presetId,
+    'immersive',
   );
 });

@@ -752,6 +752,22 @@ export type DeckAction =
         mutationCreatedAt: number;
       }[];
     }
+  | {
+      type: 'APPLY_REMOTE_SYNC_STATE';
+      mergedSessionSkippedIds?: readonly string[];
+      remotePendingRatings?: Record<
+        string,
+        {
+          assetId: string;
+          space: SynologyPhotosSpace;
+          itemIds: number[];
+          decision: CullDecision;
+          rating: number;
+          updatedAt: number;
+        }
+      >;
+      clearedPendingByAssetId?: Record<string, number>;
+    }
   | { type: 'COMMIT_PENDING_SUCCESS'; committedIds: string[] };
 
 export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullDeckState {
@@ -1350,6 +1366,117 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
         ...state,
         assets: assetsChanged ? nextAssets : state.assets,
         pendingMutations: pendingChanged ? nextPending : state.pendingMutations,
+      };
+    }
+
+    case 'APPLY_REMOTE_SYNC_STATE': {
+      let nextPending = state.pendingMutations;
+      let nextReviewed = state.reviewedIds;
+      let nextSkipped = state.sessionSkippedIds;
+      let changed = false;
+
+      const ensureMutableMaps = () => {
+        if (!changed) {
+          nextPending = { ...state.pendingMutations };
+          nextReviewed = { ...state.reviewedIds };
+        }
+      };
+
+      const deckAssetsById = new Map(state.assets.map((a) => [a.id, a] as const));
+
+      if (action.clearedPendingByAssetId) {
+        for (const [assetId, clearedAt] of Object.entries(action.clearedPendingByAssetId)) {
+          const curPending = nextPending[assetId];
+          if (curPending && clearedAt >= curPending.createdAt) {
+            ensureMutableMaps();
+            delete nextPending[assetId];
+            const deckAsset = deckAssetsById.get(assetId);
+            if (deckAsset && (deckAsset.rating ?? 0) > 0) {
+              nextReviewed[assetId] = mapNasRatingToDecision(deckAsset.rating ?? 0);
+            } else {
+              delete nextReviewed[assetId];
+            }
+            changed = true;
+          }
+        }
+      }
+
+      if (action.remotePendingRatings) {
+        for (const [assetId, draft] of Object.entries(action.remotePendingRatings)) {
+          if (!assetId.startsWith('syno:')) continue;
+          const curPending = nextPending[assetId];
+          if (curPending && curPending.createdAt >= draft.updatedAt) {
+            // 若现有草稿是无 URI 的远端占位，且卡堆中已有真实 CullAsset，则顺带补齐真实资产引用
+            const realAsset = deckAssetsById.get(assetId);
+            if (realAsset && !curPending.asset.uri) {
+              ensureMutableMaps();
+              nextPending[assetId] = { ...curPending, asset: realAsset };
+              changed = true;
+            }
+            continue;
+          }
+          const realAsset = deckAssetsById.get(assetId);
+          const fallbackAsset: CullAsset = realAsset ?? {
+            id: assetId,
+            source: 'synology',
+            mediaType: 'photo',
+            filename: draft.itemIds[0] ? `NAS #${draft.itemIds[0]}` : assetId,
+            uri: '',
+            width: 0,
+            height: 0,
+            createdAt: draft.updatedAt,
+            fileSize: 0,
+            synologyItemIds: [...draft.itemIds],
+            rating: 0,
+          };
+          ensureMutableMaps();
+          nextPending[assetId] = {
+            assetId,
+            asset: fallbackAsset,
+            decision: draft.decision,
+            starRating: draft.rating,
+            createdAt: draft.updatedAt,
+          };
+          if (draft.rating === 0 || draft.decision === 'skip') {
+            delete nextReviewed[assetId];
+          } else {
+            nextReviewed[assetId] = draft.decision;
+          }
+          changed = true;
+        }
+      }
+
+      if (action.mergedSessionSkippedIds && action.mergedSessionSkippedIds.length > 0) {
+        const existingSkippedSet = new Set(state.sessionSkippedIds);
+        const additions: string[] = [];
+        for (const id of action.mergedSessionSkippedIds) {
+          if (!id || existingSkippedSet.has(id)) continue;
+          if (id in nextReviewed || id in nextPending) continue;
+          existingSkippedSet.add(id);
+          additions.push(id);
+        }
+        if (additions.length > 0) {
+          nextSkipped = [...state.sessionSkippedIds, ...additions];
+          changed = true;
+        }
+      }
+
+      // 确保已有真实决定的 ID 不残留在 sessionSkippedIds 中
+      if (changed && nextSkipped.length > 0) {
+        const filteredSkips = nextSkipped.filter(
+          (id) => !(id in nextReviewed) && !(id in nextPending),
+        );
+        if (filteredSkips.length !== nextSkipped.length) {
+          nextSkipped = filteredSkips;
+        }
+      }
+
+      if (!changed) return state;
+      return {
+        ...state,
+        pendingMutations: nextPending,
+        reviewedIds: nextReviewed,
+        sessionSkippedIds: nextSkipped,
       };
     }
 

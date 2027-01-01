@@ -1,10 +1,22 @@
 /**
- * NAS 多端审片进度与预设分片同步纯函数引擎（/home/.andyphonetool/sync/devices/<deviceId>.json）。
+ * NAS 多端审片进度、标记状态与全局/工具偏好分片同步纯函数引擎
+ * （/home/.andyphonetool/sync/devices/<deviceId>.json）。
  * 约束：零 React Native / expo-* 依赖，零无扩展名相对运行时导入（仅 import type），
  *       供 App 运行时与 node --test 直接共用。
  */
 import type {
+  DeckActionDockMode,
+  DeckDisplayConfig,
+  DeckFilmstripMode,
+  DeckImageFitMode,
+  DeckLayoutPresetId,
+  DeckStageWidthMode,
+  DeckTopBarMode,
+} from './deckDisplayModel';
+import type {
   CameraReviewPreset,
+  CullDecision,
+  CullGestureMode,
   CullResumeBookmark,
   CullScopeId,
   CullSessionContext,
@@ -12,16 +24,25 @@ import type {
   NasAlbumEntry,
   NasBrowseMode,
   NasRatingFilter,
+  PendingMutation,
+  QuickCapsule,
   RecentNasScopeEntry,
   SynologyPhotosSpace,
 } from './types';
 
 export const SYNC_DEVICE_IDENTITY_KEY = 'andy_sync_device_identity_v1';
+export const SYNC_PREFS_META_V1_KEY = 'andy_nas_sync_prefs_meta_v1';
 export const NAS_SYNC_DEVICES_DIR = '/home/.andyphonetool/sync/devices';
 
 export const MAX_SYNC_BOOKMARKS = 24;
 export const MAX_SYNC_SESSION_SKIPPED_IDS = 500;
 export const MAX_SYNC_RECENT_SCOPES = 6;
+export const MAX_SYNC_PENDING_RATINGS = 300;
+export const MAX_SYNC_CAPSULES = 24;
+export const MAX_SYNC_PINNED_TOOLS = 24;
+export const MAX_SYNC_PRESET_TOMBSTONES = 64;
+
+export type SyncDeckFormFactorSlot = 'phone' | 'tablet';
 
 export interface SyncDeviceIdentity {
   deviceId: string;
@@ -34,16 +55,64 @@ export type SyncableCameraPreset = CameraReviewPreset & {
   deletedAt?: number;
 };
 
+export interface SyncableNasPendingRating {
+  assetId: string;
+  space: SynologyPhotosSpace;
+  itemIds: number[];
+  decision: CullDecision;
+  rating: number;
+  updatedAt: number;
+  clearedAt?: number;
+}
+
+export interface VersionedSyncBox<T> {
+  value: T;
+  updatedAt: number;
+}
+
+export interface SyncablePhotoCullCorePrefs {
+  gestureMode: CullGestureMode;
+  sortOrder: CullSortOrder;
+  activePresetId: string | null;
+  nasSpace: SynologyPhotosSpace;
+  autoSyncNasRatings: boolean;
+}
+
+export interface SyncableOverlayPrefs {
+  style: 'sparkline' | 'compact' | 'minimal';
+  unitMode: 'byte' | 'bit';
+  intervalMs: 500 | 1000 | 2000;
+  idleFade: boolean;
+  edgeSnap: boolean;
+  mixAudio: boolean;
+}
+
+export interface SyncableDeckDisplaySlots {
+  phone?: VersionedSyncBox<DeckDisplayConfig>;
+  tablet?: VersionedSyncBox<DeckDisplayConfig>;
+}
+
+export interface SyncablePreferencesBundle {
+  photoCullPrefs?: VersionedSyncBox<SyncablePhotoCullCorePrefs>;
+  capsules?: VersionedSyncBox<QuickCapsule[]>;
+  toolHubPinnedIds?: VersionedSyncBox<string[]>;
+  netSpeedOverlay?: VersionedSyncBox<SyncableOverlayPrefs>;
+  deckDisplayByFormFactor?: SyncableDeckDisplaySlots;
+}
+
 export interface NasDeviceSyncShard {
   schemaVersion: 1;
   deviceId: string;
   deviceLabel: string;
+  formFactorSlot?: SyncDeckFormFactorSlot;
   serverKey: string;
   updatedAt: number;
   bookmarks: CullResumeBookmark[];
   cameraPresets: SyncableCameraPreset[];
   recentNasScopes: RecentNasScopeEntry[];
   lastNasSession: CullSessionContext | null;
+  pendingNasRatings?: SyncableNasPendingRating[];
+  preferences?: SyncablePreferencesBundle;
 }
 
 export interface RemoteBookmarkCandidate {
@@ -67,10 +136,13 @@ export type AutoJumpDecision =
 export interface MergeRemoteDeviceShardsInput {
   serverKey: string;
   localDeviceId: string;
+  localFormFactorSlot?: SyncDeckFormFactorSlot;
   localBookmarks: Record<string, CullResumeBookmark>;
   localCameraPresets: readonly SyncableCameraPreset[];
   localRecentNasScopes: readonly RecentNasScopeEntry[];
   localLastSession?: CullSessionContext | null;
+  localPendingNasRatings?: readonly SyncableNasPendingRating[];
+  localPreferences?: SyncablePreferencesBundle;
   remoteShards: readonly NasDeviceSyncShard[];
 }
 
@@ -79,6 +151,9 @@ export interface MergeRemoteDeviceShardsResult {
   cameraPresets: SyncableCameraPreset[];
   cameraPresetTombstones: SyncableCameraPreset[];
   recentNasScopes: RecentNasScopeEntry[];
+  pendingNasRatings: Record<string, SyncableNasPendingRating>;
+  pendingNasRatingTombstones: Record<string, SyncableNasPendingRating>;
+  preferences: SyncablePreferencesBundle;
   latestRemoteBookmarksByScope: Record<string, RemoteBookmarkCandidate>;
   latestRemoteNasSession: {
     session: CullSessionContext;
@@ -89,7 +164,16 @@ export interface MergeRemoteDeviceShardsResult {
   changed: {
     bookmarks: boolean;
     cameraPresets: boolean;
+    cameraPresetTombstones: boolean;
     recentNasScopes: boolean;
+    pendingNasRatings: boolean;
+    pendingNasRatingTombstones: boolean;
+    photoCullPrefs: boolean;
+    capsules: boolean;
+    toolHubPinnedIds: boolean;
+    netSpeedOverlay: boolean;
+    deckDisplayForLocalSlot: boolean;
+    deckDisplaySlotsMeta: boolean;
   };
 }
 
@@ -103,6 +187,74 @@ const VALID_SCOPES = new Set<CullScopeId>([
 ]);
 const VALID_NAS_BROWSE_MODES = new Set<NasBrowseMode>(['timeline', 'folder', 'album']);
 const VALID_NAS_FILTERS = new Set<NasRatingFilter>(['unrated', 'all', 'one_star']);
+const VALID_DECISIONS = new Set<CullDecision>(['keep', 'trash', 'favorite', 'skip']);
+
+const DEFAULT_SYNC_DECK_DISPLAY: DeckDisplayConfig = {
+  presetId: 'balanced',
+  imageFit: 'contain',
+  stageWidthMode: 'full',
+  floatOverlaysInStage: true,
+  topBarMode: 'compact',
+  showExifHud: false,
+  showMetaFooter: true,
+  filmstripMode: 'always',
+  showFacePill: true,
+  showCardBadges: true,
+  actionDockMode: 'full',
+  showResumeBanner: true,
+  showCloudAutoJumpToast: true,
+  localAlbumDockDefaultOpen: true,
+};
+
+const DECK_PRESET_TEMPLATES: Readonly<
+  Record<Exclude<DeckLayoutPresetId, 'custom'>, Omit<DeckDisplayConfig, 'presetId'>>
+> = {
+  balanced: {
+    imageFit: 'contain',
+    stageWidthMode: 'full',
+    floatOverlaysInStage: true,
+    topBarMode: 'compact',
+    showExifHud: false,
+    showMetaFooter: true,
+    filmstripMode: 'always',
+    showFacePill: true,
+    showCardBadges: true,
+    actionDockMode: 'full',
+    showResumeBanner: true,
+    showCloudAutoJumpToast: true,
+    localAlbumDockDefaultOpen: true,
+  },
+  immersive: {
+    imageFit: 'smart',
+    stageWidthMode: 'full',
+    floatOverlaysInStage: true,
+    topBarMode: 'compact',
+    showExifHud: false,
+    showMetaFooter: false,
+    filmstripMode: 'burst_only',
+    showFacePill: true,
+    showCardBadges: false,
+    actionDockMode: 'icons_only',
+    showResumeBanner: false,
+    showCloudAutoJumpToast: true,
+    localAlbumDockDefaultOpen: false,
+  },
+  professional: {
+    imageFit: 'contain',
+    stageWidthMode: 'framed',
+    floatOverlaysInStage: false,
+    topBarMode: 'full',
+    showExifHud: true,
+    showMetaFooter: true,
+    filmstripMode: 'always',
+    showFacePill: true,
+    showCardBadges: true,
+    actionDockMode: 'full',
+    showResumeBanner: true,
+    showCloudAutoJumpToast: true,
+    localAlbumDockDefaultOpen: true,
+  },
+};
 
 function normalizeFolderPath(rawPath: string): string {
   const clean = rawPath
@@ -123,6 +275,31 @@ function toOptionalFiniteNonNegInt(value: unknown): number | undefined {
   return Math.floor(value);
 }
 
+/**
+ * 保留最新出现顺序的尾部去重（最新跳过的 ID 排在末尾，上限 maxCount）。
+ */
+export function dedupeTailStrings(
+  lists: readonly (readonly string[])[],
+  maxCount = MAX_SYNC_SESSION_SKIPPED_IDS,
+): string[] {
+  const seenFromEnd = new Set<string>();
+  const reversedResult: string[] = [];
+  for (let li = lists.length - 1; li >= 0; li -= 1) {
+    const arr = lists[li];
+    for (let i = arr.length - 1; i >= 0; i -= 1) {
+      const item = arr[i];
+      if (typeof item !== 'string' || !item) continue;
+      if (seenFromEnd.has(item)) continue;
+      seenFromEnd.add(item);
+      reversedResult.push(item);
+      if (reversedResult.length >= maxCount) {
+        return reversedResult.reverse();
+      }
+    }
+  }
+  return reversedResult.reverse();
+}
+
 export function sanitizeSyncDeviceId(raw: string): string {
   const cleaned = raw
     .trim()
@@ -141,9 +318,10 @@ function sanitizeNasAlbumWithoutPassphrase(raw: unknown): NasAlbumEntry | null {
   const clean: NasAlbumEntry = {
     id: candidate.id,
     name: candidate.name.trim(),
-    itemCount: typeof candidate.itemCount === 'number' && Number.isFinite(candidate.itemCount)
-      ? Math.max(0, Math.floor(candidate.itemCount))
-      : 0,
+    itemCount:
+      typeof candidate.itemCount === 'number' && Number.isFinite(candidate.itemCount)
+        ? Math.max(0, Math.floor(candidate.itemCount))
+        : 0,
   };
   if (typeof candidate.type === 'string' && candidate.type) {
     clean.type = candidate.type;
@@ -232,11 +410,10 @@ export function sanitizeBookmarkForSync(raw: unknown): CullResumeBookmark | null
   const windowStartOffset = toOptionalFiniteNonNegInt(b.windowStartOffset);
   const rawAnchorOffset = toOptionalFiniteNonNegInt(b.rawAnchorOffset);
   const knownTotalCount = toOptionalFiniteNonNegInt(b.knownTotalCount);
-  const skipped = Array.isArray(b.sessionSkippedIds)
-    ? b.sessionSkippedIds
-        .filter((id): id is string => typeof id === 'string' && id.length > 0)
-        .slice(-MAX_SYNC_SESSION_SKIPPED_IDS)
+  const rawSkipped = Array.isArray(b.sessionSkippedIds)
+    ? b.sessionSkippedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
     : [];
+  const skipped = dedupeTailStrings([rawSkipped], MAX_SYNC_SESSION_SKIPPED_IDS);
 
   return {
     scopeKey: b.scopeKey.trim(),
@@ -316,15 +493,407 @@ export function sanitizeCameraPresetForSync(raw: unknown): SyncableCameraPreset 
   };
 }
 
+/**
+ * 脱敏清洗单条 NAS 待上云星标草稿（严禁包含 asset / uri / _sid / passphrase）。
+ */
+export function sanitizePendingNasRatingForSync(raw: unknown): SyncableNasPendingRating | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const c = raw as Partial<SyncableNasPendingRating>;
+  if (typeof c.assetId !== 'string') return null;
+  const assetId = c.assetId.trim();
+  if (!assetId.startsWith('syno:')) return null;
+
+  const itemIds: number[] = [];
+  if (Array.isArray(c.itemIds)) {
+    for (const rawId of c.itemIds) {
+      if (typeof rawId !== 'number' || !Number.isFinite(rawId) || rawId <= 0) continue;
+      const cleanId = Math.floor(rawId);
+      if (!itemIds.includes(cleanId)) {
+        itemIds.push(cleanId);
+        if (itemIds.length >= 16) break;
+      }
+    }
+  }
+
+  // 若是未消解活跃草稿，必须具备可提交给 SYNO.Foto 的正整数 itemIds
+  const updatedAt = toFiniteNonNegInt(c.updatedAt, 0);
+  const clearedAt = toOptionalFiniteNonNegInt(c.clearedAt);
+  const isTombstone = clearedAt !== undefined && clearedAt > 0 && clearedAt >= updatedAt;
+  if (!isTombstone && itemIds.length === 0) return null;
+
+  const inferredSpace: SynologyPhotosSpace = assetId.startsWith('syno:personal:')
+    ? 'personal'
+    : c.space === 'personal'
+      ? 'personal'
+      : 'shared';
+
+  const decision: CullDecision =
+    c.decision && VALID_DECISIONS.has(c.decision) ? c.decision : 'keep';
+  const fallbackRating =
+    decision === 'trash' ? 1 : decision === 'favorite' ? 5 : decision === 'skip' ? 0 : 3;
+  const rating =
+    typeof c.rating === 'number' && Number.isFinite(c.rating)
+      ? Math.min(5, Math.max(0, Math.floor(c.rating)))
+      : fallbackRating;
+
+  return {
+    assetId,
+    space: inferredSpace,
+    itemIds,
+    decision,
+    rating,
+    updatedAt,
+    ...(clearedAt !== undefined && clearedAt > 0 ? { clearedAt } : {}),
+  };
+}
+
+function inferSynoItemIdsFromAssetId(assetId: string): number[] {
+  // e.g. "syno:shared:12345" or "syno:personal:98:stem:12345"
+  const parts = assetId.split(':');
+  for (let i = parts.length - 1; i >= 2; i -= 1) {
+    if (/^\d+$/.test(parts[i])) {
+      const n = Number(parts[i]);
+      if (Number.isSafeInteger(n) && n > 0) return [n];
+    }
+  }
+  return [];
+}
+
+/**
+ * 从本机 PendingMutation 映射与已清理墓碑构建纯脱敏待上云星标列表（完全剥离含 _sid/passphrase 的 CullAsset URI）。
+ */
+export function buildSyncablePendingNasRatings(
+  pendingMutations: Record<string, PendingMutation> | undefined,
+  tombstones?: Record<
+    string,
+    {
+      assetId: string;
+      space?: SynologyPhotosSpace;
+      itemIds?: readonly number[];
+      decision?: CullDecision;
+      rating?: number;
+      updatedAt: number;
+      clearedAt: number;
+    }
+  >,
+): SyncableNasPendingRating[] {
+  const byId = new Map<string, SyncableNasPendingRating>();
+
+  if (tombstones) {
+    for (const [keyId, tomb] of Object.entries(tombstones)) {
+      const clean = sanitizePendingNasRatingForSync({
+        assetId: tomb.assetId || keyId,
+        space: tomb.space,
+        itemIds: tomb.itemIds ?? [],
+        decision: tomb.decision ?? 'skip',
+        rating: tomb.rating ?? 0,
+        updatedAt: tomb.updatedAt,
+        clearedAt: tomb.clearedAt,
+      });
+      if (clean) {
+        byId.set(clean.assetId, clean);
+      }
+    }
+  }
+
+  if (pendingMutations) {
+    for (const [keyId, mut] of Object.entries(pendingMutations)) {
+      if (!mut || typeof mut !== 'object') continue;
+      const assetId = (mut.assetId || keyId || '').trim();
+      if (!assetId.startsWith('syno:')) continue;
+      const rawIds =
+        Array.isArray(mut.asset?.synologyItemIds) && mut.asset.synologyItemIds.length > 0
+          ? mut.asset.synologyItemIds
+          : inferSynoItemIdsFromAssetId(assetId);
+      const rating =
+        typeof mut.starRating === 'number' && Number.isFinite(mut.starRating)
+          ? mut.starRating
+          : mut.decision === 'trash'
+            ? 1
+            : mut.decision === 'favorite'
+              ? 5
+              : mut.decision === 'skip'
+                ? 0
+                : 3;
+      const clean = sanitizePendingNasRatingForSync({
+        assetId,
+        space: assetId.startsWith('syno:personal:') ? 'personal' : 'shared',
+        itemIds: rawIds,
+        decision: mut.decision,
+        rating,
+        updatedAt: mut.createdAt,
+      });
+      if (!clean) continue;
+      const existingTomb = byId.get(clean.assetId);
+      if (
+        !existingTomb ||
+        getPendingRatingEffectiveTimestamp(clean) > getPendingRatingEffectiveTimestamp(existingTomb)
+      ) {
+        byId.set(clean.assetId, clean);
+      }
+    }
+  }
+
+  return [...byId.values()]
+    .sort(
+      (a, b) => getPendingRatingEffectiveTimestamp(b) - getPendingRatingEffectiveTimestamp(a),
+    )
+    .slice(0, MAX_SYNC_PENDING_RATINGS);
+}
+
+function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const defaults = DEFAULT_SYNC_DECK_DISPLAY;
+  const imageFit: DeckImageFitMode =
+    obj.imageFit === 'contain' || obj.imageFit === 'cover' || obj.imageFit === 'smart'
+      ? obj.imageFit
+      : defaults.imageFit;
+  const stageWidthMode: DeckStageWidthMode =
+    obj.stageWidthMode === 'full' || obj.stageWidthMode === 'framed'
+      ? obj.stageWidthMode
+      : defaults.stageWidthMode;
+  const topBarMode: DeckTopBarMode =
+    obj.topBarMode === 'compact' || obj.topBarMode === 'full'
+      ? obj.topBarMode
+      : defaults.topBarMode;
+  const filmstripMode: DeckFilmstripMode =
+    obj.filmstripMode === 'always' ||
+    obj.filmstripMode === 'burst_only' ||
+    obj.filmstripMode === 'hidden'
+      ? obj.filmstripMode
+      : defaults.filmstripMode;
+  const actionDockMode: DeckActionDockMode =
+    obj.actionDockMode === 'full' ||
+    obj.actionDockMode === 'icons_only' ||
+    obj.actionDockMode === 'hidden'
+      ? obj.actionDockMode
+      : defaults.actionDockMode;
+
+  const fields: Omit<DeckDisplayConfig, 'presetId'> = {
+    imageFit,
+    stageWidthMode,
+    floatOverlaysInStage:
+      typeof obj.floatOverlaysInStage === 'boolean'
+        ? obj.floatOverlaysInStage
+        : defaults.floatOverlaysInStage,
+    topBarMode,
+    showExifHud:
+      typeof obj.showExifHud === 'boolean' ? obj.showExifHud : defaults.showExifHud,
+    showMetaFooter:
+      typeof obj.showMetaFooter === 'boolean' ? obj.showMetaFooter : defaults.showMetaFooter,
+    filmstripMode,
+    showFacePill:
+      typeof obj.showFacePill === 'boolean' ? obj.showFacePill : defaults.showFacePill,
+    showCardBadges:
+      typeof obj.showCardBadges === 'boolean' ? obj.showCardBadges : defaults.showCardBadges,
+    actionDockMode,
+    showResumeBanner:
+      typeof obj.showResumeBanner === 'boolean'
+        ? obj.showResumeBanner
+        : defaults.showResumeBanner,
+    showCloudAutoJumpToast:
+      typeof obj.showCloudAutoJumpToast === 'boolean'
+        ? obj.showCloudAutoJumpToast
+        : defaults.showCloudAutoJumpToast,
+    localAlbumDockDefaultOpen:
+      typeof obj.localAlbumDockDefaultOpen === 'boolean'
+        ? obj.localAlbumDockDefaultOpen
+        : defaults.localAlbumDockDefaultOpen,
+  };
+
+  let presetId: DeckLayoutPresetId = 'custom';
+  for (const key of ['balanced', 'immersive', 'professional'] as const) {
+    const tpl = DECK_PRESET_TEMPLATES[key];
+    if (
+      fields.imageFit === tpl.imageFit &&
+      fields.stageWidthMode === tpl.stageWidthMode &&
+      fields.floatOverlaysInStage === tpl.floatOverlaysInStage &&
+      fields.topBarMode === tpl.topBarMode &&
+      fields.showExifHud === tpl.showExifHud &&
+      fields.showMetaFooter === tpl.showMetaFooter &&
+      fields.filmstripMode === tpl.filmstripMode &&
+      fields.showFacePill === tpl.showFacePill &&
+      fields.showCardBadges === tpl.showCardBadges &&
+      fields.actionDockMode === tpl.actionDockMode &&
+      fields.showResumeBanner === tpl.showResumeBanner &&
+      fields.showCloudAutoJumpToast === tpl.showCloudAutoJumpToast &&
+      fields.localAlbumDockDefaultOpen === tpl.localAlbumDockDefaultOpen
+    ) {
+      presetId = key;
+      break;
+    }
+  }
+
+  return {
+    presetId,
+    ...fields,
+  };
+}
+
+function sanitizeQuickCapsuleForSync(raw: unknown): QuickCapsule | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const c = raw as Partial<QuickCapsule>;
+  if (typeof c.id !== 'string' || !c.id.trim()) return null;
+  if (typeof c.label !== 'string' || !c.label.trim()) return null;
+  const actionKind = c.actionKind === 'synology_star' ? 'synology_star' : 'album';
+  const decision: CullDecision =
+    c.decision && VALID_DECISIONS.has(c.decision) ? c.decision : 'keep';
+  const clean: QuickCapsule = {
+    id: c.id.trim().slice(0, 64),
+    label: c.label.trim().slice(0, 48),
+    icon: typeof c.icon === 'string' && c.icon.trim() ? c.icon.trim().slice(0, 40) : 'folder-open',
+    actionKind,
+    decision,
+    accentColor:
+      typeof c.accentColor === 'string' && c.accentColor.trim()
+        ? c.accentColor.trim().slice(0, 24)
+        : '#38BDF8',
+  };
+  if (typeof c.targetAlbumName === 'string' && c.targetAlbumName.trim()) {
+    clean.targetAlbumName = c.targetAlbumName.trim().slice(0, 64);
+  }
+  if (typeof c.starRating === 'number' && Number.isFinite(c.starRating)) {
+    clean.starRating = Math.min(5, Math.max(0, Math.floor(c.starRating)));
+  }
+  return clean;
+}
+
+function sanitizeOverlayPrefsForSync(raw: unknown): SyncableOverlayPrefs | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Partial<SyncableOverlayPrefs>;
+  const style =
+    o.style === 'minimal' || o.style === 'compact' || o.style === 'sparkline'
+      ? o.style
+      : 'sparkline';
+  const unitMode = o.unitMode === 'bit' ? 'bit' : 'byte';
+  const intervalMs =
+    o.intervalMs === 500 || o.intervalMs === 1000 || o.intervalMs === 2000 ? o.intervalMs : 1000;
+  return {
+    style,
+    unitMode,
+    intervalMs,
+    idleFade: typeof o.idleFade === 'boolean' ? o.idleFade : true,
+    edgeSnap: typeof o.edgeSnap === 'boolean' ? o.edgeSnap : true,
+    mixAudio: typeof o.mixAudio === 'boolean' ? o.mixAudio : true,
+  };
+}
+
+function sanitizePhotoCullCorePrefsForSync(raw: unknown): SyncablePhotoCullCorePrefs | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const p = raw as Partial<SyncablePhotoCullCorePrefs>;
+  return {
+    gestureMode: p.gestureMode === 'phoom_up' ? 'phoom_up' : 'four_way',
+    sortOrder: p.sortOrder === 'oldest' ? 'oldest' : 'newest',
+    activePresetId:
+      typeof p.activePresetId === 'string' && p.activePresetId.trim()
+        ? p.activePresetId.trim()
+        : null,
+    nasSpace: p.nasSpace === 'personal' ? 'personal' : 'shared',
+    autoSyncNasRatings: typeof p.autoSyncNasRatings === 'boolean' ? p.autoSyncNasRatings : true,
+  };
+}
+
+function sanitizePinnedToolIdsForSync(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 64);
+    if (!trimmed || result.includes(trimmed)) continue;
+    result.push(trimmed);
+    if (result.length >= MAX_SYNC_PINNED_TOOLS) break;
+  }
+  return result;
+}
+
+function sanitizeVersionedBox<T>(
+  raw: unknown,
+  sanitizeValue: (val: unknown) => T | null,
+): VersionedSyncBox<T> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const box = raw as { value?: unknown; updatedAt?: unknown };
+  const updatedAt = toOptionalFiniteNonNegInt(box.updatedAt);
+  if (!updatedAt || updatedAt <= 0) return undefined;
+  const cleanVal = sanitizeValue(box.value);
+  if (cleanVal === null) return undefined;
+  return {
+    value: cleanVal,
+    updatedAt,
+  };
+}
+
+export function sanitizePreferencesBundleForSync(
+  raw: unknown,
+): SyncablePreferencesBundle | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const b = raw as Record<string, unknown>;
+
+  const photoCullPrefs = sanitizeVersionedBox(b.photoCullPrefs, sanitizePhotoCullCorePrefsForSync);
+  const capsules = sanitizeVersionedBox(b.capsules, (val) => {
+    if (!Array.isArray(val)) return null;
+    const list: QuickCapsule[] = [];
+    const seen = new Set<string>();
+    for (const item of val) {
+      const clean = sanitizeQuickCapsuleForSync(item);
+      if (!clean || seen.has(clean.id)) continue;
+      seen.add(clean.id);
+      list.push(clean);
+      if (list.length >= MAX_SYNC_CAPSULES) break;
+    }
+    return list;
+  });
+  const toolHubPinnedIds = sanitizeVersionedBox(b.toolHubPinnedIds, sanitizePinnedToolIdsForSync);
+  const netSpeedOverlay = sanitizeVersionedBox(b.netSpeedOverlay, sanitizeOverlayPrefsForSync);
+
+  let deckDisplayByFormFactor: SyncableDeckDisplaySlots | undefined;
+  if (
+    b.deckDisplayByFormFactor &&
+    typeof b.deckDisplayByFormFactor === 'object' &&
+    !Array.isArray(b.deckDisplayByFormFactor)
+  ) {
+    const rawSlots = b.deckDisplayByFormFactor as Record<string, unknown>;
+    const phone = sanitizeVersionedBox(rawSlots.phone, sanitizeDeckDisplayForSync);
+    const tablet = sanitizeVersionedBox(rawSlots.tablet, sanitizeDeckDisplayForSync);
+    if (phone || tablet) {
+      deckDisplayByFormFactor = {
+        ...(phone ? { phone } : {}),
+        ...(tablet ? { tablet } : {}),
+      };
+    }
+  }
+
+  if (
+    !photoCullPrefs &&
+    !capsules &&
+    !toolHubPinnedIds &&
+    !netSpeedOverlay &&
+    !deckDisplayByFormFactor
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(photoCullPrefs ? { photoCullPrefs } : {}),
+    ...(capsules ? { capsules } : {}),
+    ...(toolHubPinnedIds ? { toolHubPinnedIds } : {}),
+    ...(netSpeedOverlay ? { netSpeedOverlay } : {}),
+    ...(deckDisplayByFormFactor ? { deckDisplayByFormFactor } : {}),
+  };
+}
+
 export function buildLocalNasDeviceSyncShard(input: {
   deviceId: string;
   deviceLabel: string;
+  formFactorSlot?: SyncDeckFormFactorSlot;
   serverKey: string;
   updatedAt?: number;
   bookmarks: Record<string, CullResumeBookmark> | readonly CullResumeBookmark[];
   cameraPresets: readonly SyncableCameraPreset[];
   recentNasScopes: readonly RecentNasScopeEntry[];
   lastNasSession?: CullSessionContext | null;
+  pendingNasRatings?: readonly SyncableNasPendingRating[];
+  preferences?: SyncablePreferencesBundle;
 }): NasDeviceSyncShard {
   const rawBookmarks = Array.isArray(input.bookmarks)
     ? input.bookmarks
@@ -348,10 +917,28 @@ export function buildLocalNasDeviceSyncShard(input: {
 
   const lastNasSession = sanitizeNasSessionForSync(input.lastNasSession);
 
+  const pendingNasRatings = Array.isArray(input.pendingNasRatings)
+    ? input.pendingNasRatings
+        .map((item) => sanitizePendingNasRatingForSync(item))
+        .filter((item): item is SyncableNasPendingRating => item !== null)
+        .sort(
+          (a, b) =>
+            getPendingRatingEffectiveTimestamp(b) - getPendingRatingEffectiveTimestamp(a),
+        )
+        .slice(0, MAX_SYNC_PENDING_RATINGS)
+    : undefined;
+
+  const preferences = sanitizePreferencesBundleForSync(input.preferences);
+  const formFactorSlot: SyncDeckFormFactorSlot | undefined =
+    input.formFactorSlot === 'phone' || input.formFactorSlot === 'tablet'
+      ? input.formFactorSlot
+      : undefined;
+
   return {
     schemaVersion: 1,
     deviceId: sanitizeSyncDeviceId(input.deviceId),
     deviceLabel: input.deviceLabel.trim() || 'Unknown Device',
+    ...(formFactorSlot ? { formFactorSlot } : {}),
     serverKey: input.serverKey.trim(),
     updatedAt:
       typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt)
@@ -361,6 +948,8 @@ export function buildLocalNasDeviceSyncShard(input: {
     cameraPresets,
     recentNasScopes,
     lastNasSession,
+    ...(pendingNasRatings && pendingNasRatings.length > 0 ? { pendingNasRatings } : {}),
+    ...(preferences ? { preferences } : {}),
   };
 }
 
@@ -374,6 +963,7 @@ export function parseNasDeviceSyncShard(raw: unknown): NasDeviceSyncShard | null
   return buildLocalNasDeviceSyncShard({
     deviceId: candidate.deviceId,
     deviceLabel: typeof candidate.deviceLabel === 'string' ? candidate.deviceLabel : 'Other Device',
+    formFactorSlot: candidate.formFactorSlot,
     serverKey: candidate.serverKey,
     updatedAt:
       typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
@@ -383,6 +973,10 @@ export function parseNasDeviceSyncShard(raw: unknown): NasDeviceSyncShard | null
     cameraPresets: Array.isArray(candidate.cameraPresets) ? candidate.cameraPresets : [],
     recentNasScopes: Array.isArray(candidate.recentNasScopes) ? candidate.recentNasScopes : [],
     lastNasSession: candidate.lastNasSession ?? null,
+    pendingNasRatings: Array.isArray(candidate.pendingNasRatings)
+      ? candidate.pendingNasRatings
+      : undefined,
+    preferences: candidate.preferences,
   });
 }
 
@@ -405,6 +999,15 @@ function isPresetTombstone(preset: SyncableCameraPreset): boolean {
   return preset.deletedAt >= (preset.updatedAt ?? 0);
 }
 
+function getPendingRatingEffectiveTimestamp(item: SyncableNasPendingRating): number {
+  return Math.max(item.updatedAt, item.clearedAt ?? 0);
+}
+
+function isPendingRatingTombstone(item: SyncableNasPendingRating): boolean {
+  if (typeof item.clearedAt !== 'number' || item.clearedAt <= 0) return false;
+  return item.clearedAt >= item.updatedAt;
+}
+
 function sortPresetsStable(presets: readonly SyncableCameraPreset[]): SyncableCameraPreset[] {
   return [...presets].sort((a, b) => {
     const pinA = a.pinned ? 1 : 0;
@@ -414,10 +1017,31 @@ function sortPresetsStable(presets: readonly SyncableCameraPreset[]): SyncableCa
   });
 }
 
+function pickNewerVersionedBox<T>(
+  localBox: VersionedSyncBox<T> | undefined,
+  remoteCandidates: readonly (VersionedSyncBox<T> | undefined)[],
+): { winner: VersionedSyncBox<T> | undefined; changedFromLocal: boolean } {
+  let winner = localBox;
+  for (const remote of remoteCandidates) {
+    if (!remote) continue;
+    if (!winner || remote.updatedAt > winner.updatedAt) {
+      winner = remote;
+    }
+  }
+  const changedFromLocal =
+    winner !== undefined &&
+    (!localBox ||
+      winner.updatedAt !== localBox.updatedAt ||
+      JSON.stringify(winner.value) !== JSON.stringify(localBox.value));
+  return { winner, changedFromLocal };
+}
+
 export function mergeRemoteDeviceShards(
   input: MergeRemoteDeviceShardsInput,
 ): MergeRemoteDeviceShardsResult {
   const localId = sanitizeSyncDeviceId(input.localDeviceId);
+  const localSlot: SyncDeckFormFactorSlot =
+    input.localFormFactorSlot === 'tablet' ? 'tablet' : 'phone';
   const matchingShards = input.remoteShards
     .map((shard) => parseNasDeviceSyncShard(shard))
     .filter(
@@ -429,10 +1053,17 @@ export function mergeRemoteDeviceShards(
 
   // 1) Merge cameraPresets by id (LWW via updatedAt / deletedAt tombstones)
   const presetWinnerById = new Map<string, SyncableCameraPreset>();
+  const initialLocalActivePresets: SyncableCameraPreset[] = [];
+  const initialLocalTombstonePresets: SyncableCameraPreset[] = [];
   for (const rawLocal of input.localCameraPresets) {
     const clean = sanitizeCameraPresetForSync(rawLocal);
     if (!clean) continue;
     presetWinnerById.set(clean.id, clean);
+    if (isPresetTombstone(clean)) {
+      initialLocalTombstonePresets.push(clean);
+    } else {
+      initialLocalActivePresets.push(clean);
+    }
   }
   for (const shard of matchingShards) {
     for (const remotePreset of shard.cameraPresets) {
@@ -451,21 +1082,27 @@ export function mergeRemoteDeviceShards(
     }
   }
   const activePresets: SyncableCameraPreset[] = [];
-  const tombstonePresets: SyncableCameraPreset[] = [];
+  const rawTombstonePresets: SyncableCameraPreset[] = [];
   for (const winner of presetWinnerById.values()) {
     if (isPresetTombstone(winner)) {
-      tombstonePresets.push(winner);
+      rawTombstonePresets.push(winner);
     } else {
       activePresets.push(winner);
     }
   }
   const cameraPresets = sortPresetsStable(activePresets);
+  const cameraPresetTombstones = rawTombstonePresets
+    .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0))
+    .slice(0, MAX_SYNC_PRESET_TOMBSTONES);
   const presetsChanged =
+    JSON.stringify(sortPresetsStable(initialLocalActivePresets)) !==
+    JSON.stringify(cameraPresets);
+  const presetTombstonesChanged =
     JSON.stringify(
-      input.localCameraPresets
-        .map((p) => sanitizeCameraPresetForSync(p))
-        .filter((p): p is SyncableCameraPreset => p !== null && !isPresetTombstone(p)),
-    ) !== JSON.stringify(cameraPresets);
+      [...initialLocalTombstonePresets]
+        .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0))
+        .slice(0, MAX_SYNC_PRESET_TOMBSTONES),
+    ) !== JSON.stringify(cameraPresetTombstones);
 
   // 2) Merge recentNasScopes (dedupe, cap 6, preserve local album passphrase by album.id)
   const localPassphraseByAlbumId = new Map<number, string>();
@@ -526,9 +1163,10 @@ export function mergeRemoteDeviceShards(
   const scopesChanged =
     JSON.stringify(input.localRecentNasScopes) !== JSON.stringify(recentNasScopes);
 
-  // 3) Merge synology bookmarks by scopeKey (keep local non-synology untouched)
+  // 3) Merge synology bookmarks by scopeKey (cursor LWW + sessionSkippedIds cross-device union!)
   const nextBookmarks: Record<string, CullResumeBookmark> = { ...input.localBookmarks };
   const latestRemoteBookmarksByScope: Record<string, RemoteBookmarkCandidate> = {};
+  const remoteBookmarksGroupedByScope = new Map<string, CullResumeBookmark[]>();
   let bookmarksChanged = false;
 
   for (const shard of matchingShards) {
@@ -545,11 +1183,49 @@ export function mergeRemoteDeviceShards(
         };
       }
 
-      const existing = nextBookmarks[scopeKey];
-      if (!existing || remoteBookmark.updatedAt > (existing.updatedAt ?? 0)) {
-        nextBookmarks[scopeKey] = remoteBookmark;
-        bookmarksChanged = true;
+      const list = remoteBookmarksGroupedByScope.get(scopeKey);
+      if (list) {
+        list.push(remoteBookmark);
+      } else {
+        remoteBookmarksGroupedByScope.set(scopeKey, [remoteBookmark]);
       }
+    }
+  }
+
+  for (const [scopeKey, remoteList] of remoteBookmarksGroupedByScope.entries()) {
+    const existingLocal = nextBookmarks[scopeKey];
+    const allForScope: CullResumeBookmark[] =
+      existingLocal && existingLocal.source === 'synology'
+        ? [existingLocal, ...remoteList]
+        : [...remoteList];
+    // 按 updatedAt 升序排列：最新书签位于末尾，保证最新游标胜出且最新跳过 ID 位于尾部不被截断
+    allForScope.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
+    const cursorWinner = allForScope[allForScope.length - 1];
+    const unionSkippedIds = dedupeTailStrings(
+      allForScope.map((b) => b.sessionSkippedIds ?? []),
+      MAX_SYNC_SESSION_SKIPPED_IDS,
+    );
+    const mergedBookmark: CullResumeBookmark = {
+      ...cursorWinner,
+      sessionSkippedIds: unionSkippedIds,
+    };
+    if (!existingLocal || JSON.stringify(existingLocal) !== JSON.stringify(mergedBookmark)) {
+      nextBookmarks[scopeKey] = mergedBookmark;
+      bookmarksChanged = true;
+    }
+  }
+
+  // latestRemoteBookmarksByScope 也附带跨端 union 后的 sessionSkippedIds，方便滑卡台直接消费
+  for (const [scopeKey, candidate] of Object.entries(latestRemoteBookmarksByScope)) {
+    const mergedForScope = nextBookmarks[scopeKey];
+    if (mergedForScope && mergedForScope.source === 'synology') {
+      latestRemoteBookmarksByScope[scopeKey] = {
+        ...candidate,
+        bookmark: {
+          ...candidate.bookmark,
+          sessionSkippedIds: mergedForScope.sessionSkippedIds,
+        },
+      };
     }
   }
 
@@ -565,11 +1241,120 @@ export function mergeRemoteDeviceShards(
     for (const b of synologyEntries) {
       if (!keepSynoKeys.has(b.scopeKey)) {
         delete nextBookmarks[b.scopeKey];
+        bookmarksChanged = true;
       }
     }
   }
 
-  // 4) Pick latest remote NAS session
+  // 4) Merge pendingNasRatings by assetId (LWW + clearedAt tombstone wins ties to prevent rollback)
+  const pendingWinnerById = new Map<string, SyncableNasPendingRating>();
+  const initialLocalActivePending: Record<string, SyncableNasPendingRating> = {};
+  const initialLocalPendingTombstones: Record<string, SyncableNasPendingRating> = {};
+
+  for (const rawLocal of input.localPendingNasRatings ?? []) {
+    const clean = sanitizePendingNasRatingForSync(rawLocal);
+    if (!clean) continue;
+    pendingWinnerById.set(clean.assetId, clean);
+    if (isPendingRatingTombstone(clean)) {
+      initialLocalPendingTombstones[clean.assetId] = clean;
+    } else {
+      initialLocalActivePending[clean.assetId] = clean;
+    }
+  }
+
+  for (const shard of matchingShards) {
+    for (const remoteItem of shard.pendingNasRatings ?? []) {
+      const current = pendingWinnerById.get(remoteItem.assetId);
+      if (!current) {
+        pendingWinnerById.set(remoteItem.assetId, remoteItem);
+        continue;
+      }
+      const curTs = getPendingRatingEffectiveTimestamp(current);
+      const remTs = getPendingRatingEffectiveTimestamp(remoteItem);
+      if (remTs > curTs) {
+        pendingWinnerById.set(remoteItem.assetId, remoteItem);
+      } else if (
+        remTs === curTs &&
+        isPendingRatingTombstone(remoteItem) &&
+        !isPendingRatingTombstone(current)
+      ) {
+        pendingWinnerById.set(remoteItem.assetId, remoteItem);
+      }
+    }
+  }
+
+  const sortedPendingWinners = [...pendingWinnerById.values()]
+    .sort(
+      (a, b) => getPendingRatingEffectiveTimestamp(b) - getPendingRatingEffectiveTimestamp(a),
+    )
+    .slice(0, MAX_SYNC_PENDING_RATINGS);
+
+  const pendingNasRatings: Record<string, SyncableNasPendingRating> = {};
+  const pendingNasRatingTombstones: Record<string, SyncableNasPendingRating> = {};
+  for (const winner of sortedPendingWinners) {
+    if (isPendingRatingTombstone(winner)) {
+      pendingNasRatingTombstones[winner.assetId] = winner;
+    } else {
+      pendingNasRatings[winner.assetId] = winner;
+    }
+  }
+
+  const pendingNasRatingsChanged =
+    JSON.stringify(initialLocalActivePending) !== JSON.stringify(pendingNasRatings);
+  const pendingNasRatingTombstonesChanged =
+    JSON.stringify(initialLocalPendingTombstones) !== JSON.stringify(pendingNasRatingTombstones);
+
+  // 5) Merge versioned preferences (LWW + phone/tablet DeckDisplayConfig slot isolation)
+  const localPrefsBundle = sanitizePreferencesBundleForSync(input.localPreferences) ?? {};
+  const photoCullPrefsPick = pickNewerVersionedBox(
+    localPrefsBundle.photoCullPrefs,
+    matchingShards.map((s) => s.preferences?.photoCullPrefs),
+  );
+  const capsulesPick = pickNewerVersionedBox(
+    localPrefsBundle.capsules,
+    matchingShards.map((s) => s.preferences?.capsules),
+  );
+  const toolHubPinnedPick = pickNewerVersionedBox(
+    localPrefsBundle.toolHubPinnedIds,
+    matchingShards.map((s) => s.preferences?.toolHubPinnedIds),
+  );
+  const netSpeedOverlayPick = pickNewerVersionedBox(
+    localPrefsBundle.netSpeedOverlay,
+    matchingShards.map((s) => s.preferences?.netSpeedOverlay),
+  );
+  const phoneDeckPick = pickNewerVersionedBox(
+    localPrefsBundle.deckDisplayByFormFactor?.phone,
+    matchingShards.map((s) => s.preferences?.deckDisplayByFormFactor?.phone),
+  );
+  const tabletDeckPick = pickNewerVersionedBox(
+    localPrefsBundle.deckDisplayByFormFactor?.tablet,
+    matchingShards.map((s) => s.preferences?.deckDisplayByFormFactor?.tablet),
+  );
+
+  const mergedDeckSlots: SyncableDeckDisplaySlots | undefined =
+    phoneDeckPick.winner || tabletDeckPick.winner
+      ? {
+          ...(phoneDeckPick.winner ? { phone: phoneDeckPick.winner } : {}),
+          ...(tabletDeckPick.winner ? { tablet: tabletDeckPick.winner } : {}),
+        }
+      : undefined;
+
+  const mergedPreferences: SyncablePreferencesBundle = {
+    ...(photoCullPrefsPick.winner ? { photoCullPrefs: photoCullPrefsPick.winner } : {}),
+    ...(capsulesPick.winner ? { capsules: capsulesPick.winner } : {}),
+    ...(toolHubPinnedPick.winner ? { toolHubPinnedIds: toolHubPinnedPick.winner } : {}),
+    ...(netSpeedOverlayPick.winner ? { netSpeedOverlay: netSpeedOverlayPick.winner } : {}),
+    ...(mergedDeckSlots ? { deckDisplayByFormFactor: mergedDeckSlots } : {}),
+  };
+
+  const deckDisplayForLocalSlotChanged =
+    localSlot === 'tablet'
+      ? tabletDeckPick.changedFromLocal
+      : phoneDeckPick.changedFromLocal;
+  const deckDisplaySlotsMetaChanged =
+    phoneDeckPick.changedFromLocal || tabletDeckPick.changedFromLocal;
+
+  // 6) Pick latest remote NAS session
   let latestRemoteNasSession: MergeRemoteDeviceShardsResult['latestRemoteNasSession'] = null;
   for (const shard of matchingShards) {
     if (!shard.lastNasSession) continue;
@@ -586,14 +1371,26 @@ export function mergeRemoteDeviceShards(
   return {
     bookmarks: nextBookmarks,
     cameraPresets,
-    cameraPresetTombstones: tombstonePresets,
+    cameraPresetTombstones,
     recentNasScopes,
+    pendingNasRatings,
+    pendingNasRatingTombstones,
+    preferences: mergedPreferences,
     latestRemoteBookmarksByScope,
     latestRemoteNasSession,
     changed: {
       bookmarks: bookmarksChanged,
       cameraPresets: presetsChanged,
+      cameraPresetTombstones: presetTombstonesChanged,
       recentNasScopes: scopesChanged,
+      pendingNasRatings: pendingNasRatingsChanged,
+      pendingNasRatingTombstones: pendingNasRatingTombstonesChanged,
+      photoCullPrefs: photoCullPrefsPick.changedFromLocal,
+      capsules: capsulesPick.changedFromLocal,
+      toolHubPinnedIds: toolHubPinnedPick.changedFromLocal,
+      netSpeedOverlay: netSpeedOverlayPick.changedFromLocal,
+      deckDisplayForLocalSlot: deckDisplayForLocalSlotChanged,
+      deckDisplaySlotsMeta: deckDisplaySlotsMetaChanged,
     },
   };
 }

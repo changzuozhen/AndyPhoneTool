@@ -10,7 +10,6 @@ import { Platform } from 'react-native';
 
 import { loadOverlayPrefs, saveOverlayPrefs } from '@/lib/netSpeedOverlay';
 import {
-  CAPSULES_V1_KEY,
   hydratePhotoCullStorage,
   saveCameraPresetsV1,
   savePhotoCullPrefsV1,
@@ -18,7 +17,10 @@ import {
   saveResumeBookmarksV1,
 } from '@/lib/photo-cull/cullPersistence';
 import { PIN_EXIF_HUD_STORAGE_KEY } from '@/lib/settings/settingsModel';
-import { setGlobalPinnedExifHud } from '@/lib/settings/settingsSync';
+import {
+  savePhotoCullCapsules,
+  setGlobalPinnedExifHud,
+} from '@/lib/settings/settingsSync';
 import {
   exportNasCredentialsForHandoff,
   importNasCredentialsFromHandoff,
@@ -300,9 +302,7 @@ export async function applyImportedHandoffBundleJson(
   ];
   if (merged.photoCull.capsules !== null) {
     persistTasks.push(
-      AsyncStorage.setItem(CAPSULES_V1_KEY, JSON.stringify(merged.photoCull.capsules)).catch(
-        () => {},
-      ),
+      savePhotoCullCapsules(merged.photoCull.capsules).catch(() => {}),
     );
   }
   await Promise.all(persistTasks);

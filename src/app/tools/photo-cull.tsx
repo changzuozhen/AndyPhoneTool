@@ -135,9 +135,8 @@ import {
   buildCompactCullContextBackup,
   buildCullScopeBookmarkKey,
   buildNasPendingServerKey,
-  CAPSULES_V1_KEY,
   COMPACT_CULL_CONTEXT_BACKUP_V1_KEY,
-  deleteCameraPreset,
+  deleteCameraPresetWithTombstone,
   hydratePhotoCullStorage,
   LOCAL_REVIEWED_V2_KEY,
   mergeHydratedWithCompactBackup,
@@ -146,6 +145,7 @@ import {
   resolvePostLoginNasScope,
   resolveResumeDeckIndex,
   saveCameraPresetsV1,
+  saveCameraPresetTombstonesV1,
   saveLocalPendingV2,
   saveLocalReviewedV2,
   savePhotoCullPrefsV1,
@@ -163,7 +163,9 @@ import type { HandoffApplySummary } from '@/lib/handoff/handoffRuntime';
 import {
   pullAndMergeNasCullSync,
   pushLocalNasCullShard,
+  recordLocalSynoPendingTombstones,
   resolveAutoJumpDecisionWithPersistence,
+  subscribeNasCullSyncPulled,
   type PullAndMergeNasCullSyncResult,
 } from '@/lib/photo-cull/nasCullSyncRuntime';
 import type { RemoteBookmarkCandidate } from '@/lib/photo-cull/nasCullSync';
@@ -215,10 +217,13 @@ import {
   loadDeckDisplayConfig,
   loadGlobalPhotoCullUiPrefs,
   saveDeckDisplayConfig,
+  savePhotoCullCapsules,
   setGlobalPinnedExifHud,
   subscribeDeckDisplayConfig,
   subscribeGlobalPhotoCullUiPrefs,
+  subscribePhotoCullCapsules,
 } from '@/lib/settings/settingsSync';
+import { emitLocalSyncDomainEdited } from '@/lib/synology/syncChangeBus';
 import {
   acquireCacheLease,
   scheduleBackgroundCacheGc,
@@ -522,6 +527,7 @@ export default function PhotoCullScreen() {
   const [demoReviewedStore, setDemoReviewedStore] = useState<Record<string, CullDecision>>({});
   const [demoPendingStore, setDemoPendingStore] = useState<Record<string, PendingMutation>>({});
   const [cameraPresets, setCameraPresets] = useState<CameraReviewPreset[]>([]);
+  const [cameraPresetTombstones, setCameraPresetTombstones] = useState<CameraReviewPreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [nasSpace, setNasSpace] = useState<SynologyPhotosSpace>('shared');
   const [nasBrowseMode, setNasBrowseMode] = useState<NasBrowseMode>('timeline');
@@ -846,6 +852,9 @@ export default function PhotoCullScreen() {
         setPinnedExifHud(incoming.showExifHud);
       }
     });
+    const unsubCapsules = subscribePhotoCullCapsules((incoming) => {
+      setLocalCapsules(incoming);
+    });
     const unsubNasAuth = subscribeNasAuthChanges(() => {
       void getStoredSid('Foto')
         .then((nextSid) => {
@@ -876,6 +885,7 @@ export default function PhotoCullScreen() {
     return () => {
       unsubUiPrefs();
       unsubDeckDisplay();
+      unsubCapsules();
       unsubNasAuth();
     };
   }, [applyGlobalUiPrefsIfChanged]);
@@ -1886,6 +1896,7 @@ export default function PhotoCullScreen() {
         setSynoPendingByServer(merged.synoPendingByServer);
         const sortedPresets = sortCameraPresets(merged.cameraPresets);
         setCameraPresets(sortedPresets);
+        setCameraPresetTombstones(merged.cameraPresetTombstones ?? []);
         if (merged.capsules) {
           setLocalCapsules(merged.capsules);
         }
@@ -2033,15 +2044,59 @@ export default function PhotoCullScreen() {
       void saveLocalReviewedV2(AsyncStorage, nextLocalReviewed).catch(() => {});
       void saveLocalPendingV2(AsyncStorage, ownedDeck.deck.pendingMutations).catch(() => {});
     } else if (ownedDeck.source === 'synology') {
+      const prevServerPending = synoPendingRef.current[ownedDeck.serverKey] ?? {};
+      const currServerPending = ownedDeck.deck.pendingMutations;
+      const clearedEntries: {
+        assetId: string;
+        space: SynologyPhotosSpace;
+        itemIds: number[];
+        decision: CullDecision;
+        rating: number;
+        updatedAt: number;
+        clearedAt: number;
+      }[] = [];
+      let pendingAddedOrUpdated = false;
+      const nowTs = Date.now();
+
+      for (const [assetId, prevMut] of Object.entries(prevServerPending)) {
+        if (!(assetId in currServerPending) && assetId.startsWith('syno:')) {
+          clearedEntries.push({
+            assetId,
+            space: assetId.startsWith('syno:personal:') ? 'personal' : 'shared',
+            itemIds: prevMut.asset.synologyItemIds ?? [],
+            decision: prevMut.decision,
+            rating: prevMut.starRating ?? 0,
+            updatedAt: prevMut.createdAt,
+            clearedAt: Math.max(nowTs, prevMut.createdAt + 1),
+          });
+        }
+      }
+      for (const [assetId, currMut] of Object.entries(currServerPending)) {
+        const prevMut = prevServerPending[assetId];
+        if (!prevMut || prevMut.createdAt !== currMut.createdAt || prevMut.starRating !== currMut.starRating) {
+          pendingAddedOrUpdated = true;
+          break;
+        }
+      }
+
       const nextByServer = { ...synoPendingRef.current };
-      if (Object.keys(ownedDeck.deck.pendingMutations).length > 0) {
-        nextByServer[ownedDeck.serverKey] = ownedDeck.deck.pendingMutations;
+      if (Object.keys(currServerPending).length > 0) {
+        nextByServer[ownedDeck.serverKey] = currServerPending;
       } else {
         delete nextByServer[ownedDeck.serverKey];
       }
       synoPendingRef.current = nextByServer;
       setSynoPendingByServer(nextByServer);
       void saveSynoPendingV2(AsyncStorage, nextByServer).catch(() => {});
+
+      if (clearedEntries.length > 0) {
+        void recordLocalSynoPendingTombstones({
+          serverKey: ownedDeck.serverKey,
+          entries: clearedEntries,
+        });
+      } else if (pendingAddedOrUpdated) {
+        emitLocalSyncDomainEdited('pendingRatings');
+      }
     } else {
       const nextDemoReviewed = reconcileReviewedIds(
         demoReviewedRef.current,
@@ -2218,7 +2273,33 @@ export default function PhotoCullScreen() {
         preserveBookmark?: boolean;
       },
     ): CullAsset[] => {
-      const { persistedReviewed, pending } = getSourceStores(targetSource, targetServerKey);
+      const { persistedReviewed, pending: rawPending } = getSourceStores(
+        targetSource,
+        targetServerKey,
+      );
+      let pending = rawPending;
+      if (targetSource === 'synology' && pool.length > 0 && Object.keys(rawPending).length > 0) {
+        const poolById = new Map(pool.map((a) => [a.id, a] as const));
+        let enriched = false;
+        const hydratedPending: Record<string, PendingMutation> = {};
+        for (const [id, mut] of Object.entries(rawPending)) {
+          const real = poolById.get(id);
+          if (real && !mut.asset.uri) {
+            hydratedPending[id] = { ...mut, asset: real };
+            enriched = true;
+          } else {
+            hydratedPending[id] = mut;
+          }
+        }
+        if (enriched) {
+          pending = hydratedPending;
+          synoPendingRef.current = {
+            ...synoPendingRef.current,
+            [targetServerKey]: hydratedPending,
+          };
+          setSynoPendingByServer(synoPendingRef.current);
+        }
+      }
       const effectiveRev = buildEffectiveReviewedMap(pool, persistedReviewed, pending);
       const filtered =
         targetSource === 'synology'
@@ -3447,6 +3528,183 @@ export default function PhotoCullScreen() {
     }, delayMs);
   }, []);
 
+  const appliedPullResultsRef = useRef<WeakSet<PullAndMergeNasCullSyncResult>>(
+    new WeakSet(),
+  );
+  const allAssetsForSyncRef = useRef<CullAsset[]>([]);
+  allAssetsForSyncRef.current = allAssets;
+
+  const applyPulledCloudSyncResult = useCallback(
+    (res: PullAndMergeNasCullSyncResult, opts?: { applyAutoJump?: boolean }) => {
+      if (!res.ok || appliedPullResultsRef.current.has(res)) return;
+      appliedPullResultsRef.current.add(res);
+
+      latestRemoteBookmarksRef.current = res.latestRemoteBookmarksByScope;
+
+      if (res.changed.cameraPresets) {
+        setCameraPresets(sortCameraPresets(res.cameraPresets));
+      }
+      if (res.changed.cameraPresetTombstones) {
+        setCameraPresetTombstones(res.cameraPresetTombstones);
+      }
+      if (res.changed.recentNasScopes) {
+        recentNasScopesRef.current = res.recentNasScopes;
+        setRecentNasScopes(res.recentNasScopes);
+      }
+      if (res.changed.bookmarks) {
+        resumeBookmarksRef.current = res.bookmarks;
+        setResumeBookmarks(res.bookmarks);
+      }
+
+      if (res.changed.pendingNasRatings || res.changed.pendingNasRatingTombstones) {
+        const prevForServer = synoPendingRef.current[res.serverKey] ?? {};
+        const knownAssetsById = new Map<string, CullAsset>();
+        for (const a of allAssetsForSyncRef.current) knownAssetsById.set(a.id, a);
+        for (const a of ownedDeckRef.current.deck.assets) knownAssetsById.set(a.id, a);
+
+        const nextServerPending: Record<string, PendingMutation> = {};
+        for (const [assetId, draft] of Object.entries(res.pendingNasRatings)) {
+          const prevMut = prevForServer[assetId];
+          const realAsset =
+            knownAssetsById.get(assetId) ??
+            (prevMut?.asset.uri ? prevMut.asset : undefined);
+          nextServerPending[assetId] = {
+            assetId,
+            asset: realAsset ?? {
+              id: assetId,
+              source: 'synology',
+              mediaType: 'photo',
+              filename: draft.itemIds[0] ? `NAS #${draft.itemIds[0]}` : assetId,
+              uri: '',
+              width: 0,
+              height: 0,
+              createdAt: draft.updatedAt,
+              fileSize: 0,
+              synologyItemIds: [...draft.itemIds],
+              rating: 0,
+            },
+            decision: draft.decision,
+            starRating: draft.rating,
+            createdAt: draft.updatedAt,
+          };
+        }
+        const nextByServer = { ...synoPendingRef.current };
+        if (Object.keys(nextServerPending).length > 0) {
+          nextByServer[res.serverKey] = nextServerPending;
+        } else {
+          delete nextByServer[res.serverKey];
+        }
+        synoPendingRef.current = nextByServer;
+        setSynoPendingByServer(nextByServer);
+      }
+
+      // 将远端合并后的 0★ sessionSkippedIds union 与待上云星标草稿/墓碑热同步进当前活跃 NAS 卡堆
+      if (
+        ownedDeckRef.current.source === 'synology' &&
+        ownedDeckRef.current.serverKey === res.serverKey
+      ) {
+        const activeScopeKey = ownedDeckRef.current.scopeKey;
+        const mergedBm = res.bookmarks[activeScopeKey];
+        const clearedPendingByAssetId: Record<string, number> = {};
+        for (const [assetId, tomb] of Object.entries(res.pendingNasRatingTombstones)) {
+          if (typeof tomb.clearedAt === 'number' && tomb.clearedAt > 0) {
+            clearedPendingByAssetId[assetId] = tomb.clearedAt;
+          }
+        }
+        if (
+          res.changed.bookmarks ||
+          res.changed.pendingNasRatings ||
+          res.changed.pendingNasRatingTombstones
+        ) {
+          dispatchDeck({
+            type: 'APPLY_REMOTE_SYNC_STATE',
+            mergedSessionSkippedIds: mergedBm?.sessionSkippedIds,
+            remotePendingRatings: res.pendingNasRatings,
+            clearedPendingByAssetId,
+          });
+        }
+      }
+
+      // 在整理台且无活跃滑卡时，若远端最近会话更新，同步上下文以更新底部续审条
+      if (
+        viewModeRef.current === 'home' &&
+        res.latestRemoteNasSession &&
+        res.latestRemoteNasSession.updatedAt > lastLocalSessionChangedAtRef.current
+      ) {
+        const rs = res.latestRemoteNasSession.session;
+        if (rs.source === 'synology') {
+          const matchedPreset = rs.activePresetId
+            ? res.cameraPresets.find((p) => p.id === rs.activePresetId) ?? null
+            : null;
+          setSource('synology');
+          setScope(rs.scope || 'nas_folder');
+          setActiveMonthKey(rs.monthKey ?? null);
+          setNasSpace(matchedPreset ? matchedPreset.space : rs.nasSpace);
+          setNasBrowseMode(matchedPreset ? 'folder' : rs.nasBrowseMode);
+          setNasSelectedFolder(
+            matchedPreset ? { path: matchedPreset.folderPath } : rs.nasFolder ?? null,
+          );
+          setNasSelectedAlbum(matchedPreset ? null : rs.nasAlbum ?? null);
+          setNasRatingFilter(rs.nasRatingFilter);
+          setActivePresetId(matchedPreset ? matchedPreset.id : null);
+        }
+      }
+
+      // 若正在查看 NAS 滑卡台，检测并自动跳转至其他设备的最新进度（带撤回条）
+      if (
+        opts?.applyAutoJump !== false &&
+        viewModeRef.current === 'deck' &&
+        ownedDeckRef.current.source === 'synology' &&
+        ownedDeckRef.current.deck.assets.length > 0
+      ) {
+        const activeScopeKey = ownedDeckRef.current.scopeKey;
+        const remoteCandidate = res.latestRemoteBookmarksByScope[activeScopeKey];
+        const lastAppliedTs = appliedRemoteBookmarkTsByScopeRef.current[activeScopeKey] ?? 0;
+        if (remoteCandidate && remoteCandidate.bookmark.updatedAt > lastAppliedTs) {
+          const localBm = res.previousLocalBookmarksByScope[activeScopeKey] ?? null;
+          const autoJump = resolveAutoJumpDecisionWithPersistence({
+            scopeKey: activeScopeKey,
+            assets: ownedDeckRef.current.deck.assets,
+            localBookmark: localBm,
+            remoteCandidate,
+            currentLocalIndex: ownedDeckRef.current.deck.currentIndex,
+            sortOrder: sortOrderRef.current,
+          });
+          if (autoJump.shouldAutoJump) {
+            appliedRemoteBookmarkTsByScopeRef.current[activeScopeKey] =
+              autoJump.remoteUpdatedAt;
+            dispatchDeck({ type: 'JUMP_TO_INDEX', index: autoJump.targetIndex });
+            showCloudAutoJumpBanner({
+              deviceLabel: autoJump.deviceLabel,
+              targetIndex: autoJump.targetIndex,
+              totalCount: ownedDeckRef.current.deck.assets.length,
+              previousIndex: autoJump.previousIndex,
+            });
+            logActionEvent(
+              'nas.sync.auto_jump',
+              `已自动同步至 ${autoJump.deviceLabel} 最新进度`,
+              {
+                meta: {
+                  targetIndex: autoJump.targetIndex,
+                  previousIndex: autoJump.previousIndex,
+                },
+              },
+            );
+          }
+        }
+      }
+    },
+    [dispatchDeck, showCloudAutoJumpBanner],
+  );
+
+  // 订阅由根布局生命周期（冷启动 / 回前台 / 路由进入）触发的全局热拉取合并结果
+  useEffect(() => {
+    return subscribeNasCullSyncPulled((res) => {
+      if (!storageHydratedRef.current) return;
+      applyPulledCloudSyncResult(res, { applyAutoJump: true });
+    });
+  }, [applyPulledCloudSyncResult]);
+
   const triggerCloudPull = useCallback(
     async (opts?: {
       force?: boolean;
@@ -3468,90 +3726,7 @@ export default function PhotoCullScreen() {
           force: opts?.force,
         });
         if (!res.ok) return res;
-
-        latestRemoteBookmarksRef.current = res.latestRemoteBookmarksByScope;
-
-        if (res.changed.cameraPresets) {
-          setCameraPresets(sortCameraPresets(res.cameraPresets));
-        }
-        if (res.changed.recentNasScopes) {
-          recentNasScopesRef.current = res.recentNasScopes;
-          setRecentNasScopes(res.recentNasScopes);
-        }
-        if (res.changed.bookmarks) {
-          resumeBookmarksRef.current = res.bookmarks;
-          setResumeBookmarks(res.bookmarks);
-        }
-
-        // 在整理台且无活跃滑卡时，若远端最近会话更新，同步上下文以更新底部续审条
-        if (
-          viewModeRef.current === 'home' &&
-          res.latestRemoteNasSession &&
-          res.latestRemoteNasSession.updatedAt > lastLocalSessionChangedAtRef.current
-        ) {
-          const rs = res.latestRemoteNasSession.session;
-          if (rs.source === 'synology') {
-            const matchedPreset = rs.activePresetId
-              ? res.cameraPresets.find((p) => p.id === rs.activePresetId) ?? null
-              : null;
-            setSource('synology');
-            setScope(rs.scope || 'nas_folder');
-            setActiveMonthKey(rs.monthKey ?? null);
-            setNasSpace(matchedPreset ? matchedPreset.space : rs.nasSpace);
-            setNasBrowseMode(matchedPreset ? 'folder' : rs.nasBrowseMode);
-            setNasSelectedFolder(
-              matchedPreset ? { path: matchedPreset.folderPath } : rs.nasFolder ?? null,
-            );
-            setNasSelectedAlbum(matchedPreset ? null : rs.nasAlbum ?? null);
-            setNasRatingFilter(rs.nasRatingFilter);
-            setActivePresetId(matchedPreset ? matchedPreset.id : null);
-          }
-        }
-
-        // 若正在查看 NAS 滑卡台，检测并自动跳转至其他设备的最新进度（带撤回条）
-        if (
-          opts?.applyAutoJump !== false &&
-          viewModeRef.current === 'deck' &&
-          ownedDeckRef.current.source === 'synology' &&
-          ownedDeckRef.current.deck.assets.length > 0
-        ) {
-          const activeScopeKey = ownedDeckRef.current.scopeKey;
-          const remoteCandidate = res.latestRemoteBookmarksByScope[activeScopeKey];
-          const lastAppliedTs = appliedRemoteBookmarkTsByScopeRef.current[activeScopeKey] ?? 0;
-          if (remoteCandidate && remoteCandidate.bookmark.updatedAt > lastAppliedTs) {
-            const localBm = res.previousLocalBookmarksByScope[activeScopeKey] ?? null;
-            const autoJump = resolveAutoJumpDecisionWithPersistence({
-              scopeKey: activeScopeKey,
-              assets: ownedDeckRef.current.deck.assets,
-              localBookmark: localBm,
-              remoteCandidate,
-              currentLocalIndex: ownedDeckRef.current.deck.currentIndex,
-              sortOrder: sortOrderRef.current,
-            });
-            if (autoJump.shouldAutoJump) {
-              appliedRemoteBookmarkTsByScopeRef.current[activeScopeKey] =
-                autoJump.remoteUpdatedAt;
-              dispatchDeck({ type: 'JUMP_TO_INDEX', index: autoJump.targetIndex });
-              showCloudAutoJumpBanner({
-                deviceLabel: autoJump.deviceLabel,
-                targetIndex: autoJump.targetIndex,
-                totalCount: ownedDeckRef.current.deck.assets.length,
-                previousIndex: autoJump.previousIndex,
-              });
-              logActionEvent(
-                'nas.sync.auto_jump',
-                `已自动同步至 ${autoJump.deviceLabel} 最新进度`,
-                {
-                  meta: {
-                    targetIndex: autoJump.targetIndex,
-                    previousIndex: autoJump.previousIndex,
-                  },
-                },
-              );
-            }
-          }
-        }
-
+        applyPulledCloudSyncResult(res, { applyAutoJump: opts?.applyAutoJump });
         return res;
       } catch {
         return null;
@@ -3559,7 +3734,7 @@ export default function PhotoCullScreen() {
         cloudPullInFlightRef.current = false;
       }
     },
-    [showCloudAutoJumpBanner],
+    [applyPulledCloudSyncResult],
   );
 
   // 初始水合完成后静默拉取一次 NAS 多端进度分片
@@ -3669,21 +3844,29 @@ export default function PhotoCullScreen() {
     const nextList = upsertCameraPreset(cameraPresets, draft);
     setCameraPresets(nextList);
     void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
-    triggerCloudPushNow();
-    setPresetModalState({ open: false, editing: null, initialDraft: null });
     const saved =
       (draft.id ? nextList.find((p) => p.id === draft.id) : null) ??
       nextList.find((p) => p.name === draft.name && p.folderPath === draft.folderPath) ??
       null;
+    if (saved && cameraPresetTombstones.some((t) => t.id === saved.id)) {
+      const nextTombstones = cameraPresetTombstones.filter((t) => t.id !== saved.id);
+      setCameraPresetTombstones(nextTombstones);
+      void saveCameraPresetTombstonesV1(AsyncStorage, nextTombstones).catch(() => {});
+    }
+    triggerCloudPushNow();
+    setPresetModalState({ open: false, editing: null, initialDraft: null });
     if (saved) {
       handleActivatePreset(saved);
     }
   };
 
   const handleDeletePreset = (presetId: string) => {
-    const nextList = deleteCameraPreset(cameraPresets, presetId);
+    const { presets: nextList, tombstones: nextTombstones } =
+      deleteCameraPresetWithTombstone(cameraPresets, cameraPresetTombstones, presetId);
     setCameraPresets(nextList);
+    setCameraPresetTombstones(nextTombstones);
     void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
+    void saveCameraPresetTombstonesV1(AsyncStorage, nextTombstones).catch(() => {});
     triggerCloudPushNow();
     setPresetModalState({ open: false, editing: null, initialDraft: null });
     if (activePresetId === presetId) {
@@ -3756,6 +3939,7 @@ export default function PhotoCullScreen() {
 
   const handleToggleSortOrder = (next: CullSortOrder) => {
     setSortOrder(next);
+    emitLocalSyncDomainEdited('photoCullPrefs');
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
     }
@@ -4132,7 +4316,7 @@ export default function PhotoCullScreen() {
     async (targets: CullAsset[], variant: 'preview' | 'thumb' = 'preview') => {
       if (source !== 'synology' || nasCfg.scheme !== 'https') return;
       const pending = targets.filter((it) => {
-        if (!it) return false;
+        if (!it || !(it.thumbUri || it.previewUri || it.uri)) return false;
         const key = `${it.id}:${variant}`;
         return !resolvedNasUrisRef.current[key] && !inFlightThumbKeysRef.current.has(key);
       });
@@ -4616,7 +4800,7 @@ export default function PhotoCullScreen() {
     };
     const next = [...localCapsules, nextCap];
     setLocalCapsules(next);
-    await AsyncStorage.setItem(CAPSULES_V1_KEY, JSON.stringify(next));
+    await savePhotoCullCapsules(next);
   };
 
   const performResetReviewed = useCallback(() => {
@@ -5514,7 +5698,9 @@ export default function PhotoCullScreen() {
             });
             ratingMap.set(id, info.starRating);
             if (info.starRating === 1) {
-              syncedOneStarAssets.push({ ...info.asset, rating: 1 });
+              if (info.asset.uri) {
+                syncedOneStarAssets.push({ ...info.asset, rating: 1 });
+              }
             } else {
               nonOneStarIds.add(id);
             }
@@ -6139,6 +6325,7 @@ export default function PhotoCullScreen() {
   const handleToggleAutoSyncNasRatings = useCallback(() => {
     setAutoSyncNasRatings((prev) => {
       const next = !prev;
+      emitLocalSyncDomainEdited('photoCullPrefs');
       if (Platform.OS !== 'web') void Haptics.selectionAsync();
       if (next && Object.keys(ownedDeckRef.current.deck.pendingMutations).length > 0) {
         void flushNasPendingCloudSync('manual');
@@ -6441,6 +6628,7 @@ export default function PhotoCullScreen() {
                 onPress={() => {
                   if (Platform.OS !== 'web') void Haptics.selectionAsync();
                   setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
+                  emitLocalSyncDomainEdited('photoCullPrefs');
                 }}
                 hitSlop={6}
                 accessibilityRole="button"
@@ -7215,9 +7403,10 @@ export default function PhotoCullScreen() {
           onPatchConfig={handlePatchDeckDisplay}
           onSelectPreset={handleSelectDeckPreset}
           gestureModeLabel={gestureModeLabel}
-          onToggleGestureMode={() =>
-            setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'))
-          }
+          onToggleGestureMode={() => {
+            setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
+            emitLocalSyncDomainEdited('photoCullPrefs');
+          }}
           zoomLockLabel={zoomLockLabel}
           onCycleZoomLock={handleCycleZoomLock}
           cloudSyncLabel={isNasMode ? cloudSyncLabel : undefined}

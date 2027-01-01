@@ -9,12 +9,14 @@ import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
 import {
+  CAPSULES_V1_KEY,
   COMPACT_CULL_CONTEXT_BACKUP_V1_KEY,
   DEFAULT_PHOTO_CULL_PREFS,
   PREFS_V1_KEY,
   buildCompactCullContextBackup,
   parseCompactCullContextBackup,
   sanitizeSessionContext,
+  saveCapsulesV1,
   savePhotoCullPrefsV1,
 } from '@/lib/photo-cull/cullPersistence';
 import {
@@ -25,7 +27,8 @@ import {
   type DeckDisplayConfig,
 } from '@/lib/photo-cull/deckDisplayModel';
 import { PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY } from '@/lib/photo-cull/gestureGuideModel';
-import type { PhotoCullPrefs } from '@/lib/photo-cull/types';
+import type { PhotoCullPrefs, QuickCapsule } from '@/lib/photo-cull/types';
+import { emitLocalSyncDomainEdited } from '@/lib/synology/syncChangeBus';
 import {
   PIN_EXIF_HUD_STORAGE_KEY,
   mergePhotoCullPrefsPatch,
@@ -40,6 +43,7 @@ export interface GlobalPhotoCullUiPrefs {
 
 const listeners = new Set<(state: GlobalPhotoCullUiPrefs) => void>();
 const deckDisplayListeners = new Set<(config: DeckDisplayConfig) => void>();
+const capsulesListeners = new Set<(capsules: QuickCapsule[]) => void>();
 
 function notifyListeners(state: GlobalPhotoCullUiPrefs): void {
   const snapshot: GlobalPhotoCullUiPrefs = {
@@ -59,6 +63,17 @@ function notifyListeners(state: GlobalPhotoCullUiPrefs): void {
 function notifyDeckDisplayListeners(config: DeckDisplayConfig): void {
   const snapshot: DeckDisplayConfig = { ...config };
   for (const listener of deckDisplayListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // 单个订阅方异常不影响其他监听者
+    }
+  }
+}
+
+function notifyCapsulesListeners(capsules: readonly QuickCapsule[]): void {
+  const snapshot = capsules.map((c) => ({ ...c }));
+  for (const listener of capsulesListeners) {
     try {
       listener(snapshot);
     } catch {
@@ -118,9 +133,16 @@ export async function loadGlobalPhotoCullUiPrefs(): Promise<GlobalPhotoCullUiPre
 
 export async function patchGlobalPhotoCullPrefs(
   patch: EditablePhotoCullPrefsPatch,
+  options?: { fromRemoteSync?: boolean },
 ): Promise<PhotoCullPrefs> {
   const current = await loadGlobalPhotoCullUiPrefs();
   const next = mergePhotoCullPrefsPatch(current.prefs, patch);
+  const coreChanged =
+    current.prefs.gestureMode !== next.gestureMode ||
+    current.prefs.sortOrder !== next.sortOrder ||
+    (current.prefs.activePresetId ?? null) !== (next.activePresetId ?? null) ||
+    current.prefs.nasSpace !== next.nasSpace ||
+    Boolean(current.prefs.autoSyncNasRatings ?? true) !== Boolean(next.autoSyncNasRatings ?? true);
   await savePhotoCullPrefsV1(AsyncStorage, next);
 
   if (Platform.OS !== 'web') {
@@ -148,7 +170,41 @@ export async function patchGlobalPhotoCullPrefs(
     ...current,
     prefs: next,
   });
+  if (coreChanged && !options?.fromRemoteSync) {
+    emitLocalSyncDomainEdited('photoCullPrefs');
+  }
   return next;
+}
+
+export async function loadPhotoCullCapsules(): Promise<QuickCapsule[] | null> {
+  const raw = await AsyncStorage.getItem(CAPSULES_V1_KEY).catch(() => null);
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QuickCapsule[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePhotoCullCapsules(
+  capsules: readonly QuickCapsule[],
+  options?: { fromRemoteSync?: boolean },
+): Promise<void> {
+  await saveCapsulesV1(AsyncStorage, capsules);
+  notifyCapsulesListeners(capsules);
+  if (!options?.fromRemoteSync) {
+    emitLocalSyncDomainEdited('capsules');
+  }
+}
+
+export function subscribePhotoCullCapsules(
+  listener: (capsules: QuickCapsule[]) => void,
+): () => void {
+  capsulesListeners.add(listener);
+  return () => {
+    capsulesListeners.delete(listener);
+  };
 }
 
 export async function loadDeckDisplayConfig(): Promise<DeckDisplayConfig> {
@@ -170,8 +226,14 @@ export async function loadDeckDisplayConfig(): Promise<DeckDisplayConfig> {
 
 export async function saveDeckDisplayConfig(
   next: DeckDisplayConfig,
+  options?: { fromRemoteSync?: boolean },
 ): Promise<DeckDisplayConfig> {
   const sanitized = sanitizeDeckDisplayConfig(next);
+  let changed = false;
+  if (!options?.fromRemoteSync) {
+    const prev = await loadDeckDisplayConfig();
+    changed = JSON.stringify(prev) !== JSON.stringify(sanitized);
+  }
   await AsyncStorage.setItem(DECK_DISPLAY_CONFIG_KEY, JSON.stringify(sanitized));
 
   const nextPinVal = sanitized.showExifHud ? '1' : '0';
@@ -186,6 +248,9 @@ export async function saveDeckDisplayConfig(
   }
 
   notifyDeckDisplayListeners(sanitized);
+  if (changed && !options?.fromRemoteSync) {
+    emitLocalSyncDomainEdited('deckDisplay');
+  }
   return sanitized;
 }
 
@@ -198,8 +263,13 @@ export function subscribeDeckDisplayConfig(
   };
 }
 
-export async function setGlobalPinnedExifHud(pinned: boolean): Promise<boolean> {
+export async function setGlobalPinnedExifHud(
+  pinned: boolean,
+  options?: { fromRemoteSync?: boolean },
+): Promise<boolean> {
   const nextPinned = Boolean(pinned);
+  const prevPinRaw = await AsyncStorage.getItem(PIN_EXIF_HUD_STORAGE_KEY).catch(() => null);
+  const changed = (prevPinRaw === '1') !== nextPinned;
   await AsyncStorage.setItem(PIN_EXIF_HUD_STORAGE_KEY, nextPinned ? '1' : '0');
 
   let mirroredDeckConfig: DeckDisplayConfig | null = null;
@@ -231,6 +301,9 @@ export async function setGlobalPinnedExifHud(pinned: boolean): Promise<boolean> 
   });
   if (mirroredDeckConfig !== null) {
     notifyDeckDisplayListeners(mirroredDeckConfig);
+  }
+  if (changed && !options?.fromRemoteSync) {
+    emitLocalSyncDomainEdited('deckDisplay');
   }
   return nextPinned;
 }

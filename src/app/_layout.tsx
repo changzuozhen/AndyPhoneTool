@@ -17,6 +17,11 @@ import {
   logNavEvent,
 } from '@/lib/diagnostics/appLogger';
 import { hydratePerfMonitorPreferences } from '@/lib/diagnostics/perfMonitorPrefs';
+import {
+  flushPendingGlobalNasPushOnBackground,
+  initGlobalNasAutoSyncRuntime,
+  triggerGlobalNasAutoPullCheck,
+} from '@/lib/photo-cull/nasCullSyncRuntime';
 import { scheduleBackgroundCacheGc } from '@/lib/storage/cacheGcScheduler';
 import {
   getCachedStorageCachePolicy,
@@ -61,6 +66,11 @@ function AppDiagnosticsObserver() {
     initDebugBridge();
     void loadStorageCachePolicy();
     void hydratePerfMonitorPreferences();
+    const disposeAutoSync = initGlobalNasAutoSyncRuntime();
+    void triggerGlobalNasAutoPullCheck('app_startup');
+    return () => {
+      disposeAutoSync();
+    };
   }, []);
 
   useEffect(() => {
@@ -79,6 +89,12 @@ function AppDiagnosticsObserver() {
       });
       prevPathRef.current = pathname;
       enteredAtRef.current = now;
+      if (
+        prev !== null &&
+        (pathname.startsWith('/tools/') || pathname === '/settings' || pathname === '/')
+      ) {
+        void triggerGlobalNasAutoPullCheck('route_enter', { minIntervalMs: 8_000 });
+      }
     }
   }, [pathname]);
 
@@ -90,7 +106,10 @@ function AppDiagnosticsObserver() {
       logLifecycleEvent('lifecycle.app_state', `应用状态变更：${prevState} -> ${nextState}`, {
         meta: { from: prevState, to: nextState, path: prevPathRef.current },
       });
-      if (nextState === 'background') {
+      if (prevState !== 'active' && nextState === 'active') {
+        void triggerGlobalNasAutoPullCheck('app_foreground', { minIntervalMs: 6_000 });
+      } else if (nextState === 'background') {
+        void flushPendingGlobalNasPushOnBackground();
         try {
           if (getCachedStorageCachePolicy().autoEnforceOnBackground) {
             scheduleBackgroundCacheGc('app_background', { useBackgroundTask: true });
@@ -101,6 +120,9 @@ function AppDiagnosticsObserver() {
         flushAppLogsSync();
         void persistLatestDebugSnapshot();
       } else if (nextState === 'inactive') {
+        if (prevState === 'active') {
+          void flushPendingGlobalNasPushOnBackground();
+        }
         flushAppLogsSync();
       }
     });

@@ -125,6 +125,8 @@ export interface CameraReviewPreset {
   defaultFilter: NasRatingFilter;
   starOnlyGuard: boolean;
   pinned?: boolean;
+  updatedAt?: number;
+  deletedAt?: number;
 }
 
 export interface CullSessionContext {
