@@ -852,7 +852,7 @@ public final class NasTlsClientModule: Module {
 
     AsyncFunction("pruneImageCachesBackgroundAsync") { (options: [String: Any], promise: Promise) in
       guard Self.tryAcquireCacheGc() else {
-        promise.resolve(makeSkippedGcResult("already_running"))
+        promise.resolve(makeSkippedGcResult(reason: "already_running"))
         return
       }
 
@@ -886,7 +886,7 @@ public final class NasTlsClientModule: Module {
         let startedMs = Int64(Date().timeIntervalSince1970 * 1000)
         let fm = FileManager.default
         guard let cachesRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-          promise.resolve(makeSkippedGcResult("cache_unavailable"))
+          promise.resolve(makeSkippedGcResult(reason: "cache_unavailable"))
           return
         }
 
