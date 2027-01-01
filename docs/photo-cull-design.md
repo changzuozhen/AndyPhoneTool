@@ -811,6 +811,138 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
 
 ---
 
+## 16. 智能初筛、疑点队列与对比复核台（规划中 · Q1–Q6）
+
+> 目标：把「逐张滑卡」改成「机器初筛 → 人工复核」。先用端侧模型批量找出失焦、闭眼、曝光异常、连拍次选等疑点，再直接跳到疑点照片和参照照片对比，快速淘汰明显废片。**所有检测结果只是提示，不自动改星标、不直接删除**，最终仍走现有两阶段提交（§6）。
+
+### 16.1 已锁定决策（Q-D1 – Q-D6，2027-01-02 对齐）
+
+| 编号 | 决策 |
+| --- | --- |
+| Q-D1 | 本机相册与 NAS 都支持。NAS 按批扫描（可暂停、断点续扫）；图片缓存上限放开到 `8 GB` |
+| Q-D2 | 手动触发：点「开始初筛」后显示进度，可中断、可续扫；不在进入范围时自动扫 |
+| Q-D3 | 默认用系统能力；另外引入图像质量模型（NIMA），在设置里切换，并提供「双引擎对比」模式评估效果 |
+| Q-D4 | 对比参照：有连拍就和连拍组内最佳比；非连拍就和时间相邻的非连拍照片比 |
+| Q-D5 | 高置信疑点允许在网格里批量确认（默认全选、可点掉误判），中置信进入对比复核台 |
+| Q-D6 | iPad 主力用，左右分屏并联动缩放；手机也要支持，但不做分屏，改用「按住看参照 / 轻点切换」 |
+
+### 16.2 总体流程
+
+```mermaid
+flowchart LR
+  A["选定范围"] --> B["初筛面板<br/>选引擎 / 批大小 / 开始"]
+  B --> C["后台扫描<br/>本机逐张 / NAS 分批"]
+  C --> D["质量索引<br/>纯数值落盘"]
+  D --> E["打分纯函数<br/>原因 + 置信度 + 参照"]
+  E --> F["疑点总览"]
+  F -->|高置信| G["网格批量确认"]
+  F -->|中置信| H["对比复核台"]
+  G --> I["RETAG_ASSET 标 1★ / 待删<br/>可撤销"]
+  H --> I
+  I --> J["现有两阶段提交"]
+```
+
+### 16.3 检测信号与引擎
+
+扫描统一在固定分析尺寸上进行（长边 `1024px`），保证清晰度分数在不同分辨率之间可比。
+
+| 信号 | `system` 引擎（默认） | `nima` 引擎（可选） | 说明 |
+| --- | --- | --- | --- |
+| 清晰度（整图） | 灰度图 Laplacian 方差（清晰度指标，越低越糊） | NIMA technical 分（1–10） | — |
+| 清晰度（主体） | 对人脸框（外扩 `1.3x`）或对焦点区域单独裁切，缩到 `256px` 后计算 Laplacian 方差 | 同区域再跑一次 technical | **以主体为准**，避免把背景虚化的人像误判为失焦 |
+| 闭眼 | 复用 §4.4.5 的 `blinkSuspected`（iOS Vision EAR / Android ML Kit） | 同左 | 需要 `precision: 'full'` |
+| 曝光 | 亮度直方图两端溢出比例 `clipHigh` / `clipLow`，以及平均亮度 | 同左 | — |
+| 整体质量 | iOS 18+ `CalculateImageAestheticsScoresRequest`：`overallScore`（-1…1）、`isUtility`（截图/票据类） | NIMA aesthetic 分 | Android 没有系统美学分，这一项缺省 |
+
+- **引擎设置项 `qualityEngine`**：`'system' | 'nima' | 'compare'`。选 `compare` 时两套引擎都跑，卡片角标同时显示两个分数（如 `系统 0.21 · NIMA 3.4`），疑点总览里显示两引擎结论的一致率，方便对比效果。
+- **NIMA 模型分发**：采用 Apache-2.0 的 idealo NIMA（MobileNet backbone）technical 与 aesthetic 两个模型；iOS 用 CoreML，Android 用 LiteRT（TFLite）。**不打进安装包、不提交到仓库**：首次在设置里启用时按需下载到 App 沙盒并校验 SHA-256，可在存储中心删除。需在 About 或 License 页附上许可声明。
+- **原生模块**：新建 `modules/image-quality-analyzer`，与 `vision-face-detector` 同构，输入同样支持 `fileUri` 与本机 `localIdentifier`：
+
+```ts
+export interface AnalyzeQualityOptions {
+  assetId: string;
+  fileUri?: string;
+  localIdentifier?: string;
+  maxDimension?: number;                 // 默认 1024
+  regions?: { x: number; y: number; width: number; height: number }[]; // 归一化左上原点，人脸框或对焦点
+  engines: ('system' | 'aesthetics' | 'nima')[];
+}
+
+export interface QualityAnalysisResult {
+  assetId: string;
+  globalSharpness: number;               // Laplacian 方差，固定 1024 长边
+  regionSharpness: number[];             // 与 regions 一一对应
+  clipHigh: number;                      // 0..1
+  clipLow: number;                       // 0..1
+  meanLuma: number;                      // 0..1
+  aesthetics?: { overall: number; isUtility: boolean }; // 仅 iOS 18+
+  nima?: { technical: number; aesthetic: number; regionTechnical?: number[] };
+  durationMs: number;
+}
+```
+
+### 16.4 质量索引（`qualityIndexStore.ts`）
+
+- 落盘到 `Paths.cache/quality-index/quality-index-v1.json`，按范围分片，`1,500ms` 防抖 + `.tmp` 原子替换（沿用 `faceIndexStore` 写法）。
+- 上限 `20000` 条 / `4 MB` / `60 天` TTL；每条只存 `assetId`、`fingerprint`（用于失效判断）、引擎版本、上面的数值字段和时间戳。**严禁落盘 `filename`、`uri`、相册名、目录路径**。
+- 扫描断点 `andy_tool_photo_cull_quality_scan_checkpoint_v1`（`AsyncStorage`）：按范围记录已扫到的 offset、批次号、引擎，支持续扫。
+
+### 16.5 打分与参照选择（纯函数 `qualityScoring.ts`）
+
+- **疑点原因** `SuspectReason = 'blur' | 'blink' | 'exposure' | 'burst_inferior' | 'low_quality'`，一张照片可以有多个原因。
+- **置信度**：
+  - `high`：整图和主体清晰度都低于严重阈值（没有人脸时只看整图）；或所有有效人脸在 `full` 精度下都判定闭眼；或溢出比例 `> 60%`（几乎全白或全黑）。
+  - `medium`：只命中单项轻度阈值；或属于连拍次选（组内主体清晰度 `< 0.55 ×` 组内最佳，或最佳睁眼而本张闭眼）。
+  - 其余不提示。
+- **连拍组内相对排名**：组内综合分 = 主体清晰度归一化 + 睁眼加权 + 曝光扣分，算出 `bestInGroup`。**组内相对比较优先于绝对阈值**。
+- **参照选择** `resolveComparisonReference(asset, assets, index)`：
+  - 有 `burstGroupId`：取组内综合分最高且不是自己的那张。
+  - 非连拍：取拍摄时间前后各一张相邻的非连拍照片（时间窗 `10 分钟` 内），默认选分数较高的一张，复核台里可以切换前后。
+  - 找不到参照：复核台只显示单张，提示「无可对比照片」。
+- 所有阈值抽成常量，并配单测覆盖。
+
+### 16.6 扫描运行时（`qualityScanRuntime.ts`）
+
+- **本机**：直接用 `localIdentifier` 交给原生分析，不额外落盘图片；并发 `2`。
+- **NAS 分批**：批大小可选 `100 / 200 / 500 / 全部`；每批先拉 `xl` 预览图（走 `nas-tls-cache`），分析完写入索引，批与批之间可以暂停；进程被杀后按断点续扫。网络画像为 `relay` 时并发降为 `1`，并提示流量估算。
+- **保留预览图开关**：开启后扫描下载的预览图留在缓存里，之后复核秒开（这就是需要 `8 GB` 缓存的原因）；关闭则分析完按 LRU 正常回收。
+- 扫描期间可以继续正常审片；扫描任务和验脸队列共享并发预算，当前卡片的检测优先。
+
+### 16.7 缓存上限放开到 8 GB（`storagePolicy.ts`）
+
+- `IMAGE_CACHE_PRESETS_MB` 增加 `4096`、`8192`；`MAX_IMAGE_CACHE_MB` 从 `2048` 提到 `8192`。
+- 设为 `≥ 4 GB` 时先检查设备剩余空间：剩余 `< 所选上限 + 2 GB` 时给出警告，并建议降一档。
+- `computeImageCacheByteBudgets` 的 `maxTotalFiles` 等派生值同步校验大配额下的表现（单测覆盖 8 GB 档）。
+
+### 16.8 交互规格
+
+1. **初筛面板 `QualityScanSheet`**：入口是顶栏 `⚠ 初筛` 胶囊。面板内显示范围张数、已扫描数、引擎选择（跟随设置，可临时覆盖）、NAS 批大小、保留预览图开关；`开始 / 暂停 / 续扫` 三态，实时进度和预计剩余时间。扫描结束后胶囊变为 `⚠ 疑点 N`。
+2. **疑点总览 `SuspectTriageModal`**：顶部按原因分 Tab（`全部 · 失焦 · 闭眼 · 连拍次选 · 曝光 · 低质量`，显示计数）。
+   - **高置信**区：网格默认全选，点缩略图可以取消；底部 `全部标 1★`（NAS）/ `全部待删`（本机），派发可撤销的批量 `RETAG_ASSET`。
+   - **需对比**区：点任一张进入对比复核台，并从这张开始按疑点顺序往后走。
+   - `compare` 引擎下额外显示「两引擎一致 / 仅系统 / 仅 NIMA」的分组。
+3. **对比复核台 `CompareReviewStage`**：
+   - **iPad（宽 `≥ 700pt`）**：左右分屏，左边疑点、右边参照，缩放和平移联动；默认直接放大到人脸或对焦区域（复用 `computeFaceFocusTransform` 和追脸锁）。
+   - **手机**：单张全屏显示疑点照片。**按住画面看参照，松开回来**；轻点角标 `A/B` 固定切换。来回闪切对比在小屏上比分屏更好用。
+   - 下方胶片条显示同组连拍或前后相邻照片，疑点标红、参照标绿。
+   - 操作：`删这张` / `留` / `留最佳，其余删`（仅连拍） / `换参照 ◀ ▶` / `下一个疑点 ▸`；做完决定后自动跳到下一个疑点，全部可撤销。
+   - 角标显示原因和分数，如 `失焦 · 主体 0.21（组内最佳 0.78）`。
+   - 支持标记「误报」：只在本地记录，用于之后调阈值，不影响星标。
+4. **和主审片台衔接**：`DeckQuickFilterMode` 增加 `'suspect'`（文案 `⚠ 疑点`）；卡片和胶片条显示疑点原因小角标。
+
+### 16.9 分阶段实施（每阶段都要过 `npm run verify`、推送并安装到已连接真机）
+
+| 阶段 | 内容 | 验收 |
+| --- | --- | --- |
+| Q1 | 纯函数与存储：`qualityScoring.ts`、`resolveComparisonReference`、`qualityIndexStore.ts`、快筛 `'suspect'`；缓存放开到 `8 GB` 并加剩余空间检查 | 单测覆盖阈值、连拍排名、参照选择、8 GB 配额 |
+| Q2 | `image-quality-analyzer` 原生模块（iOS / Android 的 `system` 引擎 + iOS 18 美学分），`demoProvider` mock | iPhone、iPad 真机能跑出分数；Web 上 `isSupported() === false` 时静默降级 |
+| Q3 | `qualityScanRuntime` 本机 + NAS 分批、断点续扫，`QualityScanSheet` | 1000 张本机范围能扫完；NAS 扫描中途杀进程后可以续扫 |
+| Q4 | `SuspectTriageModal` 与高置信批量确认 | 批量标记可以整体撤销 |
+| Q5 | `CompareReviewStage`：iPad 分屏联动缩放，手机按住看参照 | iPad 横屏、竖屏和手机三种形态都验收通过 |
+| Q6 | NIMA 按需下载、`qualityEngine` 设置项与 `compare` 模式 | 两引擎分数并排显示，一致率统计正确 |
+
+---
+
 ## 相关实测与收口文档
 
 - 跨设备评审范围自动同步与星级照片完整加载（含 `2★` 独立展示）的实测结论、修复要点与设备安装记录，见 [photo-cull-sync-and-rating-todo.md](photo-cull-sync-and-rating-todo.md)（对应提交 `74830a9`）。
