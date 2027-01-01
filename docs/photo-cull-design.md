@@ -824,7 +824,7 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
 
 ---
 
-## 16. 智能初筛、疑点队列与对比复核台（规划中 · Q1–Q6）
+## 16. 智能初筛、疑点队列与对比复核台（Q1–Q5 已落地 · Q6 待启动）
 
 > 目标：把「逐张滑卡」改成「机器初筛 → 人工复核」。先用端侧模型批量找出失焦、闭眼、曝光异常、连拍次选等疑点，再直接跳到疑点照片和参照照片对比，快速淘汰明显废片。**所有检测结果只是提示，不自动改星标、不直接删除**，最终仍走现有两阶段提交（§6）。
 
@@ -945,14 +945,14 @@ export interface QualityAnalysisResult {
 
 ### 16.9 分阶段实施（每阶段都要过 `npm run verify`、推送并安装到已连接真机）
 
-| 阶段 | 内容 | 验收 |
-| --- | --- | --- |
-| Q1 | 纯函数与存储：`qualityScoring.ts`、`resolveComparisonReference`、`qualityIndexStore.ts`、快筛 `'suspect'`；缓存放开到 `8 GB` 并加剩余空间检查 | 单测覆盖阈值、连拍排名、参照选择、8 GB 配额 |
-| Q2 | `image-quality-analyzer` 原生模块（iOS / Android 的 `system` 引擎 + iOS 18 美学分），`demoProvider` mock | iPhone、iPad 真机能跑出分数；Web 上 `isSupported() === false` 时静默降级 |
-| Q3 | `qualityScanRuntime` 本机 + NAS 分批、断点续扫，`QualityScanSheet` | 1000 张本机范围能扫完；NAS 扫描中途杀进程后可以续扫 |
-| Q4 | `SuspectTriageModal` 与高置信批量确认 | 批量标记可以整体撤销 |
-| Q5 | `CompareReviewStage`：iPad 分屏联动缩放，手机按住看参照 | iPad 横屏、竖屏和手机三种形态都验收通过 |
-| Q6 | NIMA 按需下载、`qualityEngine` 设置项与 `compare` 模式 | 两引擎分数并排显示，一致率统计正确 |
+| 阶段 | 状态与提交 | 内容 | 验收 |
+| --- | --- | --- | --- |
+| Q1 | ✅ 已合入并装机（`ef6496a`、`b8f4e30`） | 纯函数与存储：`qualityScoring.ts`、`qualityIndexPolicy.ts`、`qualityIndexStore.ts`、快筛 `'suspect'`；缓存放开到 `8 GB` 并加剩余空间检查（`storagePolicy.ts`、`storage.tsx`） | `npm run verify`（274/274 单测全绿）覆盖阈值、连拍排名、参照选择、脱敏索引与 8 GB 配额；已装入 `Andy iPhone13` 与 `changzuozhen的iPad` |
+| Q2 | ✅ 已合入并装机（`77f9fc7`、`75783ed`、`e6d4062`） | `image-quality-analyzer` 原生模块（iOS Accelerate + iOS 18 美学分、Android Kotlin、TS 契约与 Web 降级），`demoProvider` mock；跨端 Laplacian 锁定 `0..255` 量纲 | Swift `swiftc` 类型检查与 Accelerate 数学自测通过；iOS Release 构建 0 error 链接 `libImageQualityAnalyzer.a`，已装入 `Andy iPhone13` 与 `changzuozhen的iPad` |
+| Q3 | ✅ 已合入（`c780784`、`42f17c8`） | `qualityScanPlan.ts`、`qualityScanRuntime.ts`（本机并发 2 / NAS 分批与 `relay` 降并发 1 + 断点续扫）、`QualityScanSheet.tsx` 及 `photo-cull.tsx` 挂载 | `tests/quality-scan-runtime.test.mts` 与 `npm run verify`（282/282）通过；真机 1000 张与 NAS 杀进程续扫待用户实机核验 |
+| Q4 | ✅ 已合入（`42f17c8`） | `SuspectTriageModal.tsx`（原因 Tab、compare 一致率分组、高置信默认全选批量 `RETAG_ASSET` 可撤销） | `npm run verify`（282/282）通过；待真机手势与撤销核验 |
+| Q5 | ✅ 已合入（`42f17c8`） | `CompareReviewStage.tsx`（iPad `≥ 700pt` 分屏联动缩放 + 默认追脸放大；手机按住看参照 / A/B 切换；胶片条标红/绿；误报标记） | `npm run verify`（282/282）通过；待 iPad 横/竖屏与手机真机验收 |
+| Q6 | ⏳ 待启动 | NIMA 按需下载、`qualityEngine` 设置项与 `compare` 模式（两引擎并排分数与一致率） | 待下一轮实施（不打包模型入仓） |
 
 ---
 
