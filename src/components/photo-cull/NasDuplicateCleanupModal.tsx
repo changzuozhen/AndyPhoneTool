@@ -68,7 +68,7 @@ import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
 type ModalStage = 'main' | 'confirm_mark' | 'done' | 'preview' | 'compare';
 type ActiveTab = 'pairs' | 'manual';
-type ManualFilter = 'all' | 'undecided' | 'already_one_star';
+type ManualFilter = 'all' | 'undecided' | 'already_one_star' | 'skipped';
 
 interface KeyframeMemberState {
   status: 'idle' | 'loading' | 'done' | 'error' | 'unsupported';
@@ -846,6 +846,18 @@ export function NasDuplicateCleanupModal({
     }));
   }, []);
 
+  const handleRestoreSkippedGroup = useCallback((groupKey: string) => {
+    if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+    setPrefs((prev) => {
+      const next = { ...prev.manualOverrides };
+      delete next[groupKey];
+      return {
+        ...prev,
+        manualOverrides: next,
+      };
+    });
+  }, []);
+
   const handleExecuteMarkOneStar = useCallback(async () => {
     if (!totals || totals.toMarkOneStar.length === 0 || !fotoSid || markingBusy) return;
     setMarkingBusy(true);
@@ -1195,7 +1207,9 @@ export function NasDuplicateCleanupModal({
           const canDualPlay = videoMembers.length >= 2;
           const keepSet = new Set(compareManualItem?.effectiveKeepIds ?? []);
           const trashSet = new Set(compareManualItem?.effectiveTrashIds ?? []);
-          const suggestedKeepIds = compareManualItem?.suggestedKeepIds ?? [compareGroup.members[0]?.id].filter((id): id is number => typeof id === 'number');
+          const hasGroupTrash = trashSet.size > 0;
+          const currentKeepIds =
+            compareManualItem?.effectiveKeepIds ?? compareGroup.members.map((mm) => mm.id);
 
           return (
             <ScrollView contentContainerStyle={[styles.compareScroll, { paddingBottom: Math.max(24, insets.bottom + 12) }]}>
@@ -1216,8 +1230,23 @@ export function NasDuplicateCleanupModal({
                   ))}
                 </View>
 
-                {hasVideos ? (
-                  <View style={styles.compareToolbarActions}>
+                <View style={styles.compareToolbarActions}>
+                  <Pressable
+                    onPress={() => {
+                      handleSkipManualGroup(compareGroup.groupKey);
+                      keyframeAbortRef.current.aborted = true;
+                      setActivePlayMemberIds([]);
+                      setCompareGroupKey(null);
+                      setStage('main');
+                    }}
+                    style={styles.compareKeepAllBtn}
+                  >
+                    <Ionicons name="checkmark-done-outline" size={14} color={AppTheme.success} />
+                    <Text style={styles.compareKeepAllBtnText}>都保留</Text>
+                  </Pressable>
+
+                  {hasVideos ? (
+                    <>
                     <Pressable
                       onPress={() => {
                         if (keyframeBatchBusy) {
@@ -1279,8 +1308,9 @@ export function NasDuplicateCleanupModal({
                         <Text style={styles.compareToolbarBtnText}>回到封面</Text>
                       </Pressable>
                     ) : null}
-                  </View>
-                ) : null}
+                    </>
+                  ) : null}
+                </View>
               </View>
 
               {hasVideos ? (
@@ -1312,9 +1342,13 @@ export function NasDuplicateCleanupModal({
                       style={[
                         styles.compareCard,
                         isWideCompare && styles.compareCardWide,
-                        isTrash && styles.memberCardTrash,
-                        !isTrash &&
-                          (isNasAlreadyOne ? styles.memberCardOneStar : styles.memberCardKeep),
+                        isTrash
+                          ? styles.memberCardTrash
+                          : isNasAlreadyOne
+                            ? styles.memberCardOneStar
+                            : hasGroupTrash
+                              ? styles.memberCardKeep
+                              : null,
                       ]}
                     >
                       <View style={styles.compareMediaStage}>
@@ -1496,7 +1530,7 @@ export function NasDuplicateCleanupModal({
 
                       <Pressable
                         onPress={() =>
-                          handleToggleManualMember(compareGroup, m.id, suggestedKeepIds)
+                          handleToggleManualMember(compareGroup, m.id, currentKeepIds)
                         }
                         disabled={isOnlyKeeper}
                         style={[
@@ -1505,17 +1539,21 @@ export function NasDuplicateCleanupModal({
                             ? styles.memberToggleBtnTrash
                             : isNasAlreadyOne
                               ? styles.memberToggleBtnOneStar
-                              : styles.memberToggleBtnKeep,
-                          isOnlyKeeper && { opacity: 0.65 },
+                              : isOnlyKeeper
+                                ? styles.memberToggleBtnKeep
+                                : styles.memberToggleBtnMarkAction,
+                          isOnlyKeeper && { opacity: 0.72 },
                         ]}
                       >
                         <Ionicons
                           name={
                             isTrash
-                              ? 'flag'
+                              ? 'arrow-undo-outline'
                               : isNasAlreadyOne
                                 ? 'trash-outline'
-                                : 'checkmark-circle'
+                                : isOnlyKeeper
+                                  ? 'checkmark-circle'
+                                  : 'flag-outline'
                           }
                           size={13}
                           color={
@@ -1523,7 +1561,9 @@ export function NasDuplicateCleanupModal({
                               ? '#FFFFFF'
                               : isNasAlreadyOne
                                 ? AppTheme.accentWarm
-                                : AppTheme.success
+                                : isOnlyKeeper
+                                  ? AppTheme.success
+                                  : AppTheme.danger
                           }
                         />
                         <Text
@@ -1531,16 +1571,19 @@ export function NasDuplicateCleanupModal({
                             styles.memberToggleText,
                             isTrash && { color: '#FFFFFF' },
                             isNasAlreadyOne && { color: AppTheme.accentWarm },
+                            !isTrash && !isNasAlreadyOne && !isOnlyKeeper && { color: AppTheme.danger },
                           ]}
                           numberOfLines={1}
                         >
                           {isTrash
-                            ? '将标 1★ 淘汰'
+                            ? '已标淘汰 · 点此恢复'
                             : isOnlyKeeper
-                              ? '保留（至少留1份）'
+                              ? '✓ 保留（至少留1份）'
                               : isNasAlreadyOne
                                 ? '已是1★ · 纳入清理'
-                                : '保留（点此标1★）'}
+                                : hasGroupTrash
+                                  ? '也标 1★ 淘汰'
+                                  : '标 1★ 淘汰这张'}
                         </Text>
                       </Pressable>
                     </View>
@@ -2185,7 +2228,7 @@ export function NasDuplicateCleanupModal({
                         />
                       ) : null}
 
-                      {(plan?.needsManual.length ?? 0) > 0 ? (
+                      {((plan?.needsManual.length ?? 0) > 0 || (plan?.skippedByUser.length ?? 0) > 0) ? (
                         <>
                           <ScrollView
                             horizontal
@@ -2204,6 +2247,13 @@ export function NasDuplicateCleanupModal({
                                 onPress={() => setManualFilter('already_one_star')}
                               />
                             ) : null}
+                            {(plan?.skippedByUser.length ?? 0) > 0 ? (
+                              <FilterPill
+                                label={`已选都保留 (${plan?.skippedByUser.length ?? 0})`}
+                                selected={manualFilter === 'skipped'}
+                                onPress={() => setManualFilter('skipped')}
+                              />
+                            ) : null}
                             <FilterPill
                               label={`全部 (${plan?.needsManual.length ?? 0})`}
                               selected={manualFilter === 'all'}
@@ -2211,15 +2261,63 @@ export function NasDuplicateCleanupModal({
                             />
                           </ScrollView>
                           <Text style={styles.manualLegendText}>
-                            操作说明：点卡片底部按钮切换「保留 ↔ 标 1★ 淘汰」。阶段一只写星标不删原片，确认后再进阶段二回收站/删除。
+                            同秒连拍也可能带 _1/_2 后缀。确认是废片 → 点「标 1★ 淘汰这张」（阶段一只写星标，不直接删原片）；不同画面都想要 → 点右上角「都保留」。
                           </Text>
                         </>
                       ) : null}
 
-                      {visibleManualItems.map((item) => {
+                      {manualFilter === 'skipped' ? (
+                        (plan?.skippedByUser ?? []).length === 0 ? (
+                          <NoticeBanner
+                            tone="accent"
+                            icon="checkmark-done-outline"
+                            message="暂无已标记「都保留」的组。"
+                          />
+                        ) : (
+                          (plan?.skippedByUser ?? []).map((group) => (
+                            <View key={group.groupKey} style={styles.manualCard}>
+                              <View style={styles.manualHeaderRow}>
+                                <View style={{ flex: 1, gap: 4 }}>
+                                  <Text style={styles.manualTitle} numberOfLines={1}>
+                                    {group.label}
+                                  </Text>
+                                  <Text style={[styles.manualReason, { color: AppTheme.success }]}>
+                                    已选都保留（本次不标 1★）
+                                  </Text>
+                                </View>
+                                <Pressable
+                                  onPress={() => handleRestoreSkippedGroup(group.groupKey)}
+                                  hitSlop={6}
+                                  style={styles.skipGroupBtn}
+                                >
+                                  <Text style={styles.skipGroupText}>撤销</Text>
+                                </Pressable>
+                              </View>
+                              <View style={styles.manualMembersGrid}>
+                                {group.members.map((m) => (
+                                  <View key={m.id} style={[styles.memberCard, styles.memberCardKeep]}>
+                                    <Pressable onPress={() => handleOpenPreview(m, group.groupKey)}>
+                                      {renderThumbnail(m, styles.memberThumb, true)}
+                                    </Pressable>
+                                    <Text style={styles.memberFilename} numberOfLines={1}>
+                                      {m.filename}
+                                    </Text>
+                                    <Text style={styles.memberMeta}>
+                                      {`#${m.id} · ${formatBytes(m.filesize)}`}
+                                    </Text>
+                                  </View>
+                                ))}
+                              </View>
+                            </View>
+                          ))
+                        )
+                      ) : null}
+
+                      {manualFilter !== 'skipped' ? visibleManualItems.map((item) => {
                         const { group } = item;
                         const keepSet = new Set(item.effectiveKeepIds);
                         const trashSet = new Set(item.effectiveTrashIds);
+                        const hasGroupTrash = trashSet.size > 0;
                         const isAlreadyOneSide = manualGroupsSplit.alreadyOneStarGroupKeys.has(
                           group.groupKey,
                         );
@@ -2278,9 +2376,10 @@ export function NasDuplicateCleanupModal({
                                 <Pressable
                                   onPress={() => handleSkipManualGroup(group.groupKey)}
                                   hitSlop={6}
-                                  style={styles.skipGroupBtn}
+                                  style={styles.keepAllGroupBtn}
                                 >
-                                  <Text style={styles.skipGroupText}>忽略此组</Text>
+                                  <Ionicons name="checkmark-done-outline" size={13} color={AppTheme.success} />
+                                  <Text style={styles.keepAllGroupText}>都保留</Text>
                                 </Pressable>
                               </View>
                             </View>
@@ -2293,7 +2392,7 @@ export function NasDuplicateCleanupModal({
                                   tone={
                                     tag.includes('星级不一致')
                                       ? 'danger'
-                                      : tag.includes('大小差') || tag.includes('分辨率')
+                                      : tag.includes('大小差') || tag.includes('分辨率') || tag.includes('时长差')
                                         ? 'warm'
                                         : 'neutral'
                                   }
@@ -2309,22 +2408,54 @@ export function NasDuplicateCleanupModal({
                                 const isTrash = trashSet.has(m.id);
                                 const isOnlyKeeper = keepSet.has(m.id) && keepSet.size <= 1;
                                 const isNasAlreadyOne = !isTrash && m.rating === 1;
+                                const statusPillLabel = isTrash
+                                  ? '待标 1★ 淘汰'
+                                  : isNasAlreadyOne
+                                    ? 'NAS 已是 1★'
+                                    : hasGroupTrash
+                                      ? '✓ 将保留'
+                                      : null;
                                 return (
                                   <View
                                     key={m.id}
                                     style={[
                                       styles.memberCard,
-                                      isTrash && styles.memberCardTrash,
-                                      !isTrash &&
-                                        (isNasAlreadyOne
+                                      isTrash
+                                        ? styles.memberCardTrash
+                                        : isNasAlreadyOne
                                           ? styles.memberCardOneStar
-                                          : styles.memberCardKeep),
+                                          : hasGroupTrash
+                                            ? styles.memberCardKeep
+                                            : null,
                                     ]}
                                   >
                                     <Pressable
                                       onPress={() => handleOpenPreview(m, group.groupKey)}
+                                      style={{ position: 'relative' }}
                                     >
                                       {renderThumbnail(m, styles.memberThumb)}
+                                      {statusPillLabel ? (
+                                        <View
+                                          style={[
+                                            styles.memberStatusCornerPill,
+                                            isTrash
+                                              ? styles.memberStatusCornerPillTrash
+                                              : isNasAlreadyOne
+                                                ? styles.memberStatusCornerPillOneStar
+                                                : styles.memberStatusCornerPillKeep,
+                                          ]}
+                                        >
+                                          <Text
+                                            style={[
+                                              styles.memberStatusCornerPillText,
+                                              isTrash && { color: '#FFFFFF' },
+                                              isNasAlreadyOne && { color: '#090D14' },
+                                            ]}
+                                          >
+                                            {statusPillLabel}
+                                          </Text>
+                                        </View>
+                                      ) : null}
                                     </Pressable>
                                     <Text style={styles.memberFilename} numberOfLines={1}>
                                       {m.filename}
@@ -2346,7 +2477,7 @@ export function NasDuplicateCleanupModal({
                                         handleToggleManualMember(
                                           group,
                                           m.id,
-                                          item.suggestedKeepIds,
+                                          item.effectiveKeepIds,
                                         )
                                       }
                                       disabled={isOnlyKeeper}
@@ -2356,17 +2487,21 @@ export function NasDuplicateCleanupModal({
                                           ? styles.memberToggleBtnTrash
                                           : isNasAlreadyOne
                                             ? styles.memberToggleBtnOneStar
-                                            : styles.memberToggleBtnKeep,
-                                        isOnlyKeeper && { opacity: 0.65 },
+                                            : isOnlyKeeper
+                                              ? styles.memberToggleBtnKeep
+                                              : styles.memberToggleBtnMarkAction,
+                                        isOnlyKeeper && { opacity: 0.72 },
                                       ]}
                                     >
                                       <Ionicons
                                         name={
                                           isTrash
-                                            ? 'flag'
+                                            ? 'arrow-undo-outline'
                                             : isNasAlreadyOne
                                               ? 'trash-outline'
-                                              : 'checkmark-circle'
+                                              : isOnlyKeeper
+                                                ? 'checkmark-circle'
+                                                : 'flag-outline'
                                         }
                                         size={13}
                                         color={
@@ -2374,7 +2509,9 @@ export function NasDuplicateCleanupModal({
                                             ? '#FFFFFF'
                                             : isNasAlreadyOne
                                               ? AppTheme.accentWarm
-                                              : AppTheme.success
+                                              : isOnlyKeeper
+                                                ? AppTheme.success
+                                                : AppTheme.danger
                                         }
                                       />
                                       <Text
@@ -2382,16 +2519,19 @@ export function NasDuplicateCleanupModal({
                                           styles.memberToggleText,
                                           isTrash && { color: '#FFFFFF' },
                                           isNasAlreadyOne && { color: AppTheme.accentWarm },
+                                          !isTrash && !isNasAlreadyOne && !isOnlyKeeper && { color: AppTheme.danger },
                                         ]}
                                         numberOfLines={1}
                                       >
                                         {isTrash
-                                          ? '将标 1★ 淘汰'
+                                          ? '已标淘汰 · 点此恢复'
                                           : isOnlyKeeper
-                                            ? '保留（至少留1份）'
+                                            ? '✓ 保留（至少留1份）'
                                             : isNasAlreadyOne
                                               ? '已是1★ · 纳入清理'
-                                              : '保留（点此标1★）'}
+                                              : hasGroupTrash
+                                                ? '也标 1★ 淘汰'
+                                                : '标 1★ 淘汰这张'}
                                       </Text>
                                     </Pressable>
                                   </View>
@@ -2400,7 +2540,7 @@ export function NasDuplicateCleanupModal({
                             </View>
                           </View>
                         );
-                      })}
+                      }) : null}
                     </View>
                   ) : null}
                 </>
@@ -2798,6 +2938,10 @@ const styles = StyleSheet.create({
     borderColor: AppTheme.success,
     backgroundColor: 'rgba(52, 211, 153, 0.12)',
   },
+  memberToggleBtnMarkAction: {
+    borderColor: 'rgba(248, 113, 113, 0.58)',
+    backgroundColor: 'rgba(248, 113, 113, 0.1)',
+  },
   memberToggleBtnOneStar: {
     borderColor: 'rgba(255, 179, 71, 0.55)',
     backgroundColor: 'rgba(255, 179, 71, 0.12)',
@@ -2805,6 +2949,60 @@ const styles = StyleSheet.create({
   memberToggleBtnTrash: {
     borderColor: AppTheme.danger,
     backgroundColor: AppTheme.danger,
+  },
+  keepAllGroupBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.sm,
+    borderWidth: 1,
+    borderColor: 'rgba(52, 211, 153, 0.45)',
+    backgroundColor: 'rgba(52, 211, 153, 0.1)',
+  },
+  keepAllGroupText: {
+    fontSize: 11,
+    color: AppTheme.success,
+    fontWeight: '700',
+  },
+  compareKeepAllBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: DesignTokens.radius.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(52, 211, 153, 0.45)',
+    backgroundColor: 'rgba(52, 211, 153, 0.12)',
+  },
+  compareKeepAllBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: AppTheme.success,
+  },
+  memberStatusCornerPill: {
+    position: 'absolute',
+    top: 6,
+    left: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.pill,
+  },
+  memberStatusCornerPillKeep: {
+    backgroundColor: 'rgba(16, 185, 129, 0.9)',
+  },
+  memberStatusCornerPillOneStar: {
+    backgroundColor: 'rgba(255, 179, 71, 0.95)',
+  },
+  memberStatusCornerPillTrash: {
+    backgroundColor: 'rgba(239, 68, 68, 0.95)',
+  },
+  memberStatusCornerPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#090D14',
   },
   memberToggleText: {
     fontSize: 11,

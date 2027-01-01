@@ -312,3 +312,34 @@ test('buildDuplicateScanAnalysis tags video duration deltas in diffSummaryTags',
     `expected duration delta tag, got ${JSON.stringify(analysis.groups[0].diffSummaryTags)}`,
   );
 });
+
+test('toggling from undecided effectiveKeepIds immediately marks the tapped photo as trash with clear reason text', () => {
+  const members: DupScanMember[] = [
+    makeMember({ id: 210903, filename: 'IMG_20251122_172631_1.jpg', stem: 'img_20251122_172631_1', baseStem: 'img_20251122_172631', hadCopySuffix: true, filesize: 3_300_000, folderId: '4415' }),
+    makeMember({ id: 210904, filename: 'IMG_20251122_172631.jpg', stem: 'img_20251122_172631', baseStem: 'img_20251122_172631', filesize: 3_100_000, folderId: '4415' }),
+  ];
+  const analysis = buildDuplicateScanAnalysis(members);
+  const initialPlan = buildDuplicateCleanupPlan(analysis, buildEmptyDuplicatePreferences());
+  assert.equal(initialPlan.needsManual.length, 1);
+  assert.deepEqual(initialPlan.needsManual[0].effectiveKeepIds, [210903, 210904]);
+
+  // Tapping the smaller photo (210904) MUST mark 210904 as trash immediately
+  const group = initialPlan.needsManual[0].group;
+  const ov = toggleGroupMemberCleanup(group, null, 210904, initialPlan.needsManual[0].effectiveKeepIds);
+  assert.deepEqual(ov.keepMemberIds, [210903]);
+  assert.deepEqual(ov.trashMemberIds, [210904]);
+
+  const updatedPlan = buildDuplicateCleanupPlan(analysis, {
+    ...buildEmptyDuplicatePreferences(),
+    manualOverrides: { [group.groupKey]: ov },
+  });
+  assert.equal(updatedPlan.needsManual[0].reason, '已选：保留 1 份 · 标 1★ 淘汰 1 份');
+
+  // Restoring 210904 returns both to kept with accurate reason text
+  const restored = toggleGroupMemberCleanup(group, ov, 210904, updatedPlan.needsManual[0].effectiveKeepIds);
+  const restoredPlan = buildDuplicateCleanupPlan(analysis, {
+    ...buildEmptyDuplicatePreferences(),
+    manualOverrides: { [group.groupKey]: restored },
+  });
+  assert.equal(restoredPlan.needsManual[0].reason, '当前全部保留（暂未标 1★ 淘汰）');
+});

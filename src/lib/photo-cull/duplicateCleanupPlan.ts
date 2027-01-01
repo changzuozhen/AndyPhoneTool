@@ -904,8 +904,11 @@ export function buildDuplicateCleanupPlan(
       const trashIds = group.members.map((m) => m.id).filter((id) => !keepSet.has(id));
       needsManual.push({
         group,
-        reason: group.category === 'diff_size_same_ext' ? '大小/质量有差异 · 已人工指定' : '已人工指定处理方式',
-        reasonTone: group.hasRatingConflict ? 'danger' : 'accent',
+        reason:
+          trashIds.length > 0
+            ? `已选：保留 ${keepIds.length} 份 · 标 1★ 淘汰 ${trashIds.length} 份`
+            : '当前全部保留（暂未标 1★ 淘汰）',
+        reasonTone: trashIds.length > 0 ? 'accent' : group.hasRatingConflict ? 'danger' : 'warm',
         suggestedKeepIds: defaultKeepIds,
         suggestedTrashIds: group.members.map((m) => m.id).filter((id) => id !== defaultKeepId),
         override: manualOverride,
