@@ -6,17 +6,33 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
-import React from 'react';
-import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Modal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppTheme } from '@/constants/theme';
 import {
   formatAssetMetaLine,
+  formatCompactSize,
   formatDurationSec,
   formatNasStarLabel,
 } from '@/lib/photo-cull/cullEngine';
-import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
+import type {
+  CullAsset,
+  CullDecision,
+  PendingMutation,
+  SynologyPhotosSpace,
+} from '@/lib/photo-cull/types';
 import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
+import type { NasServerConfig } from '@/lib/synology/nasKeychain';
+import { DeckVideoPlayer, extractNasVideoCoverFrame } from './DeckVideoPlayer';
 
 interface Props {
   visible: boolean;
@@ -26,6 +42,12 @@ interface Props {
   indexLabel?: string;
   canStepPrev?: boolean;
   canStepNext?: boolean;
+  nasCfg?: NasServerConfig;
+  fotoSid?: string | null;
+  nasSpace?: SynologyPhotosSpace;
+  passphrase?: string;
+  pinnedSha256?: string | null;
+  onVideoFrameCached?: (assetId: string, fileUri: string, durationSec?: number) => void;
   onStepPrev?: () => void;
   onStepNext?: () => void;
   onRescue?: (assetId: string) => void;
@@ -56,6 +78,12 @@ export function AssetPreviewModal({
   indexLabel,
   canStepPrev = false,
   canStepNext = false,
+  nasCfg,
+  fotoSid,
+  nasSpace,
+  passphrase,
+  pinnedSha256,
+  onVideoFrameCached,
   onStepPrev,
   onStepNext,
   onRescue,
@@ -64,8 +92,97 @@ export function AssetPreviewModal({
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
+  const [coverIdx, setCoverIdx] = useState(0);
+  const [coverAllFailed, setCoverAllFailed] = useState(false);
+  const [coverRetryNonce, setCoverRetryNonce] = useState(0);
+  const [extractingCover, setExtractingCover] = useState(false);
+  const [isPlayingVideo, setIsPlayingVideo] = useState(false);
+
+  const coverCandidates = useMemo(() => {
+    if (!asset) return [];
+    const raw = [
+      asset.previewUri,
+      asset.uri,
+      ...(asset.previewFallbackUris ?? []),
+      asset.thumbUri,
+      ...(asset.thumbFallbackUris ?? []),
+    ];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      const trimmed = typeof item === 'string' ? item.trim() : '';
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+    return out;
+  }, [asset]);
+
+  useEffect(() => {
+    setCoverIdx(0);
+    setCoverAllFailed(false);
+    setExtractingCover(false);
+  }, [asset?.id, asset?.previewUri, asset?.uri]);
+
+  useEffect(() => {
+    if (!visible) {
+      setIsPlayingVideo(false);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    setIsPlayingVideo(false);
+  }, [asset?.id]);
+
+  useEffect(() => {
+    if (
+      !visible ||
+      !asset ||
+      asset.mediaType !== 'video' ||
+      asset.source !== 'synology' ||
+      !coverAllFailed ||
+      !nasCfg ||
+      !fotoSid ||
+      !onVideoFrameCached
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setExtractingCover(true);
+    void extractNasVideoCoverFrame({
+      asset,
+      nasCfg,
+      fotoSid,
+      nasSpace,
+      passphrase,
+      pinnedSha256,
+      isCancelled: () => cancelled,
+    }).then((res) => {
+      if (cancelled) return;
+      setExtractingCover(false);
+      if (res?.fileUri) {
+        onVideoFrameCached(asset.id, res.fileUri, res.durationSec);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    asset,
+    coverAllFailed,
+    fotoSid,
+    nasCfg,
+    nasSpace,
+    onVideoFrameCached,
+    passphrase,
+    pinnedSha256,
+    visible,
+  ]);
 
   if (!asset) return null;
+
+  const activeCoverUri = coverCandidates[Math.min(coverIdx, Math.max(0, coverCandidates.length - 1))];
+  const showPlaceholder = coverAllFailed || !activeCoverUri;
 
   const badge = pendingItem
     ? typeof pendingItem.starRating === 'number'
@@ -172,13 +289,97 @@ export function AssetPreviewModal({
         </View>
 
         <View style={styles.stage}>
-          <Image
-            source={{ uri: asset.previewUri || asset.uri }}
-            style={styles.image}
-            contentFit="contain"
-            cachePolicy={resolveImageViewCachePolicy(asset.previewUri || asset.uri)}
-          />
-          {asset.mediaType === 'video' && (
+          {showPlaceholder ? (
+            <View style={styles.placeholderCard}>
+              <Ionicons
+                name={asset.mediaType === 'video' ? 'videocam-outline' : 'image-outline'}
+                size={40}
+                color={asset.mediaType === 'video' ? AppTheme.accentWarm : AppTheme.textSecondary}
+              />
+              <Text style={styles.placeholderTitle} numberOfLines={2}>
+                {asset.filename}
+              </Text>
+              <Text style={styles.placeholderMeta}>
+                {formatCompactSize(asset.fileSize)}
+                {videoDuration ? ` · ${videoDuration}` : ''}
+              </Text>
+              <Text style={styles.placeholderHint}>
+                {extractingCover
+                  ? '正在提取视频封面帧...'
+                  : asset.mediaType === 'video'
+                    ? '点击播放尝试串流'
+                    : '封面暂不可用'}
+              </Text>
+              {extractingCover ? (
+                <ActivityIndicator size="small" color={AppTheme.accentWarm} style={{ marginTop: 4 }} />
+              ) : (
+                <Pressable
+                  onPress={() => {
+                    setCoverIdx(0);
+                    setCoverAllFailed(false);
+                    setCoverRetryNonce((n) => n + 1);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="重新加载封面"
+                  style={({ pressed }) => [styles.retryCoverBtn, pressed && { opacity: 0.75 }]}
+                >
+                  <Ionicons name="refresh" size={13} color={AppTheme.textPrimary} />
+                  <Text style={styles.retryCoverBtnText}>重试封面</Text>
+                </Pressable>
+              )}
+            </View>
+          ) : (
+            <Image
+              key={`${asset.id}:${coverRetryNonce}:${activeCoverUri}`}
+              source={{ uri: activeCoverUri }}
+              style={styles.image}
+              contentFit="contain"
+              cachePolicy={resolveImageViewCachePolicy(activeCoverUri)}
+              onError={() => {
+                if (coverIdx + 1 < coverCandidates.length) {
+                  setCoverIdx((prev) => prev + 1);
+                } else {
+                  setCoverAllFailed(true);
+                }
+              }}
+            />
+          )}
+
+          {asset.mediaType === 'video' && !isPlayingVideo && (
+            <View style={styles.playOverlayWrap} pointerEvents="box-none">
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  }
+                  setIsPlayingVideo(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="播放视频"
+                style={({ pressed }) => [styles.playCircleBtn, pressed && { opacity: 0.82, transform: [{ scale: 0.95 }] }]}
+              >
+                <Ionicons name="play" size={28} color={AppTheme.accentWarm} style={{ marginLeft: 3 }} />
+              </Pressable>
+            </View>
+          )}
+
+          {asset.mediaType === 'video' && isPlayingVideo && visible && (
+            <DeckVideoPlayer
+              asset={asset}
+              active={visible && isPlayingVideo}
+              nasCfg={nasCfg}
+              fotoSid={fotoSid}
+              nasSpace={nasSpace}
+              passphrase={passphrase}
+              pinnedSha256={pinnedSha256}
+              autoPlay
+              extractMissingCover={coverAllFailed}
+              onVideoFrameCached={onVideoFrameCached}
+              onClose={() => setIsPlayingVideo(false)}
+            />
+          )}
+
+          {asset.mediaType === 'video' && !isPlayingVideo && (
             <View style={styles.videoNotice} pointerEvents="none">
               <Ionicons name="videocam" size={14} color={AppTheme.accentWarm} />
               <Text style={styles.videoNoticeText}>
@@ -328,6 +529,71 @@ const styles = StyleSheet.create({
   image: {
     width: '100%',
     height: '100%',
+  },
+  placeholderCard: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 28,
+    paddingVertical: 24,
+    borderRadius: 16,
+    backgroundColor: '#121620',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+    maxWidth: 320,
+  },
+  placeholderTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  placeholderMeta: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
+  },
+  placeholderHint: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  retryCoverBtn: {
+    marginTop: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
+  retryCoverBtnText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  playOverlayWrap: {
+    ...StyleSheet.absoluteFill,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  playCircleBtn: {
+    width: 66,
+    height: 66,
+    borderRadius: 33,
+    backgroundColor: 'rgba(10,13,20,0.78)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,179,71,0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOpacity: 0.45,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
   },
   videoNotice: {
     position: 'absolute',

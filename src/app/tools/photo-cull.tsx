@@ -5052,6 +5052,25 @@ export default function PhotoCullScreen() {
     [resolvedNasUris],
   );
 
+  const handleVideoFrameCached = useCallback(
+    (assetId: string, fileUri: string, durationSec?: number) => {
+      if (!assetId || !fileUri) return;
+      setResolvedNasUris((prev) => ({
+        ...prev,
+        [`${assetId}:preview`]: fileUri,
+        [`${assetId}:thumb`]: prev[`${assetId}:thumb`] ?? fileUri,
+      }));
+      if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+        setAllAssets((prev) =>
+          prev.map((item) =>
+            item.id === assetId && !item.durationSec ? { ...item, durationSec } : item,
+          ),
+        );
+      }
+    },
+    [],
+  );
+
   const resolveThumbBatch = useCallback(
     async (targets: CullAsset[], variant: 'preview' | 'thumb' = 'preview') => {
       if (source !== 'synology' || nasCfg.scheme !== 'https') return;
@@ -8168,6 +8187,12 @@ export default function PhotoCullScreen() {
           reviewedDecision={
             previewState?.mode === 'asset' ? reviewedIds[previewState.asset.id] : undefined
           }
+          nasCfg={nasCfg}
+          fotoSid={fotoSid}
+          nasSpace={activePreset?.space ?? nasSpace}
+          passphrase={nasSelectedAlbum?.passphrase}
+          pinnedSha256={pinnedFingerprint}
+          onVideoFrameCached={handleVideoFrameCached}
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
@@ -8712,6 +8737,12 @@ export default function PhotoCullScreen() {
                   onExitFaceInspect={handleExitFaceInspect}
                   onManualZoomChange={handleManualZoomChange}
                   onToggleManualZoomLock={handleToggleManualZoomLock}
+                  nasCfg={nasCfg}
+                  fotoSid={fotoSid}
+                  nasSpace={activePreset?.space ?? nasSpace}
+                  passphrase={nasSelectedAlbum?.passphrase}
+                  pinnedSha256={pinnedFingerprint}
+                  onVideoFrameCached={handleVideoFrameCached}
                 />
                 {edgeFlashElements}
                 {boundaryNotice && (
@@ -10481,6 +10512,12 @@ export default function PhotoCullScreen() {
                 onExitFaceInspect={handleExitFaceInspect}
                 onManualZoomChange={handleManualZoomChange}
                 onToggleManualZoomLock={handleToggleManualZoomLock}
+                nasCfg={nasCfg}
+                fotoSid={fotoSid}
+                nasSpace={activePreset?.space ?? nasSpace}
+                passphrase={nasSelectedAlbum?.passphrase}
+                pinnedSha256={pinnedFingerprint}
+                onVideoFrameCached={handleVideoFrameCached}
               />
               {deckDisplay.showFacePill && (
                 <View
@@ -11104,6 +11141,12 @@ export default function PhotoCullScreen() {
           reviewedDecision={
             previewState?.mode === 'asset' ? reviewedIds[previewState.asset.id] : undefined
           }
+          nasCfg={nasCfg}
+          fotoSid={fotoSid}
+          nasSpace={activePreset?.space ?? nasSpace}
+          passphrase={nasSelectedAlbum?.passphrase}
+          pinnedSha256={pinnedFingerprint}
+          onVideoFrameCached={handleVideoFrameCached}
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
@@ -11814,6 +11857,12 @@ export default function PhotoCullScreen() {
                 }
               : undefined
           }
+          nasCfg={nasCfg}
+          fotoSid={fotoSid}
+          nasSpace={activePreset?.space ?? nasSpace}
+          passphrase={nasSelectedAlbum?.passphrase}
+          pinnedSha256={pinnedFingerprint}
+          onVideoFrameCached={handleVideoFrameCached}
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />

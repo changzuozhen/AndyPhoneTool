@@ -38,6 +38,16 @@ import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy
 import {
   buildGlobalOneStarFilterParams,
 } from './globalOneStarCleanupLogic';
+import {
+  buildBrowseItemAdditionalList,
+  buildNasThumbnailFallbackChain,
+  normalizeSynologyVideoDurationSec,
+  parseNasThumbnailState,
+  resolveNasVideoStreamCandidatesFromAsset,
+  shouldDowngradeVideoMetaOnError120,
+  type NasRawThumbnailInfo,
+  type NasVideoStreamCandidate,
+} from './videoStreamHelper';
 import type {
   CullAsset,
   CullSortOrder,
@@ -58,6 +68,10 @@ const FOTO_API_INFO_QUERY = [
   'SYNO.FotoTeam.Browse.Folder',
   'SYNO.Foto.Browse.Album',
   'SYNO.Foto.UserInfo',
+  'SYNO.Foto.Download',
+  'SYNO.FotoTeam.Download',
+  'SYNO.Foto.Streaming',
+  'SYNO.FotoTeam.Streaming',
 ].join(',');
 
 const apiInfoCacheByBaseUrl = new Map<string, Record<string, SynologyApiVersionEntry>>();
@@ -65,10 +79,16 @@ const apiInfoInFlightByBaseUrl = new Map<
   string,
   Promise<Record<string, SynologyApiVersionEntry> | null>
 >();
+const videoMetaUnsupportedEndpoints = new Set<string>();
+
+function buildVideoMetaEndpointKey(baseUrl: string, itemApi: string): string {
+  return `${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}::${itemApi}`;
+}
 
 export function clearFotoApiInfoCache(): void {
   apiInfoCacheByBaseUrl.clear();
   apiInfoInFlightByBaseUrl.clear();
+  videoMetaUnsupportedEndpoints.clear();
   clearSynologyMetadataCapabilityCache();
 }
 
@@ -143,7 +163,8 @@ interface SynoBrowseItemRaw {
   additional?: {
     resolution?: { width?: number; height?: number };
     rating?: number;
-    thumbnail?: { cache_key?: string };
+    thumbnail?: NasRawThumbnailInfo;
+    video_meta?: { duration?: number; width?: number; height?: number };
   };
 }
 
@@ -410,6 +431,10 @@ export async function fetchNasPhotoAssetsPage(
         return filteredParams;
       }
     }
+    const videoMetaKey = buildVideoMetaEndpointKey(baseUrl, itemApi);
+    const additionalList = videoMetaUnsupportedEndpoints.has(videoMetaKey)
+      ? buildBrowseItemAdditionalList('standard')
+      : buildBrowseItemAdditionalList('full_with_video');
     const p: Record<string, string> = {
       api: itemApi,
       version,
@@ -418,7 +443,7 @@ export async function fetchNasPhotoAssetsPage(
       limit: String(limit),
       sort_by: 'takentime',
       sort_direction: options.sortOrder === 'oldest' ? 'asc' : 'desc',
-      additional: '["resolution","rating","thumbnail"]',
+      additional: additionalList,
       _sid: sid,
     };
     if (
@@ -470,6 +495,28 @@ export async function fetchNasPhotoAssetsPage(
         r = retryResp;
       }
     }
+    // 兼容部分 DSM 7 版本 Browse.Item.list 不支持 additional 中包含 video_meta（返回 120）
+    const errAfterSort = !r.success ? extractSynologyErrorReason(r.error?.errors) : null;
+    if (
+      !r.success &&
+      workingParams.additional?.includes('"video_meta"') &&
+      shouldDowngradeVideoMetaOnError120(r.error?.code, errAfterSort?.name)
+    ) {
+      videoMetaUnsupportedEndpoints.add(buildVideoMetaEndpointKey(baseUrl, itemApi));
+      const standardParams = {
+        ...workingParams,
+        additional: buildBrowseItemAdditionalList('standard'),
+      };
+      const standardResp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        standardParams,
+      );
+      workingParams = standardParams;
+      if (standardResp.success || standardResp.error?.code === 120) {
+        r = standardResp;
+      }
+    }
     // 兼容极旧版 DSM（仅支持 v1 Browse.Item 且 additional 不允许带 rating）
     if (
       !r.success &&
@@ -478,7 +525,7 @@ export async function fetchNasPhotoAssetsPage(
     ) {
       const legacyParams = {
         ...workingParams,
-        additional: '["resolution","thumbnail"]',
+        additional: buildBrowseItemAdditionalList('legacy_no_rating'),
       };
       const legacyResp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
         baseUrl,
@@ -671,36 +718,33 @@ export async function fetchNasPhotoAssetsPage(
 
   const cacheKeyById = new Map<number, string>();
   const rawItems: SynologyRawItem[] = rawList.map((it) => {
-    const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+    const thumbState = parseNasThumbnailState(it.additional?.thumbnail, `${it.id}_${it.time}`);
+    const cacheKey = thumbState.cacheKey ?? `${it.id}_${it.time}`;
     cacheKeyById.set(it.id, cacheKey);
-    const smallThumbUrl = buildSynologyThumbnailUrl({
+    const chain = buildNasThumbnailFallbackChain({
       baseUrl,
       space,
       itemId: it.id,
       cacheKey,
       sid,
-      size: gridThumbSize,
       ownerUserId: it.owner_user_id,
       passphrase: effectiveThumbPassphrase,
+      thumbState,
+      preferredThumbSize: gridThumbSize,
     });
-    const xlPreviewUrl = buildSynologyThumbnailUrl({
-      baseUrl,
-      space,
-      itemId: it.id,
-      cacheKey,
-      sid,
-      size: 'xl',
-      ownerUserId: it.owner_user_id,
-      passphrase: effectiveThumbPassphrase,
-    });
+    const durationSec = normalizeSynologyVideoDurationSec(it.additional?.video_meta?.duration);
     return {
       id: it.id,
       filename: it.filename,
       filesize: it.filesize,
       time: it.time,
       type: it.type,
-      thumbnailUri: smallThumbUrl,
-      previewUri: xlPreviewUrl,
+      thumbnailUri: chain.thumbUri,
+      previewUri: chain.previewUri,
+      thumbFallbackUris: chain.thumbFallbackUris,
+      previewFallbackUris: chain.previewFallbackUris,
+      thumbReadyState: chain.thumbReadyState,
+      ...(durationSec !== undefined ? { durationSec } : {}),
       width: it.additional?.resolution?.width,
       height: it.additional?.resolution?.height,
       rating: it.additional?.rating ?? 0,
@@ -1031,33 +1075,32 @@ export async function scanNasAlbumAnnotatedAssets(
       seenItemIds.add(it.id);
       const rating = it.additional?.rating ?? 0;
       if (rating > 0) matchedRawCount += 1;
-      const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+      const thumbState = parseNasThumbnailState(it.additional?.thumbnail, `${it.id}_${it.time}`);
+      const cacheKey = thumbState.cacheKey ?? `${it.id}_${it.time}`;
+      const chain = buildNasThumbnailFallbackChain({
+        baseUrl,
+        space,
+        itemId: it.id,
+        cacheKey,
+        sid,
+        ownerUserId: it.owner_user_id,
+        passphrase: effectiveThumbPassphrase,
+        thumbState,
+        preferredThumbSize: gridThumbSize,
+      });
+      const durationSec = normalizeSynologyVideoDurationSec(it.additional?.video_meta?.duration);
       rawItems.push({
         id: it.id,
         filename: it.filename,
         filesize: it.filesize,
         time: it.time,
         type: it.type,
-        thumbnailUri: buildSynologyThumbnailUrl({
-          baseUrl,
-          space,
-          itemId: it.id,
-          cacheKey,
-          sid,
-          size: gridThumbSize,
-          ownerUserId: it.owner_user_id,
-          passphrase: effectiveThumbPassphrase,
-        }),
-        previewUri: buildSynologyThumbnailUrl({
-          baseUrl,
-          space,
-          itemId: it.id,
-          cacheKey,
-          sid,
-          size: 'xl',
-          ownerUserId: it.owner_user_id,
-          passphrase: effectiveThumbPassphrase,
-        }),
+        thumbnailUri: chain.thumbUri,
+        previewUri: chain.previewUri,
+        thumbFallbackUris: chain.thumbFallbackUris,
+        previewFallbackUris: chain.previewFallbackUris,
+        thumbReadyState: chain.thumbReadyState,
+        ...(durationSec !== undefined ? { durationSec } : {}),
         width: it.additional?.resolution?.width,
         height: it.additional?.resolution?.height,
         rating,
@@ -1121,6 +1164,35 @@ export async function fetchNasPhotoAssets(
 
 const pinnedInFlight = new Map<string, Promise<string | null>>();
 const visionInFlight = new Map<string, Promise<string | null>>();
+
+export async function resolveNasVideoStreamCandidates(
+  cfg: NasServerConfig,
+  sid: string,
+  asset: Pick<
+    CullAsset,
+    'id' | 'ownerUserId' | 'synologyItemIds' | 'videoStreamUrl' | 'videoDownloadUrl'
+  > & {
+    itemId?: number;
+    space?: SynologyPhotosSpace;
+    passphrase?: string;
+    cacheKey?: string;
+  },
+  options?: {
+    apiInfoOverride?: Record<string, SynologyApiVersionEntry> | null;
+  },
+): Promise<NasVideoStreamCandidate[]> {
+  const baseUrl = buildNasBaseUrl(cfg);
+  const apiInfo =
+    options?.apiInfoOverride !== undefined
+      ? options.apiInfoOverride
+      : await getFotoApiInfoMap(baseUrl);
+  return resolveNasVideoStreamCandidatesFromAsset({
+    cfg,
+    sid,
+    asset,
+    apiInfo,
+  });
+}
 
 export async function resolveNasThumbnailUriIfPinned(
   cfg: NasServerConfig,

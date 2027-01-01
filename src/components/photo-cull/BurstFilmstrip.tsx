@@ -68,6 +68,75 @@ const DECISION_META: Record<
   skip: { color: AppTheme.accent, icon: 'arrow-down' },
 };
 
+function buildFilmstripThumbCandidates(peer: CullAsset): string[] {
+  const raw = [
+    peer.thumbUri,
+    ...(peer.thumbFallbackUris ?? []),
+    peer.previewUri,
+    ...(peer.previewFallbackUris ?? []),
+    peer.uri,
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const trimmed = typeof item === 'string' ? item.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function FilmstripThumbImage({ peer }: { peer: CullAsset }) {
+  const candidates = useMemo(
+    () => buildFilmstripThumbCandidates(peer),
+    [
+      peer.id,
+      peer.thumbUri,
+      peer.previewUri,
+      peer.uri,
+      peer.thumbFallbackUris,
+      peer.previewFallbackUris,
+    ],
+  );
+  const [idx, setIdx] = useState(0);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setIdx(0);
+    setFailed(false);
+  }, [peer.id, peer.thumbUri, peer.previewUri]);
+
+  if (failed || candidates.length === 0) {
+    return (
+      <View style={styles.thumbPlaceholder}>
+        <Ionicons
+          name={peer.mediaType === 'video' ? 'videocam-outline' : 'alert-circle-outline'}
+          size={16}
+          color={peer.mediaType === 'video' ? AppTheme.accentWarm : AppTheme.textSecondary}
+        />
+      </View>
+    );
+  }
+
+  const activeUri = candidates[Math.min(idx, candidates.length - 1)];
+  return (
+    <Image
+      source={{ uri: activeUri }}
+      style={styles.thumb}
+      contentFit="cover"
+      cachePolicy={resolveImageViewCachePolicy(activeUri)}
+      onError={() => {
+        if (idx + 1 < candidates.length) {
+          setIdx((prev) => prev + 1);
+        } else {
+          setFailed(true);
+        }
+      }}
+    />
+  );
+}
+
 export function BurstFilmstrip({
   currentAsset,
   allAssets,
@@ -342,12 +411,7 @@ export function BurstFilmstrip({
               pressed && { opacity: 0.72 },
             ]}
           >
-            <Image
-              source={{ uri: peer.thumbUri || peer.uri }}
-              style={styles.thumb}
-              contentFit="cover"
-              cachePolicy={resolveImageViewCachePolicy(peer.thumbUri || peer.uri)}
-            />
+            <FilmstripThumbImage peer={peer} />
             {peer.mediaType === 'video' && (
               <View style={styles.videoCorner}>
                 <Ionicons name="videocam" size={9} color="#fff" />
@@ -706,6 +770,13 @@ const styles = StyleSheet.create({
   thumb: {
     width: '100%',
     height: '100%',
+  },
+  thumbPlaceholder: {
+    width: '100%',
+    height: '100%',
+    backgroundColor: '#181C26',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   videoCorner: {
     position: 'absolute',

@@ -44,6 +44,102 @@ private fun sha256HexCompact(text: String): String {
   return digest.joinToString("") { "%02x".format(it) }
 }
 
+private fun isPoisonedImageContentType(rawContentType: String?): Boolean {
+  val raw = rawContentType?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+  val mime = raw.substringBefore(";").trim().lowercase()
+  if (mime.isEmpty()) return false
+  return mime == "application/json" ||
+    mime == "text/json" ||
+    mime.endsWith("+json") ||
+    mime == "text/html" ||
+    mime == "application/xhtml+xml" ||
+    mime == "text/plain" ||
+    mime == "text/xml" ||
+    mime == "application/xml"
+}
+
+private fun looksLikePoisonedBody(bytes: ByteArray, length: Int = bytes.size): Boolean {
+  val limit = length.coerceAtMost(64).coerceAtMost(bytes.size)
+  var idx = 0
+  if (limit >= 3 &&
+    (bytes[0].toInt() and 0xFF) == 0xEF &&
+    (bytes[1].toInt() and 0xFF) == 0xBB &&
+    (bytes[2].toInt() and 0xFF) == 0xBF
+  ) {
+    idx = 3
+  }
+  while (idx < limit) {
+    val b = bytes[idx].toInt() and 0xFF
+    if (b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A) {
+      idx += 1
+    } else {
+      break
+    }
+  }
+  if (idx >= limit) return false
+  val first = bytes[idx].toInt().toChar()
+  if (first == '{' || first == '[') {
+    return true
+  }
+  if (first == '<') {
+    val tail = String(bytes, idx, limit - idx, Charsets.UTF_8).lowercase()
+    if (tail.startsWith("<!doctype") ||
+      tail.startsWith("<html") ||
+      tail.startsWith("<head") ||
+      tail.startsWith("<?xml") ||
+      tail.startsWith("<error")
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+private fun fileStartsWithPoisonedBytes(file: File): Boolean {
+  return runCatching {
+    FileInputStream(file).use { input ->
+      val buf = ByteArray(64)
+      val read = input.read(buf)
+      if (read <= 0) false else looksLikePoisonedBody(buf, read)
+    }
+  }.getOrDefault(false)
+}
+
+private val SENSITIVE_SNIPPET_REGEX = Regex(
+  "(?i)(_sid|passphrase|passwd|password|token|syno_token)\\s*[:=]\\s*\"?[^&\"\\s,;)}]+\"?"
+)
+
+private fun sanitizeDiagnosticSnippet(bytes: ByteArray?, length: Int, contentType: String?, maxLen: Int = 160): String {
+  if (bytes == null || length <= 0) return ""
+  val lowerMime = contentType?.lowercase() ?: ""
+  val looksText = lowerMime.contains("json") ||
+    lowerMime.contains("text") ||
+    lowerMime.contains("xml") ||
+    lowerMime.contains("html") ||
+    looksLikePoisonedBody(bytes, length)
+  if (!looksText) return ""
+  val raw = String(bytes, 0, length.coerceAtMost(512).coerceAtMost(bytes.size), Charsets.UTF_8)
+  var cleaned = raw.replace('\r', ' ').replace('\n', ' ').trim()
+  cleaned = SENSITIVE_SNIPPET_REGEX.replace(cleaned) { match -> "${match.groupValues[1]}=<redacted>" }
+  return if (cleaned.length > maxLen) "${cleaned.take(maxLen)}..." else cleaned
+}
+
+private fun readSnippetFromStream(stream: java.io.InputStream?, maxBytes: Int = 512): Pair<ByteArray, Int> {
+  if (stream == null) return ByteArray(0) to 0
+  return runCatching {
+    stream.use { input ->
+      val buf = ByteArray(maxBytes)
+      var total = 0
+      while (total < maxBytes) {
+        val n = input.read(buf, total, maxBytes - total)
+        if (n <= 0) break
+        total += n
+      }
+      buf to total
+    }
+  }.getOrDefault(ByteArray(0) to 0)
+}
+
 private fun escapeMultipartValue(value: String): String =
   value
     .replace("\\", "\\\\")
@@ -296,6 +392,30 @@ class NasTlsClientModule : Module() {
 
     AsyncFunction("pruneImageCachesBackgroundAsync") { options: Map<String, Any?>, promise: Promise ->
       handlePruneImageCachesBackground(options, promise)
+    }
+
+    AsyncFunction("registerStreamProxyAsync") { _: Map<String, Any?> ->
+      mapOf(
+        "ok" to false,
+        "errorCode" to "UNSUPPORTED",
+        "errorMessage" to "Loopback stream proxy is not yet implemented on Android",
+      )
+    }
+
+    AsyncFunction("unregisterStreamProxyAsync") { _: String ->
+      Unit
+    }
+
+    AsyncFunction("stopStreamProxyAsync") {
+      Unit
+    }
+
+    AsyncFunction("extractVideoFrameToCacheAsync") { _: Map<String, Any?> ->
+      mapOf(
+        "ok" to false,
+        "errorCode" to "UNSUPPORTED",
+        "errorMessage" to "Video frame extraction is not yet implemented on Android",
+      )
     }
   }
 
@@ -799,16 +919,20 @@ class NasTlsClientModule : Module() {
     val rawKey = (options["cacheKey"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: urlStr
     val destFile = File(cacheDir, "${sha256HexCompact(rawKey)}.img")
     if (destFile.exists() && destFile.length() > 0L) {
-      val now = System.currentTimeMillis()
-      val modifiedAt = destFile.lastModified()
-      if (modifiedAt <= 0L || (now - modifiedAt) > CACHE_HIT_LRU_TOUCH_MS) {
-        runCatching { destFile.setLastModified(now) }
+      if (fileStartsWithPoisonedBytes(destFile)) {
+        runCatching { destFile.delete() }
+      } else {
+        val now = System.currentTimeMillis()
+        val modifiedAt = destFile.lastModified()
+        if (modifiedAt <= 0L || (now - modifiedAt) > CACHE_HIT_LRU_TOUCH_MS) {
+          runCatching { destFile.setLastModified(now) }
+        }
+        return mapOf(
+          "ok" to true,
+          "status" to 200,
+          "fileUri" to Uri.fromFile(destFile).toString(),
+        )
       }
-      return mapOf(
-        "ok" to true,
-        "status" to 200,
-        "fileUri" to Uri.fromFile(destFile).toString(),
-      )
     }
 
     val timeoutMs = ((options["timeoutMs"] as? Number)?.toInt() ?: 20_000).coerceIn(3_000, 120_000)
@@ -823,19 +947,110 @@ class NasTlsClientModule : Module() {
       }
       pinning.configure(conn)
       val status = conn.responseCode
+      val contentType = conn.contentType
       if (status !in 200..299) {
-        return mapOf(
+        val (errBytes, errLen) = readSnippetFromStream(conn.errorStream)
+        val snippet = sanitizeDiagnosticSnippet(errBytes, errLen, contentType)
+        val ctPart = if (!contentType.isNullOrBlank()) " ct=$contentType" else ""
+        val bodyPart = if (snippet.isNotEmpty()) " body=$snippet" else ""
+        val errMap = linkedMapOf<String, Any?>(
           "ok" to false,
           "status" to status,
-          "errorCode" to "HTTP_ERROR",
-          "errorMessage" to "HTTP $status",
+          "errorCode" to if (status > 0) "HTTP_$status" else "HTTP_ERROR",
+          "errorMessage" to "HTTP $status$ctPart$bodyPart",
         )
+        if (!contentType.isNullOrBlank()) {
+          errMap["contentType"] = contentType
+        }
+        return errMap
+      }
+      if (isPoisonedImageContentType(contentType)) {
+        val (bodyBytes, bodyLen) = readSnippetFromStream(conn.inputStream)
+        val snippet = sanitizeDiagnosticSnippet(bodyBytes, bodyLen, contentType)
+        val bodyPart = if (snippet.isNotEmpty()) " body=$snippet" else ""
+        val errMap = linkedMapOf<String, Any?>(
+          "ok" to false,
+          "status" to status,
+          "errorCode" to "INVALID_CONTENT_TYPE",
+          "errorMessage" to "Rejected non-image Content-Type: ${contentType ?: "unknown"}$bodyPart",
+        )
+        if (!contentType.isNullOrBlank()) {
+          errMap["contentType"] = contentType
+        }
+        return errMap
       }
       val tempFile = File(cacheDir, "${destFile.name}.tmp")
+      var wroteBytes = 0L
+      var poisoned = false
+      var poisonedSnippet = ""
       conn.inputStream.use { input ->
-        FileOutputStream(tempFile).use { output ->
-          input.copyTo(output)
+        val sniff = ByteArray(512)
+        var sniffed = 0
+        while (sniffed < 64) {
+          val n = input.read(sniff, sniffed, 64 - sniffed)
+          if (n <= 0) break
+          sniffed += n
         }
+        if (sniffed <= 0) {
+          val errMap = linkedMapOf<String, Any?>(
+            "ok" to false,
+            "status" to status,
+            "errorCode" to "HTTP_EMPTY_BODY",
+            "errorMessage" to "HTTP $status empty response body",
+          )
+          if (!contentType.isNullOrBlank()) {
+            errMap["contentType"] = contentType
+          }
+          return errMap
+        }
+        if (looksLikePoisonedBody(sniff, sniffed)) {
+          poisoned = true
+          while (sniffed < sniff.size) {
+            val n = input.read(sniff, sniffed, sniff.size - sniffed)
+            if (n <= 0) break
+            sniffed += n
+          }
+          poisonedSnippet = sanitizeDiagnosticSnippet(sniff, sniffed, contentType)
+        } else {
+          FileOutputStream(tempFile).use { output ->
+            output.write(sniff, 0, sniffed)
+            wroteBytes += sniffed.toLong()
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+              val read = input.read(buf)
+              if (read <= 0) break
+              output.write(buf, 0, read)
+              wroteBytes += read.toLong()
+            }
+          }
+        }
+      }
+      if (poisoned) {
+        runCatching { tempFile.delete() }
+        val bodyPart = if (poisonedSnippet.isNotEmpty()) " body=$poisonedSnippet" else ""
+        val errMap = linkedMapOf<String, Any?>(
+          "ok" to false,
+          "status" to status,
+          "errorCode" to "INVALID_CONTENT_TYPE",
+          "errorMessage" to "Rejected JSON/HTML error body returned with HTTP $status$bodyPart",
+        )
+        if (!contentType.isNullOrBlank()) {
+          errMap["contentType"] = contentType
+        }
+        return errMap
+      }
+      if (wroteBytes <= 0L) {
+        runCatching { tempFile.delete() }
+        val errMap = linkedMapOf<String, Any?>(
+          "ok" to false,
+          "status" to status,
+          "errorCode" to "HTTP_EMPTY_BODY",
+          "errorMessage" to "HTTP $status empty response body",
+        )
+        if (!contentType.isNullOrBlank()) {
+          errMap["contentType"] = contentType
+        }
+        return errMap
       }
       if (!tempFile.renameTo(destFile)) {
         tempFile.copyTo(destFile, overwrite = true)

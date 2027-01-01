@@ -6,12 +6,16 @@ import type {
   NativeCacheGcResult,
   NativeCacheScanOptions,
   NativeCacheScanResult,
+  NativeStreamProxyRegisterOptions,
+  NativeStreamProxyRegisterResponse,
   NativeTlsDownloadOptions,
   NativeTlsDownloadResponse,
   NativeTlsGetOptions,
   NativeTlsHttpResponse,
   NativeTlsMultipartOptions,
   NativeTlsPostFormOptions,
+  NativeVideoFrameExtractOptions,
+  NativeVideoFrameExtractResponse,
 } from './NasTlsClient.types';
 
 class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
@@ -69,6 +73,30 @@ class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
       remainingFiles: 0,
       deletedUris: [],
       durationMs: 0,
+    };
+  }
+
+  async registerStreamProxyAsync(
+    _options: NativeStreamProxyRegisterOptions,
+  ): Promise<NativeStreamProxyRegisterResponse> {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED',
+      errorMessage: 'Stream proxy is not supported on web',
+    };
+  }
+
+  async unregisterStreamProxyAsync(_token: string): Promise<void> {}
+
+  async stopStreamProxyAsync(): Promise<void> {}
+
+  async extractVideoFrameToCacheAsync(
+    _options: NativeVideoFrameExtractOptions,
+  ): Promise<NativeVideoFrameExtractResponse> {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED',
+      errorMessage: 'Video frame extraction is not supported on web',
     };
   }
 }

@@ -1,7 +1,11 @@
+import AVFoundation
+import CoreGraphics
 import CryptoKit
 import ExpoModulesCore
 import Foundation
+import ImageIO
 import Security
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -28,6 +32,135 @@ private func sha256HexCompact(of string: String) -> String {
   SHA256.hash(data: Data(string.utf8))
     .map { String(format: "%02x", $0) }
     .joined()
+}
+
+private func isPoisonedImageContentType(_ rawContentType: String?) -> Bool {
+  guard let raw = rawContentType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+    return false
+  }
+  let mime = raw
+    .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: true)
+    .first
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+  if mime.isEmpty { return false }
+  if mime == "application/json"
+    || mime == "text/json"
+    || mime.hasSuffix("+json")
+    || mime == "text/html"
+    || mime == "application/xhtml+xml"
+    || mime == "text/plain"
+    || mime == "text/xml"
+    || mime == "application/xml"
+  {
+    return true
+  }
+  return false
+}
+
+private func looksLikePoisonedBody(_ data: Data) -> Bool {
+  var bytes = Array(data.prefix(64))
+  var idx = 0
+  // Skip UTF-8 BOM if present
+  if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+    idx = 3
+  }
+  // Skip ASCII whitespace
+  while idx < bytes.count {
+    let b = bytes[idx]
+    if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A {
+      idx += 1
+    } else {
+      break
+    }
+  }
+  guard idx < bytes.count else { return false }
+  let first = bytes[idx]
+  if first == UInt8(ascii: "{") || first == UInt8(ascii: "[") {
+    return true
+  }
+  if first == UInt8(ascii: "<") {
+    let tail = String(decoding: bytes[idx...], as: UTF8.self).lowercased()
+    if tail.hasPrefix("<!doctype")
+      || tail.hasPrefix("<html")
+      || tail.hasPrefix("<head")
+      || tail.hasPrefix("<?xml")
+      || tail.hasPrefix("<error")
+    {
+      return true
+    }
+  }
+  return false
+}
+
+private func fileStartsWithPoisonedBytes(at url: URL) -> Bool {
+  guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+  defer { try? handle.close() }
+  let prefix = (try? handle.read(upToCount: 64)) ?? Data()
+  return looksLikePoisonedBody(prefix)
+}
+
+private func readImageDimensions(at url: URL) -> (width: Int, height: Int)? {
+  guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+    let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+    let width = props[kCGImagePropertyPixelWidth] as? Int,
+    let height = props[kCGImagePropertyPixelHeight] as? Int,
+    width > 0, height > 0
+  else {
+    return nil
+  }
+  return (width, height)
+}
+
+private func encodeCgImageToJpeg(_ image: CGImage, quality: Double = 0.82) -> Data? {
+  let mutableData = NSMutableData()
+  guard let destination = CGImageDestinationCreateWithData(
+    mutableData,
+    UTType.jpeg.identifier as CFString,
+    1,
+    nil
+  ) else {
+    return nil
+  }
+  let options: [CFString: Any] = [
+    kCGImageDestinationLossyCompressionQuality: quality,
+  ]
+  CGImageDestinationAddImage(destination, image, options as CFDictionary)
+  guard CGImageDestinationFinalize(destination) else {
+    return nil
+  }
+  return mutableData as Data
+}
+
+private func isLoopbackUrl(_ url: URL) -> Bool {
+  guard let host = url.host?.lowercased() else { return false }
+  return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+private func sanitizeDiagnosticSnippet(_ data: Data?, contentType: String?, maxLen: Int = 160) -> String {
+  guard let data, !data.isEmpty else { return "" }
+  let lowerMime = (contentType ?? "").lowercased()
+  let looksText = lowerMime.contains("json")
+    || lowerMime.contains("text")
+    || lowerMime.contains("xml")
+    || lowerMime.contains("html")
+    || looksLikePoisonedBody(data)
+  guard looksText else { return "" }
+  let raw = String(decoding: data.prefix(512), as: UTF8.self)
+  var cleaned = raw
+    .replacingOccurrences(of: "\r", with: " ")
+    .replacingOccurrences(of: "\n", with: " ")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  if let regex = try? NSRegularExpression(
+    pattern: "(?i)(_sid|passphrase|passwd|password|token|syno_token)\\s*[:=]\\s*\"?[^&\"\\s,;)}]+\"?"
+  ) {
+    let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+    cleaned = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "$1=<redacted>")
+  }
+  if cleaned.count > maxLen {
+    let end = cleaned.index(cleaned.startIndex, offsetBy: maxLen)
+    return String(cleaned[..<end]) + "..."
+  }
+  return cleaned
 }
 
 private func mapUrlError(_ error: NSError) -> (code: String, message: String) {
@@ -679,17 +812,21 @@ public final class NasTlsClientModule: Module {
         let fileSize = attrs[.size] as? NSNumber,
         fileSize.intValue > 0
       {
-        let now = Date()
-        let modifiedAt = attrs[.modificationDate] as? Date
-        if modifiedAt == nil || now.timeIntervalSince(modifiedAt!) > cacheHitLruTouchSec {
-          try? fm.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+        if fileStartsWithPoisonedBytes(at: destURL) {
+          try? fm.removeItem(at: destURL)
+        } else {
+          let now = Date()
+          let modifiedAt = attrs[.modificationDate] as? Date
+          if modifiedAt == nil || now.timeIntervalSince(modifiedAt!) > cacheHitLruTouchSec {
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+          }
+          promise.resolve([
+            "ok": true,
+            "status": 200,
+            "fileUri": destURL.absoluteString,
+          ])
+          return
         }
-        promise.resolve([
-          "ok": true,
-          "status": 200,
-          "fileUri": destURL.absoluteString,
-        ])
-        return
       }
 
       var request = URLRequest(url: url)
@@ -704,14 +841,67 @@ public final class NasTlsClientModule: Module {
           promise.resolve(buildErrorDict(error: error, delegate: delegate, includeBodyText: false))
           return
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(status), let data, !data.isEmpty else {
-          promise.resolve([
+        let httpResponse = response as? HTTPURLResponse
+        let status = httpResponse?.statusCode ?? 0
+        let contentType = httpResponse?.value(forHTTPHeaderField: "Content-Type")
+        guard (200...299).contains(status) else {
+          let snippet = sanitizeDiagnosticSnippet(data, contentType: contentType)
+          let ctPart = (contentType?.isEmpty == false) ? " ct=\(contentType!)" : ""
+          let bodyPart = snippet.isEmpty ? "" : " body=\(snippet)"
+          var errResp: [String: Any] = [
             "ok": false,
             "status": status,
-            "errorCode": "HTTP_ERROR",
-            "errorMessage": "HTTP \(status)",
-          ])
+            "errorCode": status > 0 ? "HTTP_\(status)" : "HTTP_ERROR",
+            "errorMessage": "HTTP \(status)\(ctPart)\(bodyPart)",
+          ]
+          if let contentType, !contentType.isEmpty {
+            errResp["contentType"] = contentType
+          }
+          promise.resolve(errResp)
+          return
+        }
+        guard let data, !data.isEmpty else {
+          var errResp: [String: Any] = [
+            "ok": false,
+            "status": status,
+            "errorCode": "HTTP_EMPTY_BODY",
+            "errorMessage": "HTTP \(status) empty response body",
+          ]
+          if let contentType, !contentType.isEmpty {
+            errResp["contentType"] = contentType
+          }
+          promise.resolve(errResp)
+          return
+        }
+
+        if isPoisonedImageContentType(contentType) {
+          let snippet = sanitizeDiagnosticSnippet(data, contentType: contentType)
+          let bodyPart = snippet.isEmpty ? "" : " body=\(snippet)"
+          var errResp: [String: Any] = [
+            "ok": false,
+            "status": status,
+            "errorCode": "INVALID_CONTENT_TYPE",
+            "errorMessage": "Rejected non-image Content-Type: \(contentType ?? "unknown")\(bodyPart)",
+          ]
+          if let contentType, !contentType.isEmpty {
+            errResp["contentType"] = contentType
+          }
+          promise.resolve(errResp)
+          return
+        }
+        if looksLikePoisonedBody(data) {
+          let snippet = sanitizeDiagnosticSnippet(data, contentType: contentType)
+          let bodyPart = snippet.isEmpty ? "" : " body=\(snippet)"
+          var errResp: [String: Any] = [
+            "ok": false,
+            "status": status,
+            "errorCode": "INVALID_CONTENT_TYPE",
+            "errorMessage": "Rejected JSON/HTML error body returned with HTTP \(status)\(bodyPart)",
+          ]
+          if let contentType, !contentType.isEmpty {
+            errResp["contentType"] = contentType
+          }
+          promise.resolve(errResp)
           return
         }
 
@@ -732,6 +922,304 @@ public final class NasTlsClientModule: Module {
         }
       }
       task.resume()
+    }
+
+    AsyncFunction("registerStreamProxyAsync") { (options: [String: Any], promise: Promise) in
+      guard let urlString = options["url"] as? String else {
+        promise.resolve([
+          "ok": false,
+          "errorCode": "INVALID_URL",
+          "errorMessage": "Missing stream URL",
+        ])
+        return
+      }
+      let pinnedSha256 = options["pinnedSha256"] as? String
+      let cacheKey = options["cacheKey"] as? String
+      let headers = options["headers"] as? [String: String] ?? [:]
+      let timeoutMs = (options["timeoutMs"] as? NSNumber)?.intValue ?? 30_000
+
+      NasLoopbackStreamProxy.shared.register(
+        urlString: urlString,
+        pinnedSha256: pinnedSha256,
+        cacheKey: cacheKey,
+        headers: headers,
+        timeoutMs: timeoutMs
+      ) { result in
+        switch result {
+        case .success(let token, let proxyUrl):
+          promise.resolve([
+            "ok": true,
+            "token": token,
+            "proxyUrl": proxyUrl,
+          ])
+        case .failure(let code, let message):
+          promise.resolve([
+            "ok": false,
+            "errorCode": code,
+            "errorMessage": message,
+          ])
+        }
+      }
+    }
+
+    AsyncFunction("unregisterStreamProxyAsync") { (token: String, promise: Promise) in
+      NasLoopbackStreamProxy.shared.unregister(token: token) {
+        promise.resolve(nil)
+      }
+    }
+
+    AsyncFunction("stopStreamProxyAsync") { (promise: Promise) in
+      NasLoopbackStreamProxy.shared.stop {
+        promise.resolve(nil)
+      }
+    }
+
+    AsyncFunction("extractVideoFrameToCacheAsync") { (options: [String: Any], promise: Promise) in
+      guard let urlString = options["url"] as? String,
+        let rawUrl = URL(string: urlString),
+        let scheme = rawUrl.scheme?.lowercased(),
+        scheme == "http" || scheme == "https"
+      else {
+        promise.resolve([
+          "ok": false,
+          "errorCode": "INVALID_URL",
+          "errorMessage": "Invalid video URL",
+        ])
+        return
+      }
+
+      let rawCacheKey = (options["cacheKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let effectiveKey = (rawCacheKey?.isEmpty == false) ? rawCacheKey! : "video-frame:\(urlString)"
+      let pinnedSha256 = options["pinnedSha256"] as? String
+      let headers = options["headers"] as? [String: String] ?? [:]
+      let maxDim = CGFloat(max(120, min(1440, (options["maxDimensionPx"] as? NSNumber)?.intValue ?? 720)))
+      let requestedTimeSec = (options["timeSec"] as? NSNumber)?.doubleValue
+      let timeoutMs = max(3_000, min(60_000, (options["timeoutMs"] as? NSNumber)?.intValue ?? 15_000))
+
+      let fm = FileManager.default
+      guard let cachesRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+        promise.resolve([
+          "ok": false,
+          "errorCode": "CACHE_ERROR",
+          "errorMessage": "Caches directory unavailable",
+        ])
+        return
+      }
+
+      let cacheDir = cachesRoot.appendingPathComponent("nas-tls-cache", isDirectory: true)
+      do {
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+      } catch {
+        promise.resolve([
+          "ok": false,
+          "errorCode": "CACHE_ERROR",
+          "errorMessage": error.localizedDescription,
+        ])
+        return
+      }
+
+      let fileHash = sha256HexCompact(of: effectiveKey)
+      let destURL = cacheDir.appendingPathComponent("\(fileHash).img")
+      if let attrs = try? fm.attributesOfItem(atPath: destURL.path),
+        let fileSize = attrs[.size] as? NSNumber,
+        fileSize.intValue > 0
+      {
+        if fileStartsWithPoisonedBytes(at: destURL) {
+          try? fm.removeItem(at: destURL)
+        } else {
+          let now = Date()
+          let modifiedAt = attrs[.modificationDate] as? Date
+          if modifiedAt == nil || now.timeIntervalSince(modifiedAt!) > cacheHitLruTouchSec {
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+          }
+          var hit: [String: Any] = [
+            "ok": true,
+            "fileUri": destURL.absoluteString,
+            "cached": true,
+          ]
+          if let dims = readImageDimensions(at: destURL) {
+            hit["width"] = dims.width
+            hit["height"] = dims.height
+          }
+          promise.resolve(hit)
+          return
+        }
+      }
+
+      let needsTempProxy = !isLoopbackUrl(rawUrl)
+        && ((scheme == "https" && !(pinnedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+          || !headers.isEmpty)
+
+      let resolveEffectiveUrl: (@escaping (Result<(URL, String?), Error>) -> Void) -> Void = { cb in
+        guard needsTempProxy else {
+          cb(.success((rawUrl, nil)))
+          return
+        }
+        NasLoopbackStreamProxy.shared.register(
+          urlString: urlString,
+          pinnedSha256: pinnedSha256,
+          cacheKey: effectiveKey,
+          headers: headers,
+          timeoutMs: timeoutMs
+        ) { regResult in
+          switch regResult {
+          case .success(let token, let proxyUrlStr):
+            if let proxyUrl = URL(string: proxyUrlStr) {
+              cb(.success((proxyUrl, token)))
+            } else {
+              NasLoopbackStreamProxy.shared.unregister(token: token)
+              cb(.failure(NSError(
+                domain: "NasVideoFrame",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid proxy URL generated"]
+              )))
+            }
+          case .failure(_, let message):
+            cb(.failure(NSError(
+              domain: "NasVideoFrame",
+              code: -2,
+              userInfo: [NSLocalizedDescriptionKey: message]
+            )))
+          }
+        }
+      }
+
+      resolveEffectiveUrl { effectiveResult in
+        let effectiveURL: URL
+        let tempToken: String?
+        switch effectiveResult {
+        case .success(let tuple):
+          effectiveURL = tuple.0
+          tempToken = tuple.1
+        case .failure(let error):
+          promise.resolve([
+            "ok": false,
+            "errorCode": "PROXY_START_FAILED",
+            "errorMessage": error.localizedDescription,
+          ])
+          return
+        }
+
+        let asset = AVURLAsset(url: effectiveURL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxDim, height: maxDim)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
+
+        let lock = NSLock()
+        var settled = false
+        let finish: ([String: Any]) -> Void = { payload in
+          lock.lock()
+          if settled {
+            lock.unlock()
+            return
+          }
+          settled = true
+          lock.unlock()
+          if let tempToken {
+            NasLoopbackStreamProxy.shared.unregister(token: tempToken)
+          }
+          promise.resolve(payload)
+        }
+
+        let timeoutWork = DispatchWorkItem {
+          generator.cancelAllCGImageGeneration()
+          asset.cancelLoading()
+          finish([
+            "ok": false,
+            "errorCode": "TIMEOUT",
+            "errorMessage": "Video frame extraction timed out",
+          ])
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(
+          deadline: .now() + .milliseconds(timeoutMs),
+          execute: timeoutWork
+        )
+
+        Task.detached(priority: .utility) {
+          defer { timeoutWork.cancel() }
+          var durationSec: Double?
+          if let duration = try? await asset.load(.duration) {
+            let seconds = CMTimeGetSeconds(duration)
+            if seconds.isFinite && seconds > 0 {
+              durationSec = seconds
+            }
+          }
+
+          let targetSec: Double = {
+            if let requestedTimeSec, requestedTimeSec.isFinite && requestedTimeSec >= 0 {
+              if let durationSec, durationSec > 0.2 {
+                return min(requestedTimeSec, durationSec - 0.1)
+              }
+              return requestedTimeSec
+            }
+            if let durationSec, durationSec > 0 {
+              return min(0.5, durationSec * 0.1)
+            }
+            return 0.0
+          }()
+
+          let primaryTime = CMTime(seconds: targetSec, preferredTimescale: 600)
+          var extractedImage: CGImage?
+          var lastError: Error?
+
+          do {
+            let result = try await generator.image(at: primaryTime)
+            extractedImage = result.image
+          } catch {
+            lastError = error
+            if targetSec > 0.0 {
+              do {
+                let fallbackResult = try await generator.image(at: .zero)
+                extractedImage = fallbackResult.image
+                lastError = nil
+              } catch {
+                lastError = error
+              }
+            }
+          }
+
+          guard let cgImage = extractedImage else {
+            finish([
+              "ok": false,
+              "errorCode": "FRAME_EXTRACT_FAILED",
+              "errorMessage": lastError?.localizedDescription ?? "Unable to extract video frame",
+            ])
+            return
+          }
+
+          guard let jpegData = encodeCgImageToJpeg(cgImage, quality: 0.82), !jpegData.isEmpty else {
+            finish([
+              "ok": false,
+              "errorCode": "ENCODE_FAILED",
+              "errorMessage": "Failed to encode video frame as JPEG",
+            ])
+            return
+          }
+
+          do {
+            try jpegData.write(to: destURL, options: .atomic)
+            var result: [String: Any] = [
+              "ok": true,
+              "fileUri": destURL.absoluteString,
+              "width": cgImage.width,
+              "height": cgImage.height,
+              "cached": false,
+            ]
+            if let durationSec {
+              result["durationSec"] = durationSec
+            }
+            finish(result)
+          } catch {
+            finish([
+              "ok": false,
+              "errorCode": "CACHE_WRITE_ERROR",
+              "errorMessage": error.localizedDescription,
+            ])
+          }
+        }
+      }
     }
 
     Function("getExternalCacheDirUri") { () -> String? in

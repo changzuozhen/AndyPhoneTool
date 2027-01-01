@@ -125,6 +125,9 @@ function computePriority(
   }
 
   if (tier === 'thumb_strip') {
+    if (absDist <= 4) {
+      return 50 + absDist * 2 + dirTieBreak;
+    }
     return 100 + absDist * 2 + dirTieBreak;
   }
 

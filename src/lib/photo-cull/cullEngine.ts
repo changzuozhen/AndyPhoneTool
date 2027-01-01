@@ -181,6 +181,16 @@ export function groupSynologyStemAssets(
       uri: previewUri,
       thumbUri: primary.thumbnailUri,
       previewUri,
+      ...(primary.thumbFallbackUris && primary.thumbFallbackUris.length > 0
+        ? { thumbFallbackUris: primary.thumbFallbackUris }
+        : {}),
+      ...(primary.previewFallbackUris && primary.previewFallbackUris.length > 0
+        ? { previewFallbackUris: primary.previewFallbackUris }
+        : {}),
+      ...(primary.thumbReadyState ? { thumbReadyState: primary.thumbReadyState } : {}),
+      ...(typeof primary.durationSec === 'number' && primary.durationSec > 0
+        ? { durationSec: primary.durationSec }
+        : {}),
       folderId: primary.folderId,
       width: primary.width ?? 1600,
       height: primary.height ?? 1067,

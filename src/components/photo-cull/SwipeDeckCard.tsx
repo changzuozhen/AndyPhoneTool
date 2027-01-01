@@ -10,6 +10,7 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Platform,
   Pressable,
   StyleSheet,
@@ -31,7 +32,14 @@ import Animated, {
 } from 'react-native-reanimated';
 import { AppTheme } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
-import { formatDurationSec, type AssetReviewBadge } from '@/lib/photo-cull/cullEngine';
+import {
+  formatCompactSize,
+  formatDurationSec,
+  type AssetReviewBadge,
+} from '@/lib/photo-cull/cullEngine';
+import type { SynologyPhotosSpace } from '@/lib/photo-cull/types';
+import type { NasServerConfig } from '@/lib/synology/nasKeychain';
+import { DeckVideoPlayer, extractNasVideoCoverFrame } from './DeckVideoPlayer';
 import {
   computeFaceFocusTransform,
   findMagneticFaceAtTap,
@@ -167,6 +175,13 @@ interface Props {
     currentScale: number,
     anchor: { scale: number; focusX: number; focusY: number },
   ) => void;
+  nasCfg?: NasServerConfig;
+  fotoSid?: string | null;
+  nasSpace?: SynologyPhotosSpace;
+  passphrase?: string;
+  pinnedSha256?: string | null;
+  onVideoFrameCached?: (assetId: string, fileUri: string, durationSec?: number) => void;
+  onCoverFallbackExhausted?: (asset: CullAsset) => void;
 }
 
 export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
@@ -212,6 +227,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onExitFaceInspect,
       onManualZoomChange,
       onToggleManualZoomLock,
+      nasCfg,
+      fotoSid,
+      nasSpace,
+      passphrase,
+      pinnedSha256,
+      onVideoFrameCached,
+      onCoverFallbackExhausted,
     },
     ref,
   ) => {
@@ -339,6 +361,104 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       w: asset.width || 0,
       h: asset.height || 0,
     });
+    const [coverIdx, setCoverIdx] = useState(0);
+    const [coverAllFailed, setCoverAllFailed] = useState(false);
+    const [coverRetryNonce, setCoverRetryNonce] = useState(0);
+    const [extractingCover, setExtractingCover] = useState(false);
+    const [isPlayingVideo, setIsPlayingVideo] = useState(false);
+
+    const coverCandidates = useMemo(() => {
+      const raw = [
+        asset.uri,
+        asset.previewUri,
+        ...(asset.previewFallbackUris ?? []),
+        asset.thumbUri,
+        ...(asset.thumbFallbackUris ?? []),
+      ];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of raw) {
+        const trimmed = typeof item === 'string' ? item.trim() : '';
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+      return out;
+    }, [
+      asset.id,
+      asset.uri,
+      asset.previewUri,
+      asset.thumbUri,
+      asset.previewFallbackUris,
+      asset.thumbFallbackUris,
+    ]);
+
+    const activeCoverUri =
+      coverCandidates[Math.min(coverIdx, Math.max(0, coverCandidates.length - 1))];
+    const showCoverPlaceholder = coverAllFailed || !activeCoverUri;
+
+    useEffect(() => {
+      setCoverIdx(0);
+      setCoverAllFailed(false);
+      setExtractingCover(false);
+    }, [asset.id, asset.uri, asset.previewUri]);
+
+    useEffect(() => {
+      if (!isTop) {
+        setIsPlayingVideo(false);
+      }
+    }, [isTop]);
+
+    useEffect(() => {
+      setIsPlayingVideo(false);
+    }, [asset.id]);
+
+    const extractedCoverAssetRef = useRef<string | null>(null);
+    useEffect(() => {
+      if (
+        !isTop ||
+        asset.mediaType !== 'video' ||
+        asset.source !== 'synology' ||
+        !coverAllFailed ||
+        !nasCfg ||
+        !fotoSid ||
+        !onVideoFrameCached ||
+        extractedCoverAssetRef.current === asset.id
+      ) {
+        return;
+      }
+      extractedCoverAssetRef.current = asset.id;
+      let cancelled = false;
+      setExtractingCover(true);
+      void extractNasVideoCoverFrame({
+        asset,
+        nasCfg,
+        fotoSid,
+        nasSpace,
+        passphrase,
+        pinnedSha256,
+        isCancelled: () => cancelled,
+      }).then((res) => {
+        if (cancelled) return;
+        setExtractingCover(false);
+        if (res?.fileUri) {
+          onVideoFrameCached(asset.id, res.fileUri, res.durationSec);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      asset,
+      coverAllFailed,
+      fotoSid,
+      isTop,
+      nasCfg,
+      nasSpace,
+      onVideoFrameCached,
+      passphrase,
+      pinnedSha256,
+    ]);
     const prevAssetIdRef = useRef<string | null>(null);
     const prevIsTopRef = useRef<boolean>(isTop);
     const flashedHintAssetRef = useRef<string | null>(null);
@@ -1619,9 +1739,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       : null;
 
     return (
-      <GestureDetector gesture={composedGesture}>
-        <Animated.View
-          pointerEvents={isTop ? 'auto' : 'none'}
+      <>
+        <GestureDetector gesture={composedGesture}>
+          <Animated.View
+            pointerEvents={isTop && !isPlayingVideo ? 'auto' : 'none'}
           onLayout={(e) => {
             const { width, height } = e.nativeEvent.layout;
             if (width > 0) {
@@ -1667,36 +1788,80 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             style={[styles.card, isBorderless && styles.cardBorderless]}
           >
             <Animated.View style={[styles.viewport, viewportAnimStyle]}>
-              <Image
-                source={{ uri: asset.uri }}
-                style={styles.image}
-                contentFit={effectiveFit}
-                cachePolicy={resolveImageViewCachePolicy(asset.uri)}
-                transition={110}
-                onLoad={(e) => {
-                  const w = e.source?.width ?? 0;
-                  const h = e.source?.height ?? 0;
-                  if (w > 0 && h > 0) {
-                    imgW.value = w;
-                    imgH.value = h;
-                    setLoadedSize({ w, h });
-                    if (scaleSV.value > 1.02) {
-                      const clamped = clampZoomPan(
-                        panX.value,
-                        panY.value,
-                        scaleSV.value,
-                        viewportW.value,
-                        viewportH.value,
-                        w,
-                        h,
-                        fitModeSV.value,
-                      );
-                      panX.value = clamped.panX;
-                      panY.value = clamped.panY;
+              {showCoverPlaceholder ? (
+                <View style={styles.coverPlaceholderWrap}>
+                  <View style={styles.coverPlaceholderCard}>
+                    <Ionicons
+                      name={asset.mediaType === 'video' ? 'videocam-outline' : 'image-outline'}
+                      size={40}
+                      color={
+                        asset.mediaType === 'video' ? AppTheme.accentWarm : AppTheme.textSecondary
+                      }
+                    />
+                    <Text style={styles.coverPlaceholderTitle} numberOfLines={2}>
+                      {asset.filename}
+                    </Text>
+                    <Text style={styles.coverPlaceholderMeta}>
+                      {formatCompactSize(asset.fileSize)}
+                      {videoDurationText ? ` · ${videoDurationText}` : ''}
+                    </Text>
+                    <Text style={styles.coverPlaceholderHint}>
+                      {extractingCover
+                        ? '正在提取视频封面帧...'
+                        : asset.mediaType === 'video'
+                          ? '点击播放尝试串流'
+                          : '封面暂不可用'}
+                    </Text>
+                    {extractingCover && (
+                      <ActivityIndicator
+                        size="small"
+                        color={AppTheme.accentWarm}
+                        style={{ marginTop: 4 }}
+                      />
+                    )}
+                  </View>
+                </View>
+              ) : (
+                <Image
+                  key={`${asset.id}:${coverRetryNonce}:${activeCoverUri}`}
+                  source={{ uri: activeCoverUri }}
+                  style={styles.image}
+                  contentFit={effectiveFit}
+                  cachePolicy={resolveImageViewCachePolicy(activeCoverUri)}
+                  transition={110}
+                  onError={() => {
+                    if (coverIdx + 1 < coverCandidates.length) {
+                      setCoverIdx((prev) => prev + 1);
+                    } else {
+                      setCoverAllFailed(true);
+                      onCoverFallbackExhausted?.(asset);
                     }
-                  }
-                }}
-              />
+                  }}
+                  onLoad={(e) => {
+                    const w = e.source?.width ?? 0;
+                    const h = e.source?.height ?? 0;
+                    if (w > 0 && h > 0) {
+                      imgW.value = w;
+                      imgH.value = h;
+                      setLoadedSize({ w, h });
+                      if (scaleSV.value > 1.02) {
+                        const clamped = clampZoomPan(
+                          panX.value,
+                          panY.value,
+                          scaleSV.value,
+                          viewportW.value,
+                          viewportH.value,
+                          w,
+                          h,
+                          fitModeSV.value,
+                        );
+                        panX.value = clamped.panX;
+                        panY.value = clamped.panY;
+                      }
+                    }
+                  }}
+                />
+              )}
               {focusBoxStyle && (
                 <View pointerEvents="none" style={[styles.focusBox, focusBoxStyle]}>
                   <Text style={styles.focusTag}>AF</Text>
@@ -1976,6 +2141,104 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           </View>
         </Animated.View>
       </GestureDetector>
+
+      {/* 封面加载失败后的重试按钮（置于 GestureDetector 外，避免与滑卡手势冲突） */}
+      {isTop && showCoverPlaceholder && !extractingCover && !isPlayingVideo && (
+        <View
+          pointerEvents="box-none"
+          style={[
+            styles.cardStageWrap,
+            { paddingHorizontal: stageSideInset },
+            styles.externalOverlayCenter,
+          ]}
+        >
+          <Pressable
+            onPress={() => {
+              extractedCoverAssetRef.current = null;
+              setCoverIdx(0);
+              setCoverAllFailed(false);
+              setCoverRetryNonce((n) => n + 1);
+            }}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="重新加载封面"
+            style={({ pressed }) => [
+              styles.coverRetryPill,
+              asset.mediaType === 'video' && styles.coverRetryPillVideoOffset,
+              pressed && { opacity: 0.78 },
+            ]}
+          >
+            <Ionicons name="refresh" size={13} color={AppTheme.textPrimary} />
+            <Text style={styles.coverRetryText}>重新加载封面</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* 顶卡视频居中播放按钮（box-none 保证按钮外区域滑动/缩放手势完全穿透） */}
+      {isTop && asset.mediaType === 'video' && !isPlayingVideo && (
+        <View
+          pointerEvents="box-none"
+          style={[
+            styles.cardStageWrap,
+            { paddingHorizontal: stageSideInset },
+            styles.externalOverlayCenter,
+          ]}
+        >
+          <Pressable
+            onPress={() => {
+              if (Platform.OS !== 'web') {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              }
+              setIsPlayingVideo(true);
+            }}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="播放视频"
+            style={({ pressed }) => [
+              styles.videoPlayBtn,
+              pressed && { opacity: 0.82, transform: [{ scale: 0.94 }] },
+            ]}
+          >
+            <Ionicons name="play" size={30} color={AppTheme.accentWarm} style={{ marginLeft: 3 }} />
+          </Pressable>
+        </View>
+      )}
+
+      {/* 按需挂载视频播放器（置于 GestureDetector 外，原生进度条/拖拽seek零手势冲突） */}
+      {isTop && asset.mediaType === 'video' && isPlayingVideo && (
+        <View
+          style={[
+            styles.cardStageWrap,
+            { paddingHorizontal: stageSideInset },
+          ]}
+        >
+          <View
+            style={[
+              styles.card,
+              isBorderless && styles.cardBorderless,
+              {
+                paddingTop: topOverlayInset > 0 ? topOverlayInset : 0,
+                paddingBottom: bottomOverlayInset > 0 ? bottomOverlayInset : 0,
+              },
+            ]}
+          >
+            <DeckVideoPlayer
+              asset={asset}
+              active={isTop && isPlayingVideo}
+              nasCfg={nasCfg}
+              fotoSid={fotoSid}
+              nasSpace={nasSpace}
+              passphrase={passphrase}
+              pinnedSha256={pinnedSha256}
+              autoPlay
+              extractMissingCover={coverAllFailed}
+              onVideoFrameCached={onVideoFrameCached}
+              onClose={() => setIsPlayingVideo(false)}
+            />
+          </View>
+        </View>
+      )}
+      </>
     );
   },
 );
@@ -2018,6 +2281,81 @@ const styles = StyleSheet.create({
   image: {
     width: '100%',
     height: '100%',
+  },
+  coverPlaceholderWrap: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: '#0D1017',
+    paddingHorizontal: 28,
+  },
+  coverPlaceholderCard: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 26,
+    paddingVertical: 22,
+    borderRadius: 18,
+    backgroundColor: '#131722',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+    maxWidth: 320,
+    width: '100%',
+  },
+  coverPlaceholderTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  coverPlaceholderMeta: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
+  },
+  coverPlaceholderHint: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  externalOverlayCenter: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  coverRetryPill: {
+    marginTop: 170,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: 'rgba(24,29,40,0.9)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.22)',
+  },
+  coverRetryPillVideoOffset: {
+    marginTop: 220,
+  },
+  coverRetryText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  videoPlayBtn: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    backgroundColor: 'rgba(10,13,20,0.8)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,179,71,0.78)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOpacity: 0.45,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
   },
   focusBox: {
     position: 'absolute',

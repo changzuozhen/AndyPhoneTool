@@ -73,6 +73,13 @@ export interface SynologyGroupFileMember {
   ownerUserId?: number;
 }
 
+export interface NasThumbReadyState {
+  sm?: string;
+  m?: string;
+  xl?: string;
+  unitId?: number;
+}
+
 export interface CullAsset {
   id: string;
   source: PhotoSourceKind;
@@ -81,6 +88,11 @@ export interface CullAsset {
   uri: string;
   thumbUri?: string;
   previewUri?: string;
+  thumbFallbackUris?: string[];
+  previewFallbackUris?: string[];
+  thumbReadyState?: NasThumbReadyState;
+  videoStreamUrl?: string;
+  videoDownloadUrl?: string;
   folderId?: number;
   width: number;
   height: number;
@@ -253,6 +265,10 @@ export interface SynologyRawItem {
   type: 'photo' | 'video' | 'live' | string;
   thumbnailUri: string;
   previewUri?: string;
+  thumbFallbackUris?: string[];
+  previewFallbackUris?: string[];
+  thumbReadyState?: NasThumbReadyState;
+  durationSec?: number;
   width?: number;
   height?: number;
   rating?: number;

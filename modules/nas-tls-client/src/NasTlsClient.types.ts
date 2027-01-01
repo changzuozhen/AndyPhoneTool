@@ -49,6 +49,7 @@ export type NativeTlsDownloadResponse = {
   ok: boolean;
   status: number;
   fileUri?: string;
+  contentType?: string;
   tlsUntrusted?: boolean;
   certFingerprint?: string;
   certSubject?: string;
@@ -111,3 +112,40 @@ export interface NativeCacheGcResult {
   deletedUris: string[];
   durationMs: number;
 }
+
+export type NativeStreamProxyRegisterOptions = {
+  url: string;
+  pinnedSha256?: string;
+  cacheKey?: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+};
+
+export type NativeStreamProxyRegisterResponse = {
+  ok: boolean;
+  proxyUrl?: string;
+  token?: string;
+  errorCode?: string;
+  errorMessage?: string;
+};
+
+export type NativeVideoFrameExtractOptions = {
+  url: string;
+  cacheKey: string;
+  pinnedSha256?: string;
+  headers?: Record<string, string>;
+  maxDimensionPx?: number;
+  timeSec?: number;
+  timeoutMs?: number;
+};
+
+export type NativeVideoFrameExtractResponse = {
+  ok: boolean;
+  fileUri?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  cached?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+};

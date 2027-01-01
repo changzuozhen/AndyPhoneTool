@@ -294,6 +294,34 @@ export const SYNOLOGY_API_LAB_ENDPOINTS: readonly SynologyApiLabEndpoint[] = [
     summary: '支持按文件名、标签、人物、地点关键词检索，返回结构同 Browse.Item。',
   },
   {
+    id: 'video_download_info',
+    category: 'meta',
+    title: '视频原片直出能力（Download）',
+    apiPersonal: 'SYNO.Foto.Download',
+    apiShared: 'SYNO.FotoTeam.Download',
+    method: 'query',
+    version: '1',
+    verifiedRange: 'v1..v2（通过 SYNO.API.Info 探测）',
+    sessionScope: 'none',
+    supportsSpaceToggle: true,
+    benchmarkNote: '<100ms',
+    summary: '只读探测 Download 原片直出 API 可用性与版本范围（LAN/direct 首选零转码硬解）。',
+  },
+  {
+    id: 'video_streaming_info',
+    category: 'meta',
+    title: '视频转码串流能力（Streaming）',
+    apiPersonal: 'SYNO.Foto.Streaming',
+    apiShared: 'SYNO.FotoTeam.Streaming',
+    method: 'query',
+    version: '1',
+    verifiedRange: 'v1..v2（通过 SYNO.API.Info 探测）',
+    sessionScope: 'none',
+    supportsSpaceToggle: true,
+    benchmarkNote: '<100ms',
+    summary: '只读探测 Streaming 串流 API 可用性与版本范围（Relay 中继场景优先选用）。',
+  },
+  {
     id: 'filestation_list_share',
     category: 'filestation',
     title: 'FileStation 共享目录 / 子目录列表',
@@ -404,6 +432,10 @@ const API_INFO_LAB_QUERY = [
   'SYNO.FotoTeam.Search.Filter',
   'SYNO.Foto.Search.Search',
   'SYNO.FotoTeam.Search.Search',
+  'SYNO.Foto.Download',
+  'SYNO.FotoTeam.Download',
+  'SYNO.Foto.Streaming',
+  'SYNO.FotoTeam.Streaming',
   'SYNO.FileStation.List',
 ].join(',');
 
@@ -433,6 +465,18 @@ export function buildLabRequestParams(
 
   if (endpoint.id === 'api_info') {
     params.query = API_INFO_LAB_QUERY;
+  } else if (endpoint.id === 'video_download_info') {
+    params.api = 'SYNO.API.Info';
+    params.version = '1';
+    params.method = 'query';
+    params.query =
+      space === 'shared' ? 'SYNO.FotoTeam.Download' : 'SYNO.Foto.Download';
+  } else if (endpoint.id === 'video_streaming_info') {
+    params.api = 'SYNO.API.Info';
+    params.version = '1';
+    params.method = 'query';
+    params.query =
+      space === 'shared' ? 'SYNO.FotoTeam.Streaming' : 'SYNO.Foto.Streaming';
   } else if (endpoint.id === 'count_with_filter') {
     params.rating = options.ratingJson || '[1]';
     const fid = Number((options.folderId ?? '').trim());

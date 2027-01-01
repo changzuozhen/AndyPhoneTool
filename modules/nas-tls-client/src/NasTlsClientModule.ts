@@ -6,12 +6,16 @@ import type {
   NativeCacheGcResult,
   NativeCacheScanOptions,
   NativeCacheScanResult,
+  NativeStreamProxyRegisterOptions,
+  NativeStreamProxyRegisterResponse,
   NativeTlsDownloadOptions,
   NativeTlsDownloadResponse,
   NativeTlsGetOptions,
   NativeTlsHttpResponse,
   NativeTlsMultipartOptions,
   NativeTlsPostFormOptions,
+  NativeVideoFrameExtractOptions,
+  NativeVideoFrameExtractResponse,
 } from './NasTlsClient.types';
 
 function makeSkippedGcResult(reason: string): NativeCacheGcResult {
@@ -41,6 +45,14 @@ declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEv
   launchAppPackageAsync(packageName: string): Promise<boolean>;
   scanImageCachesAsync(options?: NativeCacheScanOptions): Promise<NativeCacheScanResult>;
   pruneImageCachesBackgroundAsync(options: NativeCacheGcOptions): Promise<NativeCacheGcResult>;
+  registerStreamProxyAsync(
+    options: NativeStreamProxyRegisterOptions,
+  ): Promise<NativeStreamProxyRegisterResponse>;
+  unregisterStreamProxyAsync(token: string): Promise<void>;
+  stopStreamProxyAsync(): Promise<void>;
+  extractVideoFrameToCacheAsync(
+    options: NativeVideoFrameExtractOptions,
+  ): Promise<NativeVideoFrameExtractResponse>;
 }
 
 const nativeModule = requireOptionalNativeModule<NativeNasTlsClientModule>('NasTlsClient');
@@ -173,6 +185,70 @@ const safeNasTlsClient = {
       return await nativeModule.pruneImageCachesBackgroundAsync(options);
     } catch (err) {
       return makeSkippedGcResult(err instanceof Error && err.message ? err.message : 'error');
+    }
+  },
+
+  async registerStreamProxyAsync(
+    options: NativeStreamProxyRegisterOptions,
+  ): Promise<NativeStreamProxyRegisterResponse> {
+    if (!nativeModule || typeof nativeModule.registerStreamProxyAsync !== 'function') {
+      return {
+        ok: false,
+        errorCode: 'UNSUPPORTED',
+        errorMessage: 'Stream proxy is not available on this platform',
+      };
+    }
+    try {
+      return await nativeModule.registerStreamProxyAsync(options);
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'PROXY_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  },
+
+  async unregisterStreamProxyAsync(token: string): Promise<void> {
+    if (!nativeModule || typeof nativeModule.unregisterStreamProxyAsync !== 'function') {
+      return;
+    }
+    try {
+      await nativeModule.unregisterStreamProxyAsync(token);
+    } catch {
+      // Ignore cleanup errors on teardown
+    }
+  },
+
+  async stopStreamProxyAsync(): Promise<void> {
+    if (!nativeModule || typeof nativeModule.stopStreamProxyAsync !== 'function') {
+      return;
+    }
+    try {
+      await nativeModule.stopStreamProxyAsync();
+    } catch {
+      // Ignore cleanup errors on teardown
+    }
+  },
+
+  async extractVideoFrameToCacheAsync(
+    options: NativeVideoFrameExtractOptions,
+  ): Promise<NativeVideoFrameExtractResponse> {
+    if (!nativeModule || typeof nativeModule.extractVideoFrameToCacheAsync !== 'function') {
+      return {
+        ok: false,
+        errorCode: 'UNSUPPORTED',
+        errorMessage: 'Video frame extraction is not available on this platform',
+      };
+    }
+    try {
+      return await nativeModule.extractVideoFrameToCacheAsync(options);
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'EXTRACT_ERROR',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
     }
   },
 };
