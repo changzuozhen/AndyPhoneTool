@@ -29,6 +29,7 @@ import {
   shouldRetrySynologyBrowseWithoutSort,
   type SynologyApiVersionEntry,
 } from './cullEngine';
+import { normalizeFolderJoinPath } from './duplicateCleanupPlan';
 import { analyzeNasPageRawDuplicates } from './duplicateDiagnostics';
 import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy';
 import {
@@ -1092,7 +1093,7 @@ export async function resolveNasFolderPathsMap(
       });
       for (const ch of children) {
         walked += 1;
-        const fullPath = cur.path === '/' ? `/${ch.name}` : `${cur.path}/${ch.name}`;
+        const fullPath = normalizeFolderJoinPath(cur.path, ch.name);
         map.set(ch.id, fullPath);
         if (walked < maxWalked) {
           queue.push({ id: ch.id, path: fullPath, depth: cur.depth + 1 });

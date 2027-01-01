@@ -12,6 +12,7 @@ import {
   type AuditRawItem,
   type FullAlbumDuplicateAudit,
 } from '@/lib/photo-cull/duplicateAuditLogic';
+import { normalizeFolderJoinPath } from '@/lib/photo-cull/duplicateCleanupPlan';
 import { listNasPersonalAlbums, listNasPhotoFolders } from '@/lib/photo-cull/nasPhotosProvider';
 import {
   buildNasBaseUrl,
@@ -196,7 +197,7 @@ async function resolveFolderPathsBfs(
       });
       for (const ch of children) {
         walkedCount += 1;
-        const fullPath = cur.path === '/' ? `/${ch.name}` : `${cur.path}/${ch.name}`;
+        const fullPath = normalizeFolderJoinPath(cur.path, ch.name);
         map.set(String(ch.id), fullPath);
         if (walkedCount < MAX_FOLDERS_WALKED) {
           queue.push({ id: ch.id, path: fullPath, depth: cur.depth + 1 });

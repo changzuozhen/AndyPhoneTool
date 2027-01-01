@@ -80,6 +80,7 @@ import {
 } from '@/components/photo-cull/DeckProgressGridModal';
 import { FaceInspectFloatingPill } from '@/components/photo-cull/FaceInspectFloatingPill';
 import { GlobalOneStarCenterModal } from '@/components/photo-cull/GlobalOneStarCenterModal';
+import { NasDuplicateCleanupModal } from '@/components/photo-cull/NasDuplicateCleanupModal';
 import { NasOneStarCleanupModal } from '@/components/photo-cull/NasOneStarCleanupModal';
 import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
 import {
@@ -143,6 +144,7 @@ import {
   analyzePoolCrossPageDuplicates,
   analyzeReviewListDuplicates,
 } from '@/lib/photo-cull/duplicateDiagnostics';
+import type { DuplicateScanScope } from '@/lib/photo-cull/duplicateScanRuntime';
 import {
   buildCompactCullContextBackup,
   buildCullScopeBookmarkKey,
@@ -647,6 +649,7 @@ export default function PhotoCullScreen() {
   const [postCommitOneStarAssets, setPostCommitOneStarAssets] = useState<CullAsset[]>([]);
   const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
   const [globalOneStarOpen, setGlobalOneStarOpen] = useState(false);
+  const [dupCleanupOpen, setDupCleanupOpen] = useState(false);
   const [globalOneStarBadgeCount, setGlobalOneStarBadgeCount] = useState<number | null>(null);
   const [cleanupCandidates, setCleanupCandidates] = useState<CullAsset[]>([]);
   const [cleanupBusy, setCleanupBusy] = useState(false);
@@ -5513,6 +5516,64 @@ export default function PhotoCullScreen() {
       void resolveThumbBatch(targets, 'thumb');
     },
     [resolveThumbBatch],
+  );
+
+  const defaultDupScanScope = useMemo<DuplicateScanScope>(() => {
+    const effectiveBrowseMode: NasBrowseMode = activePreset ? 'folder' : nasBrowseMode;
+    const effectiveSpace: SynologyPhotosSpace = activePreset?.space ?? nasSpace;
+    if (effectiveBrowseMode === 'album' && nasSelectedAlbum) {
+      return {
+        kind: 'album',
+        space: 'personal',
+        albumId: nasSelectedAlbum.id,
+        albumName: nasSelectedAlbum.name,
+        itemCount: nasSelectedAlbum.itemCount,
+      };
+    }
+    if (effectiveBrowseMode === 'folder' && (activePreset?.folderPath || nasSelectedFolder?.path)) {
+      return {
+        kind: 'folder',
+        space: effectiveSpace,
+        folderId: activePreset ? undefined : nasSelectedFolder?.id,
+        folderPath: activePreset?.folderPath ?? nasSelectedFolder?.path ?? '/',
+      };
+    }
+    return {
+      kind: 'all',
+      space: effectiveSpace,
+    };
+  }, [activePreset, nasBrowseMode, nasSelectedAlbum, nasSelectedFolder?.id, nasSelectedFolder?.path, nasSpace]);
+
+  const handleDupMarkedOneStarAssets = useCallback((itemIds: number[]) => {
+    if (itemIds.length === 0) return;
+    const idSet = new Set(itemIds);
+    setAllAssets((prev) =>
+      prev.map((a) =>
+        (a.synologyItemIds ?? []).some((id) => idSet.has(id)) ? { ...a, rating: 1 } : a,
+      ),
+    );
+  }, []);
+
+  const dupCleanupModalElement = (
+    <NasDuplicateCleanupModal
+      visible={dupCleanupOpen}
+      nasCfg={nasCfg}
+      fotoSid={fotoSid}
+      presets={cameraPresets}
+      defaultScope={defaultDupScanScope}
+      mapAssetUri={mapAssetUri}
+      onRequestThumbs={handleGlobalOneStarThumbs}
+      onFotoSidRefreshed={(sid) => setFotoSid(sid)}
+      onOpenNasLogin={openNasModal}
+      onMarkedOneStarAssets={handleDupMarkedOneStarAssets}
+      onProceedToStageTwoCleanup={(assets) => {
+        setLastCleanupResult(null);
+        setCleanupCandidates(assets);
+        setCleanupModalOpen(true);
+      }}
+      onOpenGlobalOneStarCenter={() => setGlobalOneStarOpen(true)}
+      onClose={() => setDupCleanupOpen(false)}
+    />
   );
 
   const globalOneStarModalElement = (
@@ -10843,6 +10904,35 @@ export default function PhotoCullScreen() {
               <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
             </Pressable>
 
+            {/* 重复照片扫描与偏好去重入口（先扫目录差异与建议，按偏好标 1★，再走阶段二安全清理） */}
+            <Pressable
+              onPress={() => {
+                if (!fotoSid || !nasCfg.host) {
+                  openNasModal();
+                  return;
+                }
+                setDupCleanupOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="打开重复照片扫描与去重建议"
+              style={({ pressed }) => [
+                styles.stageTwoEntryCard,
+                { borderColor: AppTheme.accentWarm },
+                pressed && { opacity: 0.82 },
+              ]}
+            >
+              <Ionicons name="copy-outline" size={16} color={AppTheme.accentWarm} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.stageTwoEntryText, { color: AppTheme.accentWarm }]}>
+                  重复照片扫描与去重建议
+                </Text>
+                <Text style={styles.stageTwoEntrySub}>
+                  扫描跨目录重复 · 目录差异对比 · 按偏好标 1★ 再二次确认清理
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={15} color={AppTheme.accentWarm} />
+            </Pressable>
+
             {/* 场景一：空间切换 × 时间线/目录树/个人相册 × 状态筛选 */}
             <View style={styles.segRow}>
               {[
@@ -12379,6 +12469,7 @@ export default function PhotoCullScreen() {
       />
       {cleanupModalElement}
       {globalOneStarModalElement}
+      {dupCleanupModalElement}
       {photoInfoOverlayElement}
       {progressGridModalElement}
       <FloatingDebugOverlay hostScope="modal-screen" />
