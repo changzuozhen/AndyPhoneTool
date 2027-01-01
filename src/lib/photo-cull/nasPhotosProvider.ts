@@ -31,6 +31,9 @@ import {
 } from './cullEngine';
 import { analyzeNasPageRawDuplicates } from './duplicateDiagnostics';
 import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy';
+import {
+  buildGlobalOneStarFilterParams,
+} from './globalOneStarCleanupLogic';
 import type {
   CullAsset,
   CullSortOrder,
@@ -822,6 +825,364 @@ export interface DeleteNasPhotoGroupsResult {
   succeededAssetIds: string[];
   failedGroups: NasDeleteFailureItem[];
   refreshedSid?: string;
+  aborted?: boolean;
+}
+
+export interface GlobalOneStarSpaceFetchResult {
+  space: SynologyPhotosSpace;
+  rawItems: SynologyRawItem[];
+  serverTotalCount: number | null;
+  truncated: boolean;
+  filteredOutMismatchCount: number;
+  durationMs: number;
+  refreshedSid?: string;
+  error?: string;
+  errorCode?: number;
+}
+
+/**
+ * DSM 7.2+ / Synology Photos 1.9+ 全局 1★ 直查：
+ * - 走 SYNO.Foto(Team).Browse.Item list_with_filter / count_with_filter（rating=[1]）；
+ * - 严格按客户端 rating === 1 再次校验防异常过滤误返回；
+ * - 支持会话过期单次静默重登。
+ */
+export async function fetchGlobalOneStarRawItems(
+  cfg: NasServerConfig,
+  sid: string,
+  space: SynologyPhotosSpace,
+  options?: {
+    pageSize?: number;
+    maxItems?: number;
+    onSessionExpiredRelogin?: () => Promise<string | null>;
+  },
+): Promise<GlobalOneStarSpaceFetchResult> {
+  const startedAt = Date.now();
+  const baseUrl = buildNasBaseUrl(cfg);
+  const itemApi = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const version = negotiateSynologyApiVersion(apiInfo, itemApi, 2, 2);
+  const pageSize = Math.max(1, Math.min(500, options?.pageSize ?? 200));
+  const maxItems = Math.max(pageSize, options?.maxItems ?? 2000);
+  const gridThumbSize = selectNasGridThumbSize(cfg.resolvedRoute);
+
+  let activeSid = sid;
+  let refreshedSid: string | undefined;
+  let reloginAttempted = false;
+
+  const execForm = async <T>(params: Record<string, string>) => {
+    let resp = await postSynologyForm<T>(baseUrl, '/webapi/entry.cgi', params);
+    if (
+      !resp.success &&
+      isSynologySessionExpiredCode(resp.error?.code ?? -1) &&
+      !reloginAttempted &&
+      options?.onSessionExpiredRelogin
+    ) {
+      reloginAttempted = true;
+      const newSid = await options.onSessionExpiredRelogin();
+      if (newSid) {
+        activeSid = newSid;
+        refreshedSid = newSid;
+        resp = await postSynologyForm<T>(baseUrl, '/webapi/entry.cgi', {
+          ...params,
+          _sid: activeSid,
+        });
+      }
+    }
+    return resp;
+  };
+
+  try {
+    const countResp = await execForm<{ count?: number }>(
+      buildGlobalOneStarFilterParams({
+        space,
+        version,
+        sid: activeSid,
+        mode: 'count',
+      }),
+    );
+    const serverTotalCount =
+      countResp.success &&
+      typeof countResp.data?.count === 'number' &&
+      Number.isFinite(countResp.data.count)
+        ? Math.max(0, Math.floor(countResp.data.count))
+        : null;
+
+    if (serverTotalCount === 0) {
+      return {
+        space,
+        rawItems: [],
+        serverTotalCount: 0,
+        truncated: false,
+        filteredOutMismatchCount: 0,
+        durationMs: Date.now() - startedAt,
+        refreshedSid,
+      };
+    }
+
+    const rawItems: SynologyRawItem[] = [];
+    const seenIds = new Set<number>();
+    let offset = 0;
+    let truncated = false;
+    let filteredOutMismatchCount = 0;
+
+    while (rawItems.length < maxItems) {
+      const listResp = await execForm<{ list?: SynoBrowseItemRaw[] }>(
+        buildGlobalOneStarFilterParams({
+          space,
+          version,
+          sid: activeSid,
+          mode: 'list',
+          offset,
+          limit: pageSize,
+        }),
+      );
+      if (!listResp.success) {
+        const code = listResp.error?.code ?? -1;
+        return {
+          space,
+          rawItems,
+          serverTotalCount,
+          truncated: false,
+          filteredOutMismatchCount,
+          durationMs: Date.now() - startedAt,
+          refreshedSid,
+          errorCode: code,
+          error: mapSynologyError(code, 'foto', listResp.error?.errors),
+        };
+      }
+
+      const batch = listResp.data?.list ?? [];
+      for (const it of batch) {
+        if (seenIds.has(it.id)) continue;
+        seenIds.add(it.id);
+        const itemRating = it.additional?.rating ?? 0;
+        if (itemRating !== 1) {
+          filteredOutMismatchCount += 1;
+          continue;
+        }
+        const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+        const smallThumbUrl = buildSynologyThumbnailUrl({
+          baseUrl,
+          space,
+          itemId: it.id,
+          cacheKey,
+          sid: activeSid,
+          size: gridThumbSize,
+          ownerUserId: it.owner_user_id,
+        });
+        const xlPreviewUrl = buildSynologyThumbnailUrl({
+          baseUrl,
+          space,
+          itemId: it.id,
+          cacheKey,
+          sid: activeSid,
+          size: 'xl',
+          ownerUserId: it.owner_user_id,
+        });
+        rawItems.push({
+          id: it.id,
+          filename: it.filename,
+          filesize: it.filesize,
+          time: it.time,
+          type: it.type,
+          thumbnailUri: smallThumbUrl,
+          previewUri: xlPreviewUrl,
+          width: it.additional?.resolution?.width,
+          height: it.additional?.resolution?.height,
+          rating: itemRating,
+          folderId: it.folder_id,
+          ownerUserId: it.owner_user_id,
+        });
+      }
+
+      offset += batch.length;
+      if (batch.length < pageSize) break;
+      if (serverTotalCount !== null && offset >= serverTotalCount) break;
+      if (rawItems.length >= maxItems) {
+        truncated = true;
+        break;
+      }
+    }
+
+    return {
+      space,
+      rawItems,
+      serverTotalCount,
+      truncated,
+      filteredOutMismatchCount,
+      durationMs: Date.now() - startedAt,
+      refreshedSid,
+    };
+  } catch (err) {
+    return {
+      space,
+      rawItems: [],
+      serverTotalCount: null,
+      truncated: false,
+      filteredOutMismatchCount: 0,
+      durationMs: Date.now() - startedAt,
+      refreshedSid,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function getCurrentFotoUserId(
+  cfg: NasServerConfig,
+  sid: string,
+): Promise<number | null> {
+  try {
+    const baseUrl = buildNasBaseUrl(cfg);
+    const resp = await postSynologyForm<{ user_id?: number; id?: number }>(
+      baseUrl,
+      '/webapi/entry.cgi',
+      {
+        api: 'SYNO.Foto.UserInfo',
+        version: '1',
+        method: 'get',
+        _sid: sid,
+      },
+    );
+    if (!resp.success || !resp.data) return null;
+    const candidate = resp.data.user_id ?? resp.data.id;
+    return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
+      ? Math.floor(candidate)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 浅层 BFS 解析指定空间目标 folderId 的可读目录路径。
+ */
+export async function resolveNasFolderPathsMap(
+  cfg: NasServerConfig,
+  sid: string,
+  space: SynologyPhotosSpace,
+  targetFolderIds: ReadonlySet<number>,
+  options?: { maxFoldersWalked?: number; maxDepth?: number },
+): Promise<Map<number, string>> {
+  const map = new Map<number, string>();
+  if (targetFolderIds.size === 0) return map;
+
+  const maxWalked = options?.maxFoldersWalked ?? 600;
+  const maxDepth = options?.maxDepth ?? 6;
+  const queue: Array<{ id: number; path: string; depth: number }> = [
+    { id: 0, path: '/', depth: 0 },
+  ];
+  let walked = 0;
+
+  const allResolved = () => {
+    for (const id of targetFolderIds) {
+      if (!map.has(id)) return false;
+    }
+    return true;
+  };
+
+  while (queue.length > 0 && !allResolved() && walked < maxWalked) {
+    const cur = queue.shift()!;
+    if (cur.depth >= maxDepth) continue;
+    try {
+      const children = await listNasPhotoFolders(cfg, sid, {
+        space,
+        parentId: cur.id,
+        offset: 0,
+        limit: 500,
+      });
+      for (const ch of children) {
+        walked += 1;
+        const fullPath = cur.path === '/' ? `/${ch.name}` : `${cur.path}/${ch.name}`;
+        map.set(ch.id, fullPath);
+        if (walked < maxWalked) {
+          queue.push({ id: ch.id, path: fullPath, depth: cur.depth + 1 });
+        }
+      }
+    } catch {
+      // 跳过无权限或读取失败的目录节点
+    }
+  }
+  return map;
+}
+
+/**
+ * 拉取指定目录内完整原始条目（用于按同词干核对并展开副文件及其各自星级）。
+ */
+export async function fetchNasFolderRawItemsForExpansion(
+  cfg: NasServerConfig,
+  sid: string,
+  space: SynologyPhotosSpace,
+  folderId: number,
+  options?: { limitPerPage?: number; maxPages?: number },
+): Promise<SynologyRawItem[]> {
+  const baseUrl = buildNasBaseUrl(cfg);
+  const itemApi = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const version = negotiateSynologyApiVersion(apiInfo, itemApi, 4, 2);
+  const gridThumbSize = selectNasGridThumbSize(cfg.resolvedRoute);
+  const limit = Math.max(1, Math.min(500, options?.limitPerPage ?? 500));
+  const maxPages = Math.max(1, options?.maxPages ?? 8);
+  const items: SynologyRawItem[] = [];
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const offset = page * limit;
+    const resp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+      baseUrl,
+      '/webapi/entry.cgi',
+      {
+        api: itemApi,
+        version,
+        method: 'list',
+        folder_id: String(folderId),
+        offset: String(offset),
+        limit: String(limit),
+        additional: '["resolution","rating","thumbnail"]',
+        _sid: sid,
+      },
+    );
+    if (!resp.success) {
+      break;
+    }
+    const batch = resp.data?.list ?? [];
+    for (const it of batch) {
+      const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+      const smallThumbUrl = buildSynologyThumbnailUrl({
+        baseUrl,
+        space,
+        itemId: it.id,
+        cacheKey,
+        sid,
+        size: gridThumbSize,
+        ownerUserId: it.owner_user_id,
+      });
+      const xlPreviewUrl = buildSynologyThumbnailUrl({
+        baseUrl,
+        space,
+        itemId: it.id,
+        cacheKey,
+        sid,
+        size: 'xl',
+        ownerUserId: it.owner_user_id,
+      });
+      items.push({
+        id: it.id,
+        filename: it.filename,
+        filesize: it.filesize,
+        time: it.time,
+        type: it.type,
+        thumbnailUri: smallThumbUrl,
+        previewUri: xlPreviewUrl,
+        width: it.additional?.resolution?.width,
+        height: it.additional?.resolution?.height,
+        rating: it.additional?.rating ?? 0,
+        folderId: it.folder_id ?? folderId,
+        ownerUserId: it.owner_user_id,
+      });
+    }
+    if (batch.length < limit) break;
+  }
+
+  return items;
 }
 
 /**
@@ -836,6 +1197,8 @@ export async function deleteNasPhotoGroups(
   groups: readonly NasCleanupGroupItem[],
   options?: {
     onSessionExpiredRelogin?: () => Promise<string | null>;
+    onProgress?: (info: { done: number; total: number; currentTitle: string }) => void;
+    abortSignal?: { aborted: boolean };
   },
 ): Promise<DeleteNasPhotoGroupsResult> {
   const baseUrl = buildNasBaseUrl(cfg);
@@ -849,8 +1212,15 @@ export async function deleteNasPhotoGroups(
   let failedCount = 0;
   const succeededAssetIds: string[] = [];
   const failedGroups: NasDeleteFailureItem[] = [];
+  let aborted = false;
 
-  for (const g of groups) {
+  for (let idx = 0; idx < groups.length; idx += 1) {
+    if (options?.abortSignal?.aborted) {
+      aborted = true;
+      break;
+    }
+    const g = groups[idx];
+    options?.onProgress?.({ done: idx, total: groups.length, currentTitle: g.title });
     if (g.itemIds.length === 0) {
       failedCount += 1;
       failedGroups.push({
@@ -940,5 +1310,6 @@ export async function deleteNasPhotoGroups(
     succeededAssetIds,
     failedGroups,
     refreshedSid,
+    aborted,
   };
 }

@@ -79,6 +79,7 @@ import {
   type CloudSyncStatusDisplay,
 } from '@/components/photo-cull/DeckProgressGridModal';
 import { FaceInspectFloatingPill } from '@/components/photo-cull/FaceInspectFloatingPill';
+import { GlobalOneStarCenterModal } from '@/components/photo-cull/GlobalOneStarCenterModal';
 import { NasOneStarCleanupModal } from '@/components/photo-cull/NasOneStarCleanupModal';
 import { NasScopeBrowserModal } from '@/components/photo-cull/NasScopeBrowserModal';
 import {
@@ -645,6 +646,8 @@ export default function PhotoCullScreen() {
   const [postCommitStarBatchDone, setPostCommitStarBatchDone] = useState(false);
   const [postCommitOneStarAssets, setPostCommitOneStarAssets] = useState<CullAsset[]>([]);
   const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
+  const [globalOneStarOpen, setGlobalOneStarOpen] = useState(false);
+  const [globalOneStarBadgeCount, setGlobalOneStarBadgeCount] = useState<number | null>(null);
   const [cleanupCandidates, setCleanupCandidates] = useState<CullAsset[]>([]);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [lastCleanupResult, setLastCleanupResult] =
@@ -5447,6 +5450,89 @@ export default function PhotoCullScreen() {
       nasCfg,
       openNasModal,
     ],
+  );
+
+  const handleGlobalOneStarDeleted = useCallback(
+    (deletedIds: string[], deletedFileCount: number, freedBytes: number) => {
+      if (deletedIds.length === 0) return;
+      const removedSet = new Set(deletedIds);
+      setPostCommitOneStarAssets((prev) => prev.filter((a) => !removedSet.has(a.id)));
+      setAllAssets((prev) => prev.filter((a) => !removedSet.has(a.id)));
+      setOwnedDeck((prev) => {
+        if (prev.source !== 'synology') return prev;
+        const nextAssets = prev.deck.assets.filter((a) => !removedSet.has(a.id));
+        return {
+          ...prev,
+          deck: {
+            ...prev.deck,
+            assets: nextAssets,
+            currentIndex: Math.min(prev.deck.currentIndex, nextAssets.length),
+          },
+        };
+      });
+      setCommitNotice(
+        `全局 1★ 已清理 ${deletedIds.length} 组（${deletedFileCount} 个文件），释放 ${formatBytes(freedBytes)}`,
+      );
+    },
+    [],
+  );
+
+  const handleGlobalOneStarRatingUpdated = useCallback(
+    (asset: CullAsset, nextRating: number) => {
+      const targetIds = new Set(asset.synologyItemIds ?? []);
+      setAllAssets((prev) =>
+        prev.map((it) => {
+          const hit =
+            it.id === asset.id ||
+            (targetIds.size > 0 && (it.synologyItemIds ?? []).some((id) => targetIds.has(id)));
+          return hit ? { ...it, rating: nextRating } : it;
+        }),
+      );
+      if (nextRating !== 1) {
+        setPostCommitOneStarAssets((prev) =>
+          prev.filter(
+            (it) =>
+              it.id !== asset.id &&
+              !(targetIds.size > 0 && (it.synologyItemIds ?? []).some((id) => targetIds.has(id))),
+          ),
+        );
+      }
+    },
+    [],
+  );
+
+  const handleGlobalOneStarSummaryUpdate = useCallback(
+    ({ groupCount }: { groupCount: number }) => {
+      setGlobalOneStarBadgeCount(groupCount);
+    },
+    [],
+  );
+
+  const handleGlobalOneStarThumbs = useCallback(
+    (targets: CullAsset[]) => {
+      void resolveThumbBatch(targets, 'thumb');
+    },
+    [resolveThumbBatch],
+  );
+
+  const globalOneStarModalElement = (
+    <GlobalOneStarCenterModal
+      visible={globalOneStarOpen}
+      nasCfg={nasCfg}
+      fotoSid={fotoSid}
+      presets={cameraPresets}
+      pendingMutations={activeSourcePending}
+      mapAssetUri={mapAssetUri}
+      onRequestThumbs={handleGlobalOneStarThumbs}
+      onFotoSidRefreshed={(sid) => setFotoSid(sid)}
+      onOtpRequired={(msg) => enterNasOtpStep(msg)}
+      onOpenNasLogin={openNasModal}
+      onOpenPendingReview={() => setViewMode('review')}
+      onAssetsDeleted={handleGlobalOneStarDeleted}
+      onAssetRatingUpdated={handleGlobalOneStarRatingUpdated}
+      onSummaryUpdate={handleGlobalOneStarSummaryUpdate}
+      onClose={() => setGlobalOneStarOpen(false)}
+    />
   );
 
   const cleanupModalElement = (
@@ -10728,6 +10814,35 @@ export default function PhotoCullScreen() {
 
         {source === 'synology' && (
           <View style={styles.nasSpacePanel}>
+            {/* 全局 1★ 清理中心入口（跨个人与共享空间直查 rating=1，不受单预设护栏隐藏） */}
+            <Pressable
+              onPress={() => {
+                if (!fotoSid || !nasCfg.host) {
+                  openNasModal();
+                  return;
+                }
+                setGlobalOneStarOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="打开全局 1★ 清理中心"
+              style={({ pressed }) => [
+                styles.stageTwoEntryCard,
+                pressed && { opacity: 0.82 },
+              ]}
+            >
+              <Ionicons name="trash-bin-outline" size={16} color={AppTheme.danger} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.stageTwoEntryText}>
+                  全局 1★ 清理中心
+                  {globalOneStarBadgeCount !== null ? `（${globalOneStarBadgeCount} 组）` : ''}
+                </Text>
+                <Text style={styles.stageTwoEntrySub}>
+                  跨个人与共享空间 · 服务端直查 rating=1 · 展开副文件二次确认
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
+            </Pressable>
+
             {/* 场景一：空间切换 × 时间线/目录树/个人相册 × 状态筛选 */}
             <View style={styles.segRow}>
               {[
@@ -12263,6 +12378,7 @@ export default function PhotoCullScreen() {
         onConfirm={() => void handleConfirmNasLogout()}
       />
       {cleanupModalElement}
+      {globalOneStarModalElement}
       {photoInfoOverlayElement}
       {progressGridModalElement}
       <FloatingDebugOverlay hostScope="modal-screen" />

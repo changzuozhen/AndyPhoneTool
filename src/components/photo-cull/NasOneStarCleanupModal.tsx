@@ -42,6 +42,22 @@ interface Props {
   onRescueThreeStar?: (asset: CullAsset) => void;
   onPreviewAsset?: (asset: CullAsset) => void;
   onClose: () => void;
+  allowRescueWhenGuarded?: boolean;
+  initialUnselectedIds?: ReadonlySet<string>;
+  conflictMetaByAssetId?: Readonly<
+    Record<
+      string,
+      {
+        conflict?: 'none' | 'zero_star' | 'high_star';
+        detail?: string | null;
+        isOtherOwner?: boolean;
+        space?: 'personal' | 'shared';
+      }
+    >
+  >;
+  progress?: { done: number; total: number; currentTitle: string } | null;
+  onAbort?: () => void;
+  titleText?: string;
 }
 
 export function NasOneStarCleanupModal({
@@ -55,13 +71,19 @@ export function NasOneStarCleanupModal({
   onRescueThreeStar,
   onPreviewAsset,
   onClose,
+  allowRescueWhenGuarded = false,
+  initialUnselectedIds,
+  conflictMetaByAssetId,
+  progress = null,
+  onAbort,
+  titleText = '阶段二 · 清理 1★ 淘汰照片',
 }: Props) {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
   const [selectedMap, setSelectedMap] = useState<Record<string, boolean>>({});
   const [recycleAcknowledged, setRecycleAcknowledged] = useState(false);
 
-  // 打开弹窗或候选集更新时，默认勾选当前全部待清理组；若新增了之前未见过的组则重置勾选确认防盲点
+  // 打开弹窗或候选集更新时，默认勾选当前全部待清理组（排除 initialUnselectedIds 指定的冲突组）
   useEffect(() => {
     if (!visible) {
       setRecycleAcknowledged(false);
@@ -74,7 +96,7 @@ export function NasOneStarCleanupModal({
         if (item.id in prev) {
           next[item.id] = prev[item.id];
         } else {
-          next[item.id] = true;
+          next[item.id] = !initialUnselectedIds?.has(item.id);
           addedNew = true;
         }
       }
@@ -83,12 +105,21 @@ export function NasOneStarCleanupModal({
       }
       return next;
     });
-  }, [candidates, visible]);
+  }, [candidates, initialUnselectedIds, visible]);
 
-  const manifest = useMemo(
-    () => buildNasCleanupManifest(candidates, selectedMap),
-    [candidates, selectedMap],
-  );
+  const manifest = useMemo(() => {
+    const built = buildNasCleanupManifest(candidates, selectedMap);
+    if (conflictMetaByAssetId) {
+      for (const g of built.groups) {
+        const meta = conflictMetaByAssetId[g.assetId];
+        if (meta) {
+          g.siblingConflict = meta.conflict;
+          g.isOtherOwner = meta.isOtherOwner;
+        }
+      }
+    }
+    return built;
+  }, [candidates, conflictMetaByAssetId, selectedMap]);
 
   const allSelected = candidates.length > 0 && manifest.groupCount === candidates.length;
   const confirmEnabled = canConfirmNasCleanup({
@@ -139,7 +170,7 @@ export function NasOneStarCleanupModal({
               <View style={styles.dangerIconBadge}>
                 <Ionicons name="warning" size={16} color={AppTheme.danger} />
               </View>
-              <Text style={styles.title}>阶段二 · 清理 1★ 淘汰照片</Text>
+              <Text style={styles.title}>{titleText}</Text>
             </View>
             <Pressable
               onPress={onClose}
@@ -199,6 +230,7 @@ export function NasOneStarCleanupModal({
                 <Text style={styles.receiptHeadline}>
                   已清理 {lastResult.succeededCount} 组（{lastResult.succeededFileCount} 个文件），释放{' '}
                   {formatBytes(lastResult.freedBytes)}
+                  {lastResult.aborted ? ' · 已中止' : ''}
                   {lastResult.failedCount > 0 ? ` · 失败 ${lastResult.failedCount} 组` : ''}
                 </Text>
               </View>
@@ -236,6 +268,9 @@ export function NasOneStarCleanupModal({
                 const checked = Boolean(selectedMap[cand.id]);
                 const mapped = mapAssetUri(cand);
                 const failedEntry = lastResult?.failedGroups.find((f) => f.assetId === cand.id);
+                const meta = conflictMetaByAssetId?.[cand.id];
+                const isHighConflict = meta?.conflict === 'high_star';
+                const isZeroConflict = meta?.conflict === 'zero_star';
 
                 return (
                   <Pressable
@@ -244,6 +279,8 @@ export function NasOneStarCleanupModal({
                     style={[
                       styles.groupCard,
                       checked && styles.groupCardSelected,
+                      isHighConflict && styles.groupCardHighConflict,
+                      isZeroConflict && !isHighConflict && styles.groupCardZeroConflict,
                       failedEntry && styles.groupCardFailed,
                     ]}
                   >
@@ -278,10 +315,16 @@ export function NasOneStarCleanupModal({
                           {group.title}
                         </Text>
                         <Text style={styles.groupSub} numberOfLines={1}>
+                          {meta?.space === 'personal'
+                            ? '个人 · '
+                            : meta?.space === 'shared'
+                              ? '共享 · '
+                              : ''}
                           {group.subtitle} · 合计 {formatBytes(group.totalBytes)}
+                          {meta?.isOtherOwner ? ' · 非本人' : ''}
                         </Text>
                       </View>
-                      {onRescueThreeStar && !starOnlyGuard ? (
+                      {onRescueThreeStar && (!starOnlyGuard || allowRescueWhenGuarded) ? (
                         <Pressable
                           onPress={(e) => {
                             e.stopPropagation?.();
@@ -302,25 +345,64 @@ export function NasOneStarCleanupModal({
                       ) : null}
                     </View>
 
+                    {(isHighConflict || isZeroConflict) && meta?.detail ? (
+                      <View
+                        style={[
+                          styles.conflictBanner,
+                          isHighConflict ? styles.conflictBannerHigh : styles.conflictBannerZero,
+                        ]}
+                      >
+                        <Ionicons
+                          name={isHighConflict ? 'warning' : 'alert-circle-outline'}
+                          size={13}
+                          color={isHighConflict ? AppTheme.danger : AppTheme.accentWarm}
+                        />
+                        <Text
+                          style={[
+                            styles.conflictBannerText,
+                            { color: isHighConflict ? AppTheme.danger : AppTheme.accentWarm },
+                          ]}
+                        >
+                          {meta.detail}
+                        </Text>
+                      </View>
+                    ) : null}
+
                     {/* 展开显示组内全部连带文件（.JPG / .ARW / .MP4 / M01.XML） */}
                     <View style={styles.fileListBox}>
-                      {group.files.map((file) => (
-                        <View key={`${cand.id}-${file.id}-${file.filename}`} style={styles.fileRow}>
-                          <Ionicons
-                            name="document-outline"
-                            size={12}
-                            color={AppTheme.textSecondary}
-                          />
-                          <Text style={styles.fileName} numberOfLines={1} ellipsizeMode="middle">
-                            {file.filename}
-                          </Text>
-                          <Text style={styles.fileSize}>
-                            {file.filesize > 0
-                              ? formatCompactSize(file.filesize, false)
-                              : `#${file.id}`}
-                          </Text>
-                        </View>
-                      ))}
+                      {group.files.map((file) => {
+                        const star = typeof file.rating === 'number' ? file.rating : undefined;
+                        const starHigh = star !== undefined && star >= 2;
+                        const starZero = star !== undefined && star <= 0;
+                        return (
+                          <View key={`${cand.id}-${file.id}-${file.filename}`} style={styles.fileRow}>
+                            <Ionicons
+                              name="document-outline"
+                              size={12}
+                              color={AppTheme.textSecondary}
+                            />
+                            <Text style={styles.fileName} numberOfLines={1} ellipsizeMode="middle">
+                              {file.filename}
+                            </Text>
+                            {star !== undefined ? (
+                              <Text
+                                style={[
+                                  styles.fileStarTag,
+                                  starHigh && styles.fileStarTagHigh,
+                                  starZero && styles.fileStarTagZero,
+                                ]}
+                              >
+                                {star}★
+                              </Text>
+                            ) : null}
+                            <Text style={styles.fileSize}>
+                              {file.filesize > 0
+                                ? formatCompactSize(file.filesize, false)
+                                : `#${file.id}`}
+                            </Text>
+                          </View>
+                        );
+                      })}
                     </View>
 
                     {failedEntry && (
@@ -363,6 +445,34 @@ export function NasOneStarCleanupModal({
                     </View>
                     <Text style={styles.ackText}>我已确认文件清单与 DSM 回收站状态</Text>
                   </Pressable>
+
+                  {busy && progress ? (
+                    <View style={styles.progressBarBox}>
+                      <View style={styles.progressTopRow}>
+                        <Text style={styles.progressText} numberOfLines={1}>
+                          进度 {progress.done}/{progress.total} · {progress.currentTitle}
+                        </Text>
+                        {onAbort ? (
+                          <Pressable onPress={onAbort} hitSlop={6} style={styles.abortBtn}>
+                            <Text style={styles.abortBtnText}>中止</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                      <View style={styles.progressTrack}>
+                        <View
+                          style={[
+                            styles.progressFill,
+                            {
+                              width: `${Math.min(
+                                100,
+                                Math.round((progress.done / Math.max(1, progress.total)) * 100),
+                              )}%`,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+                  ) : null}
 
                   <View style={styles.actionRow}>
                     <Pressable
@@ -546,6 +656,13 @@ const styles = StyleSheet.create({
   groupCardSelected: {
     borderColor: 'rgba(255,107,107,0.48)',
   },
+  groupCardZeroConflict: {
+    borderColor: 'rgba(255,179,71,0.5)',
+  },
+  groupCardHighConflict: {
+    borderColor: 'rgba(255,107,107,0.72)',
+    backgroundColor: 'rgba(255,107,107,0.05)',
+  },
   groupCardFailed: {
     borderColor: AppTheme.danger,
     backgroundColor: 'rgba(255,107,107,0.06)',
@@ -591,6 +708,85 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
+  },
+  fileStarTag: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: AppTheme.textSecondary,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 5,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    fontVariant: ['tabular-nums'],
+  },
+  fileStarTagZero: {
+    color: AppTheme.accentWarm,
+    backgroundColor: 'rgba(255,179,71,0.14)',
+  },
+  fileStarTagHigh: {
+    color: AppTheme.danger,
+    backgroundColor: 'rgba(255,107,107,0.18)',
+  },
+  conflictBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  conflictBannerZero: {
+    backgroundColor: 'rgba(255,179,71,0.09)',
+    borderColor: 'rgba(255,179,71,0.4)',
+  },
+  conflictBannerHigh: {
+    backgroundColor: 'rgba(255,107,107,0.1)',
+    borderColor: 'rgba(255,107,107,0.45)',
+  },
+  conflictBannerText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  progressBarBox: {
+    gap: 5,
+    paddingVertical: 4,
+  },
+  progressTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  progressText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  abortBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.45)',
+    backgroundColor: 'rgba(255,179,71,0.12)',
+  },
+  abortBtnText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  progressTrack: {
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    backgroundColor: AppTheme.danger,
   },
   groupFailReason: {
     color: AppTheme.danger,

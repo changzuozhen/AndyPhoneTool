@@ -84,6 +84,7 @@ const QUICK_ROUTES = [
   '/tools/storage-center',
   '/tools/design-system',
   '/tools/nas-sync-probe',
+  '/tools/synology-api-lab',
 ];
 
 export interface FloatingDebugOverlayProps {

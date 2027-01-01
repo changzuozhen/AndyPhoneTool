@@ -68,6 +68,8 @@ export interface SynologyGroupFileMember {
   id: number;
   filename: string;
   filesize: number;
+  rating?: number;
+  ownerUserId?: number;
 }
 
 export interface CullAsset {
@@ -90,6 +92,7 @@ export interface CullAsset {
   sidecarBadges?: string[];
   synologyItemIds?: number[];
   synologyFiles?: SynologyGroupFileMember[];
+  ownerUserId?: number;
   rating?: number;
   burstGroupId?: string;
   burstIndex?: number;
@@ -107,6 +110,8 @@ export interface NasCleanupGroupItem {
   itemIds: number[];
   files: SynologyGroupFileMember[];
   totalBytes: number;
+  siblingConflict?: 'none' | 'zero_star' | 'high_star';
+  isOtherOwner?: boolean;
 }
 
 export interface NasCleanupManifest {

@@ -2432,10 +2432,17 @@ export default function GlobalSettingsScreen() {
               </View>
               <InteractiveRow
                 title="NAS 同步与星级过滤验证"
-                subtitle="执行 P1–P10 只读探测并落盘报告，用于收口 TODO 待确认项"
+                subtitle="执行 P1–P11 只读探测并落盘报告，用于收口 TODO 待确认项"
                 icon="flask-outline"
                 trailing="chevron"
                 onPress={() => router.push('/tools/nas-sync-probe' as Href)}
+              />
+              <InteractiveRow
+                title="Synology API 调试台"
+                subtitle="已验证只读 API 契约清单、单接口实测与避坑指南"
+                icon="code-slash-outline"
+                trailing="chevron"
+                onPress={() => router.push('/tools/synology-api-lab' as Href)}
               />
             </View>
           ) : null}

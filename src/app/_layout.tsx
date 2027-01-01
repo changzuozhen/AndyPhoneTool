@@ -257,6 +257,7 @@ export default function RootLayout() {
           <Stack.Screen name="tools/slingshot-lab" options={{ headerShown: false }} />
           <Stack.Screen name="tools/design-system" options={{ headerShown: false }} />
           <Stack.Screen name="tools/nas-sync-probe" options={{ headerShown: false }} />
+          <Stack.Screen name="tools/synology-api-lab" options={{ headerShown: false }} />
           <Stack.Screen
             name="tools/storage-center"
             options={{ headerShown: false, presentation: 'modal' }}

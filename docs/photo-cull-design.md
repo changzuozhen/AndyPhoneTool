@@ -384,6 +384,8 @@ export interface FaceDetectionResult {
 
 ## 7. Synology Photos API 接口契约
 
+> 完整实测版本矩阵、耗时基准、避坑清单（含 `album_id` 越界与 `folder=[id]` 规则）与开源参考见：[synology-photos-api-reference.md](./synology-photos-api-reference.md) 及 App 内调试页 `/tools/synology-api-lab`、`/tools/nas-sync-probe`。
+
 个人空间统一使用 `SYNO.Foto.*`，共享空间统一使用 `SYNO.FotoTeam.*`（均通过 `/webapi/entry.cgi` + 无 Cookie `_sid` 模式调用，复用 `nasKeychain.ts` TLS Pinning 与自动重登）：
 
 | 能力 | 个人 / 共享 API | 关键参数与说明 |

@@ -192,7 +192,10 @@ export function groupSynologyStemAssets(
         id: it.id,
         filename: it.filename,
         filesize: Math.max(0, it.filesize || 0),
+        rating: it.rating ?? 0,
+        ...(typeof it.ownerUserId === 'number' ? { ownerUserId: it.ownerUserId } : {}),
       })),
+      ...(typeof primary.ownerUserId === 'number' ? { ownerUserId: primary.ownerUserId } : {}),
       rating: maxRating,
       focusPoint,
       subtitle: primary.folderPath || (primarySpace === 'personal' ? '个人空间' : '共享空间'),
@@ -2026,6 +2029,8 @@ export function expandSynologyGroupFiles(asset: CullAsset): SynologyGroupFileMem
       id: f.id,
       filename: f.filename,
       filesize: Math.max(0, f.filesize || 0),
+      ...(typeof f.rating === 'number' ? { rating: f.rating } : {}),
+      ...(typeof f.ownerUserId === 'number' ? { ownerUserId: f.ownerUserId } : {}),
     }));
   }
   const ids = asset.synologyItemIds ?? [];
