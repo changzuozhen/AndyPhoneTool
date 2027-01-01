@@ -58,6 +58,8 @@ iPadOS 27.3 模拟器下，`xcrun simctl openurl` 会触发 SpringBoard `AlertIt
 
 ## 4. `aptool diag` 命令集
 
+> **排查规范**：`AGENTS.md` 第 5 条已明确要求，在已连接真机上排查截图、异常或性能问题时，先通过 `npm run tool -- diag pull` / `snapshot`（或 `tail`）拉取实时日志与状态快照，以真实 `routeKind`、错误码和事件时间线为准再下结论。
+
 - `aptool diag pull`：拉取设备端 `logs-current.jsonl` / `logs-prev.jsonl` / `state-snapshot.json` 到 `.aptool/diag/<timestamp>/`。
 - `aptool diag snapshot`：触发远端或读取最新状态快照。
 - `aptool diag mark <label>`：写入锚点标记（通过邮箱 RPC 或 `debug-ctl` URL）。

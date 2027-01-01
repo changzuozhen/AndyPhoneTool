@@ -83,6 +83,9 @@
     - 实测 44 MB 同分辨率 JPG 两侧出现 `~54 KB`（`0.12%`）微小体积差（疑为星标 / EXIF / XMP 元数据差异）；重复去重逻辑需区分微小元数据差（`<1%` 且 `<=256KB`）与实质修图差异，且预览大图需按需走 `size=xl` 而非复用 `sm/m` 缩略图。
 14. **共享相册 `Browse.Item.list` 与 `SYNO.Foto.Thumbnail` 的 `passphrase` 策略不同**
     - `Browse.Item.list` 规定 `album_id` 与 `passphrase` 严格互斥（同传触发 120），但 `SYNO.Foto.Thumbnail` 不传 `album_id`；当共享相册包含其他成员（不同 `owner_user_id`）上传的照片时，即使列表用 `album_id` 请求成功，缩略图/预览图 URL 仍需携带 `passphrase`（并在回退链末尾保留无 `passphrase` 兜底候选）。
+15. **视频串流候选（`Download` vs `Streaming`）、`unit_id` 回退与 `video_meta` 降级**
+    - 播放视频时按路由择优：`lan`/`direct` 优先 `Download` → `Streaming`，`relay` 优先 `Streaming` → `Download`；缩略图/封面结合 `additional.thumbnail` 的 `sm`/`m`/`xl` 就绪状态，按 `unit_id` → `itemId` 组织回退链。
+    - `Browse.Item.get` 请求 `video_meta` 提取时长时若遇 DSM `120`，需缓存并自动降级后续请求字段。
 
 ---
 

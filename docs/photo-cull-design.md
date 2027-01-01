@@ -735,6 +735,22 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
   - `src/lib/photo-cull/duplicateDiagnostics.ts`：`cull.nas.page_diag` 补充 `ownerCounts` 与 `thumbPassphraseEnabled`。
 - **验证与安装记录**：`npm run verify`（TypeScript + 233/233 单测）通过，已推送 `origin/main`（`5f50c18`）；已构建最新离线 iOS Release 包并覆盖安装到两台在线真机（iPhone 与 iPad，无在线 Android 真机），iPhone 自动拉起时因锁屏跳过、解锁即用，工作区与 `icon status` 收尾干净。
 
+### 15.6 视频封面回退、毒缓存防御、loopback Range 串流与方案 B 内联交互（`91669e5` / `c42be95`）
+
+继 `5f50c18` 补齐共享相册缩略图 `passphrase` 与脱敏诊断日志后，`91669e5` 与 `c42be95` 进一步收口视频封面可靠性、高速串流播放与内联视频滑卡手势体验：
+
+- **视频封面可靠性与毒缓存防御（`91669e5`）**：
+  - `downloadToCacheAsync` 拦截 JSON / HTML / 文本及以 `{` / `[` 开头的 HTTP 200 毒缓存响应（抛 `INVALID_CONTENT_TYPE`），并自动清理历史遗留的毒缓存 `.img` 文件；失败错误透出 `HTTP_<status>`、`contentType` 与脱敏片段。
+  - 基于 `additional.thumbnail` 的 `sm`/`m`/`xl` 就绪状态与 `unit_id` → `itemId` 回退链解析封面候选；提取 `video_meta` 时长并在遇 DSM `120` 时自动降级缓存。
+  - `slidingWindowPrefetch` 提升当前可见 `±4` 胶片缩略图优先级；暗房占位配合 iOS `AVAssetImageGenerator` 懒抽帧补齐缺失视频封面。
+- **高速 loopback Range 串流播放（`91669e5`）**：
+  - 集成 `expo-video@~58.0.14` 与原生 `NasLoopbackStreamProxy.swift`：仅监听 `127.0.0.1` 临时端口，使用 24 字节不透明 Token（绝不暴露 `_sid`），支持 `GET`/`HEAD` 与 `Range`/`If-Range` 分段串流、`NasServerTrustDelegate` TLS 证书固定、512 KB/128 KB 背压及客户端断连立即取消上游请求。
+  - 按连接路由动态排列候选：`lan` / `direct` 优先 `Download` → `Streaming`；`relay` 优先 `Streaming` → `Download`。
+- **方案 B 内联视频极简交互（`c42be95`）**：
+  - `DeckVideoPlayer` 内联渲染于卡片 `GestureDetector` 内部（`pointerEvents="none"`、`nativeControls={false}`），避免原生控件劫持滑卡手势；播放、暂停、结束全程保持四向滑卡可用。
+  - 外部挂载 `DeckVideoInlineControls`：安全区避让顶栏（位于状态栏与相册标题下方）、位于胶片条/操作坞上方的紧凑底部进度条胶囊、中央轻点切换播放/暂停/重播，以及一键全屏打开系统原生播放器控件。
+- **验证与安装记录**：`npm run verify`（233/233 单测）通过，已推送 `origin/main`（`91669e5`、`c42be95`）；iOS Release 构建 0 错误并覆盖安装至两台在线真机（`Andy iPhone13`、`changzuozhen的iPad`）。
+
 ---
 
 ## 相关实测与收口文档
