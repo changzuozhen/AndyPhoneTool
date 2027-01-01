@@ -751,6 +751,22 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
   - 外部挂载 `DeckVideoInlineControls`：安全区避让顶栏（位于状态栏与相册标题下方）、位于胶片条/操作坞上方的紧凑底部进度条胶囊、中央轻点切换播放/暂停/重播，以及一键全屏打开系统原生播放器控件。
 - **验证与安装记录**：`npm run verify`（233/233 单测）通过，已推送 `origin/main`（`91669e5`、`c42be95`）；iOS Release 构建 0 错误并覆盖安装至两台在线真机（`Andy iPhone13`、`changzuozhen的iPad`）。
 
+### 15.7 悬浮验脸胶囊防退避隐藏与同卡刷新保护（`2cfb980`）
+
+- **现象**：悬浮 HUD 模式下（`hudAutoFadeOnInteract` 默认开启），先点右下角「验脸」后，「追脸」开关一闪而过消失、无法点击。
+- **双层根因（录屏逐帧 + 真机日志）**：
+  - 主因（录屏确认）：点「验脸 2」后胶囊确实切换为 `1/2 ▶ | 追脸 | ×`，但验脸放大触发 `zoomSV > 1.05` → `hudEvading = true` → `floatingHudLayer` 在 120 ms 内淡出到 `opacity: 0` 并置 `pointerEvents: 'none'`。原悬浮版 `<FaceInspectFloatingPill />` 嵌套在 `floatingHudLayer` 内，导致整颗胶囊随顶底栏一起淡出禁用（`ZoomMinimap` 与倍率重置胶囊在该层之外所以仍可见）。
+  - 叠加隐患（日志 + 代码确认）：原 `photo-cull.tsx` 的切卡重置 `useEffect` 将 `currentAssetFaces` 与 `isCurrentDetecting` 放入依赖，同卡上粗检→精检更新或检测队列结束（如早期包 `aa9d221` 上共享相册缺 `passphrase` 引发 `141` 条 `nas.vision.fail (HTTP_ERROR)`）时，若 `zoomLockMode !== 'face_track' && !preserveFaceInspectAcrossStepRef.current` 会无条件把 `faceInspectState.active` 清回 `false`。
+- **修复要点（`2cfb980`）**：
+  - `src/app/tools/photo-cull.tsx`：将悬浮版 `<FaceInspectFloatingPill />` 移出 `floatingHudLayer`，挂载为同级独立层 `floatingFacePillLayer`（`zIndex: 34`，位于 `floatingHudLayer: 30` 与 `floatingMinimapWrap: 35` 之间），在 `faceInspectState.active || hudVisible || hudEvading` 时保持可见可点（拖拽卡片时仍由胶囊自身平滑淡出）。
+  - `src/app/tools/photo-cull.tsx`：新增 `prevFaceInspectAssetIdRef`，区分切卡与同卡人脸结果刷新；同卡更新时保留已手动开启的验脸态（有脸仅 clamp `faceIndex`，仅在 `!isCurrentDetecting && currentAssetFaces.length === 0` 时退出）。
+  - 补充轻量动作埋点：`cull.face.inspect`、`cull.face.track_toggle`、`cull.face.exit`（仅含索引、人脸数、精度、来源与目标模式，无敏感信息）。
+  - `tests/photo-cull-face-burst-guide.test.mts`：新增回归测试，断言悬浮胶囊位于 `floatingHudLayer` 之外且保留同卡刷新保护逻辑。
+- **验证与安装记录**：
+  - `npm run verify`（`tsc --noEmit` + `@andyphonetool/aptool` 类型检查 + `241/241` 单测）通过，已推送 `origin/main`（`2cfb980`）。
+  - 基于 `2cfb980` 构建离线 iOS Release 包并覆盖安装至两台在线真机（iPad 与 iPhone 均安装成功；iPhone 自动拉起时因锁屏跳过、解锁即用）。
+  - 早期 iPad 包（`aa9d221`）出现的共享相册 `nas.vision.fail (HTTP_ERROR)` 在 `5f50c18` 补齐缩略图 `passphrase` 后，于后续真机包（`c42be95`）日志快照确认已清零（`prefetchStats.failedCount = 0`）。
+
 ---
 
 ## 相关实测与收口文档
