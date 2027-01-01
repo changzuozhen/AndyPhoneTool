@@ -308,6 +308,7 @@ final class PerfHudOverlayView: UIView {
   private(set) var isCollapsedToDot = false
   private(set) var activeAlertCount = 0
 
+  private var singleTapGesture: UITapGestureRecognizer?
   var onTapToggleCard: (() -> Void)?
   var onDoubleTapCycleLayout: (() -> Void)?
 
@@ -394,8 +395,13 @@ final class PerfHudOverlayView: UIView {
     let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap))
     doubleTap.numberOfTapsRequired = 2
     singleTap.require(toFail: doubleTap)
+    singleTapGesture = singleTap
     addGestureRecognizer(singleTap)
     addGestureRecognizer(doubleTap)
+  }
+
+  func requireSingleTapToFail(_ gesture: UIGestureRecognizer) {
+    singleTapGesture?.require(toFail: gesture)
   }
 
   private func makeSparkContainer(title: String, view: PerfHudSparklineView) -> UIView {

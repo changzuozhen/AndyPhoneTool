@@ -7,12 +7,16 @@ import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.lang.ref.WeakReference
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -38,6 +42,12 @@ class PerfHudOverlayController {
   private var insetLeft = 0
   private var insetRight = 0
   private var lastTapAt = 0L
+  private var isDragging = false
+  private var isSnapping = false
+  private var decorLayoutListener: View.OnLayoutChangeListener? = null
+  private var lastDecorW = 0
+  private var lastDecorH = 0
+  private var pendingLayoutApply = false
 
   var onConfigChanged: ((Map<String, Any?>) -> Unit)? = null
   var onPerfAnomaly: ((Map<String, Any?>) -> Unit)? = null
@@ -49,7 +59,11 @@ class PerfHudOverlayController {
       config = PerfHudConfig.fromMap(raw, config)
       if (running) {
         if (activity != null) ensureAttached(activity)
-        applyLayoutParams()
+        if (!isDragging && !isSnapping) {
+          applyLayoutParams()
+        } else {
+          pendingLayoutApply = true
+        }
         tickSampleAndRender()
         if (prevInterval != config.intervalMs) restartLoop()
       }
@@ -143,7 +157,9 @@ class PerfHudOverlayController {
       insetBottom = bars.bottom
       insetLeft = bars.left
       insetRight = bars.right
-      if (running) applyLayoutParams()
+      if (running) {
+        if (!isDragging && !isSnapping) applyLayoutParams() else pendingLayoutApply = true
+      }
       ViewCompat.onApplyWindowInsets(v, insets)
     }
     val currentInsets = ViewCompat.getRootWindowInsets(decor)
@@ -155,6 +171,22 @@ class PerfHudOverlayController {
       insetRight = bars.right
     }
 
+    lastDecorW = decor.width
+    lastDecorH = decor.height
+    val layoutListener = View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+      val newW = right - left
+      val newH = bottom - top
+      if (newW > 0 && newH > 0 && (newW != lastDecorW || newH != lastDecorH)) {
+        lastDecorW = newW
+        lastDecorH = newH
+        if (running) {
+          if (!isDragging && !isSnapping) applyLayoutParams() else pendingLayoutApply = true
+        }
+      }
+    }
+    decor.addOnLayoutChangeListener(layoutListener)
+    decorLayoutListener = layoutListener
+
     decor.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
     view.bringToFront()
     hudView = view
@@ -163,37 +195,98 @@ class PerfHudOverlayController {
   private fun detachView() {
     val view = hudView
     if (view != null) {
-      (view.parent as? ViewGroup)?.removeView(view)
+      view.animate().cancel()
+      val parent = view.parent as? ViewGroup
+      decorLayoutListener?.let { parent?.removeOnLayoutChangeListener(it) }
+      parent?.removeView(view)
     }
+    decorLayoutListener = null
+    isDragging = false
+    isSnapping = false
+    pendingLayoutApply = false
+    lastDecorW = 0
+    lastDecorH = 0
     hudView = null
     hostActivityRef = null
   }
 
   private fun attachGestures(view: PerfHudOverlayView, decor: FrameLayout) {
     val touchSlop = ViewConfiguration.get(view.context).scaledTouchSlop
+    val flingVelocityThreshold = dp(view.context, 420f)
     var downRawX = 0f
     var downRawY = 0f
     var startLeft = 0f
     var startTop = 0f
     var dragging = false
+    var interruptedSnap = false
+    var velocityTracker: VelocityTracker? = null
+
+    fun finishDragSnap(v: PerfHudOverlayView, vx: Float) {
+      if (decor.width <= 0 || decor.height <= 0) {
+        pendingLayoutApply = true
+        return
+      }
+      val margin = dp(v.context, 8f)
+      val minX = insetLeft + margin
+      val maxX = max(minX, decor.width - insetRight - margin - v.width)
+      val midX = (insetLeft + (decor.width - insetRight)) / 2f
+      val centerX = v.x + v.width / 2f
+      customEdge = when {
+        abs(vx) > flingVelocityThreshold -> if (vx > 0f) "right" else "left"
+        centerX >= midX -> "right"
+        else -> "left"
+      }
+      val minY = insetTop + margin
+      val maxY = max(minY, decor.height - insetBottom - margin - v.height)
+      val span = max(1f, maxY - minY)
+      val targetY = min(maxY, max(minY, v.y))
+      customYRatio = min(1f, max(0f, (targetY - minY) / span))
+      val targetX = if (customEdge == "right") maxX else minX
+      savePos(v.context)
+
+      v.animate().cancel()
+      isSnapping = true
+      v.animate()
+        .x(targetX)
+        .y(targetY)
+        .setDuration(220L)
+        .setInterpolator(DecelerateInterpolator(1.8f))
+        .withEndAction {
+          isSnapping = false
+          if (running && !isDragging && hudView === v) {
+            pendingLayoutApply = false
+            applyLayoutParams()
+          }
+        }
+        .start()
+    }
 
     view.setOnTouchListener { v, event ->
       if (config.passThrough) return@setOnTouchListener false
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
+          interruptedSnap = isSnapping
+          v.animate().cancel()
+          isSnapping = false
           downRawX = event.rawX
           downRawY = event.rawY
           startLeft = v.x
           startTop = v.y
           dragging = false
+          isDragging = false
+          velocityTracker?.recycle()
+          velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+          decor.requestDisallowInterceptTouchEvent(true)
           true
         }
         MotionEvent.ACTION_MOVE -> {
+          velocityTracker?.addMovement(event)
           if (config.layout == "strip") return@setOnTouchListener true
           val dx = event.rawX - downRawX
           val dy = event.rawY - downRawY
           if (!dragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
             dragging = true
+            isDragging = true
           }
           if (dragging) {
             val margin = dp(v.context, 8f)
@@ -207,16 +300,23 @@ class PerfHudOverlayController {
           true
         }
         MotionEvent.ACTION_UP -> {
-          if (dragging && config.layout != "strip") {
-            val centerX = v.x + v.width / 2f
-            customEdge = if (centerX >= decor.width / 2f) "right" else "left"
-            val margin = dp(v.context, 8f)
-            val minY = insetTop + margin
-            val maxY = max(minY, decor.height - insetBottom - margin - v.height)
-            val span = max(1f, maxY - minY)
-            customYRatio = min(1f, max(0f, (v.y - minY) / span))
-            savePos(v.context)
-            applyLayoutParams()
+          decor.requestDisallowInterceptTouchEvent(false)
+          val vx = velocityTracker?.let {
+            it.addMovement(event)
+            it.computeCurrentVelocity(1000)
+            it.xVelocity
+          } ?: 0f
+          velocityTracker?.recycle()
+          velocityTracker = null
+
+          val wasDragging = dragging
+          val wasInterruptedSnap = interruptedSnap
+          dragging = false
+          isDragging = false
+          interruptedSnap = false
+
+          if (wasDragging && config.layout != "strip") {
+            finishDragSnap(v as PerfHudOverlayView, vx)
           } else {
             val now = System.currentTimeMillis()
             if (now - lastTapAt < 280L) {
@@ -225,6 +325,7 @@ class PerfHudOverlayController {
               val idx = order.indexOf(config.layout).coerceAtLeast(0)
               val nextLayout = order[(idx + 1) % order.size]
               config = config.copy(layout = nextLayout)
+              pendingLayoutApply = false
               applyLayoutParams()
               tickSampleAndRender()
               onConfigChanged?.invoke(mapOf("layout" to nextLayout))
@@ -233,11 +334,32 @@ class PerfHudOverlayController {
               if (config.layout != "strip") {
                 val nextLayout = if (config.layout == "card") "pill" else "card"
                 config = config.copy(layout = nextLayout)
+                pendingLayoutApply = false
                 applyLayoutParams()
                 tickSampleAndRender()
                 onConfigChanged?.invoke(mapOf("layout" to nextLayout))
+              } else if (wasInterruptedSnap || pendingLayoutApply) {
+                pendingLayoutApply = false
+                applyLayoutParams()
               }
             }
+          }
+          true
+        }
+        MotionEvent.ACTION_CANCEL -> {
+          decor.requestDisallowInterceptTouchEvent(false)
+          velocityTracker?.recycle()
+          velocityTracker = null
+          val wasDragging = dragging
+          val wasInterruptedSnap = interruptedSnap
+          dragging = false
+          isDragging = false
+          interruptedSnap = false
+          if (wasDragging && config.layout != "strip") {
+            finishDragSnap(v as PerfHudOverlayView, 0f)
+          } else if (wasInterruptedSnap || pendingLayoutApply) {
+            pendingLayoutApply = false
+            applyLayoutParams()
           }
           true
         }
@@ -249,6 +371,14 @@ class PerfHudOverlayController {
   private fun applyLayoutParams() {
     val view = hudView ?: return
     val decor = view.parent as? FrameLayout ?: return
+    if (decor.width <= 0 || decor.height <= 0) {
+      decor.post {
+        if (running && !isDragging && !isSnapping && hudView === view) {
+          applyLayoutParams()
+        }
+      }
+      return
+    }
     val ctx = view.context
     val margin = dp(ctx, 8f).toInt()
 
@@ -297,8 +427,9 @@ class PerfHudOverlayController {
       lp.rightMargin = insetRight + margin
       val extraH = if (view.activeAlertCount > 0) 16f else 0f
       val estH = dp(ctx, (if (isCard) 54f else 30f) + extraH).toInt()
+      val effectiveH = if (view.height > 0) view.height else estH
       val minY = insetTop + margin
-      val maxY = max(minY, decor.height - insetBottom - margin - estH)
+      val maxY = max(minY, decor.height - insetBottom - margin - effectiveH)
       lp.topMargin = (minY + (maxY - minY) * customYRatio).toInt()
       lp.bottomMargin = 0
       view.translationX = 0f
@@ -342,7 +473,11 @@ class PerfHudOverlayController {
     }
     view?.apply(config, bundle, effectiveSeverities)
     if (view != null && (prevCollapsed != view.isCollapsedToDot || prevAlertCount != view.activeAlertCount)) {
-      applyLayoutParams()
+      if (!isDragging && !isSnapping) {
+        applyLayoutParams()
+      } else {
+        pendingLayoutApply = true
+      }
     }
   }
 

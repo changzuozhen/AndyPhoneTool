@@ -8,11 +8,21 @@ private final class PerfHudPassThroughWindow: UIWindow {
     if passThrough {
       return nil
     }
-    guard let hudView, !hudView.isHidden, hudView.alpha > 0.01 else {
+    guard let hudView, !hudView.isHidden, hudView.isUserInteractionEnabled, hudView.alpha > 0.01 else {
       return nil
     }
-    let converted = hudView.convert(point, from: self)
-    if hudView.bounds.contains(converted) {
+    let visualFrame: CGRect
+    if let superview = hudView.superview, let presentation = hudView.layer.presentation() {
+      visualFrame = superview.convert(presentation.frame, to: self)
+    } else {
+      visualFrame = hudView.convert(hudView.bounds, to: self)
+    }
+    let minTouch: CGFloat = 44
+    let extraX = max(4, (minTouch - visualFrame.width) / 2)
+    let extraY = max(6, (minTouch - visualFrame.height) / 2)
+    let hitFrame = visualFrame.insetBy(dx: -extraX, dy: -extraY)
+    if hitFrame.contains(point) {
+      let converted = hudView.convert(point, from: self)
       return hudView.hitTest(converted, with: event) ?? hudView
     }
     return nil
@@ -34,6 +44,10 @@ final class PerfHudOverlayController {
   private var sampleTimer: Timer?
   private var config = PerfHudConfig()
   private var running = false
+  private var isDragging = false
+  private var isSnapping = false
+  private var dragStartCenter: CGPoint?
+  private var snapGeneration = 0
   private var customYRatio: CGFloat = 0.08
   private var customEdge: String = "left"
 
@@ -111,6 +125,10 @@ final class PerfHudOverlayController {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.running = false
+      self.isDragging = false
+      self.isSnapping = false
+      self.dragStartCenter = nil
+      self.snapGeneration += 1
       self.sampleTimer?.invalidate()
       self.sampleTimer = nil
       self.sampler.stopDisplayLink()
@@ -170,7 +188,10 @@ final class PerfHudOverlayController {
     }
 
     let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+    pan.maximumNumberOfTouches = 1
+    pan.cancelsTouchesInView = true
     view.addGestureRecognizer(pan)
+    view.requireSingleTapToFail(pan)
 
     window.rootViewController?.view.addSubview(view)
     window.hudView = view
@@ -224,18 +245,28 @@ final class PerfHudOverlayController {
       effectiveSeverities: eval.effectiveSeverities
     )
     let stateChanged = prevCollapsed != hudView.isCollapsedToDot || prevAlertCount != hudView.activeAlertCount
-    if config.layout != "strip" || stateChanged {
+    if !isDragging && (config.layout != "strip" || stateChanged) {
       applyLayoutFrame(animated: stateChanged)
     }
   }
 
-  private func applyLayoutFrame(animated: Bool) {
-    guard let window = overlayWindow, let hudView else { return }
+  private func effectiveSafeAreaInsets(in window: UIWindow) -> UIEdgeInsets {
+    let own = window.safeAreaInsets
+    if own != .zero {
+      return own
+    }
+    if let fallback = window.windowScene?.windows.first(where: { $0 !== window && $0.isKeyWindow && $0.safeAreaInsets != .zero })
+      ?? window.windowScene?.windows.first(where: { $0 !== window && !$0.isHidden && $0.safeAreaInsets != .zero }) {
+      return fallback.safeAreaInsets
+    }
+    return own
+  }
+
+  private func computeTargetFrame(for hudView: PerfHudOverlayView, in window: UIWindow) -> CGRect {
     let bounds = window.bounds
-    let insets = window.safeAreaInsets
+    let insets = effectiveSafeAreaInsets(in: window)
     let edgeMargin: CGFloat = 10
 
-    let targetFrame: CGRect
     if hudView.isCollapsedToDot {
       let dotSize: CGFloat = 22
       let minY = insets.top + 8
@@ -244,7 +275,7 @@ final class PerfHudOverlayController {
       let x: CGFloat = customEdge == "right"
         ? max(insets.left + edgeMargin, bounds.width - insets.right - edgeMargin - dotSize)
         : insets.left + edgeMargin
-      targetFrame = CGRect(x: x, y: y, width: dotSize, height: dotSize)
+      return CGRect(x: x, y: y, width: dotSize, height: dotSize)
     } else if config.layout == "strip" {
       let extraH: CGFloat = hudView.activeAlertCount > 0 ? 15 : 0
       let height: CGFloat = {
@@ -257,7 +288,7 @@ final class PerfHudOverlayController {
       let y: CGFloat = config.stripPosition == "bottom"
         ? max(insets.top + 4, bounds.height - insets.bottom - height - 4)
         : max(4, insets.top + 2)
-      targetFrame = CGRect(
+      return CGRect(
         x: max(edgeMargin, insets.left + 8),
         y: y,
         width: max(180, bounds.width - max(edgeMargin, insets.left + 8) - max(edgeMargin, insets.right + 8)),
@@ -289,33 +320,64 @@ final class PerfHudOverlayController {
       let x: CGFloat = customEdge == "right"
         ? max(insets.left + edgeMargin, bounds.width - insets.right - edgeMargin - desiredWidth)
         : insets.left + edgeMargin
-      targetFrame = CGRect(x: x, y: y, width: desiredWidth, height: height)
-    }
-
-    let apply = {
-      hudView.frame = targetFrame
-    }
-    if animated {
-      UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState], animations: apply)
-    } else {
-      apply()
+      return CGRect(x: x, y: y, width: desiredWidth, height: height)
     }
   }
 
-  @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-    guard !config.passThrough, config.layout != "strip", let window = overlayWindow, let hudView else {
+  private func applyLayoutFrame(animated: Bool, initialVelocity: CGFloat = 0) {
+    guard !isDragging, let window = overlayWindow, let hudView else { return }
+    let targetFrame = computeTargetFrame(for: hudView, in: window)
+
+    if !animated {
+      if isSnapping {
+        return
+      }
+      let cur = hudView.frame
+      if abs(cur.origin.x - targetFrame.origin.x) < 0.5 &&
+         abs(cur.origin.y - targetFrame.origin.y) < 0.5 &&
+         abs(cur.width - targetFrame.width) < 0.5 &&
+         abs(cur.height - targetFrame.height) < 0.5 {
+        return
+      }
+      hudView.frame = targetFrame
       return
     }
+
+    snapGeneration += 1
+    let gen = snapGeneration
+    isSnapping = true
+    let clampedVelocity = min(2.0, max(0, initialVelocity))
+    UIView.animate(
+      withDuration: 0.34,
+      delay: 0,
+      usingSpringWithDamping: 0.84,
+      initialSpringVelocity: clampedVelocity,
+      options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut],
+      animations: {
+        hudView.frame = targetFrame
+      },
+      completion: { [weak self] _ in
+        guard let self, self.snapGeneration == gen else { return }
+        self.isSnapping = false
+      }
+    )
+  }
+
+  @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+    guard let window = overlayWindow, let hudView else { return }
+    let canDrag = running && !config.passThrough && (config.layout != "strip" || hudView.isCollapsedToDot)
+    guard canDrag else {
+      if isDragging {
+        isDragging = false
+        dragStartCenter = nil
+        applyLayoutFrame(animated: true)
+      }
+      return
+    }
+
     let bounds = window.bounds
-    let insets = window.safeAreaInsets
+    let insets = effectiveSafeAreaInsets(in: window)
     let edgeMargin: CGFloat = 10
-    let translation = gesture.translation(in: window)
-    gesture.setTranslation(.zero, in: window)
-
-    var center = hudView.center
-    center.x += translation.x
-    center.y += translation.y
-
     let halfW = hudView.bounds.width / 2
     let halfH = hudView.bounds.height / 2
     let minX = insets.left + edgeMargin + halfW
@@ -323,19 +385,57 @@ final class PerfHudOverlayController {
     let minY = insets.top + 8 + halfH
     let maxY = max(minY, bounds.height - insets.bottom - 8 - halfH)
 
-    center.x = min(maxX, max(minX, center.x))
-    center.y = min(maxY, max(minY, center.y))
-    hudView.center = center
+    switch gesture.state {
+    case .began:
+      isDragging = true
+      isSnapping = false
+      snapGeneration += 1
+      let visualCenter = hudView.layer.presentation()?.position ?? hudView.center
+      hudView.layer.removeAllAnimations()
+      let start = CGPoint(
+        x: min(maxX, max(minX, visualCenter.x)),
+        y: min(maxY, max(minY, visualCenter.y))
+      )
+      hudView.center = start
+      dragStartCenter = start
 
-    if gesture.state == .ended || gesture.state == .cancelled {
-      customEdge = center.x >= bounds.width / 2 ? "right" : "left"
+    case .changed:
+      guard isDragging else { return }
+      let start = dragStartCenter ?? hudView.center
+      let translation = gesture.translation(in: window)
+      let nextX = min(maxX, max(minX, start.x + translation.x))
+      let nextY = min(maxY, max(minY, start.y + translation.y))
+      hudView.center = CGPoint(x: nextX, y: nextY)
+
+    case .ended, .cancelled, .failed:
+      guard isDragging else { return }
+      isDragging = false
+      let currentCenter = hudView.center
+      dragStartCenter = nil
+
+      let velocity = gesture.state == .ended ? gesture.velocity(in: window) : .zero
+      let projectedX = currentCenter.x + velocity.x * 0.14
+      let midX = (minX + maxX) / 2
+      customEdge = projectedX >= midX ? "right" : "left"
+
+      let projectedY = currentCenter.y + velocity.y * 0.06
+      let clampedY = min(maxY, max(minY, projectedY))
       let spanY = max(1, maxY - minY)
-      customYRatio = min(1, max(0, (center.y - minY) / spanY))
+      customYRatio = min(1, max(0, (clampedY - minY) / spanY))
+
       UserDefaults.standard.set(
         ["edge": customEdge, "yRatio": Double(customYRatio)],
         forKey: posDefaultsKey
       )
-      applyLayoutFrame(animated: true)
+
+      let targetX = customEdge == "right" ? maxX : minX
+      let distance = max(1, hypot(targetX - currentCenter.x, clampedY - currentCenter.y))
+      let speed = hypot(velocity.x, velocity.y)
+      let springVelocity = speed > 60 ? min(2.0, speed / distance * 0.25) : 0
+      applyLayoutFrame(animated: true, initialVelocity: springVelocity)
+
+    default:
+      break
     }
   }
 
