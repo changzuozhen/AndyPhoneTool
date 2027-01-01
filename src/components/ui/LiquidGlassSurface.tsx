@@ -142,7 +142,7 @@ export function LiquidGlassSurface({
       }
     : resolvedStyle;
   const resolvedTint: ColorValue =
-    tintColor ?? (overlapsPhoto ? 'rgba(10, 12, 18, 0.24)' : 'rgba(12, 15, 22, 0.36)');
+    tintColor ?? (overlapsPhoto ? 'rgba(10, 12, 18, 0.72)' : 'rgba(12, 15, 22, 0.78)');
 
   return (
     <GlassView
@@ -188,14 +188,14 @@ export function LiquidGlassContainer({
 const styles = StyleSheet.create({
   nativeBase: {
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
   },
   fallbackBase: {
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderColor: 'rgba(255, 255, 255, 0.18)',
   },
   fallbackOverPhoto: {
-    backgroundColor: 'rgba(12, 15, 22, 0.66)',
+    backgroundColor: 'rgba(12, 15, 22, 0.76)',
   },
   fallbackRegular: {
     backgroundColor: 'rgba(14, 17, 24, 0.86)',

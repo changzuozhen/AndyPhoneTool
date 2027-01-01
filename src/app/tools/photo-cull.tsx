@@ -15644,9 +15644,9 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
-  metaDot: { color: AppTheme.textSecondary, fontSize: 11 },
+  metaDot: { color: 'rgba(245, 245, 247, 0.65)', fontSize: 11 },
   metaDetail: {
-    color: AppTheme.textSecondary,
+    color: 'rgba(245, 245, 247, 0.92)',
     fontSize: 11,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
@@ -16174,7 +16174,7 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   floatingCompactMetaText: {
-    color: AppTheme.textSecondary,
+    color: 'rgba(245, 245, 247, 0.92)',
     fontSize: 11,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],

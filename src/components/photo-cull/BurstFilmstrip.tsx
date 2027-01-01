@@ -506,7 +506,12 @@ export function BurstFilmstrip({
             {!hideHeader && (
               <>
                 <Text
-                  style={[styles.caption, styles.captionVertical, isBurst && styles.captionBurst]}
+                  style={[
+                    styles.caption,
+                    styles.captionVertical,
+                    glass && styles.captionGlass,
+                    isBurst && styles.captionBurst,
+                  ]}
                   numberOfLines={1}
                 >
                   {captionText}
@@ -549,7 +554,10 @@ export function BurstFilmstrip({
                   pressed && { opacity: 0.7 },
                 ]}
               >
-                <Text style={styles.collapseBtnTextVertical} numberOfLines={1}>
+                <Text
+                  style={[styles.collapseBtnTextVertical, glass && styles.collapseBtnTextGlass]}
+                  numberOfLines={1}
+                >
                   ‹ {resolvedCollapseLabel}
                 </Text>
               </Pressable>
@@ -574,7 +582,15 @@ export function BurstFilmstrip({
       {showHeader && (
         <View style={styles.headerRow}>
           {!hideHeader ? (
-            <Text style={[styles.caption, isBurst && styles.captionBurst]}>{captionText}</Text>
+            <Text
+              style={[
+                styles.caption,
+                glass && styles.captionGlass,
+                isBurst && styles.captionBurst,
+              ]}
+            >
+              {captionText}
+            </Text>
           ) : (
             <View />
           )}
@@ -607,7 +623,9 @@ export function BurstFilmstrip({
                   pressed && { opacity: 0.7 },
                 ]}
               >
-                <Text style={styles.collapseBtnText}>{resolvedCollapseLabel}</Text>
+                <Text style={[styles.collapseBtnText, glass && styles.collapseBtnTextGlass]}>
+                  {resolvedCollapseLabel}
+                </Text>
               </Pressable>
             )}
           </View>
@@ -706,6 +724,9 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
+  captionGlass: {
+    color: 'rgba(245, 245, 247, 0.92)',
+  },
   captionVertical: {
     fontSize: 9.5,
     letterSpacing: -0.2,
@@ -789,7 +810,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,255,255,0.08)',
   },
   collapseBtnGlass: {
-    backgroundColor: 'rgba(255,255,255,0.12)',
+    backgroundColor: 'rgba(255,255,255,0.16)',
   },
   collapseBtnText: {
     color: AppTheme.textSecondary,
@@ -800,6 +821,9 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 9,
     fontWeight: '700',
+  },
+  collapseBtnTextGlass: {
+    color: 'rgba(245, 245, 247, 0.9)',
   },
   scrollVertical: {
     width: '100%',
