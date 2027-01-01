@@ -20,6 +20,7 @@ import kotlin.math.min
 class PerfHudOverlayController {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val sampler = PerfHudMetricsSampler()
+  private val alertTracker = PerfHudAlertTracker()
 
   private var config = PerfHudConfig()
   @Volatile
@@ -39,6 +40,7 @@ class PerfHudOverlayController {
   private var lastTapAt = 0L
 
   var onConfigChanged: ((Map<String, Any?>) -> Unit)? = null
+  var onPerfAnomaly: ((Map<String, Any?>) -> Unit)? = null
 
   fun configure(raw: Map<String, Any?>, activity: Activity?, context: Context?) {
     if (context != null) appContext = context.applicationContext
@@ -77,6 +79,7 @@ class PerfHudOverlayController {
       running = false
       stopLoop()
       sampler.stopFrameTracking()
+      alertTracker.reset()
       detachView()
     }
   }
@@ -255,7 +258,21 @@ class PerfHudOverlayController {
     val lp = view.layoutParams as? FrameLayout.LayoutParams
       ?: FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT)
 
-    if (config.layout == "strip") {
+    if (view.isCollapsedToDot) {
+      val dotSize = dp(ctx, 22f).toInt()
+      lp.width = dotSize
+      lp.height = dotSize
+      lp.gravity = (if (customEdge == "right") Gravity.END else Gravity.START) or Gravity.TOP
+      lp.leftMargin = insetLeft + margin
+      lp.rightMargin = insetRight + margin
+      val minY = insetTop + margin
+      val maxY = max(minY, decor.height - insetBottom - margin - dotSize)
+      lp.topMargin = (minY + (maxY - minY) * customYRatio).toInt()
+      lp.bottomMargin = 0
+      view.translationX = 0f
+      view.translationY = 0f
+      view.layoutParams = lp
+    } else if (config.layout == "strip") {
       lp.width = FrameLayout.LayoutParams.MATCH_PARENT
       lp.height = FrameLayout.LayoutParams.WRAP_CONTENT
       lp.gravity = if (config.stripPosition == "bottom") Gravity.BOTTOM else Gravity.TOP
@@ -267,9 +284,10 @@ class PerfHudOverlayController {
       view.translationY = 0f
       view.layoutParams = lp
     } else {
+      val isCard = config.layout == "card" && !config.onlyShowOnAlert
       val maxWidth = max(dp(ctx, 140f).toInt(), decor.width - insetLeft - insetRight - margin * 2)
-      lp.width = if (config.layout == "card") {
-        min(maxWidth, dp(ctx, when (config.size) { "lg" -> 300f; "sm" -> 236f; else -> 268f }).toInt())
+      lp.width = if (isCard) {
+        min(maxWidth, dp(ctx, when (config.size) { "lg" -> 316f; "sm" -> 250f; else -> 284f }).toInt())
       } else {
         FrameLayout.LayoutParams.WRAP_CONTENT
       }
@@ -277,7 +295,8 @@ class PerfHudOverlayController {
       lp.gravity = (if (customEdge == "right") Gravity.END else Gravity.START) or Gravity.TOP
       lp.leftMargin = insetLeft + margin
       lp.rightMargin = insetRight + margin
-      val estH = dp(ctx, if (config.layout == "card") 52f else 28f).toInt()
+      val extraH = if (view.activeAlertCount > 0) 16f else 0f
+      val estH = dp(ctx, (if (isCard) 54f else 30f) + extraH).toInt()
       val minY = insetTop + margin
       val maxY = max(minY, decor.height - insetBottom - margin - estH)
       lp.topMargin = (minY + (maxY - minY) * customYRatio).toInt()
@@ -309,8 +328,22 @@ class PerfHudOverlayController {
 
   private fun tickSampleAndRender() {
     val ctx = appContext ?: hostActivityRef?.get()?.applicationContext ?: return
+    val view = hudView
+    val prevCollapsed = view?.isCollapsedToDot ?: false
+    val prevAlertCount = view?.activeAlertCount ?: 0
     val bundle = sampler.collect(ctx)
-    hudView?.apply(config, bundle)
+    val (effectiveSeverities, anomalies) = alertTracker.evaluate(
+      metrics = config.metrics,
+      sample = bundle.sample,
+      highlightEnabled = config.autoWarnHighlight,
+    )
+    for (anomaly in anomalies) {
+      onPerfAnomaly?.invoke(anomaly)
+    }
+    view?.apply(config, bundle, effectiveSeverities)
+    if (view != null && (prevCollapsed != view.isCollapsedToDot || prevAlertCount != view.activeAlertCount)) {
+      applyLayoutParams()
+    }
   }
 
   private fun loadPosIfNeeded(context: Context?) {

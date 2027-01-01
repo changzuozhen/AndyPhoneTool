@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   DEFAULT_PERF_HUD_CONFIG,
+  PERF_HUD_ANOMALY_THROTTLE_MS,
   PERF_HUD_PRESETS,
   applyPerfHudPreset,
   clampPerfHudOpacity,
@@ -12,6 +13,8 @@ import {
   formatHudSpeedCompact,
   formatThermalShortLabel,
   sanitizePerfHudConfig,
+  shouldEmitPerfHudAnomaly,
+  stepPerfHudHysteresis,
   togglePerfHudMetric,
 } from '../src/lib/diagnostics/perfHudModel.ts';
 
@@ -19,6 +22,7 @@ test('default config starts disabled with valid metrics', () => {
   assert.equal(DEFAULT_PERF_HUD_CONFIG.enabled, false);
   assert.equal(DEFAULT_PERF_HUD_CONFIG.layout, 'pill');
   assert.equal(DEFAULT_PERF_HUD_CONFIG.theme, 'glass');
+  assert.equal(DEFAULT_PERF_HUD_CONFIG.onlyShowOnAlert, false);
   assert.ok(DEFAULT_PERF_HUD_CONFIG.metrics.includes('fps'));
   assert.ok(DEFAULT_PERF_HUD_CONFIG.metrics.includes('memAvail'));
 });
@@ -36,6 +40,7 @@ test('sanitizePerfHudConfig clamps invalid values and deduplicates metrics', () 
     passThrough: true,
     showLabels: false,
     autoWarnHighlight: false,
+    onlyShowOnAlert: true,
   });
 
   assert.equal(sanitized.enabled, true);
@@ -49,6 +54,14 @@ test('sanitizePerfHudConfig clamps invalid values and deduplicates metrics', () 
   assert.equal(sanitized.passThrough, true);
   assert.equal(sanitized.showLabels, false);
   assert.equal(sanitized.autoWarnHighlight, false);
+  assert.equal(sanitized.onlyShowOnAlert, true);
+});
+
+test('sanitizePerfHudConfig defaults onlyShowOnAlert to false for legacy payloads', () => {
+  const legacy = sanitizePerfHudConfig({ enabled: true, layout: 'strip' });
+  assert.equal(legacy.onlyShowOnAlert, false);
+  const invalid = sanitizePerfHudConfig({ onlyShowOnAlert: 'yes' });
+  assert.equal(invalid.onlyShowOnAlert, false);
 });
 
 test('sanitizePerfHudConfig falls back to default metrics when empty', () => {
@@ -123,4 +136,55 @@ test('compact formatters produce concise HUD text', () => {
   assert.equal(formatThermalShortLabel('fair'), '温');
   assert.equal(formatThermalShortLabel('serious'), '热');
   assert.equal(formatThermalShortLabel('critical'), '烫');
+});
+
+test('stepPerfHudHysteresis holds alert for 2 cycles and upgrades immediately', () => {
+  // ok -> warn enters immediately with 2-cycle hold
+  let state = stepPerfHudHysteresis(undefined, 'warn', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'warn', holdRemaining: 2 });
+
+  // 1st ok stays warn (hold 2 -> 1)
+  state = stepPerfHudHysteresis(state, 'ok', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'warn', holdRemaining: 1 });
+
+  // 2nd ok stays warn (hold 1 -> 0)
+  state = stepPerfHudHysteresis(state, 'ok', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'warn', holdRemaining: 0 });
+
+  // 3rd ok releases back to ok
+  state = stepPerfHudHysteresis(state, 'ok', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'ok', holdRemaining: 0 });
+
+  // warn -> critical upgrades immediately
+  state = stepPerfHudHysteresis({ effectiveSeverity: 'warn', holdRemaining: 2 }, 'critical', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'critical', holdRemaining: 2 });
+
+  // critical -> warn holds critical for 2 cycles
+  state = stepPerfHudHysteresis(state, 'warn', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'critical', holdRemaining: 1 });
+  state = stepPerfHudHysteresis(state, 'warn', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'critical', holdRemaining: 0 });
+  state = stepPerfHudHysteresis(state, 'warn', 2);
+  assert.deepEqual(state, { effectiveSeverity: 'warn', holdRemaining: 2 });
+});
+
+test('shouldEmitPerfHudAnomaly throttles same severity for 10s but allows warn->critical immediately', () => {
+  const t0 = 1_000_000;
+  // First event always emits
+  assert.equal(shouldEmitPerfHudAnomaly(undefined, 'warn', t0), true);
+
+  const prevWarn = { severity: 'warn' as const, timestamp: t0 };
+  // Same severity within 10s is throttled
+  assert.equal(shouldEmitPerfHudAnomaly(prevWarn, 'warn', t0 + 3_000), false);
+  assert.equal(shouldEmitPerfHudAnomaly(prevWarn, 'warn', t0 + PERF_HUD_ANOMALY_THROTTLE_MS - 1), false);
+  // Same severity at/after 10s emits again
+  assert.equal(shouldEmitPerfHudAnomaly(prevWarn, 'warn', t0 + PERF_HUD_ANOMALY_THROTTLE_MS), true);
+
+  // warn -> critical bypasses throttle immediately
+  assert.equal(shouldEmitPerfHudAnomaly(prevWarn, 'critical', t0 + 1_000), true);
+
+  // critical within 10s is throttled
+  const prevCrit = { severity: 'critical' as const, timestamp: t0 + 1_000 };
+  assert.equal(shouldEmitPerfHudAnomaly(prevCrit, 'critical', t0 + 5_000), false);
+  assert.equal(shouldEmitPerfHudAnomaly(prevCrit, 'critical', t0 + 1_000 + PERF_HUD_ANOMALY_THROTTLE_MS), true);
 });

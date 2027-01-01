@@ -15,6 +15,7 @@ struct PerfHudConfig {
   var passThrough: Bool = false
   var showLabels: Bool = true
   var autoWarnHighlight: Bool = true
+  var onlyShowOnAlert: Bool = false
 
   static func from(dict: [String: Any]?, fallback: PerfHudConfig = PerfHudConfig()) -> PerfHudConfig {
     guard let dict else { return fallback }
@@ -66,6 +67,9 @@ struct PerfHudConfig {
     if let rawWarn = dict["autoWarnHighlight"] as? Bool {
       cfg.autoWarnHighlight = rawWarn
     }
+    if let rawOnlyAlert = dict["onlyShowOnAlert"] as? Bool {
+      cfg.onlyShowOnAlert = rawOnlyAlert
+    }
     return cfg
   }
 }
@@ -112,9 +116,56 @@ enum PerfHudSeverity {
   case warn
   case critical
   case neutral
+
+  var isAlert: Bool {
+    self == .warn || self == .critical
+  }
+
+  var rawString: String {
+    switch self {
+    case .ok: return "ok"
+    case .warn: return "warn"
+    case .critical: return "critical"
+    case .neutral: return "neutral"
+    }
+  }
 }
 
 enum PerfHudFormat {
+  static func thermalLevel(_ state: String) -> Double {
+    switch state {
+    case "nominal": return 0
+    case "fair": return 1
+    case "serious": return 2
+    case "critical": return 3
+    default: return 0
+    }
+  }
+
+  static func valueText(for key: String, sample: PerfHudSample) -> String {
+    switch key {
+    case "fps":
+      return sample.fps.map { "\($0)" } ?? "—"
+    case "jank":
+      return "\(sample.jankCount)"
+    case "frameMs":
+      return sample.worstFrameMs.map { String(format: "%.0fms", $0) } ?? "—"
+    case "cpu":
+      return sample.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "—"
+    case "memApp":
+      return bytesCompact(sample.memAppBytes)
+    case "memAvail":
+      return bytesCompact(sample.memAvailBytes)
+    case "net":
+      return speedCompact(sample.downloadBps)
+    case "thermal":
+      return thermalShort(sample.thermalState)
+    case "battery":
+      return sample.batteryLevel.map { String(format: "%.0f%%", $0 * 100) } ?? "—"
+    default:
+      return "—"
+    }
+  }
   static func bytesCompact(_ bytes: Int64?) -> String {
     guard let bytes, bytes >= 0 else { return "—" }
     let mb = Double(bytes) / (1024.0 * 1024.0)
@@ -182,5 +233,98 @@ enum PerfHudFormat {
     default:
       return .neutral
     }
+  }
+}
+
+final class PerfHudAlertTracker {
+  private struct HysteresisEntry {
+    var effectiveSeverity: PerfHudSeverity
+    var holdRemaining: Int
+  }
+
+  private struct EmitEntry {
+    var severity: PerfHudSeverity
+    var timestampMs: Int64
+  }
+
+  private let holdCycles: Int
+  private let throttleMs: Int64
+  private var hysteresis: [String: HysteresisEntry] = [:]
+  private var lastEmit: [String: EmitEntry] = [:]
+
+  init(holdCycles: Int = 2, throttleMs: Int64 = 10_000) {
+    self.holdCycles = max(0, holdCycles)
+    self.throttleMs = throttleMs
+  }
+
+  func reset() {
+    hysteresis.removeAll()
+    lastEmit.removeAll()
+  }
+
+  func evaluate(
+    metrics: [String],
+    sample: PerfHudSample,
+    highlightEnabled: Bool
+  ) -> (effectiveSeverities: [String: PerfHudSeverity], anomalies: [[String: Any]]) {
+    var effective: [String: PerfHudSeverity] = [:]
+    var anomalies: [[String: Any]] = []
+
+    let keysToCheck = Set(metrics + ["fps", "cpu", "net"])
+    let visibleSet = Set(metrics)
+
+    for key in keysToCheck {
+      let raw = PerfHudFormat.severity(for: key, sample: sample)
+      let prevEntry = hysteresis[key]
+      let prevSeverity = prevEntry?.effectiveSeverity ?? .neutral
+      let nextEntry = stepHysteresis(prev: prevEntry, raw: raw)
+      hysteresis[key] = nextEntry
+      effective[key] = nextEntry.effectiveSeverity
+
+      guard highlightEnabled, visibleSet.contains(key), nextEntry.effectiveSeverity.isAlert else {
+        continue
+      }
+      if shouldEmit(key: key, severity: nextEntry.effectiveSeverity, nowMs: sample.timestamp) {
+        lastEmit[key] = EmitEntry(severity: nextEntry.effectiveSeverity, timestampMs: sample.timestamp)
+        anomalies.append([
+          "key": key,
+          "severity": nextEntry.effectiveSeverity.rawString,
+          "value": PerfHudFormat.valueText(for: key, sample: sample),
+          "previousSeverity": prevSeverity.rawString,
+          "contextLabel": sample.contextLabel ?? NSNull(),
+          "timestamp": sample.timestamp,
+          "fps": sample.fps ?? NSNull(),
+          "cpuPercent": sample.cpuPercent.map { ($0 * 10).rounded() / 10 } ?? NSNull(),
+          "memAvailBytes": sample.memAvailBytes ?? NSNull(),
+          "thermalState": sample.thermalState,
+          "jankCount": sample.jankCount,
+        ])
+      }
+    }
+
+    return (effective, anomalies)
+  }
+
+  private func stepHysteresis(prev: HysteresisEntry?, raw: PerfHudSeverity) -> HysteresisEntry {
+    if raw == .critical {
+      return HysteresisEntry(effectiveSeverity: .critical, holdRemaining: holdCycles)
+    }
+    if raw == .warn {
+      if let prev, prev.effectiveSeverity == .critical, prev.holdRemaining > 0 {
+        return HysteresisEntry(effectiveSeverity: .critical, holdRemaining: prev.holdRemaining - 1)
+      }
+      return HysteresisEntry(effectiveSeverity: .warn, holdRemaining: holdCycles)
+    }
+    if let prev, prev.effectiveSeverity.isAlert, prev.holdRemaining > 0 {
+      return HysteresisEntry(effectiveSeverity: prev.effectiveSeverity, holdRemaining: prev.holdRemaining - 1)
+    }
+    return HysteresisEntry(effectiveSeverity: raw, holdRemaining: 0)
+  }
+
+  private func shouldEmit(key: String, severity: PerfHudSeverity, nowMs: Int64) -> Bool {
+    guard let prev = lastEmit[key] else { return true }
+    if prev.severity == .warn && severity == .critical { return true }
+    if prev.severity != severity { return true }
+    return (nowMs - prev.timestampMs) >= throttleMs
   }
 }

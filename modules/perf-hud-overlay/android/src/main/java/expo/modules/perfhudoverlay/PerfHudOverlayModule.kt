@@ -9,11 +9,14 @@ class PerfHudOverlayModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("PerfHudOverlay")
 
-    Events("onHudConfigChanged")
+    Events("onHudConfigChanged", "onPerfAnomaly")
 
     OnCreate {
       controller.onConfigChanged = { patch ->
         sendEvent("onHudConfigChanged", patch)
+      }
+      controller.onPerfAnomaly = { payload ->
+        sendEvent("onPerfAnomaly", payload)
       }
     }
 
@@ -31,6 +34,7 @@ class PerfHudOverlayModule : Module() {
 
     OnDestroy {
       controller.onConfigChanged = null
+      controller.onPerfAnomaly = null
       controller.stop()
     }
 

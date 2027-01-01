@@ -92,61 +92,74 @@ export function PerfHudSettingsCard() {
 
       {/* 实时样式预览 */}
       <View style={styles.previewStage}>
-        <View
-          style={[
-            styles.previewHud,
-            config.layout === 'strip' && styles.previewHudStrip,
-            config.layout === 'card' && styles.previewHudCard,
-            previewSurface,
-            { opacity: config.opacity },
-          ]}
-        >
+        {config.onlyShowOnAlert ? (
+          <View style={styles.previewDotRow}>
+            <View style={[styles.previewDotPill, { opacity: Math.min(config.opacity, 0.85) }]}>
+              <View style={styles.previewDotCore} />
+            </View>
+            <Text style={styles.previewDotLabel}>
+              正常态已缩成低调绿点 · 触发异常时自动展开胶囊与心电图
+            </Text>
+          </View>
+        ) : (
           <View
             style={[
-              styles.previewMetricsRow,
-              (config.layout === 'strip' || config.layout === 'card') &&
-                styles.previewMetricsSpread,
+              styles.previewHud,
+              config.layout === 'strip' && styles.previewHudStrip,
+              config.layout === 'card' && styles.previewHudCard,
+              previewSurface,
+              { opacity: config.opacity },
             ]}
           >
-            {config.metrics.map((key) => {
-              const meta = getPerfHudMetricMeta(key);
-              const valColor =
-                key === 'fps' || key === 'thermal'
-                  ? '#6BEB9E'
-                  : key === 'cpu'
-                    ? '#60A5FA'
-                    : key === 'net'
-                      ? '#FFBD47'
-                      : AppTheme.textPrimary;
-              return (
-                <Text
-                  key={key}
-                  style={[styles.previewMetricText, { fontSize: previewFontSize }]}
-                  numberOfLines={1}
-                >
-                  {config.showLabels ? (
-                    <Text style={styles.previewLabelText}>{meta.shortLabel} </Text>
-                  ) : null}
-                  <Text style={{ color: valColor, fontWeight: '700' }}>
-                    {meta.sampleValue}
+            <View
+              style={[
+                styles.previewMetricsRow,
+                (config.layout === 'strip' || config.layout === 'card') &&
+                  styles.previewMetricsSpread,
+              ]}
+            >
+              {config.metrics.map((key) => {
+                const meta = getPerfHudMetricMeta(key);
+                const valColor =
+                  key === 'fps' || key === 'thermal'
+                    ? '#6BEB9E'
+                    : key === 'cpu'
+                      ? '#60A5FA'
+                      : key === 'net'
+                        ? '#FFBD47'
+                        : AppTheme.textPrimary;
+                return (
+                  <Text
+                    key={key}
+                    style={[styles.previewMetricText, { fontSize: previewFontSize }]}
+                    numberOfLines={1}
+                  >
+                    {config.showLabels ? (
+                      <Text style={styles.previewLabelText}>{meta.shortLabel} </Text>
+                    ) : null}
+                    <Text style={{ color: valColor, fontWeight: '700' }}>
+                      {meta.sampleValue}
+                    </Text>
                   </Text>
-                </Text>
-              );
-            })}
-          </View>
-          {config.layout === 'card' ? (
-            <View style={styles.previewSparkRow}>
-              <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(74,222,128,0.28)' }]} />
-              <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(96,165,250,0.28)' }]} />
-              <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(251,191,36,0.28)' }]} />
+                );
+              })}
             </View>
-          ) : null}
-        </View>
+            {config.layout === 'card' ? (
+              <View style={styles.previewSparkRow}>
+                <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(74,222,128,0.28)' }]} />
+                <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(96,165,250,0.28)' }]} />
+                <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(251,191,36,0.28)' }]} />
+              </View>
+            ) : null}
+          </View>
+        )}
         <Text style={styles.previewCaption}>
           {config.enabled
-            ? config.passThrough
-              ? '已开启 · 穿透模式：手势直透底层页面'
-              : '已开启 · 可交互：拖动贴边 · 单击切看板 · 双击换形态'
+            ? config.onlyShowOnAlert
+              ? `已开启 · 仅异常显形${config.passThrough ? ' · 穿透' : ''}`
+              : config.passThrough
+                ? '已开启 · 穿透模式：手势直透底层页面'
+                : '已开启 · 可交互：拖动贴边 · 单击切看板 · 双击换形态'
             : '当前未开启：点击上方或底部按钮即可开启实时浮窗'}
         </Text>
       </View>
@@ -431,7 +444,7 @@ export function PerfHudSettingsCard() {
         <View style={styles.switchTextCol}>
           <Text style={styles.switchTitle}>异常阈值自动变色</Text>
           <Text style={styles.switchSubtitle}>
-            FPS &lt; 48 / 掉帧 ≥ 3 / CPU ≥ 65% / 可用内存 &lt; 500M / 发热严重时自动高亮预警
+            FPS &lt; 48 / 掉帧 ≥ 3 / CPU ≥ 65% / 可用内存 &lt; 500M / 发热严重时自动高亮预警；异常项包胶囊高亮并在下方展示心电图变化历史，同时写入诊断日志 `perfHud.anomaly`
           </Text>
         </View>
         <Switch
@@ -439,6 +452,23 @@ export function PerfHudSettingsCard() {
           onValueChange={(v) => {
             triggerSelectionHaptic();
             void updatePerfHudPreferences({ autoWarnHighlight: v });
+          }}
+          trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+        />
+      </View>
+
+      <View style={styles.switchItem}>
+        <View style={styles.switchTextCol}>
+          <Text style={styles.switchTitle}>仅异常显形</Text>
+          <Text style={styles.switchSubtitle}>
+            正常时缩成低调绿点，掉帧/发热/内存告急时才弹亮异常指标及心电图变化曲线
+          </Text>
+        </View>
+        <Switch
+          value={Boolean(config.onlyShowOnAlert)}
+          onValueChange={(v) => {
+            triggerSelectionHaptic();
+            void updatePerfHudPreferences({ onlyShowOnAlert: v });
           }}
           trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
         />
@@ -567,6 +597,36 @@ const styles = StyleSheet.create({
   previewCaption: {
     color: AppTheme.textSecondary,
     fontSize: 11,
+  },
+  previewDotRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+  },
+  previewDotPill: {
+    width: 22,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: 'rgba(16, 23, 40, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(107, 235, 158, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  previewDotCore: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#6BEB9E',
+  },
+  previewDotLabel: {
+    color: '#A7F3D0',
+    fontSize: 11,
+    fontWeight: '600',
+    flexShrink: 1,
   },
   group: {
     gap: 7,

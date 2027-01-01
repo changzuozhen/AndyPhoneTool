@@ -2,6 +2,7 @@ import { NativeModule, requireOptionalNativeModule } from 'expo';
 
 import type {
   NativePerfHudConfig,
+  PerfHudAnomalyEvent,
   PerfHudConfigChangedEvent,
   PerfHudOverlayModuleEvents,
   PerfHudSnapshot,
@@ -98,6 +99,19 @@ const safePerfHudModule = {
     }
     try {
       return nativeModule.addListener('onHudConfigChanged', listener);
+    } catch {
+      return { remove: () => {} };
+    }
+  },
+
+  addAnomalyListener(
+    listener: (event: PerfHudAnomalyEvent) => void,
+  ): { remove: () => void } {
+    if (!nativeModule || typeof nativeModule.addListener !== 'function') {
+      return { remove: () => {} };
+    }
+    try {
+      return nativeModule.addListener('onPerfAnomaly', listener);
     } catch {
       return { remove: () => {} };
     }

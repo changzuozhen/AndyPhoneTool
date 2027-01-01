@@ -27,6 +27,7 @@ data class PerfHudSampleBundle(
   val fpsHistory: List<Double>,
   val cpuHistory: List<Double>,
   val dlHistory: List<Double>,
+  val histories: Map<String, List<Double>>,
 )
 
 class PerfHudMetricsSampler {
@@ -53,8 +54,13 @@ class PerfHudMetricsSampler {
   private var lastNetWallMs: Long? = null
 
   private val fpsHist = ArrayDeque<Double>()
+  private val jankHist = ArrayDeque<Double>()
+  private val frameMsHist = ArrayDeque<Double>()
   private val cpuHist = ArrayDeque<Double>()
+  private val memAppHist = ArrayDeque<Double>()
+  private val memAvailHist = ArrayDeque<Double>()
   private val dlHist = ArrayDeque<Double>()
+  private val thermalHist = ArrayDeque<Double>()
   private val maxHist = 24
 
   @Volatile
@@ -213,24 +219,41 @@ class PerfHudMetricsSampler {
       )
       lastSample = sample
 
-      if (measuredFps != null) {
-        fpsHist.addLast(measuredFps.toDouble())
-        while (fpsHist.size > maxHist) fpsHist.removeFirst()
-      }
-      if (cpuPct != null) {
-        cpuHist.addLast(cpuPct)
-        while (cpuHist.size > maxHist) cpuHist.removeFirst()
-      }
-      dlHist.addLast(dlBps.toDouble())
-      while (dlHist.size > maxHist) dlHist.removeFirst()
+      if (measuredFps != null) appendHist(fpsHist, measuredFps.toDouble())
+      appendHist(jankHist, janks.toDouble())
+      val frameMsVal = gpuMs ?: worstMs
+      if (frameMsVal != null) appendHist(frameMsHist, frameMsVal)
+      if (cpuPct != null) appendHist(cpuHist, cpuPct)
+      if (appBytes != null) appendHist(memAppHist, appBytes.toDouble() / (1024.0 * 1024.0))
+      if (availBytes != null) appendHist(memAvailHist, availBytes.toDouble() / (1024.0 * 1024.0))
+      appendHist(dlHist, dlBps.toDouble())
+      appendHist(thermalHist, PerfHudFormat.thermalLevel(thermal))
 
+      val fpsList = fpsHist.toList()
+      val cpuList = cpuHist.toList()
+      val dlList = dlHist.toList()
       return PerfHudSampleBundle(
         sample = sample,
-        fpsHistory = fpsHist.toList(),
-        cpuHistory = cpuHist.toList(),
-        dlHistory = dlHist.toList(),
+        fpsHistory = fpsList,
+        cpuHistory = cpuList,
+        dlHistory = dlList,
+        histories = mapOf(
+          "fps" to fpsList,
+          "jank" to jankHist.toList(),
+          "frameMs" to frameMsHist.toList(),
+          "cpu" to cpuList,
+          "memApp" to memAppHist.toList(),
+          "memAvail" to memAvailHist.toList(),
+          "net" to dlList,
+          "thermal" to thermalHist.toList(),
+        ),
       )
     }
+  }
+
+  private fun appendHist(buf: ArrayDeque<Double>, value: Double) {
+    buf.addLast(value)
+    while (buf.size > maxHist) buf.removeFirst()
   }
 
   private fun readProcessCpuPercent(): Double? {

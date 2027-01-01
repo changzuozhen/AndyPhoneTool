@@ -14,6 +14,7 @@ data class PerfHudConfig(
   val passThrough: Boolean = false,
   val showLabels: Boolean = true,
   val autoWarnHighlight: Boolean = true,
+  val onlyShowOnAlert: Boolean = false,
 ) {
   companion object {
     val ALL_METRICS = listOf(
@@ -60,6 +61,7 @@ data class PerfHudConfig(
       val passThrough = (raw["passThrough"] as? Boolean) ?: fallback.passThrough
       val showLabels = (raw["showLabels"] as? Boolean) ?: fallback.showLabels
       val autoWarnHighlight = (raw["autoWarnHighlight"] as? Boolean) ?: fallback.autoWarnHighlight
+      val onlyShowOnAlert = (raw["onlyShowOnAlert"] as? Boolean) ?: fallback.onlyShowOnAlert
 
       return PerfHudConfig(
         layout = layout,
@@ -72,6 +74,7 @@ data class PerfHudConfig(
         passThrough = passThrough,
         showLabels = showLabels,
         autoWarnHighlight = autoWarnHighlight,
+        onlyShowOnAlert = onlyShowOnAlert,
       )
     }
   }
@@ -115,11 +118,43 @@ data class PerfHudSample(
   )
 }
 
-enum class PerfHudSeverity {
-  OK, WARN, CRITICAL, NEUTRAL
+enum class PerfHudSeverity(val rawValue: String) {
+  OK("ok"),
+  WARN("warn"),
+  CRITICAL("critical"),
+  NEUTRAL("neutral");
+
+  val isAlert: Boolean
+    get() = this == WARN || this == CRITICAL
 }
 
 object PerfHudFormat {
+  fun thermalLevel(state: String): Double = when (state) {
+    "nominal" -> 0.0
+    "fair" -> 1.0
+    "serious" -> 2.0
+    "critical" -> 3.0
+    else -> 0.0
+  }
+
+  fun valueText(key: String, sample: PerfHudSample): String = when (key) {
+    "fps" -> sample.fps?.toString() ?: "—"
+    "jank" -> sample.jankCount.toString()
+    "frameMs" -> (sample.gpuFrameMs ?: sample.worstFrameMs)?.let { String.format("%.0fms", it) } ?: "—"
+    "cpu" -> sample.cpuPercent?.let { String.format("%.0f%%", it) } ?: "—"
+    "memApp" -> bytesCompact(sample.memAppBytes)
+    "memAvail" -> bytesCompact(sample.memAvailBytes)
+    "net" -> speedCompact(sample.downloadBps)
+    "thermal" -> thermalShort(sample.thermalState)
+    "battery" -> when {
+      sample.batteryTempC != null && sample.batteryPowerMw != null ->
+        String.format("%.0f°/%.1fW", sample.batteryTempC, sample.batteryPowerMw / 1000.0)
+      sample.batteryTempC != null ->
+        String.format("%.0f°C", sample.batteryTempC)
+      else -> "—"
+    }
+    else -> "—"
+  }
   fun bytesCompact(bytes: Long?): String {
     if (bytes == null || bytes < 0L) return "—"
     val mb = bytes.toDouble() / (1024.0 * 1024.0)
@@ -201,5 +236,96 @@ object PerfHudFormat {
       }
     }
     else -> PerfHudSeverity.NEUTRAL
+  }
+}
+
+class PerfHudAlertTracker(
+  private val holdCycles: Int = 2,
+  private val throttleMs: Long = 10_000L,
+) {
+  private data class HysteresisEntry(
+    val effectiveSeverity: PerfHudSeverity,
+    val holdRemaining: Int,
+  )
+
+  private data class EmitEntry(
+    val severity: PerfHudSeverity,
+    val timestampMs: Long,
+  )
+
+  private val hysteresis = HashMap<String, HysteresisEntry>()
+  private val lastEmit = HashMap<String, EmitEntry>()
+
+  fun reset() {
+    hysteresis.clear()
+    lastEmit.clear()
+  }
+
+  fun evaluate(
+    metrics: List<String>,
+    sample: PerfHudSample,
+    highlightEnabled: Boolean,
+  ): Pair<Map<String, PerfHudSeverity>, List<Map<String, Any?>>> {
+    val effective = HashMap<String, PerfHudSeverity>()
+    val anomalies = mutableListOf<Map<String, Any?>>()
+    val visibleSet = metrics.toSet()
+    val keysToCheck = (metrics + listOf("fps", "cpu", "net")).toSet()
+
+    for (key in keysToCheck) {
+      val raw = PerfHudFormat.severity(key, sample)
+      val prevEntry = hysteresis[key]
+      val prevSeverity = prevEntry?.effectiveSeverity ?: PerfHudSeverity.NEUTRAL
+      val nextEntry = stepHysteresis(prevEntry, raw)
+      hysteresis[key] = nextEntry
+      effective[key] = nextEntry.effectiveSeverity
+
+      if (!highlightEnabled || key !in visibleSet || !nextEntry.effectiveSeverity.isAlert) {
+        continue
+      }
+      if (shouldEmit(key, nextEntry.effectiveSeverity, sample.timestamp)) {
+        lastEmit[key] = EmitEntry(nextEntry.effectiveSeverity, sample.timestamp)
+        anomalies.add(
+          linkedMapOf(
+            "key" to key,
+            "severity" to nextEntry.effectiveSeverity.rawValue,
+            "value" to PerfHudFormat.valueText(key, sample),
+            "previousSeverity" to prevSeverity.rawValue,
+            "contextLabel" to sample.contextLabel,
+            "timestamp" to sample.timestamp,
+            "fps" to sample.fps,
+            "cpuPercent" to sample.cpuPercent?.let { kotlin.math.round(it * 10.0) / 10.0 },
+            "memAvailBytes" to sample.memAvailBytes,
+            "thermalState" to sample.thermalState,
+            "jankCount" to sample.jankCount,
+          )
+        )
+      }
+    }
+
+    return Pair(effective, anomalies)
+  }
+
+  private fun stepHysteresis(prev: HysteresisEntry?, raw: PerfHudSeverity): HysteresisEntry {
+    val safeHold = max(0, holdCycles)
+    if (raw == PerfHudSeverity.CRITICAL) {
+      return HysteresisEntry(PerfHudSeverity.CRITICAL, safeHold)
+    }
+    if (raw == PerfHudSeverity.WARN) {
+      if (prev != null && prev.effectiveSeverity == PerfHudSeverity.CRITICAL && prev.holdRemaining > 0) {
+        return HysteresisEntry(PerfHudSeverity.CRITICAL, prev.holdRemaining - 1)
+      }
+      return HysteresisEntry(PerfHudSeverity.WARN, safeHold)
+    }
+    if (prev != null && prev.effectiveSeverity.isAlert && prev.holdRemaining > 0) {
+      return HysteresisEntry(prev.effectiveSeverity, prev.holdRemaining - 1)
+    }
+    return HysteresisEntry(raw, 0)
+  }
+
+  private fun shouldEmit(key: String, severity: PerfHudSeverity, nowMs: Long): Boolean {
+    val prev = lastEmit[key] ?: return true
+    if (prev.severity == PerfHudSeverity.WARN && severity == PerfHudSeverity.CRITICAL) return true
+    if (prev.severity != severity) return true
+    return (nowMs - prev.timestampMs) >= throttleMs
   }
 }

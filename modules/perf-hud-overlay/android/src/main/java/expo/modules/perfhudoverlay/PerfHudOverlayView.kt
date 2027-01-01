@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -60,19 +61,111 @@ private class PerfHudSparklineBarView(context: Context) : View(context) {
     TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 }
 
+/** 连续发光折线心电图（ECG）波形，直接绘制在 warn / critical 异常指标下方 */
+private class PerfHudEcgWaveformView(context: Context) : View(context) {
+  private var values: List<Double> = emptyList()
+  private var minScale = 0.0
+  private var maxScale = 100.0
+  private var waveColor = Color.parseColor("#FFBD47")
+
+  private val linePath = Path()
+  private val fillPath = Path()
+  private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+  private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+  }
+  private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+  }
+
+  fun update(values: List<Double>, minScale: Double, maxScale: Double, color: Int) {
+    this.values = values
+    this.minScale = minScale
+    this.maxScale = max(minScale + 1.0, maxScale)
+    this.waveColor = color
+    invalidate()
+  }
+
+  override fun onDraw(canvas: Canvas) {
+    super.onDraw(canvas)
+    val w = width.toFloat()
+    val h = height.toFloat()
+    if (w <= 2f || h <= 2f) return
+
+    val pts: List<Double> = when {
+      values.size >= 2 -> values.takeLast(24)
+      values.size == 1 -> listOf(values[0], values[0])
+      else -> listOf(minScale, minScale)
+    }
+
+    val localMin = min(minScale, pts.minOrNull() ?: minScale)
+    val localMax = max(maxScale, pts.maxOrNull() ?: maxScale)
+    val span = max(1e-3, localMax - localMin)
+    val padY = dp(1.5f)
+    val usableH = max(dp(2f), h - padY * 2f)
+    val stepX = w / max(1, pts.size - 1).toFloat()
+
+    linePath.reset()
+    fillPath.reset()
+    for (i in pts.indices) {
+      val norm = min(1.0, max(0.0, (pts[i] - localMin) / span)).toFloat()
+      val x = i * stepX
+      val y = h - padY - usableH * norm
+      if (i == 0) {
+        linePath.moveTo(x, y)
+        fillPath.moveTo(x, h)
+        fillPath.lineTo(x, y)
+      } else {
+        linePath.lineTo(x, y)
+        fillPath.lineTo(x, y)
+      }
+    }
+    fillPath.lineTo(w, h)
+    fillPath.close()
+
+    val r = Color.red(waveColor)
+    val g = Color.green(waveColor)
+    val b = Color.blue(waveColor)
+
+    fillPaint.color = Color.argb(38, r, g, b)
+    canvas.drawPath(fillPath, fillPaint)
+
+    glowPaint.strokeWidth = dp(3.2f)
+    glowPaint.color = Color.argb(86, r, g, b)
+    canvas.drawPath(linePath, glowPaint)
+
+    linePaint.strokeWidth = dp(1.4f)
+    linePaint.color = waveColor
+    canvas.drawPath(linePath, linePaint)
+  }
+
+  private fun dp(v: Float): Float =
+    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+}
+
 class PerfHudOverlayView(context: Context) : LinearLayout(context) {
   private val metricsRow = LinearLayout(context)
   private val sparkRow = LinearLayout(context)
   private val fpsSpark = PerfHudSparklineBarView(context)
   private val cpuSpark = PerfHudSparklineBarView(context)
   private val netSpark = PerfHudSparklineBarView(context)
+  private val collapsedDot = View(context)
   private val bgDrawable = GradientDrawable()
 
   private var config = PerfHudConfig()
 
+  var isCollapsedToDot: Boolean = false
+    private set
+  var activeAlertCount: Int = 0
+    private set
+
   init {
     orientation = VERTICAL
-    gravity = Gravity.CENTER_VERTICAL
+    gravity = Gravity.CENTER
     background = bgDrawable
     elevation = dp(24f)
 
@@ -93,6 +186,13 @@ class PerfHudOverlayView(context: Context) : LinearLayout(context) {
       marginStart = dp(6f).toInt()
     })
     addView(sparkRow, sparkParams)
+
+    collapsedDot.background = GradientDrawable().apply {
+      shape = GradientDrawable.OVAL
+      setColor(Color.argb(230, 76, 224, 132))
+    }
+    collapsedDot.visibility = GONE
+    addView(collapsedDot, LayoutParams(dp(7f).toInt(), dp(7f).toInt()))
   }
 
   private fun makeSparkCell(label: String, barView: PerfHudSparklineBarView): LinearLayout {
@@ -111,24 +211,53 @@ class PerfHudOverlayView(context: Context) : LinearLayout(context) {
     }
   }
 
-  fun apply(config: PerfHudConfig, bundle: PerfHudSampleBundle) {
+  fun apply(
+    config: PerfHudConfig,
+    bundle: PerfHudSampleBundle,
+    effectiveSeverities: Map<String, PerfHudSeverity>,
+  ) {
     this.config = config
     val sample = bundle.sample
-    val isStrip = config.layout == "strip"
-    val isCard = config.layout == "card"
 
+    fun sevOf(key: String): PerfHudSeverity =
+      effectiveSeverities[key] ?: PerfHudFormat.severity(key, sample)
+
+    val alertMetrics = config.metrics.filter { sevOf(it).isAlert }
+    activeAlertCount = alertMetrics.size
+    val shouldCollapse = config.onlyShowOnAlert && alertMetrics.isEmpty()
+    isCollapsedToDot = shouldCollapse
+
+    if (shouldCollapse) {
+      alpha = min(0.58f, (config.opacity * 0.65).toFloat())
+      val pad = dp(7f).toInt()
+      setPadding(pad, pad, pad, pad)
+      bgDrawable.cornerRadius = dp(11f)
+      bgDrawable.setColor(Color.argb(140, 12, 20, 30))
+      bgDrawable.setStroke(dp(0.8f).toInt(), Color.argb(110, 76, 224, 132))
+      metricsRow.visibility = GONE
+      sparkRow.visibility = GONE
+      collapsedDot.visibility = VISIBLE
+      return
+    }
+
+    metricsRow.visibility = VISIBLE
+    collapsedDot.visibility = GONE
     alpha = config.opacity.toFloat()
 
-    val padH = dp(if (isStrip) 10f else 9f).toInt()
-    val padV = dp(if (isStrip) 3f else 5f).toInt()
+    val visibleMetrics = if (config.onlyShowOnAlert) alertMetrics else config.metrics
+    val isStrip = config.layout == "strip"
+    val isCard = config.layout == "card" && !config.onlyShowOnAlert
+
+    val padH = dp(if (isStrip) 10f else 8f).toInt()
+    val padV = dp(if (isStrip) 3f else 4f).toInt()
     setPadding(padH, padV, padH, padV)
 
     val corner = dp(if (isStrip) 8f else if (isCard) 12f else 14f)
     bgDrawable.cornerRadius = corner
 
     var worst = PerfHudSeverity.OK
-    for (key in config.metrics) {
-      val s = PerfHudFormat.severity(key, sample)
+    for (key in visibleMetrics) {
+      val s = sevOf(key)
       if (s == PerfHudSeverity.CRITICAL) {
         worst = PerfHudSeverity.CRITICAL
         break
@@ -184,83 +313,159 @@ class PerfHudOverlayView(context: Context) : LinearLayout(context) {
     metricsRow.layoutParams = rowLp
 
     metricsRow.removeAllViews()
-    config.metrics.forEachIndexed { idx, key ->
-      val tv = buildMetricTextView(key, sample, textSp)
+    visibleMetrics.forEachIndexed { idx, key ->
+      val chip = buildMetricChipView(
+        key = key,
+        sample = sample,
+        rawSev = sevOf(key),
+        history = bundle.histories[key] ?: emptyList(),
+        sp = textSp,
+        centerText = isStrip || isCard,
+      )
       val lp = if (isStrip || isCard) {
-        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+          if (idx > 0) marginStart = dp(4f).toInt()
+        }
       } else {
         LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-          if (idx > 0) marginStart = dp(if (config.size == "sm") 6f else 8f).toInt()
+          if (idx > 0) marginStart = dp(if (config.size == "sm") 5f else 6f).toInt()
         }
       }
-      tv.gravity = if (isStrip || isCard) Gravity.CENTER else Gravity.START
-      metricsRow.addView(tv, lp)
+      metricsRow.addView(chip, lp)
     }
 
     sparkRow.visibility = if (isCard) VISIBLE else GONE
     if (isCard) {
       val fpsMax = max(60.0, (sample.targetFps ?: 60).toDouble())
       val netMax = max(256.0 * 1024.0, bundle.dlHistory.maxOrNull() ?: 0.0)
-      fpsSpark.update(bundle.fpsHistory, fpsMax, Color.parseColor("#4ADE80"))
-      cpuSpark.update(bundle.cpuHistory, 100.0, Color.parseColor("#60A5FA"))
-      netSpark.update(bundle.dlHistory, netMax, Color.parseColor("#FBBF24"))
+      fpsSpark.update(bundle.fpsHistory, fpsMax, sparkColorFor(sevOf("fps"), Color.parseColor("#4ADE80")))
+      cpuSpark.update(bundle.cpuHistory, 100.0, sparkColorFor(sevOf("cpu"), Color.parseColor("#60A5FA")))
+      netSpark.update(bundle.dlHistory, netMax, sparkColorFor(sevOf("net"), Color.parseColor("#FBBF24")))
     }
   }
 
-  private fun buildMetricTextView(key: String, sample: PerfHudSample, sp: Float): TextView {
+  private fun sparkColorFor(sev: PerfHudSeverity, fallback: Int): Int = when (sev) {
+    PerfHudSeverity.CRITICAL -> Color.parseColor("#FF5C66")
+    PerfHudSeverity.WARN -> Color.parseColor("#FFBD47")
+    else -> fallback
+  }
+
+  private fun scaleRangeFor(key: String, sample: PerfHudSample, history: List<Double>): Pair<Double, Double> =
+    when (key) {
+      "fps" -> Pair(0.0, max(60.0, (sample.targetFps ?: 60).toDouble()))
+      "jank" -> Pair(0.0, 12.0)
+      "frameMs" -> Pair(0.0, 50.0)
+      "cpu" -> Pair(0.0, 100.0)
+      "memApp" -> Pair(0.0, max(256.0, (history.maxOrNull() ?: 512.0) * 1.15))
+      "memAvail" -> Pair(0.0, max(512.0, (history.maxOrNull() ?: 2048.0) * 1.15))
+      "net" -> Pair(0.0, max(64.0 * 1024.0, history.maxOrNull() ?: (256.0 * 1024.0)))
+      "thermal" -> Pair(0.0, 3.0)
+      else -> Pair(0.0, 100.0)
+    }
+
+  private fun buildMetricChipView(
+    key: String,
+    sample: PerfHudSample,
+    rawSev: PerfHudSeverity,
+    history: List<Double>,
+    sp: Float,
+    centerText: Boolean,
+  ): LinearLayout {
     val (prefix, value) = formatMetricPair(key, sample)
-    val sev = if (config.autoWarnHighlight) {
-      PerfHudFormat.severity(key, sample)
-    } else {
-      PerfHudSeverity.NEUTRAL
+    val sev = if (config.autoWarnHighlight) rawSev else PerfHudSeverity.NEUTRAL
+    val isWarn = sev == PerfHudSeverity.WARN
+    val isCrit = sev == PerfHudSeverity.CRITICAL
+    val isAlert = isWarn || isCrit
+
+    val chip = LinearLayout(context).apply {
+      orientation = VERTICAL
+      gravity = Gravity.CENTER_HORIZONTAL
+      val hPad = dp(if (isAlert) 5f else 2f).toInt()
+      val vPad = dp(if (isAlert) 2f else 0f).toInt()
+      setPadding(hPad, vPad, hPad, vPad)
+
+      // 异常单项独立圆角胶囊（minimal 主题下同样显示）
+      if (isCrit) {
+        background = GradientDrawable().apply {
+          cornerRadius = dp(6f)
+          setColor(Color.argb(92, 245, 56, 70))
+          setStroke(dp(1f).toInt(), Color.argb(235, 255, 96, 106))
+        }
+      } else if (isWarn) {
+        background = GradientDrawable().apply {
+          cornerRadius = dp(6f)
+          setColor(Color.argb(64, 250, 174, 42))
+          setStroke(dp(0.7f).toInt(), Color.argb(145, 255, 194, 72))
+        }
+      }
+    }
+
+    val labelColor = when {
+      isCrit -> Color.argb(250, 255, 198, 204)
+      isWarn -> Color.argb(240, 255, 220, 144)
+      else -> Color.argb(155, 255, 255, 255)
+    }
+    val valueColor = when {
+      isCrit -> Color.parseColor("#FF7A82")
+      else -> colorFor(sev)
     }
 
     val builder = SpannableStringBuilder()
     if (config.showLabels && prefix.isNotEmpty()) {
       val start = builder.length
       builder.append("$prefix ")
-      builder.setSpan(ForegroundColorSpan(Color.argb(155, 255, 255, 255)), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-      builder.setSpan(RelativeSizeSpan(0.86f), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      builder.setSpan(ForegroundColorSpan(labelColor), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      builder.setSpan(RelativeSizeSpan(0.85f), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      if (isAlert) {
+        builder.setSpan(StyleSpan(Typeface.BOLD), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      }
     }
     val vStart = builder.length
     builder.append(value)
-    builder.setSpan(ForegroundColorSpan(colorFor(sev)), vStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    builder.setSpan(ForegroundColorSpan(valueColor), vStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     builder.setSpan(StyleSpan(Typeface.BOLD), vStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
-    return TextView(context).apply {
+    val tv = TextView(context).apply {
       text = builder
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCrit) sp + 0.5f else sp)
       typeface = Typeface.MONOSPACE
       fontFeatureSettings = "tnum"
       maxLines = 1
-      if (config.theme == "minimal") {
+      gravity = if (centerText) Gravity.CENTER else Gravity.START
+      if (config.theme == "minimal" && !isAlert) {
         setShadowLayer(dp(2f), 0f, dp(1f), Color.argb(230, 0, 0, 0))
       }
     }
+    chip.addView(tv, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+
+    if (isAlert) {
+      val (minScale, maxScale) = scaleRangeFor(key, sample, history)
+      val ecgColor = if (isCrit) Color.parseColor("#FF5C66") else Color.parseColor("#FFBD47")
+      val ecg = PerfHudEcgWaveformView(context).apply {
+        update(history, minScale, maxScale, ecgColor)
+      }
+      val ecgLp = LayoutParams(
+        LayoutParams.MATCH_PARENT,
+        dp(if (isCrit) 12f else 10f).toInt(),
+      ).apply {
+        topMargin = dp(1.5f).toInt()
+      }
+      chip.addView(ecg, ecgLp)
+    }
+
+    return chip
   }
 
   private fun formatMetricPair(key: String, sample: PerfHudSample): Pair<String, String> = when (key) {
-    "fps" -> Pair("FPS", sample.fps?.toString() ?: "—")
-    "jank" -> Pair("J", sample.jankCount.toString())
-    "frameMs" -> {
-      val ms = sample.gpuFrameMs ?: sample.worstFrameMs
-      Pair("MS", ms?.let { String.format("%.0fms", it) } ?: "—")
-    }
-    "cpu" -> Pair("CPU", sample.cpuPercent?.let { String.format("%.0f%%", it) } ?: "—")
-    "memApp" -> Pair("MEM", PerfHudFormat.bytesCompact(sample.memAppBytes))
-    "memAvail" -> Pair("FREE", PerfHudFormat.bytesCompact(sample.memAvailBytes))
-    "net" -> Pair("↓", PerfHudFormat.speedCompact(sample.downloadBps))
-    "thermal" -> Pair("T", PerfHudFormat.thermalShort(sample.thermalState))
-    "battery" -> {
-      val text = when {
-        sample.batteryTempC != null && sample.batteryPowerMw != null ->
-          String.format("%.0f°/%.1fW", sample.batteryTempC, sample.batteryPowerMw / 1000.0)
-        sample.batteryTempC != null ->
-          String.format("%.0f°C", sample.batteryTempC)
-        else -> "—"
-      }
-      Pair("BAT", text)
-    }
+    "fps" -> Pair("FPS", PerfHudFormat.valueText(key, sample))
+    "jank" -> Pair("J", PerfHudFormat.valueText(key, sample))
+    "frameMs" -> Pair("MS", PerfHudFormat.valueText(key, sample))
+    "cpu" -> Pair("CPU", PerfHudFormat.valueText(key, sample))
+    "memApp" -> Pair("MEM", PerfHudFormat.valueText(key, sample))
+    "memAvail" -> Pair("FREE", PerfHudFormat.valueText(key, sample))
+    "net" -> Pair("↓", PerfHudFormat.valueText(key, sample))
+    "thermal" -> Pair("T", PerfHudFormat.valueText(key, sample))
+    "battery" -> Pair("BAT", PerfHudFormat.valueText(key, sample))
     else -> Pair(key.uppercase(), "—")
   }
 

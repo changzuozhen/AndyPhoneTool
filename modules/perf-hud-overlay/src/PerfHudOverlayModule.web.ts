@@ -2,6 +2,7 @@ import { NativeModule, registerWebModule } from 'expo';
 
 import type {
   NativePerfHudConfig,
+  PerfHudAnomalyEvent,
   PerfHudConfigChangedEvent,
   PerfHudOverlayModuleEvents,
   PerfHudSnapshot,
@@ -24,6 +25,11 @@ class PerfHudOverlayWebModule extends NativeModule<PerfHudOverlayModuleEvents> {
   setContextLabel(_label: string | null): void {}
   addConfigChangedListener(
     _listener: (event: PerfHudConfigChangedEvent) => void,
+  ): { remove: () => void } {
+    return { remove: () => {} };
+  }
+  addAnomalyListener(
+    _listener: (event: PerfHudAnomalyEvent) => void,
   ): { remove: () => void } {
     return { remove: () => {} };
   }

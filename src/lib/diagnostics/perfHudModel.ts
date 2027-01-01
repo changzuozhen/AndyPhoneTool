@@ -38,7 +38,41 @@ export interface PerfHudConfig {
   passThrough: boolean;
   showLabels: boolean;
   autoWarnHighlight: boolean;
+  onlyShowOnAlert: boolean;
 }
+
+export interface PerfHudAnomalyEvent {
+  key: PerfHudMetricKey;
+  severity: 'warn' | 'critical';
+  value: string;
+  previousSeverity: PerfHudSeverity;
+  contextLabel?: string | null;
+  timestamp: number;
+  fps?: number | null;
+  cpuPercent?: number | null;
+  memAvailBytes?: number | null;
+  thermalState?: string | null;
+  jankCount?: number | null;
+}
+
+export interface PerfHudHysteresisEntry {
+  effectiveSeverity: PerfHudSeverity;
+  holdRemaining: number;
+}
+
+export type PerfHudHysteresisState = Partial<Record<PerfHudMetricKey, PerfHudHysteresisEntry>>;
+
+export interface PerfHudAnomalyThrottleEntry {
+  severity: 'warn' | 'critical';
+  timestamp: number;
+}
+
+export type PerfHudAnomalyThrottleState = Partial<
+  Record<PerfHudMetricKey, PerfHudAnomalyThrottleEntry>
+>;
+
+export const PERF_HUD_HYSTERESIS_HOLD_CYCLES = 2;
+export const PERF_HUD_ANOMALY_THROTTLE_MS = 10_000;
 
 export interface PerfHudMetricMeta {
   key: PerfHudMetricKey;
@@ -209,6 +243,7 @@ export const DEFAULT_PERF_HUD_CONFIG: PerfHudConfig = {
   passThrough: false,
   showLabels: true,
   autoWarnHighlight: true,
+  onlyShowOnAlert: false,
 };
 
 export const PERF_HUD_PRESETS: readonly PerfHudPreset[] = [
@@ -227,6 +262,7 @@ export const PERF_HUD_PRESETS: readonly PerfHudPreset[] = [
       passThrough: true,
       showLabels: true,
       autoWarnHighlight: true,
+      onlyShowOnAlert: false,
     },
   },
   {
@@ -244,6 +280,7 @@ export const PERF_HUD_PRESETS: readonly PerfHudPreset[] = [
       passThrough: false,
       showLabels: true,
       autoWarnHighlight: true,
+      onlyShowOnAlert: false,
     },
   },
   {
@@ -261,6 +298,7 @@ export const PERF_HUD_PRESETS: readonly PerfHudPreset[] = [
       passThrough: false,
       showLabels: true,
       autoWarnHighlight: true,
+      onlyShowOnAlert: false,
     },
   },
   {
@@ -278,6 +316,7 @@ export const PERF_HUD_PRESETS: readonly PerfHudPreset[] = [
       passThrough: true,
       showLabels: false,
       autoWarnHighlight: true,
+      onlyShowOnAlert: false,
     },
   },
 ];
@@ -362,6 +401,10 @@ export function sanitizePerfHudConfig(
       typeof obj.autoWarnHighlight === 'boolean'
         ? obj.autoWarnHighlight
         : fallback.autoWarnHighlight,
+    onlyShowOnAlert:
+      typeof obj.onlyShowOnAlert === 'boolean'
+        ? obj.onlyShowOnAlert
+        : fallback.onlyShowOnAlert,
   };
 }
 
@@ -419,6 +462,7 @@ export function detectActivePerfHudPreset(config: PerfHudConfig): PerfHudPresetI
       config.passThrough === p.passThrough &&
       config.showLabels === p.showLabels &&
       config.autoWarnHighlight === p.autoWarnHighlight &&
+      config.onlyShowOnAlert === p.onlyShowOnAlert &&
       sameMetricsList(config.metrics, p.metrics)
     ) {
       return preset.id;
@@ -532,4 +576,52 @@ export function getPerfHudMetricMeta(key: PerfHudMetricKey): PerfHudMetricMeta {
   return (
     PERF_HUD_METRIC_CATALOG.find((item) => item.key === key) ?? PERF_HUD_METRIC_CATALOG[0]
   );
+}
+
+/**
+ * 2 周期滞回防抖：触发 warn / critical 后至少保持 holdCycles 个采样周期再回落，
+ * warn -> critical 升级立即生效，避免临界值抖动闪屏。
+ */
+export function stepPerfHudHysteresis(
+  prev: PerfHudHysteresisEntry | undefined,
+  rawSeverity: PerfHudSeverity,
+  holdCycles: number = PERF_HUD_HYSTERESIS_HOLD_CYCLES,
+): PerfHudHysteresisEntry {
+  const safeHold = Math.max(0, Math.floor(holdCycles));
+  if (rawSeverity === 'critical') {
+    return { effectiveSeverity: 'critical', holdRemaining: safeHold };
+  }
+  if (rawSeverity === 'warn') {
+    if (prev?.effectiveSeverity === 'critical' && prev.holdRemaining > 0) {
+      return { effectiveSeverity: 'critical', holdRemaining: prev.holdRemaining - 1 };
+    }
+    return { effectiveSeverity: 'warn', holdRemaining: safeHold };
+  }
+  if (
+    prev &&
+    (prev.effectiveSeverity === 'warn' || prev.effectiveSeverity === 'critical') &&
+    prev.holdRemaining > 0
+  ) {
+    return {
+      effectiveSeverity: prev.effectiveSeverity,
+      holdRemaining: prev.holdRemaining - 1,
+    };
+  }
+  return { effectiveSeverity: rawSeverity, holdRemaining: 0 };
+}
+
+/**
+ * 异常日志节流：同一指标同一级别在 throttleMs（默认 10s）内只上报一次，
+ * 但 warn -> critical 升级立即放行。
+ */
+export function shouldEmitPerfHudAnomaly(
+  prev: PerfHudAnomalyThrottleEntry | undefined,
+  severity: 'warn' | 'critical',
+  nowMs: number,
+  throttleMs: number = PERF_HUD_ANOMALY_THROTTLE_MS,
+): boolean {
+  if (!prev) return true;
+  if (prev.severity === 'warn' && severity === 'critical') return true;
+  if (prev.severity !== severity) return true;
+  return nowMs - prev.timestamp >= throttleMs;
 }

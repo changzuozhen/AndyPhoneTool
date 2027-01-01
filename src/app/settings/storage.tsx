@@ -1,0 +1,421 @@
+import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect, useRouter, type Href } from 'expo-router';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Keyboard, Platform, Pressable, Text, TextInput, View } from 'react-native';
+
+import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
+import { SectionHeader } from '@/components/SectionHeader';
+import {
+  SettingsSubPageShell,
+  SwitchRow,
+  navigateSettingsBack,
+  settingsSharedStyles as styles,
+  useSettingsFeedback,
+} from '@/components/settings/SettingsSectionPrimitives';
+import { AppTheme } from '@/constants/theme';
+import {
+  enforceImageCacheQuotaAsync,
+  getCachedQuickImageCacheUsage,
+  measureQuickImageCacheUsageAsync,
+  type QuickImageCacheUsage,
+} from '@/lib/photo-cull/imageCacheManager';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
+import {
+  STORAGE_QUOTA_PRESET_OPTIONS,
+  computeQuotaUsageTone,
+  formatStorageQuotaMbLabel,
+  parseCustomQuotaMbInput,
+} from '@/lib/settings/settingsModel';
+import { scheduleBackgroundCacheGc } from '@/lib/storage/cacheGcScheduler';
+import {
+  loadStorageCachePolicy,
+  saveStorageCachePolicy,
+  subscribeStorageCachePolicy,
+} from '@/lib/storage/storageInspector';
+import {
+  DEFAULT_STORAGE_CACHE_POLICY,
+  MAX_IMAGE_CACHE_MB,
+  MIN_IMAGE_CACHE_MB,
+  computeImageCacheByteBudgets,
+  formatBytesHuman,
+} from '@/lib/storage/storagePolicy';
+import type { StorageCachePolicyPrefs } from '@/lib/storage/storageTypes';
+
+const CUSTOM_MB_ACCESSORY_ID = 'settings-storage-custom-quota-mb-done';
+
+export default function SettingsStorageScreen() {
+  const router = useRouter();
+  const layout = useResponsiveLayout();
+  const { banner, showBanner, haptic, isMountedRef } = useSettingsFeedback();
+
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [storagePolicy, setStoragePolicy] = useState<StorageCachePolicyPrefs>(
+    DEFAULT_STORAGE_CACHE_POLICY,
+  );
+  const [cacheUsage, setCacheUsage] = useState<QuickImageCacheUsage>(() =>
+    getCachedQuickImageCacheUsage(),
+  );
+  const [customMbInput, setCustomMbInput] = useState(
+    String(DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb),
+  );
+  const [customMbError, setCustomMbError] = useState<string | null>(null);
+
+  const refreshCacheUsage = useCallback(
+    async (options?: { force?: boolean }) => {
+      const next = await measureQuickImageCacheUsageAsync({
+        force: options?.force,
+        maxAgeMs: 10_000,
+      });
+      if (isMountedRef.current) setCacheUsage(next);
+      return next;
+    },
+    [isMountedRef],
+  );
+
+  const refreshAll = useCallback(async () => {
+    const [policy, usage] = await Promise.all([
+      loadStorageCachePolicy().catch(() => null),
+      measureQuickImageCacheUsageAsync({ maxAgeMs: 10_000 }).catch(() => null),
+    ]);
+    if (!isMountedRef.current) return;
+    if (policy) {
+      setStoragePolicy(policy);
+      setCustomMbInput(String(policy.maxImageCacheMb));
+    }
+    if (usage) setCacheUsage(usage);
+  }, [isMountedRef]);
+
+  useEffect(() => {
+    const unsub = subscribeStorageCachePolicy((next) => {
+      if (!isMountedRef.current) return;
+      setStoragePolicy(next);
+      setCustomMbInput(String(next.maxImageCacheMb));
+    });
+    return unsub;
+  }, [isMountedRef]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshAll();
+    }, [refreshAll]),
+  );
+
+  const quotaTone = useMemo(
+    () => computeQuotaUsageTone(cacheUsage.totalBytes, storagePolicy.maxImageCacheMb),
+    [cacheUsage.totalBytes, storagePolicy.maxImageCacheMb],
+  );
+  const quotaBudgets = useMemo(
+    () => computeImageCacheByteBudgets(storagePolicy.maxImageCacheMb),
+    [storagePolicy.maxImageCacheMb],
+  );
+  const quotaColor =
+    quotaTone.tone === 'danger'
+      ? AppTheme.danger
+      : quotaTone.tone === 'warn'
+        ? AppTheme.accentWarm
+        : AppTheme.accent;
+
+  const applyQuotaMb = useCallback(
+    async (maxImageCacheMb: number, clampedNote?: string) => {
+      setBusyKey('quota');
+      setCustomMbError(null);
+      haptic('selection');
+      try {
+        const saved = await saveStorageCachePolicy({ maxImageCacheMb });
+        const nextBudget = computeImageCacheByteBudgets(saved.maxImageCacheMb);
+        const exceedsNewPolicy =
+          cacheUsage.totalBytes > nextBudget.maxTotalBytes ||
+          cacheUsage.totalFiles > nextBudget.maxTotalFiles;
+
+        if (isMountedRef.current) {
+          setStoragePolicy(saved);
+          setCustomMbInput(String(saved.maxImageCacheMb));
+        }
+
+        scheduleBackgroundCacheGc('policy_update', {
+          useBackgroundTask: true,
+          maxImageCacheMb: saved.maxImageCacheMb,
+        });
+
+        haptic('success');
+        showBanner(
+          'success',
+          exceedsNewPolicy
+            ? `已切换至 ${formatStorageQuotaMbLabel(saved.maxImageCacheMb)}${clampedNote ?? ''}，超额部分将在后台自动回收`
+            : `已将图片缓存限额更新为 ${formatStorageQuotaMbLabel(saved.maxImageCacheMb)}${clampedNote ?? ''}`,
+        );
+      } catch {
+        showBanner('danger', '保存缓存限额失败，请稍后重试');
+      } finally {
+        if (isMountedRef.current) setBusyKey(null);
+      }
+    },
+    [cacheUsage.totalBytes, cacheUsage.totalFiles, haptic, isMountedRef, showBanner],
+  );
+
+  const handleApplyCustomMb = useCallback(() => {
+    Keyboard.dismiss();
+    const parsed = parseCustomQuotaMbInput(customMbInput);
+    if (!parsed.ok) {
+      setCustomMbError(parsed.error);
+      haptic('warn');
+      return;
+    }
+    const clampedNote = parsed.wasClamped
+      ? `（已按 ${MIN_IMAGE_CACHE_MB}–${MAX_IMAGE_CACHE_MB} MB 范围自动修正）`
+      : undefined;
+    void applyQuotaMb(parsed.mb, clampedNote);
+  }, [applyQuotaMb, customMbInput, haptic]);
+
+  const handleToggleAutoEnforce = useCallback(
+    async (value: boolean) => {
+      haptic('selection');
+      setStoragePolicy((prev) => ({ ...prev, autoEnforceOnBackground: value }));
+      const saved = await saveStorageCachePolicy({ autoEnforceOnBackground: value });
+      if (isMountedRef.current) setStoragePolicy(saved);
+      if (value) {
+        scheduleBackgroundCacheGc('policy_update', { useBackgroundTask: true });
+      }
+      showBanner('success', value ? '已开启切入后台自动按限额裁剪' : '已关闭切入后台自动裁剪');
+    },
+    [haptic, isMountedRef, showBanner],
+  );
+
+  const handleManualPrune = useCallback(async () => {
+    setBusyKey('prune');
+    haptic('selection');
+    try {
+      const beforeBytes = (await measureQuickImageCacheUsageAsync({ force: true })).totalBytes;
+      const result = await enforceImageCacheQuotaAsync({
+        maxImageCacheMb: storagePolicy.maxImageCacheMb,
+        forceToTarget: true,
+      });
+      const afterUsage = await measureQuickImageCacheUsageAsync({ force: true });
+      const freedBytes = Math.max(0, beforeBytes - afterUsage.totalBytes);
+      setCacheUsage(afterUsage);
+      haptic('success');
+      if (result.deletedCount > 0) {
+        showBanner(
+          'success',
+          `已裁剪清理 ${result.deletedCount} 个缓存文件，释放 ${formatBytesHuman(freedBytes)}`,
+        );
+      } else {
+        showBanner(
+          'warn',
+          `当前缓存 ${formatBytesHuman(afterUsage.totalBytes)} 已低于目标水位，无需裁剪`,
+        );
+      }
+    } catch {
+      showBanner('danger', '执行缓存裁剪时发生异常');
+    } finally {
+      if (isMountedRef.current) setBusyKey(null);
+    }
+  }, [haptic, isMountedRef, showBanner, storagePolicy.maxImageCacheMb]);
+
+  const isBusy = busyKey !== null;
+
+  return (
+    <SettingsSubPageShell
+      title="存储与缓存"
+      onBack={() => navigateSettingsBack(router)}
+      onRefresh={() => void refreshCacheUsage({ force: true })}
+      banner={banner}
+      footer={
+        <KeyboardDoneAccessory nativeID={CUSTOM_MB_ACCESSORY_ID} onDone={handleApplyCustomMb} />
+      }
+    >
+      <View style={styles.section}>
+        <View style={styles.sectionTopRow}>
+          <SectionHeader title="存储空间与图片缓存限额" />
+          <Pressable
+            style={({ pressed }) => [styles.inlineRefreshBtn, pressed && styles.pressed]}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="刷新缓存占用"
+            onPress={() => {
+              haptic('selection');
+              void refreshCacheUsage({ force: true });
+            }}
+          >
+            <Ionicons name="refresh-outline" size={13} color={AppTheme.accent} />
+            <Text style={styles.inlineRefreshText}>刷新占用</Text>
+          </Pressable>
+        </View>
+
+        <View style={styles.card}>
+          <View style={styles.quotaSummaryRow}>
+            <View style={styles.quotaNumbers}>
+              <Text style={styles.quotaUsedValue}>
+                {formatBytesHuman(cacheUsage.totalBytes)}
+              </Text>
+              <Text style={styles.quotaLimitLabel}>
+                / {formatBytesHuman(quotaBudgets.maxTotalBytes)}（{quotaTone.percentText}）
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.statusBadge,
+                {
+                  backgroundColor:
+                    quotaTone.tone === 'danger'
+                      ? 'rgba(255,107,107,0.14)'
+                      : quotaTone.tone === 'warn'
+                        ? 'rgba(255,179,71,0.14)'
+                        : 'rgba(77,163,255,0.14)',
+                },
+              ]}
+            >
+              <Text style={[styles.statusBadgeText, { color: quotaColor }]}>
+                {quotaTone.tone === 'danger'
+                  ? '已超额'
+                  : quotaTone.tone === 'warn'
+                    ? '接近上限'
+                    : '水位健康'}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.progressTrack}>
+            <View
+              style={[
+                styles.progressFill,
+                {
+                  width: `${Math.min(100, Math.max(0, quotaTone.ratio * 100))}%`,
+                  backgroundColor: quotaColor,
+                },
+              ]}
+            />
+          </View>
+
+          <Text style={styles.metaCaption}>
+            {cacheUsage.totalFiles} 个文件 · TLS 缓存 {formatBytesHuman(cacheUsage.tlsBytes)} ·
+            图片引擎 {formatBytesHuman(cacheUsage.engineBytes)}
+            {cacheUsage.orphanTmpCount > 0 ? ` · 残余 tmp ${cacheUsage.orphanTmpCount}` : ''}
+            {cacheUsage.duplicateImgCount > 0
+              ? ` · 重复本机副本 ${cacheUsage.duplicateImgCount}`
+              : ''}
+          </Text>
+
+          <View style={styles.subBlock}>
+            <Text style={styles.subLabel}>
+              快捷容量档位（调低后超额部分将在后台自动回收，不阻塞操作）
+            </Text>
+            <View style={styles.presetGrid}>
+              {STORAGE_QUOTA_PRESET_OPTIONS.map((option) => {
+                const active = storagePolicy.maxImageCacheMb === option.mb;
+                return (
+                  <Pressable
+                    key={option.mb}
+                    disabled={isBusy}
+                    style={({ pressed }) => [
+                      styles.presetPill,
+                      active && styles.presetPillActive,
+                      pressed && styles.pressed,
+                      isBusy && styles.disabledOpacity,
+                    ]}
+                    onPress={() => void applyQuotaMb(option.mb)}
+                  >
+                    <View style={styles.presetTopRow}>
+                      <Text
+                        style={[styles.presetValue, active && styles.presetValueActive]}
+                      >
+                        {option.label}
+                      </Text>
+                      {option.recommended ? <View style={styles.recommendDot} /> : null}
+                    </View>
+                    <Text style={[styles.presetTag, active && styles.presetTagActive]}>
+                      {option.tag}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={styles.subBlock}>
+            <Text style={styles.subLabel}>
+              自定义整数限额（{MIN_IMAGE_CACHE_MB}–{MAX_IMAGE_CACHE_MB} MB）
+            </Text>
+            <View style={styles.customInputRow}>
+              <TextInput
+                style={styles.customInput}
+                value={customMbInput}
+                onChangeText={(text) => {
+                  setCustomMbInput(text);
+                  if (customMbError) setCustomMbError(null);
+                }}
+                keyboardType="number-pad"
+                returnKeyType="done"
+                onSubmitEditing={handleApplyCustomMb}
+                placeholder="例如 512"
+                placeholderTextColor={AppTheme.textSecondary}
+                inputAccessoryViewID={
+                  Platform.OS === 'ios' ? CUSTOM_MB_ACCESSORY_ID : undefined
+                }
+                maxLength={5}
+              />
+              <Text style={styles.unitSuffix}>MB</Text>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.applyBtn,
+                  pressed && styles.pressed,
+                  isBusy && styles.disabledOpacity,
+                ]}
+                disabled={isBusy}
+                onPress={handleApplyCustomMb}
+              >
+                {busyKey === 'quota' ? (
+                  <ActivityIndicator size="small" color="#0B111C" />
+                ) : (
+                  <Text style={styles.applyBtnText}>应用</Text>
+                )}
+              </Pressable>
+            </View>
+            {customMbError ? <Text style={styles.inlineError}>{customMbError}</Text> : null}
+          </View>
+
+          <View style={styles.divider} />
+
+          <SwitchRow
+            title="切入后台自动按限额裁剪"
+            subtitle="每次离开前台时自动清理超额缩略图与过期临时文件"
+            value={storagePolicy.autoEnforceOnBackground}
+            onValueChange={(v) => void handleToggleAutoEnforce(v)}
+          />
+
+          <View style={[styles.dualBtnRow, layout.isCompact && styles.dualBtnColumn]}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.primaryOutlineBtn,
+                !layout.isCompact && styles.flexBtn,
+                pressed && styles.pressed,
+                isBusy && styles.disabledOpacity,
+              ]}
+              disabled={isBusy}
+              onPress={() => void handleManualPrune()}
+            >
+              {busyKey === 'prune' ? (
+                <ActivityIndicator size="small" color={AppTheme.accent} />
+              ) : (
+                <Ionicons name="cut-outline" size={16} color={AppTheme.accent} />
+              )}
+              <Text style={styles.primaryOutlineBtnText}>立即按限额裁剪缓存</Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.secondaryBtn,
+                !layout.isCompact && styles.flexBtn,
+                pressed && styles.pressed,
+              ]}
+              onPress={() => router.navigate('/tools/storage-center' as Href)}
+            >
+              <Ionicons name="analytics-outline" size={16} color={AppTheme.textPrimary} />
+              <Text style={styles.secondaryBtnText}>本地存储与缓存治理中心</Text>
+              <Ionicons name="chevron-forward" size={15} color={AppTheme.textSecondary} />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </SettingsSubPageShell>
+  );
+}

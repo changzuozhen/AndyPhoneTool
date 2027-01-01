@@ -32,8 +32,13 @@ final class PerfHudMetricsSampler {
 
   private(set) var lastSample = PerfHudSample()
   private(set) var fpsHistory: [Double] = []
+  private(set) var jankHistory: [Double] = []
+  private(set) var frameMsHistory: [Double] = []
   private(set) var cpuHistory: [Double] = []
+  private(set) var memAppHistory: [Double] = []
+  private(set) var memAvailHistory: [Double] = []
   private(set) var dlHistory: [Double] = []
+  private(set) var thermalHistory: [Double] = []
   private let maxHistory = 24
   private var contextLabel: String?
 
@@ -99,7 +104,14 @@ final class PerfHudMetricsSampler {
     }
   }
 
-  func collectSample() -> (sample: PerfHudSample, fpsHist: [Double], cpuHist: [Double], dlHist: [Double]) {
+  private func appendHistory(_ buffer: inout [Double], value: Double) {
+    buffer.append(value)
+    if buffer.count > maxHistory {
+      buffer.removeFirst(buffer.count - maxHistory)
+    }
+  }
+
+  func collectSample() -> (sample: PerfHudSample, histories: [String: [Double]]) {
     let cpuPct = Self.readProcessCpuPercent()
     let mem = Self.readProcessMemory()
     let thermal = Self.thermalLabel(ProcessInfo.processInfo.thermalState)
@@ -147,17 +159,35 @@ final class PerfHudMetricsSampler {
     lastSample = sample
 
     if let f = measuredFps {
-      fpsHistory.append(Double(f))
-      if fpsHistory.count > maxHistory { fpsHistory.removeFirst(fpsHistory.count - maxHistory) }
+      appendHistory(&fpsHistory, value: Double(f))
+    }
+    appendHistory(&jankHistory, value: Double(janks))
+    if let ms = worstMs {
+      appendHistory(&frameMsHistory, value: ms)
     }
     if let c = cpuPct {
-      cpuHistory.append(c)
-      if cpuHistory.count > maxHistory { cpuHistory.removeFirst(cpuHistory.count - maxHistory) }
+      appendHistory(&cpuHistory, value: c)
     }
-    dlHistory.append(Double(net.dlBps))
-    if dlHistory.count > maxHistory { dlHistory.removeFirst(dlHistory.count - maxHistory) }
+    if let memApp = mem.footprintBytes {
+      appendHistory(&memAppHistory, value: Double(memApp) / (1024.0 * 1024.0))
+    }
+    if let memAvail = mem.availableBytes {
+      appendHistory(&memAvailHistory, value: Double(memAvail) / (1024.0 * 1024.0))
+    }
+    appendHistory(&dlHistory, value: Double(net.dlBps))
+    appendHistory(&thermalHistory, value: PerfHudFormat.thermalLevel(thermal))
 
-    let result = (sample, fpsHistory, cpuHistory, dlHistory)
+    let histories: [String: [Double]] = [
+      "fps": fpsHistory,
+      "jank": jankHistory,
+      "frameMs": frameMsHistory,
+      "cpu": cpuHistory,
+      "memApp": memAppHistory,
+      "memAvail": memAvailHistory,
+      "net": dlHistory,
+      "thermal": thermalHistory,
+    ]
+    let result = (sample, histories)
     lock.unlock()
     return result
   }

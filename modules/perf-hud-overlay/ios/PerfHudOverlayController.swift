@@ -28,6 +28,7 @@ final class PerfHudOverlayController {
   static let shared = PerfHudOverlayController()
 
   private let sampler = PerfHudMetricsSampler()
+  private let alertTracker = PerfHudAlertTracker()
   private var overlayWindow: PerfHudPassThroughWindow?
   private var hudView: PerfHudOverlayView?
   private var sampleTimer: Timer?
@@ -38,6 +39,7 @@ final class PerfHudOverlayController {
 
   private let posDefaultsKey = "andy_perf_hud_pos_v1"
   var onConfigChanged: (([String: Any]) -> Void)?
+  var onPerfAnomaly: (([String: Any]) -> Void)?
 
   private init() {
     if let dict = UserDefaults.standard.dictionary(forKey: posDefaultsKey) {
@@ -112,6 +114,7 @@ final class PerfHudOverlayController {
       self.sampleTimer?.invalidate()
       self.sampleTimer = nil
       self.sampler.stopDisplayLink()
+      self.alertTracker.reset()
       self.overlayWindow?.isHidden = true
       self.overlayWindow?.hudView = nil
       self.hudView?.removeFromSuperview()
@@ -203,16 +206,26 @@ final class PerfHudOverlayController {
       applyLayoutFrame(animated: false)
     }
     guard let hudView else { return }
+    let prevCollapsed = hudView.isCollapsedToDot
+    let prevAlertCount = hudView.activeAlertCount
     let data = sampler.collectSample()
+    let eval = alertTracker.evaluate(
+      metrics: config.metrics,
+      sample: data.sample,
+      highlightEnabled: config.autoWarnHighlight
+    )
+    for anomaly in eval.anomalies {
+      onPerfAnomaly?(anomaly)
+    }
     hudView.apply(
       config: config,
       sample: data.sample,
-      fpsHist: data.fpsHist,
-      cpuHist: data.cpuHist,
-      dlHist: data.dlHist
+      histories: data.histories,
+      effectiveSeverities: eval.effectiveSeverities
     )
-    if config.layout != "strip" {
-      applyLayoutFrame(animated: false)
+    let stateChanged = prevCollapsed != hudView.isCollapsedToDot || prevAlertCount != hudView.activeAlertCount
+    if config.layout != "strip" || stateChanged {
+      applyLayoutFrame(animated: stateChanged)
     }
   }
 
@@ -223,12 +236,22 @@ final class PerfHudOverlayController {
     let edgeMargin: CGFloat = 10
 
     let targetFrame: CGRect
-    if config.layout == "strip" {
+    if hudView.isCollapsedToDot {
+      let dotSize: CGFloat = 22
+      let minY = insets.top + 8
+      let maxY = max(minY, bounds.height - insets.bottom - dotSize - 8)
+      let y = minY + (maxY - minY) * customYRatio
+      let x: CGFloat = customEdge == "right"
+        ? max(insets.left + edgeMargin, bounds.width - insets.right - edgeMargin - dotSize)
+        : insets.left + edgeMargin
+      targetFrame = CGRect(x: x, y: y, width: dotSize, height: dotSize)
+    } else if config.layout == "strip" {
+      let extraH: CGFloat = hudView.activeAlertCount > 0 ? 15 : 0
       let height: CGFloat = {
         switch config.size {
-        case "sm": return 22
-        case "lg": return 30
-        default: return 26
+        case "sm": return 24 + extraH
+        case "lg": return 32 + extraH
+        default: return 28 + extraH
         }
       }()
       let y: CGFloat = config.stripPosition == "bottom"
@@ -241,19 +264,24 @@ final class PerfHudOverlayController {
         height: height
       )
     } else {
+      let visibleCount = config.onlyShowOnAlert ? max(1, hudView.activeAlertCount) : config.metrics.count
+      let hasAlerts = hudView.activeAlertCount > 0
+      let extraH: CGFloat = hasAlerts ? 16 : 0
       let maxWidth = max(140, bounds.width - insets.left - insets.right - edgeMargin * 2)
+      let isCard = config.layout == "card" && !config.onlyShowOnAlert
       let desiredWidth: CGFloat = {
-        if config.layout == "card" {
-          return min(maxWidth, config.size == "lg" ? 300 : (config.size == "sm" ? 236 : 268))
+        if isCard {
+          return min(maxWidth, config.size == "lg" ? 316 : (config.size == "sm" ? 250 : 284))
         }
-        let estimated = CGFloat(config.metrics.count) * (config.showLabels ? 56 : 38) + 22
+        let perItem: CGFloat = config.showLabels ? (hasAlerts ? 66 : 60) : (hasAlerts ? 48 : 42)
+        let estimated = CGFloat(visibleCount) * perItem + 24
         return min(maxWidth, max(84, estimated))
       }()
       let height: CGFloat = {
-        if config.layout == "card" {
-          return config.size == "lg" ? 56 : (config.size == "sm" ? 46 : 50)
+        if isCard {
+          return (config.size == "lg" ? 58 : (config.size == "sm" ? 48 : 52)) + extraH
         }
-        return config.size == "lg" ? 32 : (config.size == "sm" ? 24 : 28)
+        return (config.size == "lg" ? 34 : (config.size == "sm" ? 26 : 30)) + extraH
       }()
       let minY = insets.top + 8
       let maxY = max(minY, bounds.height - insets.bottom - height - 8)

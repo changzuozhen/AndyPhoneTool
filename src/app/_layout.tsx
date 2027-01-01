@@ -314,6 +314,30 @@ export default function RootLayout() {
             name="settings"
             options={{ headerShown: false }}
           />
+          <Stack.Screen
+            name="settings/account"
+            options={{ headerShown: false }}
+          />
+          <Stack.Screen
+            name="settings/cull"
+            options={{ headerShown: false }}
+          />
+          <Stack.Screen
+            name="settings/storage"
+            options={{ headerShown: false }}
+          />
+          <Stack.Screen
+            name="settings/monitor"
+            options={{ headerShown: false }}
+          />
+          <Stack.Screen
+            name="settings/appearance"
+            options={{ headerShown: false }}
+          />
+          <Stack.Screen
+            name="settings/diagnostics"
+            options={{ headerShown: false }}
+          />
         </Stack>
         <FloatingDebugOverlay />
       </ThemeProvider>

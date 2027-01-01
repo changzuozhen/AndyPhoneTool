@@ -1,15 +1,20 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useState } from 'react';
 
-import PerfHudOverlay, { type NativePerfHudConfig } from 'perf-hud-overlay';
+import PerfHudOverlay, {
+  type NativePerfHudConfig,
+  type PerfHudAnomalyEvent,
+} from 'perf-hud-overlay';
 
-import { logActionEvent } from './appLogger';
+import { logActionEvent, logErrorEvent } from './appLogger';
 import {
   DEFAULT_PERF_HUD_CONFIG,
   PERF_HUD_PREFS_KEY,
   applyPerfHudPreset,
   sanitizePerfHudConfig,
+  shouldEmitPerfHudAnomaly,
   togglePerfHudMetric,
+  type PerfHudAnomalyThrottleState,
   type PerfHudConfig,
   type PerfHudMetricKey,
   type PerfHudPresetId,
@@ -23,6 +28,7 @@ let currentConfig: PerfHudConfig = {
 let hydrated = false;
 let hydratePromise: Promise<PerfHudConfig> | null = null;
 let nativeListenerAttached = false;
+const anomalyThrottleState: PerfHudAnomalyThrottleState = {};
 const listeners = new Set<(cfg: PerfHudConfig) => void>();
 
 function toNativeConfig(cfg: PerfHudConfig): NativePerfHudConfig {
@@ -37,6 +43,7 @@ function toNativeConfig(cfg: PerfHudConfig): NativePerfHudConfig {
     passThrough: cfg.passThrough,
     showLabels: cfg.showLabels,
     autoWarnHighlight: cfg.autoWarnHighlight,
+    onlyShowOnAlert: cfg.onlyShowOnAlert,
   };
 }
 
@@ -70,6 +77,37 @@ function syncNative(cfg: PerfHudConfig): void {
   }
 }
 
+function recordPerfAnomaly(event: PerfHudAnomalyEvent): void {
+  const nowMs = typeof event.timestamp === 'number' && Number.isFinite(event.timestamp)
+    ? event.timestamp
+    : Date.now();
+  const severity = event.severity === 'critical' ? 'critical' : 'warn';
+  if (!shouldEmitPerfHudAnomaly(anomalyThrottleState[event.key], severity, nowMs)) {
+    return;
+  }
+  anomalyThrottleState[event.key] = { severity, timestamp: nowMs };
+  const ctxSuffix = event.contextLabel ? ` [${event.contextLabel}]` : '';
+  const message = `性能 HUD 异常：${event.key}=${event.value} (${event.previousSeverity}→${severity})${ctxSuffix}`;
+  const meta: Record<string, unknown> = {
+    key: event.key,
+    severity,
+    value: event.value,
+    previousSeverity: event.previousSeverity,
+    contextLabel: event.contextLabel ?? null,
+    timestamp: nowMs,
+    fps: event.fps ?? null,
+    cpuPercent: event.cpuPercent ?? null,
+    memAvailBytes: event.memAvailBytes ?? null,
+    thermalState: event.thermalState ?? null,
+    jankCount: event.jankCount ?? null,
+  };
+  if (severity === 'critical') {
+    logErrorEvent('perfHud.anomaly', message, { channel: 'action', meta });
+  } else {
+    logActionEvent('perfHud.anomaly', message, { level: 'warn', meta });
+  }
+}
+
 function ensureNativeListener(): void {
   if (nativeListenerAttached || !PerfHudOverlay.isSupported()) return;
   nativeListenerAttached = true;
@@ -85,6 +123,9 @@ function ensureNativeListener(): void {
     currentConfig = sanitizePerfHudConfig({ ...currentConfig, ...patch }, currentConfig);
     notifyListeners();
     void AsyncStorage.setItem(PERF_HUD_PREFS_KEY, JSON.stringify(currentConfig)).catch(() => {});
+  });
+  PerfHudOverlay.addAnomalyListener((event) => {
+    recordPerfAnomaly(event);
   });
 }
 
@@ -154,6 +195,7 @@ export async function updatePerfHudPreferences(
         opacity: currentConfig.opacity,
         intervalMs: currentConfig.intervalMs,
         passThrough: currentConfig.passThrough,
+        onlyShowOnAlert: currentConfig.onlyShowOnAlert,
         metrics: currentConfig.metrics,
         nativeRunning: PerfHudOverlay.isRunning(),
       },

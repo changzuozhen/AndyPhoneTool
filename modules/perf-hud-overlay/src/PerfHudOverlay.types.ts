@@ -1,4 +1,5 @@
 import type {
+  PerfHudAnomalyEvent,
   PerfHudConfig,
   PerfHudLayout,
   PerfHudSnapshot,
@@ -13,6 +14,7 @@ export type PerfHudConfigChangedEvent = {
 
 export type PerfHudOverlayModuleEvents = {
   onHudConfigChanged: (event: PerfHudConfigChangedEvent) => void;
+  onPerfAnomaly: (event: PerfHudAnomalyEvent) => void;
 };
 
-export type { PerfHudSnapshot };
+export type { PerfHudAnomalyEvent, PerfHudSnapshot };

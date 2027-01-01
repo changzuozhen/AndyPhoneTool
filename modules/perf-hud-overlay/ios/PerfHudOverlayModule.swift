@@ -4,16 +4,20 @@ public class PerfHudOverlayModule: Module {
   public func definition() -> ModuleDefinition {
     Name("PerfHudOverlay")
 
-    Events("onHudConfigChanged")
+    Events("onHudConfigChanged", "onPerfAnomaly")
 
     OnCreate {
       PerfHudOverlayController.shared.onConfigChanged = { [weak self] patch in
         self?.sendEvent("onHudConfigChanged", patch)
       }
+      PerfHudOverlayController.shared.onPerfAnomaly = { [weak self] payload in
+        self?.sendEvent("onPerfAnomaly", payload)
+      }
     }
 
     OnDestroy {
       PerfHudOverlayController.shared.onConfigChanged = nil
+      PerfHudOverlayController.shared.onPerfAnomaly = nil
       PerfHudOverlayController.shared.stop()
     }
 

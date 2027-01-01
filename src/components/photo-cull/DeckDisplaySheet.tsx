@@ -27,6 +27,15 @@ import {
   Primitives,
 } from '@/constants/theme';
 import {
+  detectActivePerfHudPreset,
+  PERF_HUD_PRESETS,
+} from '@/lib/diagnostics/perfHudModel';
+import {
+  applyPerfHudPresetSelection,
+  updatePerfHudPreferences,
+  usePerfHudPreferences,
+} from '@/lib/diagnostics/perfHudPrefs';
+import {
   countVisibleHudComponents,
   DECK_FILMSTRIP_LANDSCAPE_LABELS,
   DECK_FILMSTRIP_ORIENTATION_LABELS,
@@ -318,6 +327,9 @@ export function DeckDisplaySheet({
 }: DeckDisplaySheetProps) {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
+  const perfHudConfig = usePerfHudPreferences();
+  const activePerfHudPreset = detectActivePerfHudPreset(perfHudConfig);
+  const perfHudOnlyAlert = Boolean(perfHudConfig.onlyShowOnAlert);
   const summaryText = formatDeckDisplaySummary(config);
   const hudCounts = countVisibleHudComponents(config, { isNasMode });
   const cloudVisual = resolveCloudSyncVisual(cloudSyncTone);
@@ -549,6 +561,140 @@ export function DeckDisplaySheet({
                       {cloudSyncLabel}
                     </Text>
                   </Pressable>
+                ) : null}
+
+                <Pressable
+                  onPress={() => {
+                    triggerSelectionHaptic();
+                    void updatePerfHudPreferences({ enabled: !perfHudConfig.enabled });
+                  }}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: perfHudConfig.enabled }}
+                  accessibilityLabel="性能 HUD"
+                  style={({ pressed }) => [
+                    styles.quickPill,
+                    perfHudConfig.enabled && styles.quickPillHudActive,
+                    pressed && styles.quickPillPressed,
+                  ]}
+                >
+                  <Ionicons
+                    name="speedometer-outline"
+                    size={14}
+                    color={perfHudConfig.enabled ? AppTheme.accent : AppTheme.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      styles.quickPillText,
+                      perfHudConfig.enabled && { color: AppTheme.accent },
+                    ]}
+                  >
+                    {perfHudConfig.enabled ? '性能 HUD · 开' : '性能 HUD'}
+                  </Text>
+                </Pressable>
+
+                {perfHudConfig.enabled ? (
+                  <>
+                    <Pressable
+                      onPress={() => {
+                        triggerSelectionHaptic();
+                        void updatePerfHudPreferences({
+                          passThrough: !perfHudConfig.passThrough,
+                        });
+                      }}
+                      accessibilityRole="switch"
+                      accessibilityState={{ checked: perfHudConfig.passThrough }}
+                      accessibilityLabel="性能 HUD 手势穿透"
+                      style={({ pressed }) => [
+                        styles.quickPill,
+                        styles.quickPillCompact,
+                        perfHudConfig.passThrough && styles.quickPillWarmActive,
+                        pressed && styles.quickPillPressed,
+                      ]}
+                    >
+                      <Ionicons
+                        name={perfHudConfig.passThrough ? 'hand-left-outline' : 'move-outline'}
+                        size={12}
+                        color={
+                          perfHudConfig.passThrough
+                            ? AppTheme.accentWarm
+                            : AppTheme.textSecondary
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.quickPillCompactText,
+                          perfHudConfig.passThrough && { color: AppTheme.accentWarm },
+                        ]}
+                      >
+                        穿透
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() => {
+                        triggerSelectionHaptic();
+                        void updatePerfHudPreferences({
+                          onlyShowOnAlert: !perfHudOnlyAlert,
+                        });
+                      }}
+                      accessibilityRole="switch"
+                      accessibilityState={{ checked: perfHudOnlyAlert }}
+                      accessibilityLabel="性能 HUD 仅异常显形"
+                      style={({ pressed }) => [
+                        styles.quickPill,
+                        styles.quickPillCompact,
+                        perfHudOnlyAlert && styles.quickPillGreenActive,
+                        pressed && styles.quickPillPressed,
+                      ]}
+                    >
+                      <Ionicons
+                        name="pulse-outline"
+                        size={12}
+                        color={perfHudOnlyAlert ? AppTheme.success : AppTheme.textSecondary}
+                      />
+                      <Text
+                        style={[
+                          styles.quickPillCompactText,
+                          perfHudOnlyAlert && { color: AppTheme.success },
+                        ]}
+                      >
+                        仅异常
+                      </Text>
+                    </Pressable>
+
+                    {PERF_HUD_PRESETS.map((preset) => {
+                      const active = activePerfHudPreset === preset.id;
+                      return (
+                        <Pressable
+                          key={preset.id}
+                          onPress={() => {
+                            triggerSelectionHaptic();
+                            void applyPerfHudPresetSelection(preset.id, {
+                              autoEnable: true,
+                            });
+                          }}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          style={({ pressed }) => [
+                            styles.quickPill,
+                            styles.quickPillCompact,
+                            active && styles.quickPillHudActive,
+                            pressed && styles.quickPillPressed,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.quickPillCompactText,
+                              active && { color: AppTheme.accent },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {preset.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </>
                 ) : null}
               </View>
             </View>
@@ -971,9 +1117,31 @@ const styles = StyleSheet.create({
   quickPillPressed: {
     opacity: 0.72,
   },
+  quickPillCompact: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    gap: 4,
+  },
+  quickPillHudActive: {
+    backgroundColor: Primitives.blue.softBg,
+    borderColor: Primitives.blue.border,
+  },
+  quickPillWarmActive: {
+    backgroundColor: Primitives.amber.softBg,
+    borderColor: Primitives.amber.border,
+  },
+  quickPillGreenActive: {
+    backgroundColor: Primitives.green.softBg,
+    borderColor: Primitives.green.border,
+  },
   quickPillText: {
     color: AppTheme.textPrimary,
     fontSize: 12,
+    fontWeight: '600',
+  },
+  quickPillCompactText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
     fontWeight: '600',
   },
   fieldBlock: {
