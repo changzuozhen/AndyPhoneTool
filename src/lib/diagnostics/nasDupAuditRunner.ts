@@ -257,18 +257,14 @@ export async function runNasDuplicateAndP6Audit(options?: {
       ? globalRatedResp.data.count
       : null;
 
-  // 优先审计 #40 (ILCE-7RM5 / condition) + #49 (小满社交 / normal)；若不存在则回退到首个 condition 与首个 normal
+  // 优先审计首个非空 condition 相册与首个非空 normal 相册
   const targetAlbums = (() => {
     const picked: typeof albums = [];
     const pushUnique = (al: (typeof albums)[number] | undefined) => {
       if (al && !picked.some((p) => p.id === al.id)) picked.push(al);
     };
-    pushUnique(albums.find((a) => a.id === 40));
-    pushUnique(albums.find((a) => a.id === 49));
-    if (picked.length < 2) {
-      pushUnique(albums.find((a) => a.type === 'condition' && a.itemCount > 0));
-      pushUnique(albums.find((a) => a.type === 'normal' && a.itemCount > 0));
-    }
+    pushUnique(albums.find((a) => a.type === 'condition' && a.itemCount > 0));
+    pushUnique(albums.find((a) => a.type === 'normal' && a.itemCount > 0));
     return picked;
   })();
 

@@ -665,3 +665,43 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
 
 - 新增验收规范文档 [docs/ui-self-verify.md](ui-self-verify.md)，说明 L1–L4 分层 Mock 与自闭环验收体系、`demoProvider.ts` 标准画幅样本索引（`0..10`）、`appDebugRegistry` 调试动作及 `andyphonetool://debug-ctl?action=...&args=...` 深链用法。
 - 配套自动化截图脚本 `scripts/verify-ui-matrix.sh` 可在 iOS 模拟器上按序截取 `01-balanced-landscape.png` ~ `07-multi-face-inspect.png` 矩阵，并内置真机 UDID 拦截与输出目录安全门禁。
+
+---
+
+## 15. 重复照片诊断、全相册审计与偏好标 1★ 去重工作台
+
+针对 Synology Photos 评审过程中出现的重复照片现象，按「诊断日志采样 → 只读全量审计 → 安全去重工作台」三阶段闭环落地（对应 commit `626713c`、`166c97b`、`e2eac27`）。
+
+### 15.1 重复照片诊断日志（`626713c`）
+
+- **纯函数分析器与单测**：新增 `src/lib/photo-cull/duplicateDiagnostics.ts`（`stripCopySuffix`、`analyzeNasPageRawDuplicates`、`analyzePoolCrossPageDuplicates`、`analyzeReviewListDuplicates`）与 `tests/duplicate-diagnostics.test.mts`，只做只读诊断采样，不改变分组、标星或删除语义。
+- **采集埋点**：
+  - `src/lib/photo-cull/nasPhotosProvider.ts`：`cull.nas.page_diag`（单页原始条目与分组后结果诊断）；
+  - `src/app/tools/photo-cull.tsx`：`cull.refresh.start` / `cull.refresh.done`、`cull.pool.dup_diag`（跨页池分析）、`cull.review.dup_diag`（复查列表分析）、`cull.deck.decide` / `cull.deck.step` / `cull.deck.undo`。
+- **日志体积与脱敏约束**：所有样本均格式化为紧凑单行字符串（`MAX_SAMPLE_LINE_LEN = 320`），避免触发 `src/lib/diagnostics/logFormat.ts` 中 `redactLogMeta` 的 `depth >= 4` 截断或 `MAX_STRING_LEN = 400` 字符串上限；严禁记录 URI、`_sid`、`passphrase`、账号或主机地址。
+
+### 15.2 全相册只读重复审计（`166c97b`）
+
+- **实现与入口**：新增 `src/lib/photo-cull/duplicateAuditLogic.ts`（`analyzeFullAlbumDuplicates`、`evaluateAlbumListWithFilterMembership`）、`src/lib/diagnostics/nasDupAuditRunner.ts`（`runNasDuplicateAndP6Audit`、`loadLastNasDupAuditReport`）及单测 `tests/duplicate-audit.test.mts`；挂载于 `src/app/tools/nas-sync-probe.tsx`（支持深链参数 `?autorun=dup-audit` 触发只读扫描并落盘报告）。
+- **脱敏实测结论**：
+  - 某条件相册（`11,138` 项，`limit=500`、23 页全量扫描约 `8.24s`）确认为跨目录真实文件重复，涉及 3 组目录对、共 **65 组精确重复（约 `2.00 GB`）**，另检出 2 组大小差异项；并非分页或 RAW+JPG 拆分 bug。
+  - 某普通相册（`363` 项）实测为 **0 重复**。
+  - 同步确认 `P6`（`count_with_filter` / `list_with_filter` 传 `album_id` 会混入相册外条目）与 `P10`（`ConditionAlbum.list` 不传 `additional: ["condition"]` 可正常返回）。
+
+### 15.3 重复扫描与偏好标 1★ 清理工作台（`e2eac27`）
+
+- **核心模块与入口**：
+  - 纯函数规划引擎：`src/lib/photo-cull/duplicateCleanupPlan.ts` + `tests/duplicate-cleanup-plan.test.mts`；
+  - 扫描与标星运行时：`src/lib/photo-cull/duplicateScanRuntime.ts`（`runNasDuplicateScan`、`formatDuplicateScanScopeLabel`；相册范围固定走 `Browse.Item.list(limit=500)` 避开 `P6` 越界）；
+  - 独立工作台弹窗：`src/components/photo-cull/NasDuplicateCleanupModal.tsx`；
+  - 主页入口：在 `src/app/tools/photo-cull.tsx` 的「全局 1★ 清理中心」卡片下方新增「重复照片扫描与去重建议」入口卡片。
+- **三类重复归类与排除规则**：
+  - 支持 `exact`（同空间、同拍摄秒、同分辨率、同字节且同归一化词干）、`renamed_exact`（文件名不同但字节相同）与 `diff_size_same_ext`（同秒同名但大小或分辨率不同，如修图/重导出副本）；
+  - **严格排除 RAW+JPG**（不同扩展名且不同字节的同拍配对绝不进入重复清理池）。
+- **目录角色启发式与目录对建议**：`classifyFolderRole` 识别 `camera`（相机目录）、`mobile_iphone`（如 `/MobileBackup/iPhone/...`）、`mobile_ipad`（如 `/MobileBackup/iPad/...`）、`mobile_other`（通用 `/MobileBackup`）与 `regular`（常规目录），并按目录对生成 `FolderPairSuggestion` 与一键偏好策略（`applyAllPairSuggestions`、`applyPreferredRoleCleanup`、`applyKeepRoleProtection`）。
+- **三条安全护栏**：
+  1. **星级冲突保护**：待清理侧星级高于保留侧（`maxTrashRating > maxKeepRating`）时强制转入 `needsManual` 人工核对，防止误标高星照片；
+  2. **差异副本强制人工确认**：`diff_size_same_ext` 始终进入 `needsManual`，通过 `buildGroupDiffTags` 展示不同目录、扩展名大小写、副本后缀、大小差、分辨率差异、写入时间差与星级差异标签；
+  3. **最少保留 1 份 + 目录保护**：单组人工覆盖强制至少保留 1 份副本，支持 `protectedFolderIds` 保护目录跳过及相机预设 `starOnlyGuard`（`isStarOnlyGuard`）护栏。
+- **两阶段安全流程与无嵌套 Modal 交接**：工作台在单一原生 `Modal` 内按 `main` / `confirm_mark` / `done` / `preview` 状态切换，执行阶段**仅将多余副本标为 `1★ 淘汰`**（不直接删除原文件）；跳转时先 `onClose()` 关闭自身，再调用 `onProceedToStageTwoCleanup` 交接至 `NasOneStarCleanupModal`（或经 `onOpenGlobalOneStarCenter` 进入全局清理中心）二次确认删除，避免 iOS 嵌套 Modal 叠放异常。
+- **目录绝对路径拼接修复**：新增 `normalizeFolderJoinPath(parentPath, childName)` 归一化 Synology `Browse.Folder.list` 返回的 `child.name`（部分 DSM 7.2 / Photos 1.9 部署已返回完整绝对路径，直接拼接会产生 `//MobileBackup//MobileBackup/...` 双前缀），并已复用于 `src/lib/photo-cull/nasPhotosProvider.ts` 与 `src/lib/diagnostics/nasDupAuditRunner.ts`。

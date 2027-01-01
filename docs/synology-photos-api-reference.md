@@ -74,6 +74,9 @@
    - 避免放进首页或列表常规热路径；需要分面时优先 `list_in_similar` (`v4`) 并最小化 `setting`。
 10. **非管理员在共享空间可能触发 `120 (id_folder required)`**
     - 若目标账号报此错，需先用 `SYNO.Foto.UserInfo.get` 区分「会话过期伪装 Guest」与「仅授权子目录」。
+11. **`Browse.Folder.list` 返回的 `child.name` 可能已包含完整绝对路径**
+    - 部分 DSM 7.2 / Photos 1.9 部署返回如 `/MobileBackup/iPhone/2024/02` 的绝对路径而非纯子目录名；若直接与父路径拼接会产生 `//MobileBackup//MobileBackup/...` 双前缀。
+    - **正确做法**：统一经 `normalizeFolderJoinPath(parentPath, childName)`（位于 `src/lib/photo-cull/duplicateCleanupPlan.ts`）归一化，并在 `nasPhotosProvider.ts` 与 `nasDupAuditRunner.ts` 中复用。
 
 ---
 
