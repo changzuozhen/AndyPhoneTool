@@ -721,6 +721,20 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
   - 重复清理与全局 `1★` 清理中心大图预览均按需拉取 `size=xl` 高清图，缩略图仅作加载占位。
 - **真机安装记录**：`aa9d221` 离线 Release 包已成功构建并覆盖安装到 `changzuozhen的iPad` 与 `Andy iPhone13`（Android 无在线真机，模拟器未安装）。
 
+### 15.5 共享相册缩略图 passphrase 漏传修复与全链路脱敏诊断日志（`5f50c18` / `91669e5`）
+
+- **真机排查证据（已脱敏）**：在 iPad 真机运行 `aa9d221` 审片「小满」共享相册（`albumId=36`、`albumShared=true`、`hasPassphrase=true`）时，大量非本人上传的照片黑屏/占位失败；`prefetchStats` 为 `enqueued=936 / completed=43 / failed=829`，`nas.vision.batch_stats` 连续多批 `成功 0，失败 30`；对照日志可见 `SYNO.Foto.Browse.Item.list` 仅传 `album_id` 成功（未触发 passphrase fallback），而 `SYNO.Foto.Browse.Item.get`（EXIF）带 `passphrase` 返回 200 成功。
+- **根因**：`nasPhotosProvider.ts` 原先仅在 `!hasValidAlbumId || usedPassphraseFallback` 时给 `SYNO.Foto.Thumbnail` 附带 `passphrase`，导致共享相册混有多成员目录（多个 `owner_user_id`）时，非当前用户照片取缩略图缺 `passphrase` 失败。
+- **修复（`5f50c18`）**：
+  - `src/lib/photo-cull/nasPhotosProvider.ts`：`fetchNasPhotoAssetsPage` 与 `fetchNasAlbumRatedItems` 在 `browseMode === 'album'` 且存在 `albumPassphrase` 时统一携带 `effectiveThumbPassphrase`（`Browse.Item` 列表请求的 `album_id` / `passphrase` 互斥规则不变）。
+  - `src/lib/photo-cull/videoStreamHelper.ts`：`buildNasThumbnailFallbackChain` 对携带 `passphrase` 的 `SYNO.Foto.Thumbnail` 在回退链末尾追加无 `passphrase` 兜底候选，兼顾极端 DSM 差异。
+- **脱敏诊断日志补齐（`5f50c18`）**：
+  - 新增纯函数模块 `src/lib/photo-cull/nasThumbDiag.ts` 与单测 `tests/nas-thumb-diag.test.mts`（安全提取 `api`/`itemId`/`size`/`type`/`hasPassphrase`/`hasSid`/`hasCacheKey`/`isLocalFile`，脱敏并截断错误文本，严禁输出 `_sid`/`passphrase` 原文/host/IP/完整 URL）。
+  - `src/lib/synology/nasKeychain.ts` + `src/lib/diagnostics/appLogger.ts`：`nas.vision.fail` / `nas.thumb.fail` 新增 `status`/`contentType`/`errorMessage`/`routeKind`/`api`/`itemId`/`size`/`hasPassphrase`/`ownerUserId`/`folderId`/`assetId`（配合 `91669e5` 原生模块透出 `HTTP_<status>` 与毒缓存拦截）。
+  - `SwipeDeckCard.tsx`、`DeckProgressGridModal.tsx`、`BurstFilmstrip.tsx`、`AssetPreviewModal.tsx` 补齐带 30s/400 键去重的 `nas.image.fail`（覆盖直连 `expo-image` 失败场景）。
+  - `src/lib/photo-cull/duplicateDiagnostics.ts`：`cull.nas.page_diag` 补充 `ownerCounts` 与 `thumbPassphraseEnabled`。
+- **验证与安装记录**：`npm run verify`（TypeScript + 233/233 单测）通过，已推送 `origin/main`（`5f50c18`）；已构建最新离线 iOS Release 包并覆盖安装到两台在线真机（iPhone 与 iPad，无在线 Android 真机），iPhone 自动拉起时因锁屏跳过、解锁即用，工作区与 `icon status` 收尾干净。
+
 ---
 
 ## 相关实测与收口文档
