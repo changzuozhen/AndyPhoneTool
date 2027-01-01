@@ -44,11 +44,13 @@ interface Props {
     space?: SynologyPhotosSpace;
     folderPath?: string;
     name?: string;
+    timeAnchorId?: string | null;
   } | null;
   onSave: (draft: Omit<CameraReviewPreset, 'id'> & { id?: string }) => void;
   onDelete?: (presetId: string) => void;
   onOpenFolderTree?: (currentSpace: SynologyPhotosSpace) => void;
   timeAnchors?: readonly TimeAnchor[];
+  onCreateTimeAnchor?: () => void;
   onClose: () => void;
 }
 
@@ -60,6 +62,7 @@ export function CameraPresetModal({
   onDelete,
   onOpenFolderTree,
   timeAnchors = [],
+  onCreateTimeAnchor,
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
@@ -87,7 +90,11 @@ export function CameraPresetModal({
       setEnableStemGrouping(editingPreset.enableStemGrouping);
       setDefaultFilter(editingPreset.defaultFilter);
       setStarOnlyGuard(editingPreset.starOnlyGuard);
-      setTimeAnchorId(editingPreset.timeAnchorId ?? null);
+      setTimeAnchorId(
+        initialDraft && 'timeAnchorId' in initialDraft
+          ? (initialDraft.timeAnchorId ?? null)
+          : (editingPreset.timeAnchorId ?? null),
+      );
       setPinned(Boolean(editingPreset.pinned));
     } else {
       setName(initialDraft?.name ?? '微单收件箱');
@@ -96,7 +103,7 @@ export function CameraPresetModal({
       setEnableStemGrouping(true);
       setDefaultFilter('unrated');
       setStarOnlyGuard(true);
-      setTimeAnchorId(null);
+      setTimeAnchorId(initialDraft?.timeAnchorId ?? null);
       setPinned(false);
     }
   }, [editingPreset, initialDraft, visible]);
@@ -279,7 +286,20 @@ export function CameraPresetModal({
                 </View>
 
                 <View style={styles.fieldGroup}>
-                  <Text style={styles.label}>关联时间基准（自动显示月龄 / 纪念日）</Text>
+                  <View style={styles.labelRow}>
+                    <Text style={styles.label}>关联时间基准（自动显示月龄 / 纪念日）</Text>
+                    {onCreateTimeAnchor ? (
+                      <Pressable
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          onCreateTimeAnchor();
+                        }}
+                        hitSlop={6}
+                      >
+                        <Text style={styles.pickLink}>+ 新建基准</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
                   {timeAnchors.length > 0 ? (
                     <View style={styles.anchorWrap}>
                       <Pressable
@@ -315,7 +335,7 @@ export function CameraPresetModal({
                     </View>
                   ) : (
                     <Text style={styles.anchorHint}>
-                      暂无时间基准，可在「设置 → 相册与审片」中添加后回到此处绑定。
+                      暂无时间基准，点击右上角「+ 新建基准」即可立即添加并绑定。
                     </Text>
                   )}
                 </View>

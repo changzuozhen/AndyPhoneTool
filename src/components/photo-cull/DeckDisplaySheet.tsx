@@ -57,6 +57,8 @@ import {
 import {
   TIME_ANCHOR_OVERRIDE_OFF,
   TIME_ANCHOR_OVER_YEAR_LABELS,
+  resolveEffectiveTimeAnchor,
+  type TimeAnchor,
   type TimeAnchorConfig,
   type TimeAnchorOverYearMode,
 } from '@/lib/photo-cull/timeAnchorModel';
@@ -78,9 +80,12 @@ export interface DeckDisplaySheetProps {
   onPressCloudSync?: () => void;
   onOpenGestureGuide: () => void;
   timeAnchorConfig?: TimeAnchorConfig;
+  presetTimeAnchorId?: string | null;
   presetTimeAnchorLabel?: string | null;
   onChangeTimeAnchorOverride?: (overrideId: string | null) => void;
   onChangeTimeAnchorOverYearMode?: (mode: TimeAnchorOverYearMode) => void;
+  onAddTimeAnchor?: () => void;
+  onEditTimeAnchor?: (anchor: TimeAnchor) => void;
   isNasMode: boolean;
 }
 
@@ -334,9 +339,12 @@ export function DeckDisplaySheet({
   onPressCloudSync,
   onOpenGestureGuide,
   timeAnchorConfig,
+  presetTimeAnchorId = null,
   presetTimeAnchorLabel = null,
   onChangeTimeAnchorOverride,
   onChangeTimeAnchorOverYearMode,
+  onAddTimeAnchor,
+  onEditTimeAnchor,
   isNasMode,
 }: DeckDisplaySheetProps) {
   const insets = useSafeAreaInsets();
@@ -891,6 +899,195 @@ export function DeckDisplaySheet({
               </View>
             </View>
 
+            {/* 时间基准（宝宝月龄 / 纪念日）— 审片过程中可直接新建/切换/编辑 */}
+            {timeAnchorConfig && onChangeTimeAnchorOverride ? (() => {
+              const effectiveAnchor = resolveEffectiveTimeAnchor(
+                timeAnchorConfig,
+                presetTimeAnchorId,
+              );
+              const metaBadgeText =
+                timeAnchorConfig.anchors.length === 0
+                  ? '未配置'
+                  : timeAnchorConfig.activeAnchorIdOverride === TIME_ANCHOR_OVERRIDE_OFF
+                    ? '临时隐藏'
+                    : effectiveAnchor
+                      ? `${effectiveAnchor.emoji} ${effectiveAnchor.label}`
+                      : '未启用';
+              return (
+                <View style={styles.groupCard}>
+                  <SectionHeader
+                    icon="time-outline"
+                    title="时间基准（月龄 / 纪念日）"
+                    meta={metaBadgeText}
+                    tone="warm"
+                  />
+                  {timeAnchorConfig.anchors.length > 0 ? (
+                    <>
+                      <View style={styles.quickPillWrap}>
+                        <Pressable
+                          onPress={() => {
+                            triggerSelectionHaptic();
+                            onChangeTimeAnchorOverride(null);
+                          }}
+                          style={({ pressed }) => [
+                            styles.quickPill,
+                            styles.quickPillCompact,
+                            timeAnchorConfig.activeAnchorIdOverride === null &&
+                              styles.quickPillWarmActive,
+                            pressed && styles.quickPillPressed,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.quickPillCompactText,
+                              timeAnchorConfig.activeAnchorIdOverride === null && {
+                                color: AppTheme.accentWarm,
+                              },
+                            ]}
+                          >
+                            {presetTimeAnchorLabel ? `跟随预设(${presetTimeAnchorLabel})` : '跟随预设'}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => {
+                            triggerSelectionHaptic();
+                            onChangeTimeAnchorOverride(TIME_ANCHOR_OVERRIDE_OFF);
+                          }}
+                          style={({ pressed }) => [
+                            styles.quickPill,
+                            styles.quickPillCompact,
+                            timeAnchorConfig.activeAnchorIdOverride === TIME_ANCHOR_OVERRIDE_OFF &&
+                              styles.quickPillHudActive,
+                            pressed && styles.quickPillPressed,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.quickPillCompactText,
+                              timeAnchorConfig.activeAnchorIdOverride === TIME_ANCHOR_OVERRIDE_OFF && {
+                                color: AppTheme.accent,
+                              },
+                            ]}
+                          >
+                            临时隐藏
+                          </Text>
+                        </Pressable>
+                        {timeAnchorConfig.anchors.map((anchor) => {
+                          const active = timeAnchorConfig.activeAnchorIdOverride === anchor.id;
+                          return (
+                            <Pressable
+                              key={anchor.id}
+                              onPress={() => {
+                                triggerSelectionHaptic();
+                                onChangeTimeAnchorOverride(anchor.id);
+                              }}
+                              style={({ pressed }) => [
+                                styles.quickPill,
+                                styles.quickPillCompact,
+                                active && styles.quickPillWarmActive,
+                                pressed && styles.quickPillPressed,
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.quickPillCompactText,
+                                  active && { color: AppTheme.accentWarm },
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {anchor.emoji} {anchor.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                      {(onAddTimeAnchor || (effectiveAnchor && onEditTimeAnchor)) ? (
+                        <View style={styles.anchorActionRow}>
+                          {onAddTimeAnchor ? (
+                            <Pressable
+                              onPress={() => {
+                                triggerSelectionHaptic();
+                                onAddTimeAnchor();
+                              }}
+                              style={({ pressed }) => [
+                                styles.quickPill,
+                                styles.quickPillCompact,
+                                styles.quickPillWarmActive,
+                                pressed && styles.quickPillPressed,
+                              ]}
+                            >
+                              <Ionicons name="add" size={13} color={AppTheme.accentWarm} />
+                              <Text style={[styles.quickPillCompactText, { color: AppTheme.accentWarm }]}>
+                                新增基准
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          {effectiveAnchor && onEditTimeAnchor ? (
+                            <Pressable
+                              onPress={() => {
+                                triggerSelectionHaptic();
+                                onEditTimeAnchor(effectiveAnchor);
+                              }}
+                              style={({ pressed }) => [
+                                styles.quickPill,
+                                styles.quickPillCompact,
+                                pressed && styles.quickPillPressed,
+                              ]}
+                            >
+                              <Ionicons name="create-outline" size={12} color={AppTheme.textSecondary} />
+                              <Text style={styles.quickPillCompactText}>
+                                编辑「{effectiveAnchor.label}」
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ) : null}
+                      {onChangeTimeAnchorOverYearMode ? (
+                        <SegmentedRow
+                          label="满 1 岁后显示格式"
+                          value={timeAnchorConfig.overYearMode}
+                          options={[
+                            {
+                              value: 'years_months_days',
+                              label: TIME_ANCHOR_OVER_YEAR_LABELS.years_months_days,
+                            },
+                            {
+                              value: 'total_months_days',
+                              label: TIME_ANCHOR_OVER_YEAR_LABELS.total_months_days,
+                            },
+                          ]}
+                          onSelect={onChangeTimeAnchorOverYearMode}
+                          hint="底栏行首与横屏左卡同步生效，轻点徽章可切换累计第 N 天。"
+                        />
+                      ) : null}
+                    </>
+                  ) : (
+                    <View style={styles.anchorEmptyBlock}>
+                      <Text style={styles.fieldHint}>
+                        添加宝宝出生日或其他纪念日后，会立即显示在当前审片台底栏行首与横屏左卡（仅存本机）。
+                      </Text>
+                      {onAddTimeAnchor ? (
+                        <Pressable
+                          onPress={() => {
+                            triggerSelectionHaptic();
+                            onAddTimeAnchor();
+                          }}
+                          accessibilityRole="button"
+                          style={({ pressed }) => [
+                            styles.anchorPrimaryBtn,
+                            pressed && styles.quickPillPressed,
+                          ]}
+                        >
+                          <Ionicons name="add-circle-outline" size={16} color={AppTheme.accentWarm} />
+                          <Text style={styles.anchorPrimaryBtnText}>添加时间基准</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  )}
+                </View>
+              );
+            })() : null}
+
             {/* 分组 4：操作与交互坞 */}
             <View style={styles.groupCard}>
               <SectionHeader
@@ -925,126 +1122,6 @@ export function DeckDisplaySheet({
                 ) : null}
               </View>
             </View>
-
-            {/* 分组 5：时间基准（宝宝月龄 / 纪念日） */}
-            {timeAnchorConfig && onChangeTimeAnchorOverride ? (
-              <View style={styles.groupCard}>
-                <SectionHeader
-                  icon="time-outline"
-                  title="时间基准（月龄 / 纪念日）"
-                  meta={
-                    timeAnchorConfig.anchors.length > 0
-                      ? `${timeAnchorConfig.anchors.length} 个基准`
-                      : '未配置'
-                  }
-                  tone="warm"
-                />
-                {timeAnchorConfig.anchors.length > 0 ? (
-                  <>
-                    <View style={styles.quickPillWrap}>
-                      <Pressable
-                        onPress={() => {
-                          triggerSelectionHaptic();
-                          onChangeTimeAnchorOverride(null);
-                        }}
-                        style={({ pressed }) => [
-                          styles.quickPill,
-                          styles.quickPillCompact,
-                          timeAnchorConfig.activeAnchorIdOverride === null &&
-                            styles.quickPillWarmActive,
-                          pressed && styles.quickPillPressed,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.quickPillCompactText,
-                            timeAnchorConfig.activeAnchorIdOverride === null && {
-                              color: AppTheme.accentWarm,
-                            },
-                          ]}
-                        >
-                          {presetTimeAnchorLabel ? `跟随预设(${presetTimeAnchorLabel})` : '跟随预设'}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => {
-                          triggerSelectionHaptic();
-                          onChangeTimeAnchorOverride(TIME_ANCHOR_OVERRIDE_OFF);
-                        }}
-                        style={({ pressed }) => [
-                          styles.quickPill,
-                          styles.quickPillCompact,
-                          timeAnchorConfig.activeAnchorIdOverride === TIME_ANCHOR_OVERRIDE_OFF &&
-                            styles.quickPillHudActive,
-                          pressed && styles.quickPillPressed,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.quickPillCompactText,
-                            timeAnchorConfig.activeAnchorIdOverride === TIME_ANCHOR_OVERRIDE_OFF && {
-                              color: AppTheme.accent,
-                            },
-                          ]}
-                        >
-                          临时隐藏
-                        </Text>
-                      </Pressable>
-                      {timeAnchorConfig.anchors.map((anchor) => {
-                        const active = timeAnchorConfig.activeAnchorIdOverride === anchor.id;
-                        return (
-                          <Pressable
-                            key={anchor.id}
-                            onPress={() => {
-                              triggerSelectionHaptic();
-                              onChangeTimeAnchorOverride(anchor.id);
-                            }}
-                            style={({ pressed }) => [
-                              styles.quickPill,
-                              styles.quickPillCompact,
-                              active && styles.quickPillWarmActive,
-                              pressed && styles.quickPillPressed,
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.quickPillCompactText,
-                                active && { color: AppTheme.accentWarm },
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {anchor.emoji} {anchor.label}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                    {onChangeTimeAnchorOverYearMode ? (
-                      <SegmentedRow
-                        label="满 1 岁后显示格式"
-                        value={timeAnchorConfig.overYearMode}
-                        options={[
-                          {
-                            value: 'years_months_days',
-                            label: TIME_ANCHOR_OVER_YEAR_LABELS.years_months_days,
-                          },
-                          {
-                            value: 'total_months_days',
-                            label: TIME_ANCHOR_OVER_YEAR_LABELS.total_months_days,
-                          },
-                        ]}
-                        onSelect={onChangeTimeAnchorOverYearMode}
-                        hint="底栏行首与横屏左卡同步生效，轻点徽章可切换累计第 N 天。"
-                      />
-                    ) : null}
-                  </>
-                ) : (
-                  <Text style={styles.fieldHint}>
-                    尚未添加时间基准。可在「设置 → 相册与审片 → 时间基准」添加宝宝出生日或其他纪念日，并在相机预设中自动绑定。
-                  </Text>
-                )}
-              </View>
-            ) : null}
           </ScrollView>
         </View>
       </View>
@@ -1361,5 +1438,30 @@ const styles = StyleSheet.create({
   },
   iosSwitchCompact: {
     transform: [{ scaleX: 0.86 }, { scaleY: 0.86 }],
+  },
+  anchorEmptyBlock: {
+    gap: 10,
+  },
+  anchorActionRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  anchorPrimaryBtn: {
+    minHeight: 40,
+    borderRadius: DesignTokens.radius.lg,
+    borderWidth: 1,
+    borderColor: Primitives.amber.border,
+    backgroundColor: Primitives.amber.softBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+  },
+  anchorPrimaryBtnText: {
+    color: AppTheme.accentWarm,
+    fontSize: 13,
+    fontWeight: '700',
   },
 });

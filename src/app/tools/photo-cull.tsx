@@ -89,6 +89,7 @@ import {
 } from '@/components/photo-cull/PhotoInfoOverlay';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
 import { TimeAnchorBadge } from '@/components/photo-cull/TimeAnchorBadge';
+import { TimeAnchorModal } from '@/components/photo-cull/TimeAnchorModal';
 import {
   SwipeDeckCard,
   type LockedViewportSnapshot,
@@ -249,13 +250,17 @@ import {
 import {
   DEFAULT_TIME_ANCHOR_CONFIG,
   computeCalendarElapsed,
+  deleteTimeAnchor,
   resolveEffectiveTimeAnchor,
+  upsertTimeAnchor,
+  type TimeAnchor,
   type TimeAnchorConfig,
   type TimeAnchorOverYearMode,
 } from '@/lib/photo-cull/timeAnchorModel';
 import {
   loadTimeAnchorConfig,
   patchTimeAnchorConfig,
+  saveTimeAnchorConfig,
   subscribeTimeAnchorConfig,
 } from '@/lib/settings/timeAnchorStorage';
 import {
@@ -602,6 +607,22 @@ export default function PhotoCullScreen() {
   const [timeAnchorConfig, setTimeAnchorConfig] = useState<TimeAnchorConfig>(
     DEFAULT_TIME_ANCHOR_CONFIG,
   );
+  const [timeAnchorModalState, setTimeAnchorModalState] = useState<{
+    open: boolean;
+    editing: TimeAnchor | null;
+    initialTimestampMs: number | null;
+    initialTzOffset: string | number | null;
+    returnToPreset: boolean;
+    returnToDisplaySheet: boolean;
+  }>({
+    open: false,
+    editing: null,
+    initialTimestampMs: null,
+    initialTzOffset: null,
+    returnToPreset: false,
+    returnToDisplaySheet: false,
+  });
+  const timeAnchorModalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [nasSpace, setNasSpace] = useState<SynologyPhotosSpace>('shared');
   const [nasBrowseMode, setNasBrowseMode] = useState<NasBrowseMode>('timeline');
   const [nasSelectedFolder, setNasSelectedFolder] = useState<{ id?: number; path: string } | null>(
@@ -643,6 +664,7 @@ export default function PhotoCullScreen() {
       space?: SynologyPhotosSpace;
       folderPath?: string;
       name?: string;
+      timeAnchorId?: string | null;
     } | null;
   }>({ open: false, editing: null });
   const [scopeBrowserState, setScopeBrowserState] = useState<{
@@ -1051,6 +1073,7 @@ export default function PhotoCullScreen() {
       if (guideModalTimerRef.current) clearTimeout(guideModalTimerRef.current);
       if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
       if (compactBackupTimerRef.current) clearTimeout(compactBackupTimerRef.current);
+      if (timeAnchorModalTimerRef.current) clearTimeout(timeAnchorModalTimerRef.current);
       prefetchControllerRef.current?.dispose();
     };
   }, [refreshQuickCacheUsage]);
@@ -1395,6 +1418,112 @@ export default function PhotoCullScreen() {
     setTimeAnchorConfig((prev) => ({ ...prev, overYearMode }));
     void patchTimeAnchorConfig({ overYearMode }).catch(() => {});
   }, []);
+  const openTimeAnchorModalDeferred = useCallback(
+    (opts: {
+      editing: TimeAnchor | null;
+      initialTimestampMs?: number | null;
+      initialTzOffset?: string | number | null;
+      returnToPreset?: boolean;
+      returnToDisplaySheet?: boolean;
+    }) => {
+      if (timeAnchorModalTimerRef.current) {
+        clearTimeout(timeAnchorModalTimerRef.current);
+      }
+      timeAnchorModalTimerRef.current = setTimeout(() => {
+        timeAnchorModalTimerRef.current = null;
+        setTimeAnchorModalState({
+          open: true,
+          editing: opts.editing,
+          initialTimestampMs: opts.initialTimestampMs ?? null,
+          initialTzOffset: opts.initialTzOffset ?? null,
+          returnToPreset: Boolean(opts.returnToPreset),
+          returnToDisplaySheet: Boolean(opts.returnToDisplaySheet),
+        });
+      }, 140);
+    },
+    [],
+  );
+  const handleCloseTimeAnchorModal = useCallback(() => {
+    setTimeAnchorModalState((prev) => {
+      if (prev.returnToPreset) {
+        setTimeout(() => {
+          setPresetModalState((p) => ({ ...p, open: true }));
+        }, 120);
+      } else if (prev.returnToDisplaySheet) {
+        setTimeout(() => {
+          setDisplaySheetOpen(true);
+        }, 120);
+      }
+      return {
+        open: false,
+        editing: null,
+        initialTimestampMs: null,
+        initialTzOffset: null,
+        returnToPreset: false,
+        returnToDisplaySheet: false,
+      };
+    });
+  }, []);
+  const handleSaveTimeAnchorInDeck = useCallback(
+    (draft: Omit<TimeAnchor, 'id' | 'updatedAt'> & { id?: string }) => {
+      const modalMeta = timeAnchorModalState;
+      const { config: nextCfg, saved } = upsertTimeAnchor(timeAnchorConfigRef.current, draft);
+      const effectiveNext: TimeAnchorConfig = modalMeta.returnToPreset
+        ? nextCfg
+        : {
+            ...nextCfg,
+            activeAnchorIdOverride: saved.id,
+          };
+      setTimeAnchorConfig(effectiveNext);
+      void saveTimeAnchorConfig(effectiveNext).catch(() => {});
+      setTimeAnchorModalState({
+        open: false,
+        editing: null,
+        initialTimestampMs: null,
+        initialTzOffset: null,
+        returnToPreset: false,
+        returnToDisplaySheet: false,
+      });
+      if (modalMeta.returnToPreset) {
+        setTimeout(() => {
+          setPresetModalState((prev) => ({
+            open: true,
+            editing: prev.editing,
+            initialDraft: {
+              ...prev.initialDraft,
+              timeAnchorId: saved.id,
+            },
+          }));
+        }, 120);
+      } else {
+        showBoundaryNotice(`已启用时间基准：${saved.emoji} ${saved.label}`, 1800);
+      }
+    },
+    [showBoundaryNotice, timeAnchorModalState],
+  );
+  const handleDeleteTimeAnchorInDeck = useCallback(
+    (anchorId: string) => {
+      const modalMeta = timeAnchorModalState;
+      const nextCfg = deleteTimeAnchor(timeAnchorConfigRef.current, anchorId);
+      setTimeAnchorConfig(nextCfg);
+      void saveTimeAnchorConfig(nextCfg).catch(() => {});
+      setTimeAnchorModalState({
+        open: false,
+        editing: null,
+        initialTimestampMs: null,
+        initialTzOffset: null,
+        returnToPreset: false,
+        returnToDisplaySheet: false,
+      });
+      if (modalMeta.returnToPreset) {
+        setTimeout(() => {
+          setPresetModalState((prev) => ({ ...prev, open: true }));
+        }, 120);
+      }
+      showBoundaryNotice('已删除时间基准', 1500);
+    },
+    [showBoundaryNotice, timeAnchorModalState],
+  );
   const nasBrowseModeRef = useRef(nasBrowseMode);
   nasBrowseModeRef.current = nasBrowseMode;
   const nasSelectedFolderRef = useRef(nasSelectedFolder);
@@ -7167,17 +7296,41 @@ export default function PhotoCullScreen() {
   ]);
 
   const photoInfoOverlayElement = (
-    <PhotoInfoOverlay
-      visible={photoInfoModalOpen}
-      asset={photoInfoTargetAsset ? mapAssetUri(photoInfoTargetAsset) : null}
-      metadata={activePhotoMetadata}
-      loading={photoInfoLoading}
-      hudPinned={pinnedExifHud}
-      onToggleHudPin={handleTogglePinnedExifHud}
-      timeAnchor={activeTimeAnchor}
-      timeAnchorOverYearMode={timeAnchorConfig.overYearMode}
-      onClose={handleClosePhotoInfo}
-    />
+    <>
+      <PhotoInfoOverlay
+        visible={photoInfoModalOpen}
+        asset={photoInfoTargetAsset ? mapAssetUri(photoInfoTargetAsset) : null}
+        metadata={activePhotoMetadata}
+        loading={photoInfoLoading}
+        hudPinned={pinnedExifHud}
+        onToggleHudPin={handleTogglePinnedExifHud}
+        timeAnchor={activeTimeAnchor}
+        timeAnchorOverYearMode={timeAnchorConfig.overYearMode}
+        onAddTimeAnchorFromPhoto={(timestampMs, tzOffset) => {
+          handleClosePhotoInfo();
+          openTimeAnchorModalDeferred({
+            editing: null,
+            initialTimestampMs: timestampMs,
+            initialTzOffset: tzOffset ?? null,
+          });
+        }}
+        onEditTimeAnchor={(anchor) => {
+          handleClosePhotoInfo();
+          openTimeAnchorModalDeferred({ editing: anchor });
+        }}
+        onClose={handleClosePhotoInfo}
+      />
+      <TimeAnchorModal
+        visible={timeAnchorModalState.open}
+        editingAnchor={timeAnchorModalState.editing}
+        initialTimestampMs={timeAnchorModalState.initialTimestampMs}
+        initialTzOffset={timeAnchorModalState.initialTzOffset}
+        overYearMode={timeAnchorConfig.overYearMode}
+        onSave={handleSaveTimeAnchorInDeck}
+        onDelete={handleDeleteTimeAnchorInDeck}
+        onClose={handleCloseTimeAnchorModal}
+      />
+    </>
   );
   const trashBytes = useMemo(
     () =>
@@ -8631,9 +8784,18 @@ export default function PhotoCullScreen() {
           }
           onOpenGestureGuide={handleOpenGestureGuideFromSheet}
           timeAnchorConfig={timeAnchorConfig}
+          presetTimeAnchorId={activePreset?.timeAnchorId ?? null}
           presetTimeAnchorLabel={presetTimeAnchorLabel}
           onChangeTimeAnchorOverride={handleChangeTimeAnchorOverride}
           onChangeTimeAnchorOverYearMode={handleChangeTimeAnchorOverYearMode}
+          onAddTimeAnchor={() => {
+            setDisplaySheetOpen(false);
+            openTimeAnchorModalDeferred({ editing: null, returnToDisplaySheet: true });
+          }}
+          onEditTimeAnchor={(anchor) => {
+            setDisplaySheetOpen(false);
+            openTimeAnchorModalDeferred({ editing: anchor, returnToDisplaySheet: true });
+          }}
           isNasMode={isNasMode}
         />
 
@@ -12086,9 +12248,18 @@ export default function PhotoCullScreen() {
           }
           onOpenGestureGuide={handleOpenGestureGuideFromSheet}
           timeAnchorConfig={timeAnchorConfig}
+          presetTimeAnchorId={activePreset?.timeAnchorId ?? null}
           presetTimeAnchorLabel={presetTimeAnchorLabel}
           onChangeTimeAnchorOverride={handleChangeTimeAnchorOverride}
           onChangeTimeAnchorOverYearMode={handleChangeTimeAnchorOverYearMode}
+          onAddTimeAnchor={() => {
+            setDisplaySheetOpen(false);
+            openTimeAnchorModalDeferred({ editing: null, returnToDisplaySheet: true });
+          }}
+          onEditTimeAnchor={(anchor) => {
+            setDisplaySheetOpen(false);
+            openTimeAnchorModalDeferred({ editing: anchor, returnToDisplaySheet: true });
+          }}
           isNasMode={isNasMode}
         />
 
@@ -14472,6 +14643,10 @@ export default function PhotoCullScreen() {
         editingPreset={presetModalState.editing}
         initialDraft={presetModalState.initialDraft}
         timeAnchors={timeAnchorConfig.anchors}
+        onCreateTimeAnchor={() => {
+          setPresetModalState((prev) => ({ ...prev, open: false }));
+          openTimeAnchorModalDeferred({ editing: null, returnToPreset: true });
+        }}
         onSave={handleSavePreset}
         onDelete={handleDeletePreset}
         onOpenFolderTree={(targetSpace) => {

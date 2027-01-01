@@ -43,6 +43,8 @@ export interface PhotoInfoOverlayProps {
   onToggleHudPin?: () => void;
   timeAnchor?: TimeAnchor | null;
   timeAnchorOverYearMode?: TimeAnchorOverYearMode;
+  onAddTimeAnchorFromPhoto?: (timestampMs: number, tzOffset?: string) => void;
+  onEditTimeAnchor?: (anchor: TimeAnchor) => void;
   onClose: () => void;
 }
 
@@ -107,6 +109,8 @@ export function PhotoInfoOverlay({
   onToggleHudPin,
   timeAnchor = null,
   timeAnchorOverYearMode = 'years_months_days',
+  onAddTimeAnchorFromPhoto,
+  onEditTimeAnchor,
   onClose,
 }: PhotoInfoOverlayProps) {
   const insets = useSafeAreaInsets();
@@ -389,19 +393,57 @@ export function PhotoInfoOverlay({
                         elapsed.isBefore && styles.anchorDetailBoxBefore,
                       ]}
                     >
-                      <Text
-                        style={[
-                          styles.anchorDetailHeadline,
-                          elapsed.isBefore && { color: AppTheme.accent },
-                        ]}
-                      >
-                        {detail.headline}
-                      </Text>
+                      <View style={styles.anchorDetailHeaderRow}>
+                        <Text
+                          style={[
+                            styles.anchorDetailHeadline,
+                            elapsed.isBefore && { color: AppTheme.accent },
+                          ]}
+                        >
+                          {detail.headline}
+                        </Text>
+                        {onEditTimeAnchor ? (
+                          <Pressable
+                            onPress={() => {
+                              if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                              onEditTimeAnchor(timeAnchor);
+                            }}
+                            hitSlop={6}
+                            style={({ pressed }) => [
+                              styles.anchorEditLink,
+                              pressed && { opacity: 0.7 },
+                            ]}
+                          >
+                            <Ionicons name="create-outline" size={12} color={AppTheme.textSecondary} />
+                            <Text style={styles.anchorEditLinkText}>编辑</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
                       <Text style={styles.anchorDetailMeta}>{detail.metaLine}</Text>
                       <Text style={styles.anchorDetailRef}>基准：{anchorDisplay.fullDisplay}</Text>
                     </View>
                   );
-                })() : null}
+                })() : onAddTimeAnchorFromPhoto && (meta.captureTime.timestampMs || asset.createdAt) > 0 ? (
+                  <Pressable
+                    onPress={() => {
+                      if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                      onAddTimeAnchorFromPhoto(
+                        meta.captureTime.timestampMs || asset.createdAt,
+                        meta.captureTime.timezoneOffset,
+                      );
+                    }}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.anchorQuickAddBtn,
+                      pressed && { opacity: 0.75 },
+                    ]}
+                  >
+                    <Ionicons name="add-circle-outline" size={14} color={AppTheme.accentWarm} />
+                    <Text style={styles.anchorQuickAddText}>
+                      添加时间基准（可预填此照片时刻）
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             )}
 
@@ -943,10 +985,49 @@ const styles = StyleSheet.create({
     borderColor: Primitives.blue.subtleBorder,
   },
   anchorDetailHeadline: {
+    flex: 1,
     color: AppTheme.accentWarm,
     fontSize: 12.5,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
+  },
+  anchorDetailHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  anchorEditLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+  },
+  anchorEditLinkText: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  anchorQuickAddBtn: {
+    marginTop: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: Primitives.amber.softBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Primitives.amber.border,
+  },
+  anchorQuickAddText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   anchorDetailMeta: {
     color: AppTheme.textPrimary,

@@ -29,9 +29,11 @@ import {
   computeCalendarElapsed,
   formatAnchorDateTimeDisplay,
   formatTimeAnchorDetail,
+  formatTimestampInTzParts,
   formatTzOffsetLabel,
   getDeviceTzOffsetMinutes,
   parseLocalDateTimeInput,
+  parseTzOffsetMinutes,
   type TimeAnchor,
   type TimeAnchorOverYearMode,
 } from '@/lib/photo-cull/timeAnchorModel';
@@ -47,15 +49,23 @@ const COMMON_TZ_OFFSETS = [480, 540, 0, -300, -480] as const;
 export interface TimeAnchorModalProps {
   visible: boolean;
   editingAnchor: TimeAnchor | null;
+  initialTimestampMs?: number | null;
+  initialTzOffset?: string | number | null;
   overYearMode?: TimeAnchorOverYearMode;
   onSave: (draft: Omit<TimeAnchor, 'id' | 'updatedAt'> & { id?: string }) => void;
   onDelete?: (anchorId: string) => void;
   onClose: () => void;
 }
 
+function pad2(n: number): string {
+  return String(Math.floor(Math.abs(n))).padStart(2, '0');
+}
+
 export function TimeAnchorModal({
   visible,
   editingAnchor,
+  initialTimestampMs = null,
+  initialTzOffset = null,
   overYearMode = 'years_months_days',
   onSave,
   onDelete,
@@ -83,8 +93,12 @@ export function TimeAnchorModal({
     if (editingAnchor?.tzOffsetMinutes !== undefined && !list.includes(editingAnchor.tzOffsetMinutes)) {
       list.push(editingAnchor.tzOffsetMinutes);
     }
+    const parsedInitTz = parseTzOffsetMinutes(initialTzOffset);
+    if (parsedInitTz !== undefined && !list.includes(parsedInitTz)) {
+      list.push(parsedInitTz);
+    }
     return list;
-  }, [editingAnchor?.tzOffsetMinutes]);
+  }, [editingAnchor?.tzOffsetMinutes, initialTzOffset]);
 
   useEffect(() => {
     if (!visible) return;
@@ -98,6 +112,20 @@ export function TimeAnchorModal({
       setTzOffsetMinutes(
         editingAnchor.tzOffsetMinutes ?? getDeviceTzOffsetMinutes(new Date(editingAnchor.anchorTimestampMs)),
       );
+    } else if (
+      typeof initialTimestampMs === 'number' &&
+      Number.isFinite(initialTimestampMs) &&
+      initialTimestampMs > 0
+    ) {
+      const resolvedOffset =
+        parseTzOffsetMinutes(initialTzOffset) ??
+        getDeviceTzOffsetMinutes(new Date(initialTimestampMs));
+      const parts = formatTimestampInTzParts(initialTimestampMs, resolvedOffset);
+      setLabel('');
+      setEmoji('👶');
+      setDateStr(`${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`);
+      setTimeStr(`${pad2(parts.hour)}:${pad2(parts.minute)}`);
+      setTzOffsetMinutes(resolvedOffset);
     } else {
       const deviceOffset = getDeviceTzOffsetMinutes();
       setLabel('');
@@ -106,7 +134,7 @@ export function TimeAnchorModal({
       setTimeStr('08:00');
       setTzOffsetMinutes(deviceOffset);
     }
-  }, [editingAnchor, visible]);
+  }, [editingAnchor, initialTimestampMs, initialTzOffset, visible]);
 
   const livePreview = useMemo(() => {
     if (!dateStr.trim()) return null;
