@@ -328,3 +328,11 @@
 2. **永不导出 `_sid` 或本机相册 ID**：发送端严格过滤掉 `source !== 'synology'` 的书签，且从不导出任何 DSM `_sid` 会话令牌。接收端拿到可选 `password`/`deviceToken` 后通过 `importNasCredentialsFromHandoff` 独立签发本设备新会话（若 DSM 仍要求 2FA 动态码，则安全降级并提示用户补充 OTP）。
 3. **无损合并保护本地状态**：接收端合并时保留所有本机相册（`local`）书签，按 `updatedAt` LWW 合并 `synology` 书签，`toolHub.pinnedIds` 取并集（上限 24），且当导入的 `recentNasScopes` 或 `lastSession.nasAlbum` 不含口令时严格保留本地已解锁的 `album.passphrase`。
 4. **导入后即时刷新**：`settings.tsx` 的 `onImportApplied` 回调立即触发 `refreshAll()` 刷新 NAS 状态、相册偏好、网速浮窗及存储摘要，无需重开设置页。
+
+---
+
+## 4. Design Tokens 规范与组件预览入口（`/tools/design-system`）
+
+- **三层语义规范与预览路由**：`src/constants/designTokens.ts`（零 RN / Expo 依赖，经 `src/constants/theme.ts` 统一导出）定义了 `Primitives`、`DesignTokens` 与可交互 vs 只读五大视觉暗示铁律（形状语法、表面凹凸层级、动作符号、最小 `44×44pt` 触控热区、前景对比度）。独立预览页 `src/app/tools/design-system.tsx` 已在 `src/app/_layout.tsx` 注册为 `name="tools/design-system"`（不占 `TOOLS` 工具卡片槽位）并纳入 `FloatingDebugOverlay.tsx` 的 `QUICK_ROUTES`，提供 `全部总览` + 5 大内容分区切换（`交互 vs 只读对比`、`色彩与表面阶梯`、`圆角与排版标尺`、`交互控件沙盒`、`只读徽章与星标`）。
+- **全局设置页入口**（`src/app/settings.tsx`）：在 `appearance`（「外观、图标与开机图」）分区挂载 `InteractiveRow`，标题为「`Design Tokens 与组件规范预览`」，副标题为「`查看调色板、可交互 vs 只读视觉规范及组件实时沙盒`」，图标 `color-palette-outline`，点击跳转 `/tools/design-system`。
+- **首页搜索直达机制**（`src/lib/settings/settingsModel.ts` + `src/app/(tabs)/index.tsx`）：`matchesDesignSystemQuickJumpQuery(query)` 对输入执行 `trim().toLowerCase()` 子串匹配，关键词集合为：`design`、`token`、`tokens`、`affordance`、`组件规范`、`设计规范`、`设计语言`、`色板`、`调色板`、`组件预览`、`视觉规范`。命中后首页在搜索结果顶部渲染「`Design Tokens 与组件规范预览`」直达横幅，点击跳转 `/tools/design-system`。

@@ -471,3 +471,48 @@ export interface FaceDetectionResult {
 | **专业全显（`professional`）** | `contain` | `framed` | `false` | `full` | `true` | `true` | `always` | `full` |
 
 - **实时预览抽屉（`<DeckDisplaySheet />`）**：采用较轻半透明遮罩（`rgba(0,0,0,0.35)`），调整任一选项时背后画布即时响应；iPad 宽屏以底部居中浮动圆角卡片展示（`maxWidth: 520`）。从抽屉内打开手势说明时会先收起本抽屉再弹出 `CullGestureGuideOverlay`，避免 iOS 双 Modal 冲突。
+
+---
+
+## 11. 已标注照片快速核对与一键纠错闭环（`RETAG_ASSET` / `CullAuditStageModal`）
+
+为解决 NAS 自动上云后复查页出现「空窗」以及已标注照片难以批量扫视纠错的痛点，在 `src/lib/photo-cull/cullEngine.ts`、`src/components/photo-cull/CullAuditStageModal.tsx` 与复查/进度/清理弹窗之间建立了完整的核对与一键改标闭环（基线 commit `8de9c8d`）。
+
+### 11.1 已标注数据合并与筛选纯函数（`src/lib/photo-cull/cullEngine.ts`）
+
+- **复查页数据源模式（`reviewSourceMode`）**：`src/app/tools/photo-cull.tsx` 提供 `'annotated' | 'pending'` 两种模式，**默认值为 `'annotated'`**；顶部分段控件在「`全部已标`」与「`待同步`（NAS）/ `待提交`（本机）」间切换，确保已上云星标与本地未提交草稿同页可查。
+- **核心纯函数与类型**：
+  - `AnnotatedReviewEntry`：统一描述已标注照片（`assetId`、`asset`、`decision`、`starRating?`、`targetAlbumName?`、`isPendingSync`、`isCloudSynced`、`updatedAt`）。
+  - `buildAllAnnotatedEntries`：合并已加载资产中 NAS 已上云星标（`rating > 0`）、本机/演示已审记录（`reviewedIds` 中非 `'skip'`）及全部 `pendingMutations` 草稿，按 `updatedAt` 降序排列；NAS 模式下若 `pendingMutations` 中存在 `starRating === 0`（撤回星标）则从已标注集合排除，避免已撤回条目滞留列表。
+  - `matchesAnnotatedReviewFilter`：覆盖 `all`、`star_1`（`1`）、`star_3`（兼容 `2` 或 `3`）、`star_4`（`4`）、`star_5`（`>= 5`）、`star`（`> 0`）、`trash`、`keep`、`album`（排除默认 `光筛精选`）、`favorite` 筛选口径。
+  - `computeAnnotatedTabCounts`：按上述口径实时汇总各筛选 Tab 数量。
+
+### 11.2 幂等改标状态机（`RETAG_ASSET`）
+
+- `cullDeckReducer` 新增 `RETAG_ASSET` action（`{ assetId, asset, target, now? }`），支持在不离开当前筛选视图的情况下对任意资产幂等改标，并完整记录 `history`（`prevIndex`、`prevDecision`、`prevAssetRating`、`prevPending`、`newPending`）以支持 `UNDO` 回退：
+  - **NAS 星标分支（`kind: 'nas_star'`，`starRating: 0 | 1 | 3 | 4 | 5`）**：
+    - 设为 `0` 时：从 `reviewedIds` 删除，将 `state.assets` 中对应项 `rating` 置为 `0`，并写入 `{ decision: 'skip', starRating: 0 }` 的 `pendingMutations` 待同步回云端。
+    - 设为 `1 / 3 / 4 / 5` 时：经 `mapNasRatingToDecision` 映射决策并写入/更新 `reviewedIds` 与 `pendingMutations`（文案保持 `1★ 淘汰` / `3★ 入库` / `4★ 优选` / `5★ 精选`）。
+  - **本机/演示分支（`kind: 'local_decision'`，`decision: 'keep' | 'trash' | 'favorite' | 'unreviewed'`，可选 `targetAlbumName`）**：
+    - 设为 `'unreviewed'` 时：移除 `reviewedIds` 与 `pendingMutations`，记入 `kind: 'rescue'` 历史。
+    - 设为 `'trash' | 'favorite'` 或指定 `targetAlbumName` 时：更新 `reviewedIds` 并创建/覆盖 `pendingMutations`；纯 `'keep'`（无自定义相册）仅写入 `reviewedIds` 并清除旧 pending 草稿。
+- `src/app/tools/photo-cull.tsx` 的 `handleRetagAsset` 在派发 `RETAG_ASSET` 后，同步维护 NAS `allAssets` 的 `rating` 与 `postCommitOneStarAssets` 待清理候选池（改标为 `1★` 加入或更新，改出 `1★` 立即移除），并上报脱敏事件 `cull.audit.retag`。
+
+### 11.3 沉浸式连续核对舞台（`src/components/photo-cull/CullAuditStageModal.tsx`）
+
+- **会话快照防漂移**：弹窗打开时锁定 `sessionEntries` 快照并维护 `localOverrides` 本地即时回显，避免改标使当前照片移出原筛选条件后触发数组下标漂移、吞掉紧邻照片。
+- **手势与交互**：
+  - 左右轻滑或点击左右边缘热区在当前筛选列表内连续切图；支持双指 `1x–5x` 捏合缩放、双击 `2.5x` 放大/复位；未放大态下滑关闭并回调 `onClose(lastAssetId)`。
+  - **默认开启自动推进**：顶栏开关 `autoAdvance` **默认 `true`**（展示「`⚡ 自动下一张`」），改标后约 `180ms` 自动切至下一张；点击可切换为「`留在本张`」。
+  - **底部一键改标栏**：NAS 模式提供 `0★ 撤回`（短标 `0★撤`）、`1★ 淘汰`（`1★删`）、`3★ 入库`（`3★留`）、`4★ 优选`（`4★优`）、`5★ 精选`（`5★选`）；本机/演示模式提供 `撤回未审`、`待删`、`保留`、`精选`。
+  - **底栏辅助操作**：提供「上一张 / 下一张」按钮、参数浮层入口 `onOpenInfo`；当 `onUndo` 存在且 `undoCount > 0` 时展示「`撤销`」，否则在传入 `onJumpToDeck` 时展示「`去主舞台`」跳转回牌桌并定位该张照片。
+- **Props 契约（`CullAuditStageModalProps`）**：`visible`、`source`、`filterLabel`、`entries`、`initialAssetId`、`undoCount?`、`mapAssetUri`、`onRetag`、`onUndo?`、`onOpenInfo?`、`onJumpToDeck?`、`onClose`。
+
+### 11.4 全链路联动入口
+
+| 入口组件 | 新增 Prop / 入口 | 行为说明 |
+| --- | --- | --- |
+| `src/components/photo-cull/DeckProgressGridModal.tsx` | `onOpenAnnotatedReview?: () => void` | 当 `onOpenAnnotatedReview` 存在且 `breakdown.loadedAnnotatedCount > 0` 时渲染「`核对已标 (N)`」按钮；点击关闭进度网格并切至复查页（`reviewSourceMode = 'annotated'`、`reviewTab = 'all'`） |
+| `src/app/tools/photo-cull.tsx`（复查页） | 「`逐张核对`」按钮 / 网格点选 | 展示当前筛选列表总数并在任意非多选态下直接拉起 `CullAuditStageModal`（`setAuditStageState({ open: true, initialAssetId })`） |
+| `src/components/photo-cull/NasOneStarCleanupModal.tsx` | `onPreviewAsset?: (asset: CullAsset) => void` | 点击候选卡片缩略图触发 `onPreviewAsset?.(cand)`，拉起 `CullAuditStageModal` 大图核对 |
+| `src/components/photo-cull/NasOneStarCleanupModal.tsx` | `onRescueThreeStar?: (asset: CullAsset) => void` | 仅在 `!starOnlyGuard` 且传入回调时显示「`救回3★`」按钮；点击调用 `handleRetagAsset` 改标为 `3★ 入库` 并立即将该组移出待清理池 |

@@ -96,6 +96,8 @@ AndyPhoneTool
 
 ## 设计 Token
 
+> 运行时三层语义 Token 架构、五条 Affordance 视觉铁律与标准原语说明已迁至 [`docs/design-system-and-tokens.md`](../docs/design-system-and-tokens.md)，代码事实源为 `src/constants/designTokens.ts`（`src/constants/theme.ts` 保留 `AppTheme` / `AppLayout` 兼容映射）。下表为早期 Pencil 画板基线值。
+
 | Token | 值 |
 |-------|-----|
 | background | `#0F1117` |
@@ -131,8 +133,10 @@ AndyPhoneTool
 
 ## 可复用组件
 
+> 新增的 8 个统一标准 UI 原语位于 `src/components/ui/`（交互族 5 个 + 只读/条件交互族 3 个），详见 [`docs/design-system-and-tokens.md`](../docs/design-system-and-tokens.md) 与应用内预览页 `/tools/design-system`。以下为早期 Pencil 画板组件清单：
+
 - `StatusBar` — 系统状态栏
 - `ScreenHeader` — 返回 + 标题
 - `ToolCard` — 工具入口卡片
 - `StatusRow` — 状态行（圆点 + label + value）
-- `PrimaryButton` — 主操作按钮
+- `PrimaryButton` — 主操作按钮（底层已委托 `src/components/ui/ActionButton.tsx`）

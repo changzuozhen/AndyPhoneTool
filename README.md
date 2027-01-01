@@ -64,6 +64,10 @@ npm run web                     # Web / 桌面浏览器预览
   - 保留隐藏底部 TabBar 的单屏 Hub 形态，通过首页右上角 `设置` 胶囊、搜索直达横幅、子工具顶栏与悬浮调试台 `全局设置` 入口统一进入
   - 提供五档图片缓存限额（`128 MB / 256 MB / 512 MB 默认推荐 / 1 GB / 2 GB` 及自定义 `32–2048 MB`），并与存储治理、NAS 共享会话、相册偏好、网速悬浮窗及调试胶囊保持同源双向同步
   - 完整设计见 [`docs/storage-and-settings-design.md`](docs/storage-and-settings-design.md)
+- **Design Tokens 与组件规范预览页（`/tools/design-system`）**：
+  - 建立三层语义 Token（`Primitives` / `DesignTokens` / `AppTheme` & `AppLayout` 兼容层）与 `src/components/ui/` 8 个标准原语，明确区分可点击控件与只读徽章并内置 `44×44pt` 热区透视标尺
+  - 可从全局设置 `外观、图标与开机图` 卡片下方、首页搜索（`design` / `token` / `组件规范` / `调色板` 等）或悬浮调试抽屉 `QUICK_ROUTES` 进入
+  - 完整规范与改造清单见 [`docs/design-system-and-tokens.md`](docs/design-system-and-tokens.md)
 - **全局悬浮调试台与 `aptool diag` 零人工真机桥接**：
   - 可贴边拖拽悬浮调试胶囊与四页签控制台（日志 / 状态 / 动作 / 桥接），统一由全局 `DebugRegistry` 驱动状态快照与远程调试动作
   - 支持 L1 物理连接零点击信箱（iOS `devicectl` / Android `adb`，Release 可用）与 L2 可选局域网实时流（`aptool diag tail --live`），全程严格脱敏
@@ -169,6 +173,7 @@ docs/
   app-log-export-design.md        # 全局运行日志采集与诊断导出方案
   floating-debug-bridge-design.md # 全局悬浮调试台与 aptool diag 桥接设计
   storage-and-settings-design.md  # 本地存储治理中心与全局设置中心设计
+  design-system-and-tokens.md     # 三层 Design Tokens、Affordance 规范与 UI 原语
 ```
 
 ## 扩展新工具 / 个人项目（2 步）
