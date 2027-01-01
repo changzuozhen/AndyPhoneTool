@@ -35,6 +35,7 @@ import {
 import { normalizeFolderJoinPath } from './duplicateCleanupPlan';
 import { analyzeNasPageRawDuplicates } from './duplicateDiagnostics';
 import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy';
+import type { NasThumbDiagExtraMeta } from './nasThumbDiag';
 import {
   buildGlobalOneStarFilterParams,
 } from './globalOneStarCleanupLogic';
@@ -702,15 +703,13 @@ export async function fetchNasPhotoAssetsPage(
 
   const rawList = resp.data?.list ?? [];
   const gridThumbSize = selectNasGridThumbSize(cfg.resolvedRoute);
-  const hasValidAlbumId =
-    typeof options.albumId === 'number' &&
-    Number.isFinite(options.albumId) &&
-    options.albumId > 0;
+  // 共享/带口令相册的 Browse.Item.list 走 album_id 时仍需给 SYNO.Foto.Thumbnail 携带 passphrase，
+  // 否则他人共享进同一相册的照片（如不同 owner_user_id）可能缺权限返回 HTTP 错误；
+  // 无 passphrase 候选由 buildNasThumbnailFallbackChain 自动追加到回退链末尾兜底。
+  const cleanAlbumPassphrase = (options.albumPassphrase ?? '').trim();
   const usedPassphraseKey =
-    options.browseMode === 'album' &&
-    Boolean(options.albumPassphrase?.trim()) &&
-    (!hasValidAlbumId || usedPassphraseFallback);
-  const effectiveThumbPassphrase = usedPassphraseKey ? options.albumPassphrase : undefined;
+    options.browseMode === 'album' && Boolean(cleanAlbumPassphrase);
+  const effectiveThumbPassphrase = usedPassphraseKey ? cleanAlbumPassphrase : undefined;
   const subtitleLabel =
     options.browseMode === 'album' && options.albumName
       ? `相册 · ${options.albumName}`
@@ -771,6 +770,7 @@ export async function fetchNasPhotoAssetsPage(
     sortOrder: options.sortOrder,
     enableStemGrouping: options.enableStemGrouping ?? true,
     cacheKeyById,
+    thumbPassphraseEnabled: usedPassphraseKey,
     rawItemKeys: firstRaw ? Object.keys(firstRaw) : undefined,
     rawAdditionalKeys:
       firstRaw?.additional && typeof firstRaw.additional === 'object'
@@ -1067,7 +1067,8 @@ export async function scanNasAlbumAnnotatedAssets(
     }
 
     const batch = resp.data?.list ?? [];
-    const effectiveThumbPassphrase = usePassphraseOnly ? options.albumPassphrase : undefined;
+    const cleanBatchPassphrase = (options.albumPassphrase ?? '').trim();
+    const effectiveThumbPassphrase = cleanBatchPassphrase || undefined;
     const subtitleLabel = options.albumName ? `相册 · ${options.albumName}` : undefined;
 
     for (const it of batch) {
@@ -1198,12 +1199,13 @@ export async function resolveNasThumbnailUriIfPinned(
   cfg: NasServerConfig,
   uri: string,
   cacheKey: string,
+  diagMeta?: NasThumbDiagExtraMeta,
 ): Promise<string | null> {
   const existing = pinnedInFlight.get(cacheKey);
   if (existing) {
     return existing;
   }
-  const task = downloadSynologyThumbToCache(cfg, uri, cacheKey).finally(() => {
+  const task = downloadSynologyThumbToCache(cfg, uri, cacheKey, diagMeta).finally(() => {
     pinnedInFlight.delete(cacheKey);
   });
   pinnedInFlight.set(cacheKey, task);
@@ -1214,6 +1216,7 @@ export async function resolveNasVisionCacheUri(
   cfg: NasServerConfig,
   uri: string,
   cacheKey: string,
+  diagMeta?: NasThumbDiagExtraMeta,
 ): Promise<string | null> {
   const pendingPinned = pinnedInFlight.get(cacheKey);
   if (pendingPinned) {
@@ -1230,7 +1233,7 @@ export async function resolveNasVisionCacheUri(
   if (existingVision) {
     return existingVision;
   }
-  const task = downloadNasImageToCacheForVision(cfg, uri, cacheKey).finally(() => {
+  const task = downloadNasImageToCacheForVision(cfg, uri, cacheKey, diagMeta).finally(() => {
     visionInFlight.delete(cacheKey);
   });
   visionInFlight.set(cacheKey, task);

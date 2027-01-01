@@ -14,6 +14,7 @@ import {
   logNetEvent,
   recordNasThumbTransfer,
 } from '@/lib/diagnostics/appLogger';
+import type { NasThumbDiagExtraMeta } from '@/lib/photo-cull/nasThumbDiag';
 import { consumeSynologyFaultBeforeRequest } from '@/lib/diagnostics/debugRegistryLogic';
 import {
   maskAccountOrIdentifier,
@@ -968,6 +969,7 @@ export async function downloadSynologyThumbToCache(
   cfg: NasServerConfig,
   url: string,
   cacheKey: string,
+  diagMeta?: NasThumbDiagExtraMeta,
 ): Promise<string | null> {
   if (cfg.scheme !== 'https' || !NasTlsClient.isSupported()) {
     return null;
@@ -990,6 +992,14 @@ export async function downloadSynologyThumbToCache(
     ok,
     durationMs: Date.now() - startedAt,
     statusOrCode: res?.errorCode || res?.status,
+    url,
+    extraMeta: {
+      ...diagMeta,
+      status: res?.status,
+      contentType: res?.contentType,
+      errorMessage: res?.errorMessage,
+      routeKind: cfg.resolvedRoute,
+    },
   });
   return ok ? res!.fileUri! : null;
 }
@@ -1002,6 +1012,7 @@ export async function downloadNasImageToCacheForVision(
   cfg: NasServerConfig,
   url: string,
   cacheKey: string,
+  diagMeta?: NasThumbDiagExtraMeta,
 ): Promise<string | null> {
   if (!NasTlsClient.isSupported() || !url) {
     return null;
@@ -1024,6 +1035,14 @@ export async function downloadNasImageToCacheForVision(
     ok,
     durationMs: Date.now() - startedAt,
     statusOrCode: res?.errorCode || res?.status,
+    url,
+    extraMeta: {
+      ...diagMeta,
+      status: res?.status,
+      contentType: res?.contentType,
+      errorMessage: res?.errorMessage,
+      routeKind: cfg.resolvedRoute,
+    },
   });
   return ok ? res!.fileUri! : null;
 }

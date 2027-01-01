@@ -102,7 +102,7 @@ test('buildNasThumbnailFallbackChain orders preview xl->m->sm and thumb sm/m->xl
     ['m', 'sm'],
   );
 
-  // personal album passphrase included only for SYNO.Foto.Thumbnail
+  // personal album passphrase included only for SYNO.Foto.Thumbnail, with no-passphrase fallback appended
   const chainPass = buildNasThumbnailFallbackChain({
     baseUrl: 'https://nas.example.invalid:5001',
     space: 'personal',
@@ -114,6 +114,12 @@ test('buildNasThumbnailFallbackChain orders preview xl->m->sm and thumb sm/m->xl
   });
   assert.equal(new URL(chainPass.thumbUri).searchParams.get('passphrase'), 'secret_pass');
   assert.equal(new URL(chainPass.previewUri).searchParams.get('passphrase'), 'secret_pass');
+  const lastThumbFallback = chainPass.thumbFallbackUris[chainPass.thumbFallbackUris.length - 1];
+  const lastPreviewFallback = chainPass.previewFallbackUris[chainPass.previewFallbackUris.length - 1];
+  assert.equal(new URL(lastThumbFallback).searchParams.get('passphrase'), null);
+  assert.equal(new URL(lastThumbFallback).searchParams.get('size'), 'sm');
+  assert.equal(new URL(lastPreviewFallback).searchParams.get('passphrase'), null);
+  assert.equal(new URL(lastPreviewFallback).searchParams.get('size'), 'xl');
 });
 
 test('normalizeSynologyVideoDurationSec converts ms integers and preserves float seconds safely', () => {

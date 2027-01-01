@@ -18,6 +18,8 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppTheme } from '@/constants/theme';
+import { logNasImageLoadFail } from '@/lib/diagnostics/appLogger';
+import { compactThumbReadyState } from '@/lib/photo-cull/nasThumbDiag';
 import {
   formatAssetMetaLine,
   formatCompactSize,
@@ -335,7 +337,22 @@ export function AssetPreviewModal({
               style={styles.image}
               contentFit="contain"
               cachePolicy={resolveImageViewCachePolicy(activeCoverUri)}
-              onError={() => {
+              onError={(e) => {
+                logNasImageLoadFail({
+                  url: activeCoverUri,
+                  extra: {
+                    surface: 'preview',
+                    assetId: asset.id,
+                    ownerUserId: asset.ownerUserId,
+                    folderId: asset.folderId,
+                    mediaType: asset.mediaType,
+                    thumbReadyState: compactThumbReadyState(asset.thumbReadyState),
+                    cachePolicy: resolveImageViewCachePolicy(activeCoverUri),
+                    candidateIdx: coverIdx,
+                    candidateCount: coverCandidates.length,
+                    error: e?.error,
+                  },
+                });
                 if (coverIdx + 1 < coverCandidates.length) {
                   setCoverIdx((prev) => prev + 1);
                 } else {

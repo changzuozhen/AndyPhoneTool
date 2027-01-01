@@ -159,9 +159,12 @@ export function analyzeNasPageRawDuplicates(
     cacheKeyById?: ReadonlyMap<number, string>;
     rawItemKeys?: readonly string[];
     rawAdditionalKeys?: readonly string[];
+    thumbPassphraseEnabled?: boolean;
+    albumShared?: boolean;
   },
 ): NasPageRawDiagResult {
   const folderSet = new Set<string>();
+  const ownerCountsMap = new Map<string, number>();
   const byId = new Map<number, SynologyRawItem[]>();
   const byFolderStem = new Map<string, SynologyRawItem[]>();
   const byExactSig = new Map<string, SynologyRawItem[]>();
@@ -181,6 +184,8 @@ export function analyzeNasPageRawDuplicates(
   for (const item of rawItems) {
     const fid = item.folderId !== undefined ? String(item.folderId) : '?';
     folderSet.add(fid);
+    const uidKey = item.ownerUserId !== undefined ? `u${item.ownerUserId}` : 'u?';
+    ownerCountsMap.set(uidKey, (ownerCountsMap.get(uidKey) ?? 0) + 1);
     const parsed = parseFilenameParts(item.filename);
     const { baseStem } = stripCopySuffix(parsed.stem);
     const tSec = Math.floor(item.time || 0);
@@ -260,6 +265,10 @@ export function analyzeNasPageRawDuplicates(
   const first = rawItems[0];
   const last = rawItems[rawItems.length - 1];
   const folderIds = [...folderSet].slice(0, MAX_FOLDER_ID_SAMPLE);
+  const ownerCounts = [...ownerCountsMap.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_FOLDER_ID_SAMPLE)
+    .map(([u, count]) => `${u}:${count}`);
   const hasAnomalies =
     sameIdRes.count > 0 ||
     exactRes.count > 0 ||
@@ -283,6 +292,11 @@ export function analyzeNasPageRawDuplicates(
       stemMergedCount: Math.max(0, rawItems.length - groupedAssets.length),
       uniqueFolderCount: folderSet.size,
       folderIds,
+      ownerCounts,
+      ...(context.thumbPassphraseEnabled !== undefined
+        ? { thumbPassphraseEnabled: context.thumbPassphraseEnabled }
+        : {}),
+      ...(context.albumShared !== undefined ? { albumShared: context.albumShared } : {}),
       sameIdDupGroups: sameIdRes.count,
       sameFolderStemGroups: sameFolderStemRes.count,
       exactDupGroups: exactRes.count,

@@ -26,6 +26,8 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme, DesignTokens } from '@/constants/theme';
+import { logNasImageLoadFail } from '@/lib/diagnostics/appLogger';
+import { compactThumbReadyState } from '@/lib/photo-cull/nasThumbDiag';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
 import {
@@ -241,6 +243,22 @@ const ProgressGridCell = React.memo(function ProgressGridCell({
           cachePolicy={resolveImageViewCachePolicy(mappedUri)}
           recyclingKey={cell.asset.id}
           transition={80}
+          onError={(e) => {
+            logNasImageLoadFail({
+              url: mappedUri,
+              extra: {
+                surface: 'grid',
+                assetId: cell.asset.id,
+                globalNumber: cell.globalNumber,
+                ownerUserId: cell.asset.ownerUserId,
+                folderId: cell.asset.folderId,
+                mediaType: cell.asset.mediaType,
+                thumbReadyState: compactThumbReadyState(cell.asset.thumbReadyState),
+                cachePolicy: resolveImageViewCachePolicy(mappedUri),
+                error: e?.error,
+              },
+            });
+          }}
         />
       ) : null}
 

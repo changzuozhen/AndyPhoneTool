@@ -31,6 +31,8 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { AppTheme } from '@/constants/theme';
+import { logNasImageLoadFail } from '@/lib/diagnostics/appLogger';
+import { compactThumbReadyState } from '@/lib/photo-cull/nasThumbDiag';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   formatCompactSize,
@@ -1829,7 +1831,22 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                   contentFit={effectiveFit}
                   cachePolicy={resolveImageViewCachePolicy(activeCoverUri)}
                   transition={110}
-                  onError={() => {
+                  onError={(e) => {
+                    logNasImageLoadFail({
+                      url: activeCoverUri,
+                      extra: {
+                        surface: 'deck',
+                        assetId: asset.id,
+                        ownerUserId: asset.ownerUserId,
+                        folderId: asset.folderId,
+                        mediaType: asset.mediaType,
+                        thumbReadyState: compactThumbReadyState(asset.thumbReadyState),
+                        cachePolicy: resolveImageViewCachePolicy(activeCoverUri),
+                        candidateIdx: coverIdx,
+                        candidateCount: coverCandidates.length,
+                        error: e?.error,
+                      },
+                    });
                     if (coverIdx + 1 < coverCandidates.length) {
                       setCoverIdx((prev) => prev + 1);
                     } else {

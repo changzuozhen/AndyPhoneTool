@@ -3,6 +3,11 @@ import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
 
 import {
+  buildNasImageFailureMeta,
+  createNasImageLogDeduper,
+  type NasThumbDiagExtraMeta,
+} from '@/lib/photo-cull/nasThumbDiag';
+import {
   type AppLogEntry,
   type LogChannel,
   type LogEntryInput,
@@ -32,6 +37,7 @@ const thumbStats: Record<'thumb' | 'vision', ThumbStatsBucket> = {
   thumb: { okCount: 0, failCount: 0, totalDurationMs: 0 },
   vision: { okCount: 0, failCount: 0, totalDurationMs: 0 },
 };
+const imageFailDeduper = createNasImageLogDeduper(30_000, 400);
 
 function notifyListeners(newEntry?: AppLogEntry): void {
   for (const fn of listeners) {
@@ -246,12 +252,18 @@ export function recordNasThumbTransfer(params: {
   ok: boolean;
   durationMs: number;
   statusOrCode?: string | number;
+  url?: string | null;
+  extraMeta?: NasThumbDiagExtraMeta;
 }): void {
   const bucket = thumbStats[params.kind];
   if (params.ok) {
     bucket.okCount += 1;
   } else {
     bucket.failCount += 1;
+    const diagMeta =
+      params.url || params.extraMeta
+        ? buildNasImageFailureMeta({ url: params.url, extra: params.extraMeta })
+        : {};
     logNetEvent(
       `nas.${params.kind}.fail`,
       `NAS ${params.kind === 'thumb' ? '缩略图' : '验脸图'}下载失败`,
@@ -261,6 +273,7 @@ export function recordNasThumbTransfer(params: {
         meta: {
           kind: params.kind,
           statusOrCode: params.statusOrCode,
+          ...diagMeta,
         },
       },
     );
@@ -269,6 +282,40 @@ export function recordNasThumbTransfer(params: {
   if (bucket.okCount + bucket.failCount >= THUMB_BATCH_FLUSH_COUNT) {
     flushNasThumbStats(params.kind);
   }
+}
+
+export function logNasImageLoadFail(params: {
+  url?: string | null;
+  extra: NasThumbDiagExtraMeta;
+}): void {
+  const dedupeKey = [
+    params.extra.surface ?? 'unknown',
+    params.extra.assetId ?? '',
+    String(params.extra.candidateIdx ?? 0),
+    String(params.extra.candidateCount ?? 1),
+  ].join('|');
+  if (!imageFailDeduper.shouldLog(dedupeKey)) {
+    return;
+  }
+  const meta = buildNasImageFailureMeta({
+    url: params.url,
+    extra: params.extra,
+  });
+  const surface = params.extra.surface ?? 'image';
+  const itemHint =
+    typeof meta.itemId === 'number'
+      ? ` #${meta.itemId}`
+      : params.extra.assetId
+        ? ` ${params.extra.assetId}`
+        : '';
+  logNetEvent(
+    'nas.image.fail',
+    `图片加载失败 (${surface}${itemHint})`,
+    {
+      level: 'warn',
+      meta,
+    },
+  );
 }
 
 export function getMemoryLogEntries(): AppLogEntry[] {

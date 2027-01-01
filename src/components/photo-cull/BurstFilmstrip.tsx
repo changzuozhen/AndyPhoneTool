@@ -17,6 +17,8 @@ import {
   View,
 } from 'react-native';
 import { AppTheme } from '@/constants/theme';
+import { logNasImageLoadFail } from '@/lib/diagnostics/appLogger';
+import { compactThumbReadyState } from '@/lib/photo-cull/nasThumbDiag';
 import { computeNearbyAssets } from '@/lib/photo-cull/cullEngine';
 import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
 import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
@@ -126,11 +128,26 @@ function FilmstripThumbImage({ peer }: { peer: CullAsset }) {
       style={styles.thumb}
       contentFit="cover"
       cachePolicy={resolveImageViewCachePolicy(activeUri)}
-      onError={() => {
-        if (idx + 1 < candidates.length) {
-          setIdx((prev) => prev + 1);
-        } else {
+      onError={(e) => {
+        if (idx + 1 >= candidates.length) {
+          logNasImageLoadFail({
+            url: activeUri,
+            extra: {
+              surface: 'filmstrip',
+              assetId: peer.id,
+              ownerUserId: peer.ownerUserId,
+              folderId: peer.folderId,
+              mediaType: peer.mediaType,
+              thumbReadyState: compactThumbReadyState(peer.thumbReadyState),
+              cachePolicy: resolveImageViewCachePolicy(activeUri),
+              candidateIdx: idx,
+              candidateCount: candidates.length,
+              error: e?.error,
+            },
+          });
           setFailed(true);
+        } else {
+          setIdx((prev) => prev + 1);
         }
       }}
     />

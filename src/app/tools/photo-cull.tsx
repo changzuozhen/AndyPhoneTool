@@ -1880,6 +1880,13 @@ export default function PhotoCullScreen() {
             nasCfgRef.current,
             targetUrl,
             `${rawAsset.id}_preview`,
+            {
+              assetId: rawAsset.id,
+              ownerUserId: rawAsset.ownerUserId,
+              folderId: rawAsset.folderId,
+              mediaType: rawAsset.mediaType,
+              routeKind: nasCfgRef.current.resolvedRoute,
+            },
           );
           if (!downloadedUri) {
             return null;

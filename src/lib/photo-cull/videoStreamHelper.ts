@@ -214,7 +214,11 @@ export function buildNasThumbnailFallbackChain(params: {
   const previewSizes = selectOrderedNasThumbSizes(readyState, previewPreferred);
   const effectiveUnitId = readyState?.unitId ?? params.itemId;
 
-  const urlFor = (size: NasThumbSize, id = effectiveUnitId): string =>
+  const cleanPassphrase = (params.passphrase ?? '').trim();
+  const effectiveSpace = extractEffectiveSynologySpace(params.space, params.ownerUserId);
+  const canUsePassphrase = effectiveSpace !== 'shared' && Boolean(cleanPassphrase);
+
+  const urlFor = (size: NasThumbSize, id = effectiveUnitId, withPassphrase = true): string =>
     buildThumbnailUrlForChain({
       baseUrl: params.baseUrl,
       space: params.space,
@@ -223,15 +227,21 @@ export function buildNasThumbnailFallbackChain(params: {
       sid: params.sid,
       size,
       ownerUserId: params.ownerUserId,
-      passphrase: params.passphrase,
+      passphrase: withPassphrase ? params.passphrase : undefined,
     });
 
-  const thumbUrls = thumbSizes.map((s) => urlFor(s));
-  const previewUrls = previewSizes.map((s) => urlFor(s));
+  const thumbUrls = thumbSizes.map((s) => urlFor(s, effectiveUnitId, canUsePassphrase));
+  const previewUrls = previewSizes.map((s) => urlFor(s, effectiveUnitId, canUsePassphrase));
 
   if (readyState?.unitId !== undefined && readyState.unitId !== params.itemId) {
-    thumbUrls.push(urlFor(thumbSizes[0], params.itemId));
-    previewUrls.push(urlFor(previewSizes[0], params.itemId));
+    thumbUrls.push(urlFor(thumbSizes[0], params.itemId, canUsePassphrase));
+    previewUrls.push(urlFor(previewSizes[0], params.itemId, canUsePassphrase));
+  }
+
+  // 共享相册携带 passphrase 优先兼顾他人共享项；末尾追加一条无 passphrase 兜底，兼容极端 DSM 差异
+  if (canUsePassphrase) {
+    thumbUrls.push(urlFor(thumbSizes[0], effectiveUnitId, false));
+    previewUrls.push(urlFor(previewSizes[0], effectiveUnitId, false));
   }
 
   return {
