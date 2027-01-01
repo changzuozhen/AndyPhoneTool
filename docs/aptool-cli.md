@@ -111,6 +111,11 @@ aptool dev run-ios --simulator        # 强制模拟器
 
 **模拟器**会自动使用 `127.0.0.1:8081`；**真机**使用 Mac 局域网 IP，请保持同一 Wi‑Fi。
 
+`aptool` 针对 iOS 模拟器已做以下防弹窗处理（见 `649f76b` / `38a33e6`）：
+- `listPhysicalIosDevices()` 会过滤 `hardwareProperties.reality === 'physical'`，避免已启动模拟器被误判为真机而走 `devicectl --payload-url`；模拟器查询改由 `listIosSimulators()` / `resolveIosSimulatorTarget()` 负责。
+- `aptool build ios release --simulator` 改走 `npx expo run:ios --configuration Release --no-bundler --device generic --output <tempDir>` + `xcrun simctl install` + `xcrun simctl launch`，避开 `expo run:ios` 无条件触发的 `simctl openurl`（`__expo_url`）。
+- `devRunIos` 与 `buildIos`（Debug/Release）面向模拟器时自动调用 `approveSimulatorUrlSchemes()` 预授权 `andyphonetool`、`magnet` 与原样/小写 `bundleId`；配合已在 `app.json` 注册的 `plugins/withLowercaseUrlSchemes.js` 将 `CFBundleURLSchemes` 归一化为小写并去重，确保直跑 `npx expo run:ios` 亦可在 iPadOS 27.3 零弹窗启动。
+
 ### iOS 真机签名（常见报错）
 
 若出现 `No code signing certificates are available`：
@@ -137,6 +142,8 @@ aptool diag exec storage.inspect                       # 扫描沙盒目录、As
 aptool diag exec settings.summary                      # 读取脱敏后的缓存配额、NAS 会话与各模块偏好摘要
 aptool diag tail --live                                # 启动本地 HTTP+SSE 实时双向调试流
 ```
+
+面向 iOS 模拟器时，`diag` 传输层自动识别模拟器目标并直接原子读写容器 `Library/Caches/app-logs/`，通过 `xcrun simctl launch` 唤醒、`cmd-request.json` / `cmd-result.json` 信箱通信（App 在模拟器前台每 `350ms` 轮询消费，真机无轮询开销）；`diag tail --live` 同步写 `bridge.connect` 信箱并使用 `127.0.0.1`，全程无需 `simctl openurl`。
 
 ### 内置调试 App Icon（构建溯源）
 

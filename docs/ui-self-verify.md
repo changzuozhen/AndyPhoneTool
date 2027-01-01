@@ -88,3 +88,11 @@ npm run tool -- diag exec photo_cull.set_inspect --device <SIMULATOR_UDID> \
 5. `05-cover-minimap.png`
 6. `06-single-face-inspect.png`
 7. `07-multi-face-inspect.png`
+
+## 常见排查：iPadOS 27 URL 确认弹窗与 `DBG` 浮球避让
+
+- **URL 确认弹窗（`在“AndyPhoneTool”中打开？`）**：iPadOS 27.3 模拟器下 `xcrun simctl openurl` 会触发跨 `terminate` / `launch` 残留的 SpringBoard `AlertItems` 弹窗，且 `lsd` 对 `com.apple.launchservices.schemeapproval.plist` 查表大小写敏感。已通过两项修复根治：
+  - `649f76b`：`verify-ui-matrix.sh` 与 `aptool diag` 改走 `Library/Caches/app-logs/cmd-request.json` 信箱通道与 `simctl launch`；`build ios release --simulator` 改走 `--device generic` + `simctl install/launch`；`ios-devices.ts` 过滤 `reality === 'physical'` 避免模拟器误判真机。
+  - `38a33e6`：`plugins/withLowercaseUrlSchemes.js` 将 `CFBundleURLSchemes` 归一化为小写并去重，`dev.ts` 的 `approveSimulatorUrlSchemes()` 预授权 `andyphonetool`、`magnet` 及原样/小写 `bundleId`。
+  - 验证结果：直跑 `npx expo run:ios --configuration Release --no-bundler --device <SIMULATOR_UDID>` 与 `verify-ui-matrix.sh` 7 张截图均全程零弹窗。
+- **`DBG` 浮球遮挡按钮**：默认 `yRatio` 已调至 `0.82`（`src/lib/diagnostics/debugPreferences.ts`），且在 `/tools/nas-sync-probe` 右侧自动避让「打开设置」所在带宽 `minY + 140 .. minY + 320`（`src/lib/diagnostics/floatingPillMath.ts`）。

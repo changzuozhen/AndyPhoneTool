@@ -41,6 +41,21 @@
   - 冷启动（`initial === true`）回退到 `'/'`。
 - `src/app/_layout.tsx` 的 `Linking` 监听同时在冷/热启动处理 `isDebugControlUrl(url)` 并交由 `handleIncomingDebugControlUrl(url)` 执行动作或读取 `cmd-request.json` 写回 `cmd-result.json`。
 
+### 3.1 iOS 模拟器免弹窗信箱通道（`649f76b`）
+
+iPadOS 27.3 模拟器下，`xcrun simctl openurl` 会触发 SpringBoard `AlertItems` 队列弹窗 `在“AndyPhoneTool”中打开？ [取消] [打开]`（且跨 `terminate` / `launch` 残留）。因此模拟器通道已改为纯信箱读写：
+
+- **客户端消费**：`src/lib/diagnostics/debugBridgeRuntime.ts` 与 `src/app/_layout.tsx` 抽出 `consumeMailboxRequestFile()`，读取后原子删除 `cmd-request.json` 并回写 `cmd-result.json`。仅在模拟器（`Device.isDevice === false`）且 `AppState === 'active'` 时以 `350ms` 周期轮询信箱（启动/回前台时也会立即消费一次）；真机无周期轮询开销。
+- **CLI 与脚本投递**：`packages/aptool/src/lib/diag/transport.ts` 对 iOS 模拟器直接原子读写容器 `Library/Caches/app-logs/`，改用 `xcrun simctl launch` 唤醒，`startLiveDiagBridge` 同步写入 `bridge.connect` 信箱并使用 `127.0.0.1`。`scripts/verify-ui-matrix.sh` 已移除全部 `simctl openurl`，统一改为原子写 `cmd-request.json` 并等待 `cmd-result.json`。
+- **真机过滤与默认避让**：`packages/aptool/src/lib/ios-devices.ts` 的 `listPhysicalIosDevices()` 已过滤 `hardwareProperties.reality === 'physical'`，避免已启动模拟器被误判为真机后走 `devicectl --payload-url`；同时新增 `listIosSimulators()`、`resolveIosSimulatorTarget()`。`DBG` 浮球默认 `yRatio` 调为 `0.82`（`debugPreferences.ts`），并在 `/tools/nas-sync-probe` 右侧避让「打开设置」所在带宽 `minY + 140 .. minY + 320`（`floatingPillMath.ts`）。
+
+### 3.2 URL Scheme 小写归一化与预授权（`38a33e6`）
+
+直跑 `npx expo run:ios` 仍弹窗的深层原因在于：`@expo/config-plugins` 的 `withScheme` 会将混合大小写的 `ios.bundleIdentifier` 写入 `CFBundleURLSchemes`，而 `@expo/cli` 的 `simctl.js` 用 `new URL(url).protocol` 转小写写入 `com.apple.launchservices.schemeapproval.plist`，iPadOS 27.3 `lsd` 查表大小写敏感导致未命中审批键。
+
+- **插件归一化**：新增 `plugins/withLowercaseUrlSchemes.js`（已在 `app.json` 注册），将 `CFBundleURLTypes[*].CFBundleURLSchemes` 统一归一化为小写并去重（保持 `CFBundleIdentifier` 原样）。
+- **模拟器预授权**：`packages/aptool/src/commands/dev.ts` 新增 `approveSimulatorUrlSchemes()`，在 `devRunIos` 与 `buildIos`（Debug/Release）面向模拟器时通过 `xcrun simctl spawn <udid> defaults write com.apple.launchservices.schemeapproval ...` 预授权 `andyphonetool`、`magnet` 以及原样/小写 `bundleId`。
+
 ## 4. `aptool diag` 命令集
 
 - `aptool diag pull`：拉取设备端 `logs-current.jsonl` / `logs-prev.jsonl` / `state-snapshot.json` 到 `.aptool/diag/<timestamp>/`。
