@@ -284,21 +284,25 @@ export default function NasSyncProbeScreen() {
                   label="NAS 配置"
                   value={nasStatus.configured ? '已配置' : '未配置'}
                   tone={nasStatus.configured ? 'success' : 'warm'}
+                  style={styles.tileFlex}
                 />
                 <TelemetryTile
                   label="Foto 会话"
                   value={nasStatus.hasFotoSid ? '已登录' : '未登录'}
                   tone={nasStatus.hasFotoSid ? 'success' : 'danger'}
+                  style={styles.tileFlex}
                 />
                 <TelemetryTile
                   label="连接模式"
                   value={nasStatus.connectionMode}
                   tone="neutral"
+                  style={styles.tileFlex}
                 />
                 <TelemetryTile
                   label="当前路由"
                   value={nasStatus.resolvedRoute}
                   tone="neutral"
+                  style={styles.tileFlex}
                 />
               </View>
 
@@ -391,13 +395,14 @@ export default function NasSyncProbeScreen() {
           <View style={styles.section}>
             <SectionHeader title="结果总览" />
             <View style={styles.summaryStrip}>
-              <TelemetryTile label="通过" value={String(summaryCounts.pass)} tone="success" />
-              <TelemetryTile label="需注意" value={String(summaryCounts.warn)} tone="warm" />
-              <TelemetryTile label="失败" value={String(summaryCounts.fail)} tone="danger" />
+              <TelemetryTile label="通过" value={String(summaryCounts.pass)} tone="success" style={styles.tileFlex} />
+              <TelemetryTile label="需注意" value={String(summaryCounts.warn)} tone="warm" style={styles.tileFlex} />
+              <TelemetryTile label="失败" value={String(summaryCounts.fail)} tone="danger" style={styles.tileFlex} />
               <TelemetryTile
                 label="不支持"
                 value={String(summaryCounts.unsupported)}
                 tone="neutral"
+                style={styles.tileFlex}
               />
             </View>
           </View>
@@ -521,6 +526,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
+  },
+  tileFlex: {
+    flex: 1,
+    minWidth: 110,
   },
   loginHintRow: {
     flexDirection: 'row',
