@@ -77,6 +77,10 @@
 11. **`Browse.Folder.list` 返回的 `child.name` 可能已包含完整绝对路径**
     - 部分 DSM 7.2 / Photos 1.9 部署返回如 `/MobileBackup/iPhone/2024/02` 的绝对路径而非纯子目录名；若直接与父路径拼接会产生 `//MobileBackup//MobileBackup/...` 双前缀。
     - **正确做法**：统一经 `normalizeFolderJoinPath(parentPath, childName)`（位于 `src/lib/photo-cull/duplicateCleanupPlan.ts`）归一化，并在 `nasPhotosProvider.ts` 与 `nasDupAuditRunner.ts` 中复用。
+12. **全局 `1★` 查询实测无叠放、与网页端 `SimilarItem` 差异显著**
+    - `GlobalOneStarCenterModal` 真机实测 `SYNO.Foto.Browse.Item v2 list_with_filter(rating=[1])` 直接返回个人空间真实 `rating=1` 条目（无叠放平铺），可避免网页端 `SimilarItem` 叠放视图导致的漏看或误删。
+13. **同分辨率大图微小体积差与 XL 预览分级**
+    - 实测 44 MB 同分辨率 JPG 两侧出现 `~54 KB`（`0.12%`）微小体积差（疑为星标 / EXIF / XMP 元数据差异）；重复去重逻辑需区分微小元数据差（`<1%` 且 `<=256KB`）与实质修图差异，且预览大图需按需走 `size=xl` 而非复用 `sm/m` 缩略图。
 
 ---
 

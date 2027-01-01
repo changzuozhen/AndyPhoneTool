@@ -706,6 +706,21 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
 - **两阶段安全流程与无嵌套 Modal 交接**：工作台在单一原生 `Modal` 内按 `main` / `confirm_mark` / `done` / `preview` 状态切换，执行阶段**仅将多余副本标为 `1★ 淘汰`**（不直接删除原文件）；跳转时先 `onClose()` 关闭自身，再调用 `onProceedToStageTwoCleanup` 交接至 `NasOneStarCleanupModal`（或经 `onOpenGlobalOneStarCenter` 进入全局清理中心）二次确认删除，避免 iOS 嵌套 Modal 叠放异常。
 - **目录绝对路径拼接修复**：新增 `normalizeFolderJoinPath(parentPath, childName)` 归一化 Synology `Browse.Folder.list` 返回的 `child.name`（部分 DSM 7.2 / Photos 1.9 部署已返回完整绝对路径，直接拼接会产生 `//MobileBackup//MobileBackup/...` 双前缀），并已复用于 `src/lib/photo-cull/nasPhotosProvider.ts` 与 `src/lib/diagnostics/nasDupAuditRunner.ts`。
 
+### 15.4 全局 1★ 清理中心、Synology API 调试台与去重体验收口（`2d16d8b` / `a17eda3` / `efd03b9` / `aa9d221`）
+
+- **全局 1★ 清理中心与只读 API 调试台（`2d16d8b`）**：
+  - 新增 `src/components/photo-cull/GlobalOneStarCenterModal.tsx`、`src/lib/photo-cull/globalOneStarCleanupLogic.ts` 及 `fetchGlobalOneStarRawItems` 等能力（单原生 `Modal` 切换视图）。`starOnlyGuard` 在全局页改为默认跳过全选并支持显式解锁，同时放开救回 `3★`；同词干副文件星级冲突区分 `0★`（橙色可勾）与 `2★–5★`（红色默认不勾）。
+  - 新增只读「Synology API 调试台」（`/tools/synology-api-lab`，挂载于「设置 → 诊断」），内置 17 个已验证接口与 9 条避坑清单，配套实测文档见 [synology-photos-api-reference.md](./synology-photos-api-reference.md)。
+- **语义星级比较与冲突判定修正（`a17eda3`）**：
+  - 结合 `getEffectiveRatingRank`（`2★–5★ > 0★ 未标注 > 1★ 淘汰`）与 `hasMeaningfulRatingConflict`，确保 `{0,1}` 不再误报冲突：清理侧 `1★` vs 保留侧 `0★` 留在 `autoMatched`，反之保留侧 `1★` vs 清理侧 `0★` 强制转人工保护；人工组默认保留优先 `0★` 而非 `1★`。
+- **无精确重复组反馈与顶栏转圈优化（`efd03b9`）**：
+  - 无精确重复组时，「全部采用建议 / 优先清理 iPad 备份」置灰并保留点击提示与警告触觉反馈，顶部展示一键跳去「待人工核对」的 `NoticeBanner`。
+  - `GlobalOneStarCenterModal` 主查询返回后立刻停掉右上角转圈，后台路径 BFS 改用轻量进度条。
+- **待人工核对直达清理与 XL 高清预览（`aa9d221`）**：
+  - `NasDuplicateCleanupModal`「待人工核对」自动识别一侧已标 `1★` 淘汰且无高危冲突的组，置顶一键「去清理」直达阶段二确认，并增设 `待决策 / 已标 1★ / 全部` 筛选胶囊、`<1%` 且 `<=256KB` 元数据级体积差提示、清晰操作说明与按钮态文案。
+  - 重复清理与全局 `1★` 清理中心大图预览均按需拉取 `size=xl` 高清图，缩略图仅作加载占位。
+- **真机安装记录**：`aa9d221` 离线 Release 包已成功构建并覆盖安装到 `changzuozhen的iPad` 与 `Andy iPhone13`（Android 无在线真机，模拟器未安装）。
+
 ---
 
 ## 相关实测与收口文档
