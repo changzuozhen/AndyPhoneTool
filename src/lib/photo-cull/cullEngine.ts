@@ -37,6 +37,8 @@ export function formatNasStarLabel(starRating?: number): string {
   switch (starRating) {
     case 1:
       return '1★ 淘汰';
+    case 2:
+      return '2★ 待定';
     case 3:
       return '3★ 入库';
     case 4:
@@ -1715,6 +1717,7 @@ export function getCapsuleMonogram(label: string): string {
 export function matchesReviewFilter(item: PendingMutation, filter: ReviewFilterId): boolean {
   if (filter === 'all') return true;
   if (filter === 'star_1') return item.starRating === 1;
+  if (filter === 'star_2') return item.starRating === 2;
   if (filter === 'star_3') return item.starRating === 3;
   if (filter === 'star_4') return item.starRating === 4;
   if (filter === 'star_5') return item.starRating === 5;
@@ -1759,6 +1762,7 @@ export function computePendingTabCounts(
     album: 0,
     star: 0,
     star_1: 0,
+    star_2: 0,
     star_3: 0,
     star_4: 0,
     star_5: 0,
@@ -1770,6 +1774,7 @@ export function computePendingTabCounts(
     if (matchesReviewFilter(item, 'album')) counts.album += 1;
     if (matchesReviewFilter(item, 'star')) counts.star += 1;
     if (matchesReviewFilter(item, 'star_1')) counts.star_1 += 1;
+    if (matchesReviewFilter(item, 'star_2')) counts.star_2 += 1;
     if (matchesReviewFilter(item, 'star_3')) counts.star_3 += 1;
     if (matchesReviewFilter(item, 'star_4')) counts.star_4 += 1;
     if (matchesReviewFilter(item, 'star_5')) counts.star_5 += 1;
@@ -1788,6 +1793,115 @@ export interface AnnotatedReviewEntry {
   updatedAt: number;
 }
 
+export interface NasStarCounts {
+  star1: number;
+  star2: number;
+  star3: number;
+  star4: number;
+  star5: number;
+  totalRated: number;
+  star0?: number;
+}
+
+export function buildSynologyFilteredItemParams(params: {
+  api: string;
+  version: string;
+  sid: string;
+  mode: 'list' | 'count';
+  browseMode: 'timeline' | 'folder' | 'album';
+  folderId?: number;
+  ratingValues: readonly number[];
+  sortOrder?: CullSortOrder;
+  offset?: number;
+  limit?: number;
+  includeSort?: boolean;
+}): Record<string, string> | null {
+  // P6 实测确认：list_with_filter / count_with_filter 的 album_id 与 album=[id] 均会越界或退化为全库，相册场景严禁调用
+  if (params.browseMode === 'album') {
+    return null;
+  }
+  const normalizedRatings = [
+    ...new Set(
+      params.ratingValues
+        .filter((r) => typeof r === 'number' && Number.isFinite(r))
+        .map((r) => Math.floor(r))
+        .filter((r) => r >= 0 && r <= 5),
+    ),
+  ].sort((a, b) => a - b);
+  if (normalizedRatings.length === 0) {
+    return null;
+  }
+
+  const out: Record<string, string> = {
+    api: params.api,
+    version: params.version,
+    method: params.mode === 'count' ? 'count_with_filter' : 'list_with_filter',
+    rating: JSON.stringify(normalizedRatings),
+    _sid: params.sid,
+  };
+  if (
+    params.browseMode === 'folder' &&
+    typeof params.folderId === 'number' &&
+    Number.isFinite(params.folderId) &&
+    params.folderId > 0
+  ) {
+    // P4 实测确认：list_with_filter 使用 folder=[id] 数组，而非 folder_id
+    out.folder = JSON.stringify([Math.floor(params.folderId)]);
+  }
+  if (params.mode === 'list') {
+    out.offset = String(Math.max(0, Math.floor(params.offset ?? 0)));
+    out.limit = String(Math.max(1, Math.floor(params.limit ?? 80)));
+    out.additional = '["resolution","rating","thumbnail"]';
+    if (params.includeSort !== false) {
+      out.sort_by = 'takentime';
+      out.sort_direction = params.sortOrder === 'oldest' ? 'asc' : 'desc';
+    }
+  }
+  return out;
+}
+
+export function shouldFallbackFromSynologyRatingFilter(errorCode?: number): boolean {
+  return errorCode === 103 || errorCode === 104 || errorCode === 120;
+}
+
+export function matchesPendingScopeFilter(
+  pending: PendingMutation,
+  scope: {
+    space: SynologyPhotosSpace;
+    browseMode: 'timeline' | 'folder' | 'album';
+    folderId?: number;
+    albumId?: number;
+    scopeKey?: string;
+  },
+): boolean {
+  if (pending.asset.source !== 'synology') return true;
+  const pendingSpace: SynologyPhotosSpace =
+    pending.space ?? (pending.assetId.startsWith('syno:personal:') ? 'personal' : 'shared');
+  if (pendingSpace !== scope.space) return false;
+
+  if (scope.browseMode === 'timeline') {
+    return true;
+  }
+  if (scope.browseMode === 'album') {
+    if (typeof pending.albumId === 'number' && typeof scope.albumId === 'number') {
+      return pending.albumId === scope.albumId;
+    }
+    if (pending.scopeKey && scope.scopeKey) {
+      return pending.scopeKey === scope.scopeKey;
+    }
+    return false;
+  }
+  // folder mode
+  const effectiveFolderId = pending.folderId ?? pending.asset.folderId;
+  if (typeof effectiveFolderId === 'number' && typeof scope.folderId === 'number') {
+    return effectiveFolderId === scope.folderId;
+  }
+  if (pending.scopeKey && scope.scopeKey) {
+    return pending.scopeKey === scope.scopeKey;
+  }
+  return false;
+}
+
 /**
  * 合并全部已标注照片（涵盖已上云 NAS 星标、本机已保留 `keep` 照片及未提交 `pendingMutations` 草稿），
  * 解决自动上云后复查页「空窗」痛点，并供「连续大图核对舞台」统一消费。
@@ -1797,6 +1911,7 @@ export function buildAllAnnotatedEntries(params: {
   loadedAssets: readonly CullAsset[];
   reviewedIds: Record<string, CullDecision>;
   pendingMutations: Record<string, PendingMutation>;
+  scopePendingFilter?: (pending: PendingMutation) => boolean;
 }): AnnotatedReviewEntry[] {
   const byId = new Map<string, AnnotatedReviewEntry>();
 
@@ -1850,6 +1965,7 @@ export function buildAllAnnotatedEntries(params: {
   for (const pending of Object.values(params.pendingMutations)) {
     if (byId.has(pending.assetId)) continue;
     if (params.source === 'synology' && pending.starRating === 0) continue;
+    if (params.scopePendingFilter && !params.scopePendingFilter(pending)) continue;
     byId.set(pending.assetId, {
       assetId: pending.assetId,
       asset: pending.asset,
@@ -1871,7 +1987,8 @@ export function matchesAnnotatedReviewFilter(
 ): boolean {
   if (filter === 'all') return true;
   if (filter === 'star_1') return entry.starRating === 1;
-  if (filter === 'star_3') return entry.starRating === 2 || entry.starRating === 3;
+  if (filter === 'star_2') return entry.starRating === 2;
+  if (filter === 'star_3') return entry.starRating === 3;
   if (filter === 'star_4') return entry.starRating === 4;
   if (filter === 'star_5') return typeof entry.starRating === 'number' && entry.starRating >= 5;
   if (filter === 'star') return typeof entry.starRating === 'number' && entry.starRating > 0;
@@ -1908,6 +2025,7 @@ export function computeAnnotatedTabCounts(
     album: 0,
     star: 0,
     star_1: 0,
+    star_2: 0,
     star_3: 0,
     star_4: 0,
     star_5: 0,
@@ -1919,6 +2037,7 @@ export function computeAnnotatedTabCounts(
     if (matchesAnnotatedReviewFilter(item, 'album')) counts.album += 1;
     if (matchesAnnotatedReviewFilter(item, 'star')) counts.star += 1;
     if (matchesAnnotatedReviewFilter(item, 'star_1')) counts.star_1 += 1;
+    if (matchesAnnotatedReviewFilter(item, 'star_2')) counts.star_2 += 1;
     if (matchesAnnotatedReviewFilter(item, 'star_3')) counts.star_3 += 1;
     if (matchesAnnotatedReviewFilter(item, 'star_4')) counts.star_4 += 1;
     if (matchesAnnotatedReviewFilter(item, 'star_5')) counts.star_5 += 1;

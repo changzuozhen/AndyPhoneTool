@@ -20,13 +20,16 @@ import {
 } from '@/lib/synology/nasKeychain';
 import {
   buildSynologyAlbumBrowseKeyParams,
+  buildSynologyFilteredItemParams,
   buildSynologyFolderListParams,
   buildSynologyThumbnailUrl,
   groupSynologyStemAssets,
   negotiateSynologyApiVersion,
   selectNasGridThumbSize,
+  shouldFallbackFromSynologyRatingFilter,
   shouldFallbackSynologyRootFolderList,
   shouldRetrySynologyBrowseWithoutSort,
+  type NasStarCounts,
   type SynologyApiVersionEntry,
 } from './cullEngine';
 import { normalizeFolderJoinPath } from './duplicateCleanupPlan';
@@ -323,6 +326,7 @@ export interface FetchNasPhotoOptions {
   limit?: number;
   enableStemGrouping?: boolean;
   includeTotalCount?: boolean;
+  ratingValues?: readonly number[];
 }
 
 export interface NasPhotosPageResult {
@@ -333,6 +337,7 @@ export interface NasPhotosPageResult {
   resolvedFolderId?: number;
   autoSelectedFolder?: { id: number; path: string };
   totalCount?: number | null;
+  usedServerRatingFilter?: boolean;
 }
 
 export async function fetchNasPhotoAssetsPage(
@@ -361,11 +366,50 @@ export async function fetchNasPhotoAssetsPage(
   const itemApi = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
   const apiInfo = await getFotoApiInfoMap(baseUrl);
   const version = negotiateSynologyApiVersion(apiInfo, itemApi, 4, 4);
+  const filterVersion = negotiateSynologyApiVersion(apiInfo, itemApi, 2, 2);
+  const requestedRatingValues =
+    options.browseMode !== 'album' &&
+    Array.isArray(options.ratingValues) &&
+    options.ratingValues.length > 0
+      ? options.ratingValues
+      : null;
+  let serverFilterActive =
+    Boolean(requestedRatingValues) && Number(filterVersion) >= 2;
+  const effectiveBrowseMode: NasBrowseMode =
+    options.browseMode === 'album'
+      ? 'album'
+      : options.browseMode === 'folder' || (resolvedFolderId !== undefined && resolvedFolderId > 0)
+        ? 'folder'
+        : 'timeline';
 
   const buildBrowseParams = (opts?: {
     folderOverride?: number;
     preferPassphraseOnly?: boolean;
+    disableServerFilter?: boolean;
   }): Record<string, string> => {
+    const effectiveFolder = opts?.folderOverride ?? resolvedFolderId;
+    if (
+      !opts?.disableServerFilter &&
+      serverFilterActive &&
+      requestedRatingValues &&
+      options.browseMode !== 'album'
+    ) {
+      const filteredParams = buildSynologyFilteredItemParams({
+        api: itemApi,
+        version: filterVersion,
+        sid,
+        mode: 'list',
+        browseMode: effectiveFolder !== undefined && effectiveFolder > 0 ? 'folder' : 'timeline',
+        folderId: effectiveFolder,
+        ratingValues: requestedRatingValues,
+        sortOrder: options.sortOrder,
+        offset,
+        limit,
+      });
+      if (filteredParams) {
+        return filteredParams;
+      }
+    }
     const p: Record<string, string> = {
       api: itemApi,
       version,
@@ -377,7 +421,6 @@ export async function fetchNasPhotoAssetsPage(
       additional: '["resolution","rating","thumbnail"]',
       _sid: sid,
     };
-    const effectiveFolder = opts?.folderOverride ?? resolvedFolderId;
     if (
       options.browseMode === 'album' &&
       (options.albumId !== undefined || Boolean(options.albumPassphrase?.trim()))
@@ -452,29 +495,50 @@ export async function fetchNasPhotoAssetsPage(
   const fetchScopeTotalCount = async (opts?: {
     preferPassphraseOnly?: boolean;
     folderOverride?: number;
+    disableServerFilter?: boolean;
   }): Promise<number | null> => {
     try {
-      const p: Record<string, string> = {
-        api: itemApi,
-        version: '1',
-        method: 'count',
-        _sid: sid,
-      };
       const effectiveFolder = opts?.folderOverride ?? resolvedFolderId;
+      let p: Record<string, string> | null = null;
       if (
-        options.browseMode === 'album' &&
-        (options.albumId !== undefined || Boolean(options.albumPassphrase?.trim()))
+        !opts?.disableServerFilter &&
+        serverFilterActive &&
+        requestedRatingValues &&
+        options.browseMode !== 'album'
       ) {
-        Object.assign(
-          p,
-          buildSynologyAlbumBrowseKeyParams({
-            albumId: options.albumId,
-            albumPassphrase: options.albumPassphrase,
-            preferPassphraseOnly: opts?.preferPassphraseOnly,
-          }),
-        );
-      } else if (effectiveFolder !== undefined && effectiveFolder > 0) {
-        p.folder_id = String(effectiveFolder);
+        p = buildSynologyFilteredItemParams({
+          api: itemApi,
+          version: filterVersion,
+          sid,
+          mode: 'count',
+          browseMode:
+            effectiveFolder !== undefined && effectiveFolder > 0 ? 'folder' : effectiveBrowseMode,
+          folderId: effectiveFolder,
+          ratingValues: requestedRatingValues,
+        });
+      }
+      if (!p) {
+        p = {
+          api: itemApi,
+          version: '1',
+          method: 'count',
+          _sid: sid,
+        };
+        if (
+          options.browseMode === 'album' &&
+          (options.albumId !== undefined || Boolean(options.albumPassphrase?.trim()))
+        ) {
+          Object.assign(
+            p,
+            buildSynologyAlbumBrowseKeyParams({
+              albumId: options.albumId,
+              albumPassphrase: options.albumPassphrase,
+              preferPassphraseOnly: opts?.preferPassphraseOnly,
+            }),
+          );
+        } else if (effectiveFolder !== undefined && effectiveFolder > 0) {
+          p.folder_id = String(effectiveFolder);
+        }
       }
       const r = await postSynologyForm<{ count?: number }>(
         baseUrl,
@@ -498,6 +562,30 @@ export async function fetchNasPhotoAssetsPage(
 
   let resp = await executeItemList(buildBrowseParams());
   let usedPassphraseFallback = false;
+
+  // 若服务端不支持 list_with_filter（103/104/120，非 shared id_folder required），自动降级回 Browse.Item.list
+  if (
+    serverFilterActive &&
+    !resp.success &&
+    !isSynologySessionExpiredCode(resp.error?.code ?? -1) &&
+    shouldFallbackFromSynologyRatingFilter(resp.error?.code) &&
+    !(
+      resp.error?.code === 120 &&
+      space === 'shared' &&
+      (resolvedFolderId === undefined || resolvedFolderId <= 0) &&
+      extractSynologyErrorReason(resp.error?.errors)?.reason
+        ?.toLowerCase()
+        .includes('id_folder required')
+    )
+  ) {
+    const fallbackResp = await executeItemList(
+      buildBrowseParams({ disableServerFilter: true }),
+    );
+    if (fallbackResp.success) {
+      resp = fallbackResp;
+      serverFilterActive = false;
+    }
+  }
 
   // 默认个人/拥有者相册仅传 album_id；若因无拥有者权限失败且携带共享 passphrase（非会话过期），回退仅传 passphrase 重试一次
   if (
@@ -659,11 +747,16 @@ export async function fetchNasPhotoAssetsPage(
 
   let totalCount: number | null | undefined;
   if (options.includeTotalCount) {
-    totalCount = await initialCountPromise;
-    if (usedPassphraseFallback && (totalCount === null || totalCount === undefined)) {
-      totalCount = await fetchScopeTotalCount({ preferPassphraseOnly: true });
-    } else if (autoSelectedFolder) {
-      totalCount = await fetchScopeTotalCount({ folderOverride: autoSelectedFolder.id });
+    if (requestedRatingValues && !serverFilterActive) {
+      // 服务端星级过滤降级时，不把未过滤全量总数冒充为过滤总数
+      totalCount = null;
+    } else {
+      totalCount = await initialCountPromise;
+      if (usedPassphraseFallback && (totalCount === null || totalCount === undefined)) {
+        totalCount = await fetchScopeTotalCount({ preferPassphraseOnly: true });
+      } else if (autoSelectedFolder) {
+        totalCount = await fetchScopeTotalCount({ folderOverride: autoSelectedFolder.id });
+      }
     }
   }
 
@@ -674,7 +767,344 @@ export async function fetchNasPhotoAssetsPage(
     hasMore: rawList.length >= limit,
     resolvedFolderId,
     autoSelectedFolder,
+    usedServerRatingFilter: serverFilterActive,
     ...(options.includeTotalCount ? { totalCount: totalCount ?? null } : {}),
+  };
+}
+
+/**
+ * 并行查询时间线或指定目录下 1★–5★（可选含 0★）的精确 count_with_filter 统计。
+ * 严格跳过 album 场景（P6 实测确认 DSM 不支持按相册调用 count_with_filter）。
+ */
+export async function fetchNasRatingCountsByStar(
+  cfg: NasServerConfig,
+  sid: string,
+  options: {
+    space: SynologyPhotosSpace;
+    browseMode: NasBrowseMode;
+    folderId?: number;
+    folderPath?: string;
+    includeZero?: boolean;
+  },
+): Promise<NasStarCounts | null> {
+  if (options.browseMode === 'album') return null;
+  const baseUrl = buildNasBaseUrl(cfg);
+  let resolvedFolderId = options.folderId;
+  const cleanFolderPath = (options.folderPath ?? '').trim();
+  if (resolvedFolderId === undefined && cleanFolderPath && cleanFolderPath !== '/') {
+    try {
+      resolvedFolderId = await resolvePhotosFolderId(
+        cfg,
+        sid,
+        options.space,
+        cleanFolderPath,
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  const itemApi =
+    options.space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const filterVersion = negotiateSynologyApiVersion(apiInfo, itemApi, 2, 2);
+  if (Number(filterVersion) < 2) return null;
+
+  const queryStar = async (star: number): Promise<number | null> => {
+    const params = buildSynologyFilteredItemParams({
+      api: itemApi,
+      version: filterVersion,
+      sid,
+      mode: 'count',
+      browseMode:
+        resolvedFolderId !== undefined && resolvedFolderId > 0 ? 'folder' : 'timeline',
+      folderId: resolvedFolderId,
+      ratingValues: [star],
+    });
+    if (!params) return null;
+    try {
+      const r = await postSynologyForm<{ count?: number }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        params,
+      );
+      if (
+        !r.success ||
+        typeof r.data?.count !== 'number' ||
+        !Number.isFinite(r.data.count)
+      ) {
+        return null;
+      }
+      return Math.max(0, Math.floor(r.data.count));
+    } catch {
+      return null;
+    }
+  };
+
+  const stars = options.includeZero ? [0, 1, 2, 3, 4, 5] : [1, 2, 3, 4, 5];
+  const results = await Promise.all(stars.map((s) => queryStar(s)));
+  if (results.some((v) => v === null)) return null;
+
+  const byStar = new Map<number, number>();
+  stars.forEach((s, idx) => byStar.set(s, results[idx] as number));
+  const star1 = byStar.get(1) ?? 0;
+  const star2 = byStar.get(2) ?? 0;
+  const star3 = byStar.get(3) ?? 0;
+  const star4 = byStar.get(4) ?? 0;
+  const star5 = byStar.get(5) ?? 0;
+  return {
+    star1,
+    star2,
+    star3,
+    star4,
+    star5,
+    totalRated: star1 + star2 + star3 + star4 + star5,
+    ...(options.includeZero ? { star0: byStar.get(0) ?? 0 } : {}),
+  };
+}
+
+export interface ScanNasAlbumAnnotatedResult {
+  assets: CullAsset[];
+  starCounts: NasStarCounts;
+  scannedRawCount: number;
+  totalRawCount: number | null;
+  cancelled: boolean;
+}
+
+/**
+ * 相册专用可取消全量星标扫描（严格使用 Browse.Item.list limit=500；P6/P9 实测：
+ * 363 项约 189ms、11138 项约 8.24s，绝不走会产生越界数据的 list_with_filter）。
+ */
+export async function scanNasAlbumAnnotatedAssets(
+  cfg: NasServerConfig,
+  sid: string,
+  options: {
+    albumId?: number;
+    albumName?: string;
+    albumPassphrase?: string;
+    sortOrder?: CullSortOrder;
+    enableStemGrouping?: boolean;
+    limitPerPage?: number;
+    signal?: { cancelled: boolean };
+    onProgress?: (progress: {
+      scanned: number;
+      total: number | null;
+      matched: number;
+    }) => void;
+  },
+): Promise<ScanNasAlbumAnnotatedResult> {
+  const space: SynologyPhotosSpace = 'personal';
+  const baseUrl = buildNasBaseUrl(cfg);
+  const itemApi = 'SYNO.Foto.Browse.Item';
+  const apiInfo = await getFotoApiInfoMap(baseUrl);
+  const version = negotiateSynologyApiVersion(apiInfo, itemApi, 4, 4);
+  const pageLimit = Math.max(80, Math.min(500, options.limitPerPage ?? 500));
+  const gridThumbSize = selectNasGridThumbSize(cfg.resolvedRoute);
+  const hasValidAlbumId =
+    typeof options.albumId === 'number' &&
+    Number.isFinite(options.albumId) &&
+    options.albumId > 0;
+  let usePassphraseOnly = !hasValidAlbumId && Boolean(options.albumPassphrase?.trim());
+
+  const fetchCount = async (preferPassphraseOnly: boolean): Promise<number | null> => {
+    try {
+      const p: Record<string, string> = {
+        api: itemApi,
+        version: '1',
+        method: 'count',
+        _sid: sid,
+        ...buildSynologyAlbumBrowseKeyParams({
+          albumId: options.albumId,
+          albumPassphrase: options.albumPassphrase,
+          preferPassphraseOnly,
+        }),
+      };
+      const r = await postSynologyForm<{ count?: number }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        p,
+      );
+      if (
+        r.success &&
+        typeof r.data?.count === 'number' &&
+        Number.isFinite(r.data.count)
+      ) {
+        return Math.max(0, Math.floor(r.data.count));
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  let totalRawCount = await fetchCount(usePassphraseOnly);
+  const rawItems: SynologyRawItem[] = [];
+  const seenItemIds = new Set<number>();
+  let offset = 0;
+  let matchedRawCount = 0;
+  let cancelled = false;
+  let triedPassphraseFallback = false;
+
+  while (true) {
+    if (options.signal?.cancelled) {
+      cancelled = true;
+      break;
+    }
+    const buildParams = (preferPassphraseOnly: boolean): Record<string, string> => ({
+      api: itemApi,
+      version,
+      method: 'list',
+      offset: String(offset),
+      limit: String(pageLimit),
+      sort_by: 'takentime',
+      sort_direction: options.sortOrder === 'oldest' ? 'asc' : 'desc',
+      additional: '["resolution","rating","thumbnail"]',
+      _sid: sid,
+      ...buildSynologyAlbumBrowseKeyParams({
+        albumId: options.albumId,
+        albumPassphrase: options.albumPassphrase,
+        preferPassphraseOnly,
+      }),
+    });
+
+    let resp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+      baseUrl,
+      '/webapi/entry.cgi',
+      buildParams(usePassphraseOnly),
+    );
+    if (
+      !resp.success &&
+      shouldRetrySynologyBrowseWithoutSort({
+        hasSortBy: true,
+        errorCode: resp.error?.code,
+        errorName: extractSynologyErrorReason(resp.error?.errors)?.name,
+        errorReason: extractSynologyErrorReason(resp.error?.errors)?.reason,
+      })
+    ) {
+      const noSort = buildParams(usePassphraseOnly);
+      delete noSort.sort_by;
+      delete noSort.sort_direction;
+      resp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        noSort,
+      );
+    }
+    if (
+      !resp.success &&
+      !triedPassphraseFallback &&
+      !usePassphraseOnly &&
+      !isSynologySessionExpiredCode(resp.error?.code ?? -1) &&
+      Boolean(options.albumPassphrase?.trim()) &&
+      hasValidAlbumId
+    ) {
+      triedPassphraseFallback = true;
+      usePassphraseOnly = true;
+      const fallbackResp = await postSynologyForm<{ list?: SynoBrowseItemRaw[] }>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        buildParams(true),
+      );
+      if (fallbackResp.success) {
+        resp = fallbackResp;
+        if (totalRawCount === null) {
+          totalRawCount = await fetchCount(true);
+        }
+      }
+    }
+
+    if (!resp.success) {
+      const code = resp.error?.code ?? -1;
+      throw new SynologyApiError(
+        code,
+        mapSynologyError(code, 'foto', resp.error?.errors),
+        resp.error?.errors,
+      );
+    }
+
+    const batch = resp.data?.list ?? [];
+    const effectiveThumbPassphrase = usePassphraseOnly ? options.albumPassphrase : undefined;
+    const subtitleLabel = options.albumName ? `相册 · ${options.albumName}` : undefined;
+
+    for (const it of batch) {
+      if (seenItemIds.has(it.id)) continue;
+      seenItemIds.add(it.id);
+      const rating = it.additional?.rating ?? 0;
+      if (rating > 0) matchedRawCount += 1;
+      const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+      rawItems.push({
+        id: it.id,
+        filename: it.filename,
+        filesize: it.filesize,
+        time: it.time,
+        type: it.type,
+        thumbnailUri: buildSynologyThumbnailUrl({
+          baseUrl,
+          space,
+          itemId: it.id,
+          cacheKey,
+          sid,
+          size: gridThumbSize,
+          ownerUserId: it.owner_user_id,
+          passphrase: effectiveThumbPassphrase,
+        }),
+        previewUri: buildSynologyThumbnailUrl({
+          baseUrl,
+          space,
+          itemId: it.id,
+          cacheKey,
+          sid,
+          size: 'xl',
+          ownerUserId: it.owner_user_id,
+          passphrase: effectiveThumbPassphrase,
+        }),
+        width: it.additional?.resolution?.width,
+        height: it.additional?.resolution?.height,
+        rating,
+        folderId: it.folder_id,
+        folderPath: subtitleLabel,
+        ownerUserId: it.owner_user_id,
+      });
+    }
+
+    offset += batch.length;
+    options.onProgress?.({
+      scanned: offset,
+      total: totalRawCount,
+      matched: matchedRawCount,
+    });
+    if (batch.length < pageLimit) break;
+    if (totalRawCount !== null && offset >= totalRawCount) break;
+  }
+
+  const grouped = groupSynologyStemAssets(rawItems, {
+    space,
+    enableStemGrouping: options.enableStemGrouping ?? true,
+  });
+  const ratedAssets = grouped.filter((a) => (a.rating ?? 0) > 0);
+  const starCounts: NasStarCounts = {
+    star1: 0,
+    star2: 0,
+    star3: 0,
+    star4: 0,
+    star5: 0,
+    totalRated: ratedAssets.length,
+  };
+  for (const asset of ratedAssets) {
+    const r = asset.rating ?? 0;
+    if (r >= 5) starCounts.star5 += 1;
+    else if (r === 4) starCounts.star4 += 1;
+    else if (r === 3) starCounts.star3 += 1;
+    else if (r === 2) starCounts.star2 += 1;
+    else if (r === 1) starCounts.star1 += 1;
+  }
+
+  return {
+    assets: ratedAssets,
+    starCounts,
+    scannedRawCount: offset,
+    totalRawCount,
+    cancelled,
   };
 }
 

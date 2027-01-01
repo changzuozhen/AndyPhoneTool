@@ -44,7 +44,7 @@ test('NAS breakdown: star buckets, auto-sync cloud corner pill, and RAW+JPG grou
     ],
   });
   const a2 = makeAsset(2, 'synology', { rating: 4 });
-  const a3 = makeAsset(3, 'synology', { rating: 2 }); // maps to star3
+  const a3 = makeAsset(3, 'synology', { rating: 2 }); // maps to star2
   const a4 = makeAsset(4, 'synology', { rating: 1 });
   const a5 = makeAsset(5, 'synology', { rating: 0, synologyItemIds: [5, 505] });
   const a6 = makeAsset(6, 'synology', { rating: 0 });
@@ -74,7 +74,7 @@ test('NAS breakdown: star buckets, auto-sync cloud corner pill, and RAW+JPG grou
   assert.equal(synced.deckTotalCount, 6);
   assert.equal(synced.deckAnnotatedCount, 4);
   assert.equal(synced.deckRemainingUnannotatedCount, 2);
-  assert.deepEqual(synced.nasStars, { star5: 1, star4: 1, star3: 1, star1: 1 });
+  assert.deepEqual(synced.nasStars, { star5: 1, star4: 1, star3: 0, star2: 1, star1: 1 });
   assert.deepEqual(synced.localDecisions, { keep: 0, favorite: 0, trash: 0 });
   assert.equal(synced.loadedAnnotationRatio, 4 / 6);
   assert.equal(synced.labels.scopeScaleText, '共 6 张照片');
@@ -106,7 +106,7 @@ test('NAS breakdown: star buckets, auto-sync cloud corner pill, and RAW+JPG grou
   assert.equal(withPending.loadedUnannotatedCount, 0);
   assert.equal(withPending.syncedOrPersistedAnnotatedCount, 3); // a1, a3, a4 (a2 is pending)
   assert.equal(withPending.pendingDraftCount, 3);
-  assert.deepEqual(withPending.nasStars, { star5: 2, star4: 0, star3: 2, star1: 2 });
+  assert.deepEqual(withPending.nasStars, { star5: 2, star4: 0, star3: 1, star2: 1, star1: 2 });
   assert.equal(withPending.labels.deckCornerPrimaryText, '已标 6');
   assert.equal(withPending.labels.deckCornerSubText, '待上云 3 张');
 });

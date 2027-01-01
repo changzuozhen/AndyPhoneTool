@@ -114,6 +114,7 @@ export interface NasDeviceSyncShard {
   cameraPresets: SyncableCameraPreset[];
   recentNasScopes: RecentNasScopeEntry[];
   lastNasSession: CullSessionContext | null;
+  lastNasSessionUpdatedAt?: number;
   pendingNasRatings?: SyncableNasPendingRating[];
   preferences?: SyncablePreferencesBundle;
 }
@@ -991,6 +992,7 @@ export function buildLocalNasDeviceSyncShard(input: {
   cameraPresets: readonly SyncableCameraPreset[];
   recentNasScopes: readonly RecentNasScopeEntry[];
   lastNasSession?: CullSessionContext | null;
+  lastNasSessionUpdatedAt?: number;
   pendingNasRatings?: readonly SyncableNasPendingRating[];
   preferences?: SyncablePreferencesBundle;
 }): NasDeviceSyncShard {
@@ -1015,6 +1017,11 @@ export function buildLocalNasDeviceSyncShard(input: {
     .slice(0, MAX_SYNC_RECENT_SCOPES);
 
   const lastNasSession = sanitizeNasSessionForSync(input.lastNasSession);
+  const lastNasSessionUpdatedAtRaw = toOptionalFiniteNonNegInt(input.lastNasSessionUpdatedAt);
+  const lastNasSessionUpdatedAt =
+    lastNasSession && lastNasSessionUpdatedAtRaw && lastNasSessionUpdatedAtRaw > 0
+      ? lastNasSessionUpdatedAtRaw
+      : undefined;
 
   const pendingNasRatings = Array.isArray(input.pendingNasRatings)
     ? input.pendingNasRatings
@@ -1047,6 +1054,7 @@ export function buildLocalNasDeviceSyncShard(input: {
     cameraPresets,
     recentNasScopes,
     lastNasSession,
+    ...(lastNasSessionUpdatedAt ? { lastNasSessionUpdatedAt } : {}),
     ...(pendingNasRatings && pendingNasRatings.length > 0 ? { pendingNasRatings } : {}),
     ...(preferences ? { preferences } : {}),
   };
@@ -1072,6 +1080,7 @@ export function parseNasDeviceSyncShard(raw: unknown): NasDeviceSyncShard | null
     cameraPresets: Array.isArray(candidate.cameraPresets) ? candidate.cameraPresets : [],
     recentNasScopes: Array.isArray(candidate.recentNasScopes) ? candidate.recentNasScopes : [],
     lastNasSession: candidate.lastNasSession ?? null,
+    lastNasSessionUpdatedAt: candidate.lastNasSessionUpdatedAt,
     pendingNasRatings: Array.isArray(candidate.pendingNasRatings)
       ? candidate.pendingNasRatings
       : undefined,
@@ -1453,16 +1462,27 @@ export function mergeRemoteDeviceShards(
   const deckDisplaySlotsMetaChanged =
     phoneDeckPick.changedFromLocal || tabletDeckPick.changedFromLocal;
 
-  // 6) Pick latest remote NAS session
+  // 6) Pick latest remote NAS session (prefer explicit lastNasSessionUpdatedAt over shard.updatedAt)
   let latestRemoteNasSession: MergeRemoteDeviceShardsResult['latestRemoteNasSession'] = null;
   for (const shard of matchingShards) {
     if (!shard.lastNasSession) continue;
-    if (!latestRemoteNasSession || shard.updatedAt > latestRemoteNasSession.updatedAt) {
+    const effectiveSessionUpdatedAt =
+      typeof shard.lastNasSessionUpdatedAt === 'number' && shard.lastNasSessionUpdatedAt > 0
+        ? shard.lastNasSessionUpdatedAt
+        : shard.updatedAt;
+    if (!latestRemoteNasSession || effectiveSessionUpdatedAt > latestRemoteNasSession.updatedAt) {
+      const remoteAlbum = shard.lastNasSession.nasAlbum;
+      const localPass = remoteAlbum ? localPassphraseByAlbumId.get(remoteAlbum.id) : undefined;
       latestRemoteNasSession = {
-        session: shard.lastNasSession,
+        session: {
+          ...shard.lastNasSession,
+          nasAlbum: remoteAlbum
+            ? cloneNasAlbumWithOptionalPassphrase(remoteAlbum, localPass)
+            : null,
+        },
         deviceId: shard.deviceId,
         deviceLabel: shard.deviceLabel,
-        updatedAt: shard.updatedAt,
+        updatedAt: effectiveSessionUpdatedAt,
       };
     }
   }

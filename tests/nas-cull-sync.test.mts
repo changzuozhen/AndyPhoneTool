@@ -1023,3 +1023,114 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
   assert.equal(legacyDockedTablet?.hudChromeMode, 'docked');
   assert.equal(legacyDockedTablet?.presetId, 'custom');
 });
+
+test('mergeRemoteDeviceShards prefers lastNasSessionUpdatedAt over shard.updatedAt and restores local album passphrase', () => {
+  const albumSessionNew: CullSessionContext = {
+    source: 'synology',
+    scope: 'nas_folder',
+    monthKey: null,
+    nasSpace: 'personal',
+    nasBrowseMode: 'album',
+    nasFolder: null,
+    nasAlbum: { id: 49, name: 'Mock Album A', itemCount: 120, shared: true },
+    nasRatingFilter: 'unrated',
+    activePresetId: null,
+  };
+  const albumSessionOld: CullSessionContext = {
+    source: 'synology',
+    scope: 'nas_folder',
+    monthKey: null,
+    nasSpace: 'personal',
+    nasBrowseMode: 'album',
+    nasFolder: null,
+    nasAlbum: { id: 40, name: 'Mock Album B', itemCount: 500 },
+    nasRatingFilter: 'all',
+    activePresetId: null,
+  };
+
+  // Phone switched scope at 5000, pushed shard.updatedAt=5000
+  const phoneShard = buildLocalNasDeviceSyncShard({
+    deviceId: 'phone-a',
+    deviceLabel: 'Phone A',
+    formFactorSlot: 'phone',
+    serverKey: SERVER_A,
+    updatedAt: 5000,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    lastNasSession: albumSessionNew,
+    lastNasSessionUpdatedAt: 5000,
+  });
+
+  // Tablet last switched scope at 3000, but later pushed a bookmark at 9000 (shard.updatedAt=9000)
+  const tabletShard = buildLocalNasDeviceSyncShard({
+    deviceId: 'tablet-b',
+    deviceLabel: 'Tablet B',
+    formFactorSlot: 'tablet',
+    serverKey: SERVER_A,
+    updatedAt: 9000,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    lastNasSession: albumSessionOld,
+    lastNasSessionUpdatedAt: 3000,
+  });
+
+  const merged = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'sim-c',
+    localBookmarks: {},
+    localCameraPresets: [],
+    localRecentNasScopes: [
+      {
+        key: 'album:personal:49',
+        label: 'Mock Album A',
+        space: 'personal',
+        browseMode: 'album',
+        album: {
+          id: 49,
+          name: 'Mock Album A',
+          itemCount: 120,
+          shared: true,
+          passphrase: 'mock-local-passphrase',
+        },
+        updatedAt: 1000,
+      },
+    ],
+    remoteShards: [phoneShard, tabletShard],
+  });
+
+  assert.equal(merged.latestRemoteNasSession?.deviceId, 'phone-a');
+  assert.equal(merged.latestRemoteNasSession?.updatedAt, 5000);
+  assert.equal(merged.latestRemoteNasSession?.session.nasAlbum?.id, 49);
+  assert.equal(
+    merged.latestRemoteNasSession?.session.nasAlbum?.passphrase,
+    'mock-local-passphrase',
+  );
+  // Ensure remote shard itself never leaked passphrase
+  assert.equal(phoneShard.lastNasSession?.nasAlbum?.passphrase, undefined);
+
+  // Legacy shard without lastNasSessionUpdatedAt falls back cleanly to shard.updatedAt
+  const legacyShard = parseNasDeviceSyncShard({
+    schemaVersion: 1,
+    deviceId: 'legacy-d',
+    deviceLabel: 'Legacy D',
+    serverKey: SERVER_A,
+    updatedAt: 6500,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    lastNasSession: albumSessionOld,
+  });
+  assert.ok(legacyShard);
+  const mergedLegacy = mergeRemoteDeviceShards({
+    serverKey: SERVER_A,
+    localDeviceId: 'sim-c',
+    localBookmarks: {},
+    localCameraPresets: [],
+    localRecentNasScopes: [],
+    remoteShards: [phoneShard, legacyShard],
+  });
+  assert.equal(mergedLegacy.latestRemoteNasSession?.deviceId, 'legacy-d');
+  assert.equal(mergedLegacy.latestRemoteNasSession?.updatedAt, 6500);
+});

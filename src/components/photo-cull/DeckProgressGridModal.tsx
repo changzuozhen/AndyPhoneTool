@@ -469,6 +469,14 @@ export function DeckProgressGridModal({
           borderColor: 'rgba(74,222,128,0.42)',
         },
         {
+          key: 'star2',
+          label: `★2 ${breakdown.nasStars.star2}`,
+          count: breakdown.nasStars.star2,
+          color: '#EAB308',
+          bgColor: 'rgba(234,179,8,0.14)',
+          borderColor: 'rgba(234,179,8,0.42)',
+        },
+        {
           key: 'star1',
           label: `1★ ${breakdown.nasStars.star1}`,
           count: breakdown.nasStars.star1,

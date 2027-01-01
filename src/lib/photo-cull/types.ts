@@ -52,6 +52,7 @@ export type ReviewFilterId =
   | 'album'
   | 'star'
   | 'star_1'
+  | 'star_2'
   | 'star_3'
   | 'star_4'
   | 'star_5';
@@ -179,6 +180,8 @@ export interface PhotoCullPrefs {
   nasSpace?: SynologyPhotosSpace;
   autoSyncNasRatings?: boolean;
   lastSession?: CullSessionContext | null;
+  lastNasSession?: CullSessionContext | null;
+  lastSessionUpdatedAt?: number;
 }
 
 export interface QuickCapsule {
@@ -199,6 +202,10 @@ export interface PendingMutation {
   targetAlbumName?: string;
   starRating?: number;
   createdAt: number;
+  scopeKey?: string;
+  space?: SynologyPhotosSpace;
+  folderId?: number;
+  albumId?: number;
 }
 
 export type HistoryActionKind = 'decide' | 'rescue' | 'retag';

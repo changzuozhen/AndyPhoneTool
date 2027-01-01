@@ -532,6 +532,14 @@ export async function hydratePhotoCullStorage(
       ? (parsedPrefs as Partial<PhotoCullPrefs>)
       : {};
   const lastSession = sanitizeSessionContext(rawPrefs.lastSession);
+  const parsedLastNasSession = sanitizeSessionContext(rawPrefs.lastNasSession);
+  const lastNasSession =
+    parsedLastNasSession?.source === 'synology'
+      ? parsedLastNasSession
+      : lastSession?.source === 'synology'
+        ? lastSession
+        : null;
+  const lastSessionUpdatedAt = toOptionalNonNegInt(rawPrefs.lastSessionUpdatedAt);
   const prefs: PhotoCullPrefs = {
     gestureMode: rawPrefs.gestureMode === 'phoom_up' ? 'phoom_up' : 'four_way',
     sortOrder: rawPrefs.sortOrder === 'oldest' ? 'oldest' : 'newest',
@@ -542,6 +550,8 @@ export async function hydratePhotoCullStorage(
     autoSyncNasRatings:
       typeof rawPrefs.autoSyncNasRatings === 'boolean' ? rawPrefs.autoSyncNasRatings : true,
     ...(lastSession ? { lastSession } : {}),
+    ...(lastNasSession ? { lastNasSession } : {}),
+    ...(lastSessionUpdatedAt && lastSessionUpdatedAt > 0 ? { lastSessionUpdatedAt } : {}),
   };
 
   const resumeBookmarks = sanitizeResumeBookmarksMap(safeJsonParse(resumeBookmarksRaw));

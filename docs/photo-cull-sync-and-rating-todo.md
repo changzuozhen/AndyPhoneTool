@@ -6,28 +6,29 @@
 
 ---
 
-## 一、已由代码审计确认的漏洞（待后续修复）
+## 一、已由代码审计确认的漏洞（均已修复）
 
 ### A. 跨设备切换评审相册未自动同步
 
-- [ ] **BUG-SYNC-1（高优）**：切换相册/目录/空间/预设/星级筛选时未触发分片上传（仅写本地 `AsyncStorage`）
-  - 位置：`src/app/tools/photo-cull.tsx`（`lastSession` 持久化 `useEffect`、空间/筛选/预设切换、`NasScopeBrowserModal` 回调、`handleSelectRecentNasScope`）
-- [ ] **BUG-SYNC-2（高优，已在 P8 现场实证）**：`lastLocalSessionChangedAtRef` 仅存内存且每次水合/改偏好都被刷为 `Date.now()`，且分片未记录独立的 `lastNasSessionUpdatedAt`，导致远端新会话易被判定为“更旧”而丢弃
-  - 位置：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/nasCullSync.ts`（`latestRemoteNasSession` 目前复用 `shard.updatedAt`）
-- [ ] **BUG-SYNC-3（高优）**：`applyPulledCloudSyncResult` 命中 `latestRemoteNasSession` 后只更新 React state，未调用 `refreshSource('synology', ...)` 重新拉取目标相册照片，且仅在 `viewMode === 'home'` 时生效
-  - 位置：`src/app/tools/photo-cull.tsx`
-- [ ] **BUG-SYNC-4（中优）**：缺少前台轻量轮询（两台设备同时亮屏时不感应对方变化）；`recentNasScopes` 写入未主动 push；共享相册同步会剥离 `passphrase`（安全策略预期，需明确无口令提示）
+- [x] **BUG-SYNC-1（高优）**：切换相册/目录/空间/预设/星级筛选时未触发分片上传（仅写本地 `AsyncStorage`）
+  - 位置：`src/app/tools/photo-cull.tsx`（`markLocalNasSessionChanged` 显式落盘并在空间/筛选/预设/最近范围/`NasScopeBrowserModal` 回调中触发防抖 push）
+- [x] **BUG-SYNC-2（高优，已在 P8 现场实证）**：`lastLocalSessionChangedAtRef` 仅存内存且每次水合/改偏好都被刷为 `Date.now()`，且分片未记录独立的 `lastNasSessionUpdatedAt`，导致远端新会话易被判定为“更旧”而丢弃；切 `demo` 时会覆写分片 `lastNasSession: null`
+  - 位置：`src/lib/photo-cull/types.ts`、`src/lib/photo-cull/cullPersistence.ts`、`src/lib/photo-cull/nasCullSync.ts`、`src/lib/photo-cull/nasCullSyncRuntime.ts`、`src/app/tools/photo-cull.tsx`（持久化 `lastSessionUpdatedAt` 与 `lastNasSession`，分片记录独立 `lastNasSessionUpdatedAt` 且切 `demo` 不清空）
+- [x] **BUG-SYNC-3（高优）**：`applyPulledCloudSyncResult` 命中 `latestRemoteNasSession` 后只更新 React state，未调用 `refreshSource('synology', ...)` 重新拉取目标相册照片，且仅在 `viewMode === 'home'` 时生效
+  - 位置：`src/app/tools/photo-cull.tsx`（整理台自动跟随并立即 `refreshSource`；滑卡台/复查页弹轻量「跟随切换」条不打断操作）
+- [x] **BUG-SYNC-4（中优）**：缺少前台轻量轮询（两台设备同时亮屏时不感应对方变化）；`recentNasScopes` 写入未主动 push；共享相册同步会剥离 `passphrase`（安全策略预期，需明确无口令提示）
+  - 位置：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/nasCullSync.ts`（增加 25s 前台轻量轮询，依赖 mtime 短路；恢复本地已有共享相册口令并在缺失口令时明确提示）
 
 ### B. 评审过的星级照片展示不全
 
-- [ ] **BUG-RATE-1（高优，已在 P2/P3/P9 实证影响）**：`fetchNasPhotoAssetsPage` 仅按时间分页拉取原始文件（`NAS_PAGE_SIZE = 80`，RAW+JPG 成组后更少），未传服务端星级过滤参数；稀疏直达断点（`windowStartOffset > 0`）后甚至不包含相册开头
-  - 位置：`src/lib/photo-cull/nasPhotosProvider.ts`、`src/app/tools/photo-cull.tsx`
-- [ ] **BUG-RATE-2（高优）**：首页已标注统计与复查页「全部已标」只扫描当前内存窗口 `allAssets`；复查页 `FlatList` 无自动续载或「加载更多」按钮
-  - 位置：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/cullEngine.ts`、`src/lib/photo-cull/cullProgressMetrics.ts`
-- [ ] **BUG-RATE-3（中优）**：`synoPendingByServer` 仅按 `serverKey` 全局隔离、未按相册/目录隔离，跨端拉回且尚未载入原图时 `uri` 为空字符串，导致待上云草稿跨范围混入或空白格子
-  - 位置：`src/lib/photo-cull/cullPersistence.ts`、`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/cullEngine.ts`
-- [ ] **BUG-RATE-4（低优，已在 P2 确认存在真实 2★ 照片）**：全库共 1178 张已标星照片，其中 `1★=100`、`3–5★=1032`，即真实存在 **`46` 张 `2★` 照片**；`NAS_REVIEW_TABS` 缺少 `2★` 标签，`2★` 条目被折叠进 `3★ 入库`
-  - 位置：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/cullEngine.ts`
+- [x] **BUG-RATE-1（高优，已在 P2/P3/P9 实证影响）**：`fetchNasPhotoAssetsPage` 仅按时间分页拉取原始文件（`NAS_PAGE_SIZE = 80`，RAW+JPG 成组后更少），未传服务端星级过滤参数；稀疏直达断点（`windowStartOffset > 0`）后甚至不包含相册开头
+  - 位置：`src/lib/photo-cull/cullEngine.ts`、`src/lib/photo-cull/nasPhotosProvider.ts`、`src/app/tools/photo-cull.tsx`（时间线/文件夹走 `list_with_filter` / `count_with_filter` + `folder=[id]` + `103/104/120` 降级兜底；相册严禁走 `list_with_filter`，改用 `Browse.Item.list(limit=500)` 可取消全量扫描）
+- [x] **BUG-RATE-2（高优）**：首页已标注统计与复查页「全部已标」只扫描当前内存窗口 `allAssets`；复查页 `FlatList` 无自动续载或「加载更多」按钮
+  - 位置：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/nasPhotosProvider.ts`（整理台并行查询 `1★–5★` 精确计数；复查页自动分页加载全量已标星并在切星级 Tab 时直查对应星级，相册支持带进度条/取消按钮的 `limit=500` 扫描；`FlatList` 补齐 `onEndReached` 与「加载更多」按钮）
+- [x] **BUG-RATE-3（中优）**：`synoPendingByServer` 仅按 `serverKey` 全局隔离、未按相册/目录隔离，跨端拉回且尚未载入原图时 `uri` 为空字符串，导致待上云草稿跨范围混入或空白格子
+  - 位置：`src/lib/photo-cull/types.ts`、`src/lib/photo-cull/cullEngine.ts`、`src/app/tools/photo-cull.tsx`（草稿持久化附带 `space`/`folderId`/`albumId`/`scopeKey`，`buildAllAnnotatedEntries` 增加 `scopePendingFilter` 隔离；空 `uri` 缩略图渲染「远端待同步」占位）
+- [x] **BUG-RATE-4（低优，已在 P2 确认存在真实 2★ 照片）**：全库共 1178 张已标星照片，其中 `1★=100`、`3–5★=1032`，即真实存在 **`46` 张 `2★` 照片**；`NAS_REVIEW_TABS` 缺少 `2★` 标签，`2★` 条目被折叠进 `3★ 入库`
+  - 位置：`src/lib/photo-cull/types.ts`、`src/lib/photo-cull/cullEngine.ts`、`src/lib/photo-cull/cullProgressMetrics.ts`、`src/components/photo-cull/DeckProgressGridModal.tsx`、`src/app/tools/photo-cull.tsx`（拆分独立 `star_2` / `star2` / `2★ 待定` 琥珀色徽标与筛选 Tab，有 `2★` 时动态显示）
 
 ---
 

@@ -16,13 +16,16 @@ import {
   formatTrafficTotal,
 } from '../src/lib/net-speed/speedMetrics.ts';
 import {
+  buildAllAnnotatedEntries,
   buildEffectiveReviewedMap,
   buildNasCleanupManifest,
   buildSynologyAlbumBrowseKeyParams,
+  buildSynologyFilteredItemParams,
   buildSynologyFolderListParams,
   buildSynologyThumbnailUrl,
   canConfirmNasCleanup,
   clusterBurstAssets,
+  computeAnnotatedTabCounts,
   computeLocalCommitMutations,
   computeMonthSlices,
   computeNearbyAssets,
@@ -44,6 +47,8 @@ import {
   formatNasStarLabel,
   getCapsuleMonogram,
   groupSynologyStemAssets,
+  matchesAnnotatedReviewFilter,
+  matchesPendingScopeFilter,
   mergePaginatedAssets,
   negotiateSynologyApiVersion,
   normalizePhotoStem,
@@ -55,6 +60,7 @@ import {
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   selectNasGridThumbSize,
+  shouldFallbackFromSynologyRatingFilter,
   shouldFallbackSynologyRootFolderList,
   shouldOfferPostCommitCleanup,
   shouldRetrySynologyBrowseWithoutSort,
@@ -984,6 +990,7 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
     album: 1,
     star: 1,
     star_1: 0,
+    star_2: 0,
     star_3: 0,
     star_4: 0,
     star_5: 1,
@@ -1004,6 +1011,7 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
     album: 1,
     star: 1,
     star_1: 0,
+    star_2: 0,
     star_3: 0,
     star_4: 0,
     star_5: 1,
@@ -1346,10 +1354,12 @@ test('PhotoCull P0-④: NAS 方案 A 手势（左1★淘汰/右3★入库/上5�
   assert.equal(counts.trash, 0);
   assert.equal(counts.star, 4);
   assert.equal(counts.star_1, 1);
+  assert.equal(counts.star_2, 0);
   assert.equal(counts.star_3, 1);
   assert.equal(counts.star_4, 1);
   assert.equal(counts.star_5, 1);
   assert.equal(formatNasStarLabel(1), '1★ 淘汰');
+  assert.equal(formatNasStarLabel(2), '2★ 待定');
   assert.equal(formatNasStarLabel(3), '3★ 入库');
   assert.equal(formatNasStarLabel(4), '4★ 优选');
   assert.equal(formatNasStarLabel(5), '5★ 精选');
@@ -3220,4 +3230,178 @@ test('faceIndexPolicy rejects failed or zero-dimension results and discards stal
     corrupt: true,
     prunedCount: 0,
   });
+});
+
+test('BUG-RATE-1: buildSynologyFilteredItemParams uses folder=[id], blocks album, and validates ratings', () => {
+  // Timeline list_with_filter
+  const timelineParams = buildSynologyFilteredItemParams({
+    api: 'SYNO.Foto.Browse.Item',
+    version: '2',
+    sid: 'sid-1',
+    mode: 'list',
+    browseMode: 'timeline',
+    ratingValues: [3, 1, 2, 1, 9, -1],
+    sortOrder: 'oldest',
+    offset: 40,
+    limit: 200,
+  });
+  assert.deepEqual(timelineParams, {
+    api: 'SYNO.Foto.Browse.Item',
+    version: '2',
+    method: 'list_with_filter',
+    rating: '[1,2,3]',
+    _sid: 'sid-1',
+    offset: '40',
+    limit: '200',
+    additional: '["resolution","rating","thumbnail"]',
+    sort_by: 'takentime',
+    sort_direction: 'asc',
+  });
+
+  // Folder count_with_filter uses folder=[id] array (NOT folder_id)
+  const folderCount = buildSynologyFilteredItemParams({
+    api: 'SYNO.Foto.Browse.Item',
+    version: '2',
+    sid: 'sid-1',
+    mode: 'count',
+    browseMode: 'folder',
+    folderId: 3807,
+    ratingValues: [0],
+  });
+  assert.deepEqual(folderCount, {
+    api: 'SYNO.Foto.Browse.Item',
+    version: '2',
+    method: 'count_with_filter',
+    rating: '[0]',
+    folder: '[3807]',
+    _sid: 'sid-1',
+  });
+  assert.equal('folder_id' in folderCount!, false);
+
+  // Album mode MUST strictly refuse list_with_filter / count_with_filter (P6 verified out-of-album leak)
+  assert.equal(
+    buildSynologyFilteredItemParams({
+      api: 'SYNO.Foto.Browse.Item',
+      version: '2',
+      sid: 'sid-1',
+      mode: 'list',
+      browseMode: 'album',
+      ratingValues: [1, 2, 3, 4, 5],
+    }),
+    null,
+  );
+  assert.equal(
+    buildSynologyFilteredItemParams({
+      api: 'SYNO.Foto.Browse.Item',
+      version: '2',
+      sid: 'sid-1',
+      mode: 'count',
+      browseMode: 'album',
+      ratingValues: [1],
+    }),
+    null,
+  );
+
+  // Fallback error code helper
+  assert.equal(shouldFallbackFromSynologyRatingFilter(103), true);
+  assert.equal(shouldFallbackFromSynologyRatingFilter(104), true);
+  assert.equal(shouldFallbackFromSynologyRatingFilter(120), true);
+  assert.equal(shouldFallbackFromSynologyRatingFilter(105), false);
+  assert.equal(shouldFallbackFromSynologyRatingFilter(119), false);
+});
+
+test('BUG-RATE-3 & BUG-RATE-4: star_2 split from star_3 and pendingMutations scoped per album/folder', () => {
+  const makeSynoAsset = (id: number, rating: number, folderId?: number) => ({
+    id: `syno:personal:${id}`,
+    source: 'synology' as const,
+    mediaType: 'photo' as const,
+    filename: `IMG_${id}.JPG`,
+    uri: `https://example.com/${id}.jpg`,
+    width: 1000,
+    height: 1000,
+    createdAt: 1000 + id,
+    fileSize: 1000,
+    rating,
+    folderId,
+  });
+  const a2 = makeSynoAsset(2, 2, 10);
+  const a3 = makeSynoAsset(3, 3, 10);
+  const pendingOtherAlbum = {
+    assetId: 'syno:personal:90',
+    asset: { ...makeSynoAsset(90, 0), uri: '' },
+    decision: 'keep' as const,
+    starRating: 4,
+    createdAt: 9000,
+    space: 'personal' as const,
+    albumId: 99,
+  };
+  const pendingSameAlbum = {
+    assetId: 'syno:personal:49',
+    asset: { ...makeSynoAsset(49, 0), uri: '' },
+    decision: 'favorite' as const,
+    starRating: 5,
+    createdAt: 9100,
+    space: 'personal' as const,
+    albumId: 49,
+  };
+  const legacyPendingNoScope = {
+    assetId: 'syno:personal:77',
+    asset: { ...makeSynoAsset(77, 0), uri: '' },
+    decision: 'trash' as const,
+    starRating: 1,
+    createdAt: 9200,
+  };
+
+  const entries = buildAllAnnotatedEntries({
+    source: 'synology',
+    loadedAssets: [a2, a3],
+    reviewedIds: {},
+    pendingMutations: {
+      [pendingOtherAlbum.assetId]: pendingOtherAlbum,
+      [pendingSameAlbum.assetId]: pendingSameAlbum,
+      [legacyPendingNoScope.assetId]: legacyPendingNoScope,
+    },
+    scopePendingFilter: (pending) =>
+      matchesPendingScopeFilter(pending, {
+        space: 'personal',
+        browseMode: 'album',
+        albumId: 49,
+      }),
+  });
+
+  // Only loaded assets + matching albumId=49 draft appear (no cross-album or unscoped legacy leak)
+  assert.deepEqual(
+    entries.map((e) => e.assetId),
+    ['syno:personal:49', 'syno:personal:3', 'syno:personal:2'],
+  );
+  const counts = computeAnnotatedTabCounts(entries);
+  assert.equal(counts.star_2, 1);
+  assert.equal(counts.star_3, 1);
+  assert.equal(counts.star_5, 1);
+  assert.equal(counts.star_4, 0);
+  assert.equal(counts.star_1, 0);
+  assert.equal(
+    matchesAnnotatedReviewFilter(entries.find((e) => e.assetId === 'syno:personal:2')!, 'star_3'),
+    false,
+  );
+  assert.equal(
+    matchesAnnotatedReviewFilter(entries.find((e) => e.assetId === 'syno:personal:2')!, 'star_2'),
+    true,
+  );
+
+  // Timeline of same space allows unscoped legacy draft
+  assert.equal(
+    matchesPendingScopeFilter(
+      { ...legacyPendingNoScope, assetId: 'syno:personal:77' },
+      { space: 'personal', browseMode: 'timeline' },
+    ),
+    true,
+  );
+  assert.equal(
+    matchesPendingScopeFilter(
+      { ...legacyPendingNoScope, assetId: 'syno:personal:77' },
+      { space: 'shared', browseMode: 'timeline' },
+    ),
+    false,
+  );
 });

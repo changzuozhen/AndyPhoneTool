@@ -28,6 +28,7 @@ export interface CullAnnotationBreakdown {
     star5: number;
     star4: number;
     star3: number;
+    star2: number;
     star1: number;
   };
   localDecisions: {
@@ -112,6 +113,7 @@ export function computeCullAnnotationBreakdown(
     star5: 0,
     star4: 0,
     star3: 0,
+    star2: 0,
     star1: 0,
   };
   const localDecisions = {
@@ -139,8 +141,10 @@ export function computeCullAnnotationBreakdown(
           nasStars.star5 += 1;
         } else if (effectiveStar === 4) {
           nasStars.star4 += 1;
-        } else if (effectiveStar === 2 || effectiveStar === 3) {
+        } else if (effectiveStar === 3) {
           nasStars.star3 += 1;
+        } else if (effectiveStar === 2) {
+          nasStars.star2 += 1;
         } else if (effectiveStar === 1) {
           nasStars.star1 += 1;
         } else {

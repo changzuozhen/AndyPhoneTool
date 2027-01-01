@@ -986,6 +986,12 @@ export async function pushLocalNasCullShard(options?: {
         hydrated.synoPendingTombstonesByServer?.[serverKey],
       );
 
+      const lastNasSessionForShard =
+        hydrated.prefs.lastSession?.source === 'synology'
+          ? hydrated.prefs.lastSession
+          : hydrated.prefs.lastNasSession?.source === 'synology'
+            ? hydrated.prefs.lastNasSession
+            : null;
       const shard = buildLocalNasDeviceSyncShard({
         deviceId: identity.deviceId,
         deviceLabel: identity.deviceLabel,
@@ -997,7 +1003,8 @@ export async function pushLocalNasCullShard(options?: {
           ...((hydrated.cameraPresetTombstones ?? []) as SyncableCameraPreset[]),
         ],
         recentNasScopes: hydrated.recentNasScopes,
-        lastNasSession: hydrated.prefs.lastSession,
+        lastNasSession: lastNasSessionForShard,
+        lastNasSessionUpdatedAt: hydrated.prefs.lastSessionUpdatedAt,
         pendingNasRatings,
         preferences: localPrefsCollected.bundle,
       });

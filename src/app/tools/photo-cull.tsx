@@ -130,7 +130,9 @@ import {
   formatNasStarLabel,
   getCapsuleMonogram,
   matchesAnnotatedReviewFilter,
+  matchesPendingScopeFilter,
   mergePaginatedAssets,
+  type NasStarCounts,
   reconcileLocalPersistedReviewedIds,
   reconcileNasCleanupCandidates,
   reconcileReviewedIds,
@@ -282,11 +284,13 @@ import {
   deleteNasPhotoGroups,
   type DeleteNasPhotoGroupsResult,
   fetchNasPhotoAssetsPage,
+  fetchNasRatingCountsByStar,
   NAS_PAGE_SIZE,
   NasFolderNotFoundError,
   NasSharedSpaceRestrictedError,
   resolveNasThumbnailUriIfPinned,
   resolveNasVisionCacheUri,
+  scanNasAlbumAnnotatedAssets,
   updateNasPhotoRatings,
 } from '@/lib/photo-cull/nasPhotosProvider';
 import type {
@@ -458,6 +462,7 @@ const LOCAL_REVIEW_TABS: { id: ReviewFilterId; label: string }[] = [
 const NAS_REVIEW_TABS: { id: ReviewFilterId; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'star_1', label: '1★ 淘汰' },
+  { id: 'star_2', label: '2★ 待定' },
   { id: 'star_3', label: '3★ 入库' },
   { id: 'star_4', label: '4★ 优选' },
   { id: 'star_5', label: '5★ 精选' },
@@ -714,6 +719,48 @@ export default function PhotoCullScreen() {
   const cloudPullInFlightRef = useRef<boolean>(false);
   const cloudPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastLocalSessionChangedAtRef = useRef<number>(0);
+  const lastNasSessionRef = useRef<CullSessionContext | null>(null);
+  const appliedRemoteSessionTsRef = useRef<number>(0);
+  const [remoteScopeSwitchOffer, setRemoteScopeSwitchOffer] = useState<{
+    session: CullSessionContext;
+    deviceLabel: string;
+    updatedAt: number;
+    label: string;
+    needsPassphrase: boolean;
+  } | null>(null);
+  const [homeNasStarCounts, setHomeNasStarCounts] = useState<{
+    scopeKey: string;
+    counts: NasStarCounts;
+  } | null>(null);
+  const [reviewNasAnnotated, setReviewNasAnnotated] = useState<{
+    scopeKey: string;
+    assets: CullAsset[];
+    nextOffset: number;
+    hasMore: boolean;
+    loading: boolean;
+    loadingMore: boolean;
+    scanned: number;
+    total: number | null;
+    starCounts: NasStarCounts | null;
+    mode: 'idle' | 'server_filter' | 'album_scan';
+    cancelled: boolean;
+    error: string | null;
+  }>({
+    scopeKey: '',
+    assets: [],
+    nextOffset: 0,
+    hasMore: false,
+    loading: false,
+    loadingMore: false,
+    scanned: 0,
+    total: null,
+    starCounts: null,
+    mode: 'idle',
+    cancelled: false,
+    error: null,
+  });
+  const reviewScanCancelRef = useRef<{ cancelled: boolean }>({ cancelled: false });
+  const reviewLoadEpochRef = useRef<number>(0);
   const syncAppStateRef = useRef(AppState.currentState);
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
@@ -1274,6 +1321,14 @@ export default function PhotoCullScreen() {
     () => cameraPresets.find((p) => p.id === activePresetId) ?? null,
     [activePresetId, cameraPresets],
   );
+  const activePresetRef = useRef(activePreset);
+  activePresetRef.current = activePreset;
+  const nasBrowseModeRef = useRef(nasBrowseMode);
+  nasBrowseModeRef.current = nasBrowseMode;
+  const nasSelectedFolderRef = useRef(nasSelectedFolder);
+  nasSelectedFolderRef.current = nasSelectedFolder;
+  const nasSelectedAlbumRef = useRef(nasSelectedAlbum);
+  nasSelectedAlbumRef.current = nasSelectedAlbum;
 
   const [ownedDeck, setOwnedDeck] = useState<OwnedDeckState>(() => ({
     source: 'demo',
@@ -1605,6 +1660,24 @@ export default function PhotoCullScreen() {
         setAllAssets((prev) =>
           prev.map((a) => (a.id === entry.assetId ? { ...a, rating: nextStar } : a)),
         );
+        setReviewNasAnnotated((prev) => {
+          const exists = prev.assets.some((a) => a.id === entry.assetId);
+          if (!exists && nextStar <= 0) return prev;
+          const nextAssets =
+            nextStar <= 0
+              ? prev.assets.filter((a) => a.id !== entry.assetId)
+              : exists
+                ? prev.assets.map((a) =>
+                    a.id === entry.assetId ? { ...a, rating: nextStar } : a,
+                  )
+                : [{ ...entry.asset, rating: nextStar }, ...prev.assets];
+          return {
+            ...prev,
+            assets: nextAssets,
+            starCounts: null,
+          };
+        });
+        setHomeNasStarCounts(null);
         setPostCommitOneStarAssets((prev) => {
           if (nextStar === 1) {
             const exists = prev.some((a) => a.id === entry.assetId);
@@ -2126,6 +2199,12 @@ export default function PhotoCullScreen() {
         setNasSpace(merged.prefs.nasSpace ?? 'shared');
         setAutoSyncNasRatings(merged.prefs.autoSyncNasRatings ?? true);
         latestPersistedLastSessionRef.current = merged.prefs.lastSession ?? null;
+        lastNasSessionRef.current =
+          merged.prefs.lastNasSession ??
+          (merged.prefs.lastSession?.source === 'synology'
+            ? merged.prefs.lastSession
+            : null);
+        lastLocalSessionChangedAtRef.current = merged.prefs.lastSessionUpdatedAt ?? 0;
 
         if (restoredFromBackup) {
           void savePhotoCullPrefsV1(AsyncStorage, merged.prefs).catch(() => {});
@@ -2287,17 +2366,57 @@ export default function PhotoCullScreen() {
           });
         }
       }
+      const activeScopeMeta: {
+        space: SynologyPhotosSpace;
+        folderId?: number;
+        albumId?: number;
+        scopeKey: string;
+      } = {
+        space: activePresetRef.current?.space ?? nasSpaceRef.current,
+        folderId:
+          !activePresetRef.current && nasBrowseModeRef.current === 'folder'
+            ? nasSelectedFolderRef.current?.id
+            : undefined,
+        albumId:
+          !activePresetRef.current && nasBrowseModeRef.current === 'album'
+            ? nasSelectedAlbumRef.current?.id
+            : undefined,
+        scopeKey: `${ownedDeck.serverKey}|${activePresetRef.current?.space ?? nasSpaceRef.current}|${activePresetRef.current ? 'folder' : nasBrowseModeRef.current}|${
+          !activePresetRef.current && nasBrowseModeRef.current === 'album'
+            ? nasSelectedAlbumRef.current?.id ?? ''
+            : activePresetRef.current?.folderPath ??
+              nasSelectedFolderRef.current?.id ??
+              nasSelectedFolderRef.current?.path ??
+              ''
+        }`,
+      };
+      const stampedCurrServerPending: Record<string, PendingMutation> = {};
       for (const [assetId, currMut] of Object.entries(currServerPending)) {
         const prevMut = prevServerPending[assetId];
         if (!prevMut || prevMut.createdAt !== currMut.createdAt || prevMut.starRating !== currMut.starRating) {
           pendingAddedOrUpdated = true;
-          break;
         }
+        stampedCurrServerPending[assetId] =
+          currMut.scopeKey || currMut.folderId !== undefined || currMut.albumId !== undefined
+            ? currMut
+            : {
+                ...currMut,
+                space: currMut.space ?? activeScopeMeta.space,
+                scopeKey: activeScopeMeta.scopeKey,
+                ...(activeScopeMeta.folderId !== undefined
+                  ? { folderId: activeScopeMeta.folderId }
+                  : currMut.asset.folderId !== undefined
+                    ? { folderId: currMut.asset.folderId }
+                    : {}),
+                ...(activeScopeMeta.albumId !== undefined
+                  ? { albumId: activeScopeMeta.albumId }
+                  : {}),
+              };
       }
 
       const nextByServer = { ...synoPendingRef.current };
-      if (Object.keys(currServerPending).length > 0) {
-        nextByServer[ownedDeck.serverKey] = currServerPending;
+      if (Object.keys(stampedCurrServerPending).length > 0) {
+        nextByServer[ownedDeck.serverKey] = stampedCurrServerPending;
       } else {
         delete nextByServer[ownedDeck.serverKey];
       }
@@ -2344,6 +2463,9 @@ export default function PhotoCullScreen() {
       activePresetId,
     };
     latestPersistedLastSessionRef.current = lastSession;
+    if (lastSession.source === 'synology') {
+      lastNasSessionRef.current = lastSession;
+    }
     void savePhotoCullPrefsV1(AsyncStorage, {
       gestureMode,
       sortOrder,
@@ -2351,8 +2473,11 @@ export default function PhotoCullScreen() {
       nasSpace,
       autoSyncNasRatings,
       lastSession,
+      lastNasSession: lastNasSessionRef.current,
+      ...(lastLocalSessionChangedAtRef.current > 0
+        ? { lastSessionUpdatedAt: lastLocalSessionChangedAtRef.current }
+        : {}),
     }).catch(() => {});
-    lastLocalSessionChangedAtRef.current = Date.now();
   }, [
     activeMonthKey,
     activePresetId,
@@ -2920,6 +3045,14 @@ export default function PhotoCullScreen() {
             limit: NAS_PAGE_SIZE,
             enableStemGrouping: effectiveStemGrouping,
             includeTotalCount: true,
+            ratingValues:
+              effectiveBrowseMode === 'album'
+                ? undefined
+                : effectiveRatingFilter === 'one_star'
+                  ? [1]
+                  : effectiveRatingFilter === 'unrated'
+                    ? [0]
+                    : undefined,
           });
           if (reqEpoch !== requestEpochRef.current) {
             logActionEvent('cull.refresh.stale_dropped', '丢弃过期的 NAS 评审范围请求结果', {
@@ -2943,6 +3076,14 @@ export default function PhotoCullScreen() {
               limit: NAS_PAGE_SIZE,
               enableStemGrouping: effectiveStemGrouping,
               includeTotalCount: true,
+              ratingValues:
+                effectiveBrowseMode === 'album'
+                  ? undefined
+                  : effectiveRatingFilter === 'one_star'
+                    ? [1]
+                    : effectiveRatingFilter === 'unrated'
+                      ? [0]
+                      : undefined,
             });
             if (reqEpoch !== requestEpochRef.current) return;
           }
@@ -2970,6 +3111,14 @@ export default function PhotoCullScreen() {
               offset: nextOffset,
               limit: NAS_PAGE_SIZE,
               enableStemGrouping: effectiveStemGrouping,
+              ratingValues:
+                effectiveBrowseMode === 'album'
+                  ? undefined
+                  : effectiveRatingFilter === 'one_star'
+                    ? [1]
+                    : effectiveRatingFilter === 'unrated'
+                      ? [0]
+                      : undefined,
             });
             if (reqEpoch !== requestEpochRef.current) return;
             rawTotalFetched += secondPage.rawCount;
@@ -3019,6 +3168,14 @@ export default function PhotoCullScreen() {
                         offset: backStart,
                         limit: backLimit,
                         enableStemGrouping: effectiveStemGrouping,
+                        ratingValues:
+                          effectiveBrowseMode === 'album'
+                            ? undefined
+                            : effectiveRatingFilter === 'one_star'
+                              ? [1]
+                              : effectiveRatingFilter === 'unrated'
+                                ? [0]
+                                : undefined,
                       },
                     );
                     if (reqEpoch !== requestEpochRef.current) return;
@@ -3084,6 +3241,14 @@ export default function PhotoCullScreen() {
                 offset: nextOffset,
                 limit: NAS_PAGE_SIZE,
                 enableStemGrouping: effectiveStemGrouping,
+                ratingValues:
+                  effectiveBrowseMode === 'album'
+                    ? undefined
+                    : effectiveRatingFilter === 'one_star'
+                      ? [1]
+                      : effectiveRatingFilter === 'unrated'
+                        ? [0]
+                        : undefined,
               });
               if (reqEpoch !== requestEpochRef.current) return;
               rawTotalFetched += extraPage.rawCount;
@@ -3422,6 +3587,14 @@ export default function PhotoCullScreen() {
           offset: nextPageOffset,
           limit: NAS_PAGE_SIZE,
           enableStemGrouping: activePreset?.enableStemGrouping ?? true,
+          ratingValues:
+            effectiveBrowseMode === 'album'
+              ? undefined
+              : nasRatingFilter === 'one_star'
+                ? [1]
+                : nasRatingFilter === 'unrated'
+                  ? [0]
+                  : undefined,
         });
         if (loadEpoch !== requestEpochRef.current) return;
         incoming = page.assets;
@@ -3566,6 +3739,14 @@ export default function PhotoCullScreen() {
             offset: prevStart,
             limit: fetchLimit,
             enableStemGrouping: activePreset?.enableStemGrouping ?? true,
+            ratingValues:
+              effectiveBrowseMode === 'album'
+                ? undefined
+                : nasRatingFilter === 'one_star'
+                  ? [1]
+                  : nasRatingFilter === 'unrated'
+                    ? [0]
+                    : undefined,
           });
           if (loadEpoch !== requestEpochRef.current) return;
           incoming = page.assets;
@@ -3677,6 +3858,59 @@ export default function PhotoCullScreen() {
     });
   };
 
+  const markLocalNasSessionChanged = useCallback(
+    (overrides: Partial<CullSessionContext>, pushDelayMs = 1_500) => {
+      const nextSession: CullSessionContext = {
+        source: 'synology',
+        scope: overrides.scope ?? 'nas_folder',
+        monthKey: overrides.monthKey ?? null,
+        nasSpace: overrides.nasSpace ?? nasSpaceRef.current,
+        nasBrowseMode: overrides.nasBrowseMode ?? nasBrowseModeRef.current,
+        nasFolder:
+          overrides.nasFolder !== undefined
+            ? overrides.nasFolder
+            : nasSelectedFolderRef.current,
+        nasAlbum:
+          overrides.nasAlbum !== undefined
+            ? overrides.nasAlbum
+            : nasSelectedAlbumRef.current,
+        nasRatingFilter: overrides.nasRatingFilter ?? nasRatingFilterRef.current,
+        activePresetId:
+          overrides.activePresetId !== undefined
+            ? overrides.activePresetId
+            : activePresetRef.current?.id ?? null,
+      };
+      const nextTs = Math.max(Date.now(), lastLocalSessionChangedAtRef.current + 1);
+      lastLocalSessionChangedAtRef.current = nextTs;
+      lastNasSessionRef.current = nextSession;
+      latestPersistedLastSessionRef.current = nextSession;
+      setRemoteScopeSwitchOffer(null);
+      const persistPromise = savePhotoCullPrefsV1(AsyncStorage, {
+        gestureMode,
+        sortOrder,
+        activePresetId: nextSession.activePresetId ?? null,
+        nasSpace: nextSession.nasSpace,
+        autoSyncNasRatings,
+        lastSession: nextSession,
+        lastNasSession: nextSession,
+        lastSessionUpdatedAt: nextTs,
+      }).catch(() => {});
+      void persistPromise.finally(() => {
+        if (nasCfgRef.current.host.trim()) {
+          if (cloudPushTimerRef.current) {
+            clearTimeout(cloudPushTimerRef.current);
+          }
+          cloudPushTimerRef.current = setTimeout(() => {
+            cloudPushTimerRef.current = null;
+            if (!nasCfgRef.current.host.trim()) return;
+            void pushLocalNasCullShard({ serverConfig: nasCfgRef.current }).catch(() => {});
+          }, pushDelayMs);
+        }
+      });
+    },
+    [autoSyncNasRatings, gestureMode, sortOrder],
+  );
+
   const handleNasSpaceSwitch = (nextSpace: SynologyPhotosSpace) => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
@@ -3691,6 +3925,14 @@ export default function PhotoCullScreen() {
     setNasSelectedAlbum(null);
     setActiveMonthKey(null);
     setMissingPresetInfo(null);
+    markLocalNasSessionChanged({
+      nasSpace: nextSpace,
+      nasBrowseMode: 'timeline',
+      nasFolder: null,
+      nasAlbum: null,
+      activePresetId: null,
+      monthKey: null,
+    });
     void refreshSource('synology', {
       space: nextSpace,
       browseMode: 'timeline',
@@ -3712,6 +3954,18 @@ export default function PhotoCullScreen() {
     });
     setNasRatingFilter(nextFilter);
     prefetchControllerRef.current?.reset();
+    markLocalNasSessionChanged({ nasRatingFilter: nextFilter });
+    const effectiveMode: NasBrowseMode = activePresetRef.current
+      ? 'folder'
+      : nasBrowseModeRef.current;
+    if (effectiveMode !== 'album' && fotoSid && nasCfg.host) {
+      void refreshSource('synology', {
+        ratingFilter: nextFilter,
+        resetPoolBeforeFetch: true,
+        forceFromStart: true,
+      });
+      return;
+    }
     rebuildDeckForSource(
       'synology',
       activeNasServerKey,
@@ -3733,6 +3987,13 @@ export default function PhotoCullScreen() {
       setNasBrowseMode('timeline');
       setNasSelectedFolder(null);
       setNasSelectedAlbum(null);
+      markLocalNasSessionChanged({
+        nasSpace,
+        nasBrowseMode: 'timeline',
+        nasFolder: null,
+        nasAlbum: null,
+        activePresetId: null,
+      });
       void refreshSource('synology', {
         space: nasSpace,
         browseMode: 'timeline',
@@ -3751,6 +4012,14 @@ export default function PhotoCullScreen() {
     setNasSelectedFolder({ path: preset.folderPath });
     setNasSelectedAlbum(null);
     setNasRatingFilter(preset.defaultFilter);
+    markLocalNasSessionChanged({
+      nasSpace: preset.space,
+      nasBrowseMode: 'folder',
+      nasFolder: { path: preset.folderPath },
+      nasAlbum: null,
+      nasRatingFilter: preset.defaultFilter,
+      activePresetId: preset.id,
+    });
     void refreshSource('synology', {
       space: preset.space,
       browseMode: 'folder',
@@ -3828,6 +4097,110 @@ export default function PhotoCullScreen() {
   );
   const allAssetsForSyncRef = useRef<CullAsset[]>([]);
   allAssetsForSyncRef.current = allAssets;
+  const refreshSourceRef = useRef(refreshSource);
+  refreshSourceRef.current = refreshSource;
+
+  const formatRemoteSessionLabel = useCallback((rs: CullSessionContext, presetName?: string) => {
+    if (presetName) return `预设「${presetName}」`;
+    if (rs.nasBrowseMode === 'album' && rs.nasAlbum?.name) {
+      return `相册「${rs.nasAlbum.name}」`;
+    }
+    if (rs.nasBrowseMode === 'folder' && rs.nasFolder?.path) {
+      const leaf = rs.nasFolder.path.split('/').filter(Boolean).pop() || rs.nasFolder.path;
+      return `目录「${leaf}」`;
+    }
+    return rs.nasSpace === 'personal' ? '个人空间时间线' : '共享空间时间线';
+  }, []);
+
+  const applyRemoteSessionToLocal = useCallback(
+    (
+      payload: {
+        session: CullSessionContext;
+        deviceLabel: string;
+        updatedAt: number;
+        label: string;
+        needsPassphrase: boolean;
+      },
+      presets: readonly CameraReviewPreset[],
+      opts?: { switchToHome?: boolean },
+    ) => {
+      const rs = payload.session;
+      const matchedPreset = rs.activePresetId
+        ? presets.find((p) => p.id === rs.activePresetId) ?? null
+        : null;
+      const nextSpace = matchedPreset ? matchedPreset.space : rs.nasSpace;
+      const nextBrowseMode: NasBrowseMode = matchedPreset ? 'folder' : rs.nasBrowseMode;
+      const nextFolder = matchedPreset
+        ? { path: matchedPreset.folderPath }
+        : rs.nasFolder ?? null;
+      const nextAlbum = matchedPreset ? null : rs.nasAlbum ?? null;
+      const resolvedSession: CullSessionContext = {
+        ...rs,
+        source: 'synology',
+        nasSpace: nextSpace,
+        nasBrowseMode: nextBrowseMode,
+        nasFolder: nextFolder,
+        nasAlbum: nextAlbum,
+        activePresetId: matchedPreset ? matchedPreset.id : null,
+      };
+      appliedRemoteSessionTsRef.current = payload.updatedAt;
+      lastLocalSessionChangedAtRef.current = payload.updatedAt;
+      lastNasSessionRef.current = resolvedSession;
+      latestPersistedLastSessionRef.current = resolvedSession;
+      setRemoteScopeSwitchOffer(null);
+      setSource('synology');
+      setScope(resolvedSession.scope || 'nas_folder');
+      setActiveMonthKey(resolvedSession.monthKey ?? null);
+      setNasSpace(nextSpace);
+      setNasBrowseMode(nextBrowseMode);
+      setNasSelectedFolder(nextFolder);
+      setNasSelectedAlbum(nextAlbum);
+      setNasRatingFilter(resolvedSession.nasRatingFilter);
+      setActivePresetId(matchedPreset ? matchedPreset.id : null);
+      if (opts?.switchToHome) {
+        setViewMode('home');
+      }
+      void savePhotoCullPrefsV1(AsyncStorage, {
+        gestureMode,
+        sortOrder: sortOrderRef.current,
+        activePresetId: resolvedSession.activePresetId ?? null,
+        nasSpace: nextSpace,
+        autoSyncNasRatings,
+        lastSession: resolvedSession,
+        lastNasSession: resolvedSession,
+        lastSessionUpdatedAt: payload.updatedAt,
+      }).catch(() => {});
+
+      const noticeText = payload.needsPassphrase
+        ? `已跟随「${payload.deviceLabel}」切换至${payload.label}（共享相册未同步口令，如无法加载请在本地重选输入口令）`
+        : `已跟随「${payload.deviceLabel}」切换至${payload.label}`;
+
+      if (nasCfgRef.current.host.trim() && fotoSidRef.current) {
+        void refreshSourceRef.current('synology', {
+          space: nextSpace,
+          browseMode: nextBrowseMode,
+          folderPath: nextFolder?.path ?? '',
+          folderId: nextFolder?.id,
+          album: nextAlbum,
+          ratingFilter: resolvedSession.nasRatingFilter,
+          enableStemGrouping: matchedPreset?.enableStemGrouping ?? true,
+          presetForError: matchedPreset,
+          resetPoolBeforeFetch: true,
+          resetScopeToRoot: true,
+        });
+      }
+      setCommitNotice(noticeText);
+      logActionEvent('nas.sync.scope_follow', noticeText, {
+        meta: {
+          deviceLabel: payload.deviceLabel,
+          browseMode: nextBrowseMode,
+          space: nextSpace,
+          updatedAt: payload.updatedAt,
+        },
+      });
+    },
+    [autoSyncNasRatings, gestureMode],
+  );
 
   const applyPulledCloudSyncResult = useCallback(
     (res: PullAndMergeNasCullSyncResult, opts?: { applyAutoJump?: boolean }) => {
@@ -3881,6 +4254,14 @@ export default function PhotoCullScreen() {
             decision: draft.decision,
             starRating: draft.rating,
             createdAt: draft.updatedAt,
+            space: prevMut?.space ?? draft.space,
+            ...(prevMut?.folderId !== undefined
+              ? { folderId: prevMut.folderId }
+              : realAsset?.folderId !== undefined
+                ? { folderId: realAsset.folderId }
+                : {}),
+            ...(prevMut?.albumId !== undefined ? { albumId: prevMut.albumId } : {}),
+            ...(prevMut?.scopeKey ? { scopeKey: prevMut.scopeKey } : {}),
           };
         }
         const nextByServer = { ...synoPendingRef.current };
@@ -3920,28 +4301,54 @@ export default function PhotoCullScreen() {
         }
       }
 
-      // 在整理台且无活跃滑卡时，若远端最近会话更新，同步上下文以更新底部续审条
+      // 跨设备切换评审范围：在整理台自动跟随并立即重拉数据；在滑卡台/复查页弹轻量条避免打断
       if (
-        viewModeRef.current === 'home' &&
         res.latestRemoteNasSession &&
-        res.latestRemoteNasSession.updatedAt > lastLocalSessionChangedAtRef.current
+        res.latestRemoteNasSession.updatedAt > lastLocalSessionChangedAtRef.current &&
+        res.latestRemoteNasSession.updatedAt !== appliedRemoteSessionTsRef.current
       ) {
         const rs = res.latestRemoteNasSession.session;
         if (rs.source === 'synology') {
           const matchedPreset = rs.activePresetId
             ? res.cameraPresets.find((p) => p.id === rs.activePresetId) ?? null
             : null;
-          setSource('synology');
-          setScope(rs.scope || 'nas_folder');
-          setActiveMonthKey(rs.monthKey ?? null);
-          setNasSpace(matchedPreset ? matchedPreset.space : rs.nasSpace);
-          setNasBrowseMode(matchedPreset ? 'folder' : rs.nasBrowseMode);
-          setNasSelectedFolder(
-            matchedPreset ? { path: matchedPreset.folderPath } : rs.nasFolder ?? null,
-          );
-          setNasSelectedAlbum(matchedPreset ? null : rs.nasAlbum ?? null);
-          setNasRatingFilter(rs.nasRatingFilter);
-          setActivePresetId(matchedPreset ? matchedPreset.id : null);
+          const localPass =
+            rs.nasAlbum?.id !== undefined
+              ? rs.nasAlbum.passphrase?.trim() ||
+                recentNasScopesRef.current.find(
+                  (s) => s.browseMode === 'album' && s.album?.id === rs.nasAlbum?.id,
+                )?.album?.passphrase?.trim() ||
+                (nasSelectedAlbumRef.current?.id === rs.nasAlbum.id
+                  ? nasSelectedAlbumRef.current.passphrase?.trim()
+                  : undefined)
+              : undefined;
+          const resolvedRemoteSession: CullSessionContext = {
+            ...rs,
+            nasAlbum: rs.nasAlbum
+              ? {
+                  ...rs.nasAlbum,
+                  ...(localPass ? { passphrase: localPass } : {}),
+                }
+              : null,
+          };
+          const needsPassphrase =
+            !matchedPreset &&
+            resolvedRemoteSession.nasBrowseMode === 'album' &&
+            Boolean(resolvedRemoteSession.nasAlbum?.shared) &&
+            !localPass;
+          const label = formatRemoteSessionLabel(resolvedRemoteSession, matchedPreset?.name);
+          const payload = {
+            session: resolvedRemoteSession,
+            deviceLabel: res.latestRemoteNasSession.deviceLabel,
+            updatedAt: res.latestRemoteNasSession.updatedAt,
+            label,
+            needsPassphrase,
+          };
+          if (viewModeRef.current === 'home') {
+            applyRemoteSessionToLocal(payload, res.cameraPresets);
+          } else {
+            setRemoteScopeSwitchOffer(payload);
+          }
         }
       }
 
@@ -3989,7 +4396,7 @@ export default function PhotoCullScreen() {
         }
       }
     },
-    [dispatchDeck, showCloudAutoJumpBanner],
+    [applyRemoteSessionToLocal, dispatchDeck, formatRemoteSessionLabel, showCloudAutoJumpBanner],
   );
 
   // 订阅由根布局生命周期（冷启动 / 回前台 / 路由进入）触发的全局热拉取合并结果
@@ -4069,6 +4476,16 @@ export default function PhotoCullScreen() {
     });
     return () => sub.remove();
   }, [triggerCloudPull, triggerCloudPushNow]);
+
+  // 前台轻量定时轮询（两台设备同时亮屏时也能感应切换；mtime 未变时仅一次轻量列目录请求）
+  useEffect(() => {
+    if (!storageHydrated || source !== 'synology' || !nasCfg.host.trim()) return;
+    const timer = setInterval(() => {
+      if (syncAppStateRef.current !== 'active') return;
+      void triggerCloudPull({ applyAutoJump: true });
+    }, 25_000);
+    return () => clearInterval(timer);
+  }, [nasCfg.host, source, storageHydrated, triggerCloudPull]);
 
   const handleHandoffImportApplied = useCallback(
     (summary: HandoffApplySummary) => {
@@ -5343,7 +5760,377 @@ export default function PhotoCullScreen() {
   // === 衍生状态（单次 Memo 汇总，避免重复遍历/随机洗牌） ===
   const isNasMode = source === 'synology';
   const isStarOnlyGuardActive = Boolean(isNasMode && activePreset?.starOnlyGuard);
-  const activeReviewTabs = isNasMode ? NAS_REVIEW_TABS : LOCAL_REVIEW_TABS;
+  const effectiveNasScopeSpace: SynologyPhotosSpace = activePreset?.space ?? nasSpace;
+  const effectiveNasScopeBrowseMode: NasBrowseMode = activePreset ? 'folder' : nasBrowseMode;
+  const effectiveNasScopeFolderId =
+    !activePreset && nasBrowseMode === 'folder' ? nasSelectedFolder?.id : undefined;
+  const effectiveNasScopeFolderPath =
+    activePreset?.folderPath ??
+    (effectiveNasScopeBrowseMode === 'folder' ? nasSelectedFolder?.path ?? '' : '');
+  const effectiveNasScopeAlbum =
+    !activePreset && nasBrowseMode === 'album' ? nasSelectedAlbum : null;
+  const reviewBaseScopeKey = useMemo(
+    () =>
+      isNasMode
+        ? `${activeNasServerKey}|${effectiveNasScopeSpace}|${effectiveNasScopeBrowseMode}|${
+            effectiveNasScopeBrowseMode === 'album'
+              ? effectiveNasScopeAlbum?.id ?? ''
+              : effectiveNasScopeFolderId ?? effectiveNasScopeFolderPath
+          }`
+        : source,
+    [
+      activeNasServerKey,
+      effectiveNasScopeAlbum?.id,
+      effectiveNasScopeBrowseMode,
+      effectiveNasScopeFolderId,
+      effectiveNasScopeFolderPath,
+      effectiveNasScopeSpace,
+      isNasMode,
+      source,
+    ],
+  );
+  const starTabFetchedRef = useRef<Set<string>>(new Set());
+
+  const cancelNasAlbumAnnotatedScan = useCallback(() => {
+    reviewScanCancelRef.current.cancelled = true;
+    setReviewNasAnnotated((prev) =>
+      prev.mode === 'album_scan' && prev.loading
+        ? { ...prev, loading: false, cancelled: true }
+        : prev,
+    );
+  }, []);
+
+  const loadNasReviewAnnotatedPage = useCallback(
+    async (opts: { reset?: boolean; starFilter?: number }) => {
+      if (!isNasMode || !nasCfg.host.trim() || !fotoSid) return;
+      if (effectiveNasScopeBrowseMode === 'album') return;
+      const targetScopeKey = reviewBaseScopeKey;
+      const loadEpoch = opts.reset ? reviewLoadEpochRef.current + 1 : reviewLoadEpochRef.current;
+      if (opts.reset) {
+        reviewLoadEpochRef.current = loadEpoch;
+      }
+      const isSpecificStar = typeof opts.starFilter === 'number' && opts.starFilter >= 1 && opts.starFilter <= 5;
+      const offset = opts.reset || isSpecificStar ? 0 : reviewNasAnnotated.nextOffset;
+      const ratingValues = isSpecificStar ? [opts.starFilter!] : [1, 2, 3, 4, 5];
+
+      setReviewNasAnnotated((prev) => ({
+        ...prev,
+        scopeKey: targetScopeKey,
+        mode: 'server_filter',
+        loading: opts.reset ? true : prev.loading,
+        loadingMore: !opts.reset,
+        cancelled: false,
+        error: null,
+        ...(opts.reset
+          ? { assets: [], nextOffset: 0, hasMore: false, scanned: 0, total: null }
+          : {}),
+      }));
+
+      try {
+        const countsPromise =
+          opts.reset && !isSpecificStar
+            ? fetchNasRatingCountsByStar(nasCfg, fotoSid, {
+                space: effectiveNasScopeSpace,
+                browseMode: effectiveNasScopeBrowseMode,
+                folderId: effectiveNasScopeFolderId,
+                folderPath: effectiveNasScopeFolderPath || undefined,
+              })
+            : null;
+        const page = await executeNasPageFetchWithRecovery(nasCfg, fotoSid, {
+          space: effectiveNasScopeSpace,
+          browseMode: effectiveNasScopeBrowseMode,
+          folderId: effectiveNasScopeFolderId,
+          folderPath: effectiveNasScopeFolderPath || undefined,
+          sortOrder,
+          offset,
+          limit: 200,
+          enableStemGrouping: activePreset?.enableStemGrouping ?? true,
+          includeTotalCount: opts.reset && !isSpecificStar,
+          ratingValues,
+        });
+        const counts = countsPromise ? await countsPromise : null;
+        if (loadEpoch !== reviewLoadEpochRef.current) return;
+        if (counts) {
+          setHomeNasStarCounts({ scopeKey: targetScopeKey, counts });
+        }
+        setReviewNasAnnotated((prev) => {
+          const baseAssets = opts.reset && !isSpecificStar ? [] : prev.assets;
+          const byId = new Map<string, CullAsset>();
+          for (const a of baseAssets) byId.set(a.id, a);
+          for (const a of page.assets) byId.set(a.id, a);
+          return {
+            scopeKey: targetScopeKey,
+            assets: [...byId.values()],
+            nextOffset: isSpecificStar ? prev.nextOffset : page.nextOffset,
+            hasMore: isSpecificStar ? prev.hasMore : page.hasMore,
+            loading: false,
+            loadingMore: false,
+            scanned: byId.size,
+            total:
+              counts?.totalRated ??
+              (isSpecificStar ? prev.total : page.totalCount ?? prev.total),
+            starCounts: counts ?? prev.starCounts,
+            mode: 'server_filter',
+            cancelled: false,
+            error: null,
+          };
+        });
+      } catch (err) {
+        if (loadEpoch !== reviewLoadEpochRef.current) return;
+        setReviewNasAnnotated((prev) => ({
+          ...prev,
+          scopeKey: targetScopeKey,
+          loading: false,
+          loadingMore: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+      }
+    },
+    [
+      activePreset?.enableStemGrouping,
+      effectiveNasScopeBrowseMode,
+      effectiveNasScopeFolderId,
+      effectiveNasScopeFolderPath,
+      effectiveNasScopeSpace,
+      executeNasPageFetchWithRecovery,
+      fotoSid,
+      isNasMode,
+      nasCfg,
+      reviewBaseScopeKey,
+      reviewNasAnnotated.nextOffset,
+      sortOrder,
+    ],
+  );
+
+  const startNasAlbumAnnotatedScan = useCallback(async () => {
+    if (!isNasMode || !nasCfg.host.trim() || !fotoSid) return;
+    if (effectiveNasScopeBrowseMode !== 'album' || !effectiveNasScopeAlbum) return;
+    reviewScanCancelRef.current.cancelled = true;
+    const cancelToken = { cancelled: false };
+    reviewScanCancelRef.current = cancelToken;
+    const loadEpoch = reviewLoadEpochRef.current + 1;
+    reviewLoadEpochRef.current = loadEpoch;
+    const targetScopeKey = reviewBaseScopeKey;
+
+    setReviewNasAnnotated({
+      scopeKey: targetScopeKey,
+      assets: [],
+      nextOffset: 0,
+      hasMore: false,
+      loading: true,
+      loadingMore: false,
+      scanned: 0,
+      total: effectiveNasScopeAlbum.itemCount > 0 ? effectiveNasScopeAlbum.itemCount : null,
+      starCounts: null,
+      mode: 'album_scan',
+      cancelled: false,
+      error: null,
+    });
+
+    try {
+      const result = await scanNasAlbumAnnotatedAssets(nasCfg, fotoSid, {
+        albumId: effectiveNasScopeAlbum.id,
+        albumName: effectiveNasScopeAlbum.name,
+        albumPassphrase: effectiveNasScopeAlbum.passphrase,
+        sortOrder,
+        enableStemGrouping: true,
+        limitPerPage: 500,
+        signal: cancelToken,
+        onProgress: ({ scanned, total }) => {
+          if (loadEpoch !== reviewLoadEpochRef.current) return;
+          setReviewNasAnnotated((prev) =>
+            prev.scopeKey === targetScopeKey
+              ? { ...prev, scanned, total: total ?? prev.total }
+              : prev,
+          );
+        },
+      });
+      if (loadEpoch !== reviewLoadEpochRef.current) return;
+      setReviewNasAnnotated({
+        scopeKey: targetScopeKey,
+        assets: result.assets,
+        nextOffset: result.scannedRawCount,
+        hasMore: false,
+        loading: false,
+        loadingMore: false,
+        scanned: result.scannedRawCount,
+        total: result.totalRawCount,
+        starCounts: result.starCounts,
+        mode: 'album_scan',
+        cancelled: result.cancelled,
+        error: null,
+      });
+      setHomeNasStarCounts({ scopeKey: targetScopeKey, counts: result.starCounts });
+    } catch (err) {
+      if (loadEpoch !== reviewLoadEpochRef.current) return;
+      setReviewNasAnnotated((prev) => ({
+        ...prev,
+        scopeKey: targetScopeKey,
+        loading: false,
+        loadingMore: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, [
+    effectiveNasScopeAlbum,
+    effectiveNasScopeBrowseMode,
+    fotoSid,
+    isNasMode,
+    nasCfg,
+    reviewBaseScopeKey,
+    sortOrder,
+  ]);
+
+  // 范围变化时取消旧扫描并重置复查全量缓存
+  useEffect(() => {
+    reviewScanCancelRef.current.cancelled = true;
+    reviewLoadEpochRef.current += 1;
+    starTabFetchedRef.current.clear();
+    setReviewNasAnnotated({
+      scopeKey: reviewBaseScopeKey,
+      assets: [],
+      nextOffset: 0,
+      hasMore: false,
+      loading: false,
+      loadingMore: false,
+      scanned: 0,
+      total: null,
+      starCounts: null,
+      mode: 'idle',
+      cancelled: false,
+      error: null,
+    });
+    setHomeNasStarCounts((prev) => (prev?.scopeKey === reviewBaseScopeKey ? prev : null));
+  }, [reviewBaseScopeKey]);
+
+  // 整理台加载时间线/文件夹的精确云端星级分布（并行 1★–5★ count_with_filter，跳过相册）
+  useEffect(() => {
+    if (!storageHydrated || !isNasMode || !nasCfg.host.trim() || !fotoSid) return;
+    if (effectiveNasScopeBrowseMode === 'album') return;
+    if (homeNasStarCounts?.scopeKey === reviewBaseScopeKey) return;
+    let alive = true;
+    void fetchNasRatingCountsByStar(nasCfg, fotoSid, {
+      space: effectiveNasScopeSpace,
+      browseMode: effectiveNasScopeBrowseMode,
+      folderId: effectiveNasScopeFolderId,
+      folderPath: effectiveNasScopeFolderPath || undefined,
+    }).then((counts) => {
+      if (!alive || !counts) return;
+      setHomeNasStarCounts({ scopeKey: reviewBaseScopeKey, counts });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [
+    effectiveNasScopeBrowseMode,
+    effectiveNasScopeFolderId,
+    effectiveNasScopeFolderPath,
+    effectiveNasScopeSpace,
+    fotoSid,
+    homeNasStarCounts?.scopeKey,
+    isNasMode,
+    nasCfg,
+    reviewBaseScopeKey,
+    storageHydrated,
+  ]);
+
+  // 进入复查页「全部已标」时自动拉取服务端全量星标（时间线/目录走 list_with_filter，相册走 limit=500 扫描）
+  useEffect(() => {
+    if (viewMode !== 'review' || reviewSourceMode !== 'annotated') return;
+    if (!isNasMode || !nasCfg.host.trim() || !fotoSid) return;
+    if (
+      reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
+      (reviewNasAnnotated.mode !== 'idle' || reviewNasAnnotated.loading)
+    ) {
+      return;
+    }
+    if (effectiveNasScopeBrowseMode === 'album') {
+      void startNasAlbumAnnotatedScan();
+    } else {
+      void loadNasReviewAnnotatedPage({ reset: true });
+    }
+  }, [
+    effectiveNasScopeBrowseMode,
+    fotoSid,
+    isNasMode,
+    loadNasReviewAnnotatedPage,
+    nasCfg.host,
+    reviewBaseScopeKey,
+    reviewNasAnnotated.loading,
+    reviewNasAnnotated.mode,
+    reviewNasAnnotated.scopeKey,
+    reviewSourceMode,
+    startNasAlbumAnnotatedScan,
+    viewMode,
+  ]);
+
+  // 复查页切到特定星级 Tab 且该星级云端总数 > 已加载数时，直查该星级（如一键拉全 46 张 2★）
+  useEffect(() => {
+    if (viewMode !== 'review' || reviewSourceMode !== 'annotated' || !isNasMode) return;
+    if (effectiveNasScopeBrowseMode === 'album') return;
+    if (reviewNasAnnotated.scopeKey !== reviewBaseScopeKey || reviewNasAnnotated.loading) return;
+    const starMatch = reviewTab.match(/^star_([1-5])$/);
+    if (!starMatch) return;
+    const star = Number(starMatch[1]);
+    const fetchKey = `${reviewBaseScopeKey}|${star}`;
+    if (starTabFetchedRef.current.has(fetchKey)) return;
+    const sc = reviewNasAnnotated.starCounts;
+    const serverStarCount = sc
+      ? star === 1
+        ? sc.star1
+        : star === 2
+          ? sc.star2
+          : star === 3
+            ? sc.star3
+            : star === 4
+              ? sc.star4
+              : sc.star5
+      : 0;
+    if (serverStarCount <= 0) return;
+    const loadedForStar = reviewNasAnnotated.assets.filter((a) => (a.rating ?? 0) === star).length;
+    if (loadedForStar >= serverStarCount) return;
+    starTabFetchedRef.current.add(fetchKey);
+    void loadNasReviewAnnotatedPage({ reset: false, starFilter: star });
+  }, [
+    effectiveNasScopeBrowseMode,
+    isNasMode,
+    loadNasReviewAnnotatedPage,
+    reviewBaseScopeKey,
+    reviewNasAnnotated.assets,
+    reviewNasAnnotated.loading,
+    reviewNasAnnotated.scopeKey,
+    reviewNasAnnotated.starCounts,
+    reviewSourceMode,
+    reviewTab,
+    viewMode,
+  ]);
+
+  const activeNasStarCounts = useMemo<NasStarCounts | null>(() => {
+    if (!isNasMode) return null;
+    if (reviewNasAnnotated.scopeKey === reviewBaseScopeKey && reviewNasAnnotated.starCounts) {
+      return reviewNasAnnotated.starCounts;
+    }
+    if (homeNasStarCounts?.scopeKey === reviewBaseScopeKey) {
+      return homeNasStarCounts.counts;
+    }
+    return null;
+  }, [
+    homeNasStarCounts,
+    isNasMode,
+    reviewBaseScopeKey,
+    reviewNasAnnotated.scopeKey,
+    reviewNasAnnotated.starCounts,
+  ]);
+  const activeReviewTabs = useMemo(() => {
+    if (!isNasMode) return LOCAL_REVIEW_TABS;
+    return NAS_REVIEW_TABS.filter((tab) => {
+      if (tab.id !== 'star_2') return true;
+      if (reviewTab === 'star_2') return true;
+      return (activeNasStarCounts?.star2 ?? 0) > 0 ||
+        allAssets.some((a) => (a.rating ?? 0) === 2) ||
+        Object.values(deckState.pendingMutations).some((p) => p.starRating === 2);
+    });
+  }, [activeNasStarCounts?.star2, allAssets, deckState.pendingMutations, isNasMode, reviewTab]);
   const pendingItems = useMemo(
     () => Object.values(deckState.pendingMutations).sort((a, b) => b.createdAt - a.createdAt),
     [deckState.pendingMutations],
@@ -6120,20 +6907,77 @@ export default function PhotoCullScreen() {
     () => computeMonthSlices(allAssets, reviewedIds),
     [allAssets, reviewedIds],
   );
-  const allAnnotatedEntries = useMemo(
-    () =>
-      buildAllAnnotatedEntries({
-        source,
-        loadedAssets: allAssets,
-        reviewedIds,
-        pendingMutations: deckState.pendingMutations,
-      }),
-    [allAssets, deckState.pendingMutations, reviewedIds, source],
-  );
-  const annotatedTabCounts = useMemo(
-    () => computeAnnotatedTabCounts(allAnnotatedEntries),
-    [allAnnotatedEntries],
-  );
+  const allAnnotatedEntries = useMemo(() => {
+    const mergedAssetsById = new Map<string, CullAsset>();
+    if (isNasMode && reviewNasAnnotated.scopeKey === reviewBaseScopeKey) {
+      for (const a of reviewNasAnnotated.assets) mergedAssetsById.set(a.id, a);
+    }
+    for (const a of allAssets) mergedAssetsById.set(a.id, a);
+    const mergedAssets = [...mergedAssetsById.values()];
+    const persistedServerPending = isNasMode
+      ? synoPendingByServer[activeNasServerKey] ?? {}
+      : {};
+    const effectivePending: Record<string, PendingMutation> = {};
+    for (const [id, mut] of Object.entries(deckState.pendingMutations)) {
+      const persisted = persistedServerPending[id];
+      effectivePending[id] =
+        persisted &&
+        !(mut.scopeKey || mut.folderId !== undefined || mut.albumId !== undefined)
+          ? {
+              ...mut,
+              space: mut.space ?? persisted.space,
+              scopeKey: persisted.scopeKey,
+              folderId: mut.folderId ?? persisted.folderId,
+              albumId: mut.albumId ?? persisted.albumId,
+            }
+          : mut;
+    }
+    return buildAllAnnotatedEntries({
+      source,
+      loadedAssets: mergedAssets,
+      reviewedIds,
+      pendingMutations: effectivePending,
+      scopePendingFilter: isNasMode
+        ? (pending) =>
+            matchesPendingScopeFilter(pending, {
+              space: effectiveNasScopeSpace,
+              browseMode: effectiveNasScopeBrowseMode,
+              folderId: effectiveNasScopeFolderId,
+              albumId: effectiveNasScopeAlbum?.id,
+              scopeKey: reviewBaseScopeKey,
+            })
+        : undefined,
+    });
+  }, [
+    activeNasServerKey,
+    allAssets,
+    deckState.pendingMutations,
+    effectiveNasScopeAlbum?.id,
+    effectiveNasScopeBrowseMode,
+    effectiveNasScopeFolderId,
+    effectiveNasScopeSpace,
+    isNasMode,
+    reviewBaseScopeKey,
+    reviewNasAnnotated.assets,
+    reviewNasAnnotated.scopeKey,
+    reviewedIds,
+    source,
+    synoPendingByServer,
+  ]);
+  const annotatedTabCounts = useMemo(() => {
+    const base = computeAnnotatedTabCounts(allAnnotatedEntries);
+    if (!isNasMode || !activeNasStarCounts) return base;
+    return {
+      ...base,
+      all: Math.max(base.all, activeNasStarCounts.totalRated),
+      star: Math.max(base.star, activeNasStarCounts.totalRated),
+      star_1: Math.max(base.star_1, activeNasStarCounts.star1),
+      star_2: Math.max(base.star_2, activeNasStarCounts.star2),
+      star_3: Math.max(base.star_3, activeNasStarCounts.star3),
+      star_4: Math.max(base.star_4, activeNasStarCounts.star4),
+      star_5: Math.max(base.star_5, activeNasStarCounts.star5),
+    };
+  }, [activeNasStarCounts, allAnnotatedEntries, isNasMode]);
   const filteredAnnotatedEntries = useMemo(
     () =>
       allAnnotatedEntries.filter((entry) =>
@@ -6728,6 +7572,13 @@ export default function PhotoCullScreen() {
           browseMode: 'album',
           album: entry.album,
         });
+        markLocalNasSessionChanged({
+          nasSpace: 'personal',
+          nasBrowseMode: 'album',
+          nasAlbum: entry.album,
+          nasFolder: null,
+          activePresetId: null,
+        });
         void refreshSource('synology', {
           space: 'personal',
           browseMode: 'album',
@@ -6749,6 +7600,13 @@ export default function PhotoCullScreen() {
           browseMode: 'folder',
           folder: entry.folder,
         });
+        markLocalNasSessionChanged({
+          nasSpace: entry.space,
+          nasBrowseMode: 'folder',
+          nasFolder: entry.folder,
+          nasAlbum: null,
+          activePresetId: null,
+        });
         void refreshSource('synology', {
           space: entry.space,
           browseMode: 'folder',
@@ -6761,7 +7619,7 @@ export default function PhotoCullScreen() {
         });
       }
     },
-    [fotoSid, nasCfg.host, openNasModal, recordRecentNasScope, refreshSource],
+    [fotoSid, markLocalNasSessionChanged, nasCfg.host, openNasModal, recordRecentNasScope, refreshSource],
   );
 
   const handleToggleFaceTrackFromPill = useCallback(() => {
@@ -8235,6 +9093,41 @@ export default function PhotoCullScreen() {
                     </View>
                   </LiquidGlassSurface>
                 )}
+                {remoteScopeSwitchOffer && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={16}
+                    animateStyle
+                    style={styles.floatingAutoJumpGlass}
+                  >
+                    <View style={styles.floatingAutoJumpInner}>
+                      <Ionicons name="swap-horizontal" size={15} color={AppTheme.accentWarm} />
+                      <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+                        {`${remoteScopeSwitchOffer.deviceLabel} 已切至${remoteScopeSwitchOffer.label}`}
+                      </Text>
+                      <Pressable
+                        onPress={() =>
+                          applyRemoteSessionToLocal(remoteScopeSwitchOffer, cameraPresets, {
+                            switchToHome: true,
+                          })
+                        }
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="跟随切换评审范围"
+                        style={styles.cloudAutoJumpUndoBtn}
+                      >
+                        <Text style={styles.cloudAutoJumpUndoText}>跟随</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => setRemoteScopeSwitchOffer(null)}
+                        hitSlop={8}
+                        accessibilityLabel="忽略切换提示"
+                      >
+                        <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+                      </Pressable>
+                    </View>
+                  </LiquidGlassSurface>
+                )}
               </View>
             )}
 
@@ -9162,40 +10055,77 @@ export default function PhotoCullScreen() {
       </View>
     ) : null;
 
-    const cloudAutoJumpBannerElement = showCloudAutoJumpBanner && cloudAutoJumpBanner ? (
-      <View
-        style={[
-          styles.cloudAutoJumpBanner,
-          floatOverlays && styles.cloudAutoJumpBannerFloating,
-        ]}
-      >
-        <Ionicons name="sync-circle" size={15} color={AppTheme.accent} />
-        <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
-          {`已自动同步至 ${cloudAutoJumpBanner.deviceLabel} 最新进度（第 ${cloudAutoJumpBanner.targetIndex + 1} / ${cloudAutoJumpBanner.totalCount} 张）`}
-        </Text>
-        <Pressable
-          onPress={handleUndoCloudAutoJump}
-          hitSlop={6}
-          accessibilityRole="button"
-          accessibilityLabel="撤回原位置"
-          style={styles.cloudAutoJumpUndoBtn}
-        >
-          <Text style={styles.cloudAutoJumpUndoText}>撤回原位置</Text>
-        </Pressable>
-        <Pressable
-          onPress={() => {
-            if (cloudAutoJumpTimerRef.current) {
-              clearTimeout(cloudAutoJumpTimerRef.current);
-              cloudAutoJumpTimerRef.current = null;
-            }
-            setCloudAutoJumpBanner(null);
-          }}
-          hitSlop={8}
-          accessibilityLabel="关闭自动同步提示"
-        >
-          <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
-        </Pressable>
-      </View>
+    const cloudAutoJumpBannerElement = (showCloudAutoJumpBanner && cloudAutoJumpBanner) || remoteScopeSwitchOffer ? (
+      <>
+        {showCloudAutoJumpBanner && cloudAutoJumpBanner ? (
+          <View
+            style={[
+              styles.cloudAutoJumpBanner,
+              floatOverlays && styles.cloudAutoJumpBannerFloating,
+            ]}
+          >
+            <Ionicons name="sync-circle" size={15} color={AppTheme.accent} />
+            <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+              {`已自动同步至 ${cloudAutoJumpBanner.deviceLabel} 最新进度（第 ${cloudAutoJumpBanner.targetIndex + 1} / ${cloudAutoJumpBanner.totalCount} 张）`}
+            </Text>
+            <Pressable
+              onPress={handleUndoCloudAutoJump}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="撤回原位置"
+              style={styles.cloudAutoJumpUndoBtn}
+            >
+              <Text style={styles.cloudAutoJumpUndoText}>撤回原位置</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                if (cloudAutoJumpTimerRef.current) {
+                  clearTimeout(cloudAutoJumpTimerRef.current);
+                  cloudAutoJumpTimerRef.current = null;
+                }
+                setCloudAutoJumpBanner(null);
+              }}
+              hitSlop={8}
+              accessibilityLabel="关闭自动同步提示"
+            >
+              <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+            </Pressable>
+          </View>
+        ) : null}
+        {remoteScopeSwitchOffer ? (
+          <View
+            style={[
+              styles.cloudAutoJumpBanner,
+              floatOverlays && styles.cloudAutoJumpBannerFloating,
+            ]}
+          >
+            <Ionicons name="swap-horizontal" size={15} color={AppTheme.accentWarm} />
+            <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+              {`${remoteScopeSwitchOffer.deviceLabel} 已切换至${remoteScopeSwitchOffer.label}`}
+            </Text>
+            <Pressable
+              onPress={() =>
+                applyRemoteSessionToLocal(remoteScopeSwitchOffer, cameraPresets, {
+                  switchToHome: true,
+                })
+              }
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="跟随切换评审范围"
+              style={styles.cloudAutoJumpUndoBtn}
+            >
+              <Text style={styles.cloudAutoJumpUndoText}>跟随切换</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setRemoteScopeSwitchOffer(null)}
+              hitSlop={8}
+              accessibilityLabel="忽略切换提示"
+            >
+              <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+            </Pressable>
+          </View>
+        ) : null}
+      </>
     ) : null;
 
     const activeDockedFaceForMinimap = faceInspectState.active
@@ -10294,7 +11224,7 @@ export default function PhotoCullScreen() {
               {
                 value: 'annotated',
                 label: '全部已标',
-                count: allAnnotatedEntries.length,
+                count: annotatedTabCounts.all,
                 icon: 'checkmark-done-outline',
               },
               {
@@ -10392,8 +11322,120 @@ export default function PhotoCullScreen() {
           </ScrollView>
         </ResponsiveContainer>
 
-        {(commitNotice || errorMsg || (isNasMode && postCommitStarBatchDone)) && (
+        {(commitNotice ||
+          errorMsg ||
+          remoteScopeSwitchOffer ||
+          (isNasMode && postCommitStarBatchDone) ||
+          (isNasMode &&
+            reviewSourceMode === 'annotated' &&
+            reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
+            (reviewNasAnnotated.loading ||
+              reviewNasAnnotated.cancelled ||
+              reviewNasAnnotated.error))) && (
           <ResponsiveContainer style={styles.reviewBannersInner}>
+            {remoteScopeSwitchOffer && (
+              <View style={[styles.cloudAutoJumpBanner, { marginHorizontal: 0, marginTop: 0 }]}>
+                <Ionicons name="swap-horizontal" size={15} color={AppTheme.accentWarm} />
+                <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+                  {`${remoteScopeSwitchOffer.deviceLabel} 已切换至${remoteScopeSwitchOffer.label}`}
+                </Text>
+                <Pressable
+                  onPress={() =>
+                    applyRemoteSessionToLocal(remoteScopeSwitchOffer, cameraPresets, {
+                      switchToHome: true,
+                    })
+                  }
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="跟随切换评审范围"
+                  style={styles.cloudAutoJumpUndoBtn}
+                >
+                  <Text style={styles.cloudAutoJumpUndoText}>跟随切换</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setRemoteScopeSwitchOffer(null)}
+                  hitSlop={8}
+                  accessibilityLabel="忽略切换提示"
+                >
+                  <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+                </Pressable>
+              </View>
+            )}
+            {isNasMode &&
+              reviewSourceMode === 'annotated' &&
+              reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
+              (reviewNasAnnotated.loading ||
+                reviewNasAnnotated.cancelled ||
+                reviewNasAnnotated.error) && (
+                <View style={styles.reviewScanCard}>
+                  <View style={styles.reviewScanHeaderRow}>
+                    {reviewNasAnnotated.loading ? (
+                      <ActivityIndicator size="small" color={AppTheme.accent} />
+                    ) : (
+                      <Ionicons
+                        name={reviewNasAnnotated.error ? 'alert-circle' : 'pause-circle'}
+                        size={15}
+                        color={reviewNasAnnotated.error ? AppTheme.danger : AppTheme.accentWarm}
+                      />
+                    )}
+                    <Text style={styles.reviewScanText} numberOfLines={2}>
+                      {reviewNasAnnotated.mode === 'album_scan'
+                        ? reviewNasAnnotated.loading
+                          ? `正在扫描相册已标照片 · 已扫 ${reviewNasAnnotated.scanned}${reviewNasAnnotated.total ? ` / ${reviewNasAnnotated.total}` : ''}（找到 ${reviewNasAnnotated.assets.length} 张）`
+                          : reviewNasAnnotated.error
+                            ? `相册扫描失败：${reviewNasAnnotated.error}`
+                            : `已取消扫描（已扫 ${reviewNasAnnotated.scanned}${reviewNasAnnotated.total ? ` / ${reviewNasAnnotated.total}` : ''}）`
+                        : reviewNasAnnotated.loading
+                          ? '正在从群晖加载全部已标星照片…'
+                          : `加载云端已标照片失败：${reviewNasAnnotated.error}`}
+                    </Text>
+                    {reviewNasAnnotated.mode === 'album_scan' && reviewNasAnnotated.loading ? (
+                      <Pressable
+                        onPress={cancelNasAlbumAnnotatedScan}
+                        hitSlop={6}
+                        style={styles.reviewScanActionBtn}
+                      >
+                        <Text style={styles.reviewScanActionText}>取消</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        onPress={() =>
+                          reviewNasAnnotated.mode === 'album_scan'
+                            ? void startNasAlbumAnnotatedScan()
+                            : void loadNasReviewAnnotatedPage({ reset: true })
+                        }
+                        hitSlop={6}
+                        style={styles.reviewScanActionBtn}
+                      >
+                        <Text style={styles.reviewScanActionText}>
+                          {reviewNasAnnotated.mode === 'album_scan' ? '重新扫描' : '重试'}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                  {reviewNasAnnotated.mode === 'album_scan' && reviewNasAnnotated.loading ? (
+                    <View style={styles.reviewScanTrack}>
+                      <View
+                        style={[
+                          styles.reviewScanFill,
+                          {
+                            width: `${
+                              reviewNasAnnotated.total && reviewNasAnnotated.total > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (reviewNasAnnotated.scanned / reviewNasAnnotated.total) * 100,
+                                    ),
+                                  )
+                                : 12
+                            }%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              )}
             {commitNotice && (
               <View style={styles.successBanner}>
                 <Ionicons name="checkmark-circle" size={15} color={AppTheme.success} />
@@ -10469,6 +11511,49 @@ export default function PhotoCullScreen() {
           ]}
           contentContainerStyle={styles.reviewGrid}
           columnWrapperStyle={activeReviewDisplayEntries.length > 0 ? { gap: 3 } : undefined}
+          onEndReachedThreshold={0.45}
+          onEndReached={() => {
+            if (
+              isNasMode &&
+              reviewSourceMode === 'annotated' &&
+              reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
+              reviewNasAnnotated.mode === 'server_filter' &&
+              reviewNasAnnotated.hasMore &&
+              !reviewNasAnnotated.loading &&
+              !reviewNasAnnotated.loadingMore
+            ) {
+              void loadNasReviewAnnotatedPage({ reset: false });
+            }
+          }}
+          ListFooterComponent={
+            isNasMode &&
+            reviewSourceMode === 'annotated' &&
+            reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
+            reviewNasAnnotated.mode === 'server_filter' &&
+            (reviewNasAnnotated.hasMore || reviewNasAnnotated.loadingMore) ? (
+              <View style={styles.reviewFooterMoreWrap}>
+                <Pressable
+                  disabled={reviewNasAnnotated.loadingMore}
+                  onPress={() => void loadNasReviewAnnotatedPage({ reset: false })}
+                  style={({ pressed }) => [
+                    styles.reviewFooterMoreBtn,
+                    pressed && { opacity: 0.8 },
+                  ]}
+                >
+                  {reviewNasAnnotated.loadingMore ? (
+                    <ActivityIndicator size="small" color={AppTheme.accent} />
+                  ) : null}
+                  <Text style={styles.reviewFooterMoreText}>
+                    {reviewNasAnnotated.loadingMore
+                      ? '正在加载更多已标照片…'
+                      : `已载入 ${reviewNasAnnotated.assets.length}${
+                          activeNasStarCounts ? ` / ${activeNasStarCounts.totalRated}` : '+'
+                        } 张 · 点击加载更多`}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : undefined
+          }
           ListEmptyComponent={
             <View style={styles.emptyReviewBox}>
               <Ionicons name="images-outline" size={38} color={AppTheme.textSecondary} />
@@ -10489,11 +11574,13 @@ export default function PhotoCullScreen() {
               typeof item.starRating === 'number'
                 ? item.starRating === 1
                   ? AppTheme.danger
-                  : item.starRating === 3 || item.starRating === 2
-                    ? AppTheme.success
-                    : item.starRating === 4
-                      ? AppTheme.accent
-                      : AppTheme.accentWarm
+                  : item.starRating === 2
+                    ? '#EAB308'
+                    : item.starRating === 3
+                      ? AppTheme.success
+                      : item.starRating === 4
+                        ? AppTheme.accent
+                        : AppTheme.accentWarm
                 : item.decision === 'trash'
                   ? AppTheme.danger
                   : item.targetAlbumName
@@ -10536,12 +11623,21 @@ export default function PhotoCullScreen() {
                   { width: reviewCellSize, height: reviewCellSize },
                 ]}
               >
-                <Image
-                  source={{ uri: mappedAsset.thumbUri || mappedAsset.uri }}
-                  style={[styles.cellImg, isSelected && { opacity: 0.45 }]}
-                  contentFit="cover"
-                  cachePolicy={resolveImageViewCachePolicy(mappedAsset.thumbUri || mappedAsset.uri)}
-                />
+                {mappedAsset.thumbUri || mappedAsset.uri ? (
+                  <Image
+                    source={{ uri: mappedAsset.thumbUri || mappedAsset.uri }}
+                    style={[styles.cellImg, isSelected && { opacity: 0.45 }]}
+                    contentFit="cover"
+                    cachePolicy={resolveImageViewCachePolicy(mappedAsset.thumbUri || mappedAsset.uri)}
+                  />
+                ) : (
+                  <View style={[styles.cellPlaceholder, isSelected && { opacity: 0.45 }]}>
+                    <Ionicons name="cloud-outline" size={22} color={AppTheme.textSecondary} />
+                    <Text style={styles.cellPlaceholderText} numberOfLines={2}>
+                      远端待同步
+                    </Text>
+                  </View>
+                )}
                 <View style={[styles.cellBadge, { backgroundColor: badgeColor }]}>
                   <Text style={styles.cellBadgeText} numberOfLines={1}>
                     {badgeLabel}
@@ -11509,47 +12605,64 @@ export default function PhotoCullScreen() {
                   />
                 </View>
 
-                {annotationBreakdown.loadedAnnotatedCount > 0 && (
+                {(annotationBreakdown.loadedAnnotatedCount > 0 ||
+                  (isNasMode && (activeNasStarCounts?.totalRated ?? 0) > 0)) && (
                   <View style={styles.heroChipRow}>
                     {(isNasMode
-                      ? [
-                          {
-                            key: 'star5',
-                            reviewTab: 'star_5' as ReviewFilterId,
-                            label: `★5 精选 ${annotationBreakdown.nasStars.star5}`,
-                            count: annotationBreakdown.nasStars.star5,
-                            color: AppTheme.accentWarm,
-                            bg: 'rgba(255,179,71,0.14)',
-                            border: 'rgba(255,179,71,0.42)',
-                          },
-                          {
-                            key: 'star4',
-                            reviewTab: 'star_4' as ReviewFilterId,
-                            label: `★4 优选 ${annotationBreakdown.nasStars.star4}`,
-                            count: annotationBreakdown.nasStars.star4,
-                            color: AppTheme.accent,
-                            bg: 'rgba(77,163,255,0.14)',
-                            border: 'rgba(77,163,255,0.42)',
-                          },
-                          {
-                            key: 'star3',
-                            reviewTab: 'star_3' as ReviewFilterId,
-                            label: `★3 入库 ${annotationBreakdown.nasStars.star3}`,
-                            count: annotationBreakdown.nasStars.star3,
-                            color: AppTheme.success,
-                            bg: 'rgba(74,222,128,0.14)',
-                            border: 'rgba(74,222,128,0.42)',
-                          },
-                          {
-                            key: 'star1',
-                            reviewTab: 'star_1' as ReviewFilterId,
-                            label: `1★ 淘汰 ${annotationBreakdown.nasStars.star1}`,
-                            count: annotationBreakdown.nasStars.star1,
-                            color: AppTheme.danger,
-                            bg: 'rgba(255,107,107,0.14)',
-                            border: 'rgba(255,107,107,0.42)',
-                          },
-                        ]
+                      ? (() => {
+                          const s5 = activeNasStarCounts?.star5 ?? annotationBreakdown.nasStars.star5;
+                          const s4 = activeNasStarCounts?.star4 ?? annotationBreakdown.nasStars.star4;
+                          const s3 = activeNasStarCounts?.star3 ?? annotationBreakdown.nasStars.star3;
+                          const s2 = activeNasStarCounts?.star2 ?? annotationBreakdown.nasStars.star2;
+                          const s1 = activeNasStarCounts?.star1 ?? annotationBreakdown.nasStars.star1;
+                          return [
+                            {
+                              key: 'star5',
+                              reviewTab: 'star_5' as ReviewFilterId,
+                              label: `★5 精选 ${s5}`,
+                              count: s5,
+                              color: AppTheme.accentWarm,
+                              bg: 'rgba(255,179,71,0.14)',
+                              border: 'rgba(255,179,71,0.42)',
+                            },
+                            {
+                              key: 'star4',
+                              reviewTab: 'star_4' as ReviewFilterId,
+                              label: `★4 优选 ${s4}`,
+                              count: s4,
+                              color: AppTheme.accent,
+                              bg: 'rgba(77,163,255,0.14)',
+                              border: 'rgba(77,163,255,0.42)',
+                            },
+                            {
+                              key: 'star3',
+                              reviewTab: 'star_3' as ReviewFilterId,
+                              label: `★3 入库 ${s3}`,
+                              count: s3,
+                              color: AppTheme.success,
+                              bg: 'rgba(74,222,128,0.14)',
+                              border: 'rgba(74,222,128,0.42)',
+                            },
+                            {
+                              key: 'star2',
+                              reviewTab: 'star_2' as ReviewFilterId,
+                              label: `★2 待定 ${s2}`,
+                              count: s2,
+                              color: '#EAB308',
+                              bg: 'rgba(234,179,8,0.14)',
+                              border: 'rgba(234,179,8,0.42)',
+                            },
+                            {
+                              key: 'star1',
+                              reviewTab: 'star_1' as ReviewFilterId,
+                              label: `1★ 淘汰 ${s1}`,
+                              count: s1,
+                              color: AppTheme.danger,
+                              bg: 'rgba(255,107,107,0.14)',
+                              border: 'rgba(255,107,107,0.42)',
+                            },
+                          ];
+                        })()
                       : [
                           {
                             key: 'keep',
@@ -12382,6 +13495,13 @@ export default function PhotoCullScreen() {
             setNasBrowseMode('timeline');
             setNasSelectedFolder(null);
             setNasSelectedAlbum(null);
+            markLocalNasSessionChanged({
+              nasSpace: sel.space,
+              nasBrowseMode: 'timeline',
+              nasFolder: null,
+              nasAlbum: null,
+              activePresetId: null,
+            });
             void refreshSource('synology', {
               space: sel.space,
               browseMode: 'timeline',
@@ -12402,6 +13522,13 @@ export default function PhotoCullScreen() {
               space: sel.space,
               browseMode: 'folder',
               folder: { id: sel.folderId, path: sel.folderPath },
+            });
+            markLocalNasSessionChanged({
+              nasSpace: sel.space,
+              nasBrowseMode: 'folder',
+              nasFolder: { id: sel.folderId, path: sel.folderPath },
+              nasAlbum: null,
+              activePresetId: null,
             });
             void refreshSource('synology', {
               space: sel.space,
@@ -12441,6 +13568,13 @@ export default function PhotoCullScreen() {
             space: 'personal',
             browseMode: 'album',
             album,
+          });
+          markLocalNasSessionChanged({
+            nasSpace: 'personal',
+            nasBrowseMode: 'album',
+            nasAlbum: album,
+            nasFolder: null,
+            activePresetId: null,
           });
           void refreshSource('synology', {
             space: 'personal',
@@ -13779,6 +14913,72 @@ const styles = StyleSheet.create({
   reviewTabCountActive: { color: AppTheme.accentWarm },
 
   reviewGrid: { paddingHorizontal: 6, paddingBottom: 12, gap: 3, flexGrow: 1 },
+  reviewScanCard: {
+    borderRadius: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    backgroundColor: 'rgba(77,163,255,0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(77,163,255,0.34)',
+    gap: 7,
+  },
+  reviewScanHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  reviewScanText: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 16,
+  },
+  reviewScanActionBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
+  reviewScanActionText: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  reviewScanTrack: {
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    overflow: 'hidden',
+  },
+  reviewScanFill: {
+    height: '100%',
+    borderRadius: 2,
+    backgroundColor: AppTheme.accent,
+  },
+  reviewFooterMoreWrap: {
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  reviewFooterMoreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 999,
+    backgroundColor: '#141720',
+    borderWidth: 1,
+    borderColor: 'rgba(77,163,255,0.38)',
+  },
+  reviewFooterMoreText: {
+    color: AppTheme.accent,
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
   webShortcutHint: {
     color: AppTheme.textSecondary,
     fontSize: 11,
@@ -14133,6 +15333,21 @@ const styles = StyleSheet.create({
     backgroundColor: '#141720',
   },
   cellImg: { width: '100%', height: '100%' },
+  cellPlaceholder: {
+    width: '100%',
+    height: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 6,
+    backgroundColor: '#191D29',
+  },
+  cellPlaceholderText: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
   cellBadge: { position: 'absolute', top: 4, left: 4, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 2 },
   cellBadgeText: { color: '#090D14', fontSize: 9, fontWeight: '800' },
   cellBottomMeta: {
