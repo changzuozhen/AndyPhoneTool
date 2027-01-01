@@ -767,6 +767,29 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
   - 基于 `2cfb980` 构建离线 iOS Release 包并覆盖安装至两台在线真机（iPad 与 iPhone 均安装成功；iPhone 自动拉起时因锁屏跳过、解锁即用）。
   - 早期 iPad 包（`aa9d221`）出现的共享相册 `nas.vision.fail (HTTP_ERROR)` 在 `5f50c18` 补齐缩略图 `passphrase` 后，于后续真机包（`c42be95`）日志快照确认已清零（`prefetchStats.failedCount = 0`）。
 
+### 15.8 三档已淘汰视觉、快筛、重按撤标、连拍其余淘汰与胶囊修复（`ee97fd0`）
+
+- **三档已淘汰视觉与设置/云端同步兼容**：
+  - `src/lib/photo-cull/deckDisplayModel.ts` 与 `src/lib/photo-cull/nasCullSync.ts` 新增 `DeckRejectVisualMode = 'border' | 'dim' | 'stamp'` 及文案 `DECK_REJECT_VISUAL_MODE_LABELS`（`红框` / `废片压暗` / `斜角印章`）；`DeckDisplayConfig` 新增 `rejectVisualMode`（三套内置预设默认均为 `'dim'`，旧版存档与云端分片缺省/非法值均安全回退 `'dim'`）。
+  - `src/components/photo-cull/DeckDisplaySheet.tsx`「画布与形态」分组新增「已淘汰视觉」3 档切换行（hint 严格区分 NAS `1★ 淘汰` 与本地 `待删`）；主舞台全部 6 处 `SwipeDeckCard`（floating/docked × prev/next/current）均已接入。
+- **主卡视觉区分、按住看原图、`撤标` 与滑出节奏（`SwipeDeckCard.tsx`）**：
+  - `border`（A）：`3.5pt` `#EF4444` 完整红框 + 实底 `#DC2626` 状态标（`reviewBadge.label` 原样渲染：NAS `1★ 淘汰` / 本地 `待删`）；`dim`（B，默认）：在 A 档叠加轻压暗遮罩、微红底色与 3 层无叠角内晕；`stamp`（C）：在 B 档叠加四角取景括号与 `-18°` 低不透明度斜角印章。
+  - `isTop` 已淘汰卡片在 `dim`/`stamp` 模式下提供「按住看原图」胶囊（按住临时隐去压暗/红晕/印章，保留红框）与独立「`撤标`」胶囊；非淘汰角标提高暗色衬底不透明度以增强亮图可读性。
+  - 滑出节奏区分：`trash` 缩至 `0.92`、压暗至 `0.35` 并在四向模式下下沉 `48pt`；`keep`/`favorite` 保持明亮上滑，`skip` 轻微下移。
+- **底栏选中态高亮与重按撤标（`cullEngine.ts` + `photo-cull.tsx`）**：
+  - 新增纯函数 `resolveCurrentAssetMark`（优先级 `pending` > `cloud` > `reviewed` > `sessionSkipped` > `none`；`pending.starRating === 0` 视为未标星待同步）驱动底栏 3 套布局（悬浮底岛、悬浮右轨、传统底栏）的选中态高亮与 `accessibilityState={{ selected }}`；`1★ 淘汰`/`待删` 采用实底红高亮与白字图标。
+  - 新增 reducer 动作 `UNMARK_ASSET`：轻点已激活按钮或卡面「`撤标`」即可清除 `reviewedIds` / `sessionSkippedIds` / `pendingMutations`；对已上云标星的 NAS 资产写入 `{ decision: 'skip', starRating: 0 }` pending（已核查 `nasCullSync.ts` 可按活跃待同步草稿处理，不被当作 tombstone），并支持 `UNDO` 完整恢复旧星标与状态。
+- **快筛开关与连拍组「其余淘汰」**：
+  - `cullEngine.ts` 新增 `DeckQuickFilterMode`（`'all' | 'unreviewed' | 'keep_plus' | 'rejected'`）、`getDeckQuickFilterLabel`（NAS：`全部`/`未审`/`3★+`/`1★ 淘汰`；本地：`全部`/`未审`/`保留+`/`待删`）、`matchesDeckQuickFilter`、`findNextFilteredIndex` 与 `resolveBurstGroupRejectOthersIds`。
+  - 主审片台新增快筛胶囊与无匹配时的「`看全部`」一键复位提示；`unreviewed`/`rejected` 模式下决策后自动跳至下一张匹配项。
+  - `src/components/photo-cull/BurstFilmstrip.tsx` 与 `src/components/photo-cull/DeckProgressGridModal.tsx` 强化已淘汰缩略图预告（暗红遮罩、红斜线、`#EF4444` 2px 边框/底条与实底角标）；胶片条新增「`其余 N 标 1★`」（NAS）/「`其余 N 待删`」（本地）按钮，经 `Alert.alert` 二次确认后批量派发可撤销 `RETAG_ASSET`。
+- **底栏重叠与顶栏进度胶囊对比度修复（`photo-cull.tsx`）**：
+  - 移除底部 `toolItem` 刚性 `minWidth: 42`，改为弹性缩宽（`minWidth: 0` + `maxWidth: 64` + `adjustsFontSizeToFit`），收紧 `floatingLiveTrashPill` 与工具栏内边距，解决窄屏下 `floatingLiveTrashPill` 与 `5★精选` 重叠问题。
+  - 右上进度胶囊新增 `floatingProgressPillGlass` 深色高对比衬底与 `flexShrink: 0`，收紧左上胶囊 `maxWidth: '42%'`，避免亮图下文字发灰或右侧被裁切。
+- **验证与安装记录**：
+  - 新增 `tests/photo-cull-reject-visual-and-filter.test.mts`（覆盖 `rejectVisualMode` 默认/清洗/同步、`getDeckQuickFilterLabel` 文案红线、`resolveCurrentAssetMark`、`matchesDeckQuickFilter`、`findNextFilteredIndex`、`resolveBurstGroupRejectOthersIds` 与 `UNMARK_ASSET` / `UNDO`），并同步更新 `tests/deck-display-and-fit.test.mts` 预设断言；`npm run verify`（TypeScript + `240/240` 单测）通过。
+  - 已推送 `origin/main`（`ee97fd0`）；基于 `ee97fd0` 构建离线 iOS Release 包（0 error）并覆盖安装至两台在线真机（iPhone 与 iPad 均安装成功；iPhone 自动拉起时因锁屏跳过、解锁即用；无在线 Android 真机）。
+
 ---
 
 ## 相关实测与收口文档
