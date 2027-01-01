@@ -1,6 +1,7 @@
 /**
  * 离线演示样片集（零权限即可体验 Phoom 滑卡、连拍对照、合焦放大与端侧多人验脸/闭眼巡检）。
  */
+import type { QualityAnalysisResult } from './qualityIndexPolicy';
 import type { CullAsset, DetectedFace, FaceDetectionResult } from './types';
 
 function sortDemoFaces(rawFaces: readonly Omit<DetectedFace, 'index'>[]): DetectedFace[] {
@@ -468,4 +469,126 @@ export function getDemoFaceDetectionResult(
     durationMs: 1,
     faces: [],
   };
+}
+
+/**
+ * 演示沙盒图像质量分析 mock 数据（确定性覆盖正常、失焦、闭眼、过曝/欠曝、连拍次选与截图低质量）。
+ */
+export const DEMO_QUALITY_ANALYSIS_MAP: Readonly<Record<string, QualityAnalysisResult>> = {
+  'demo-cam-1': {
+    assetId: 'demo-cam-1',
+    globalSharpness: 162,
+    regionSharpness: [188],
+    clipHigh: 0.02,
+    clipLow: 0.03,
+    meanLuma: 0.49,
+    aesthetics: { overall: 0.48, isUtility: false },
+    nima: { technical: 6.8, aesthetic: 6.5, regionTechnical: [7.1] },
+    durationMs: 14,
+  },
+  'demo-cam-2': {
+    assetId: 'demo-cam-2',
+    globalSharpness: 74,
+    regionSharpness: [68],
+    clipHigh: 0.04,
+    clipLow: 0.03,
+    meanLuma: 0.5,
+    aesthetics: { overall: 0.05, isUtility: false },
+    nima: { technical: 4.1, aesthetic: 4.8, regionTechnical: [3.9] },
+    durationMs: 15,
+  },
+  'demo-cam-3': {
+    assetId: 'demo-cam-3',
+    globalSharpness: 185,
+    regionSharpness: [216],
+    clipHigh: 0.01,
+    clipLow: 0.02,
+    meanLuma: 0.51,
+    aesthetics: { overall: 0.66, isUtility: false },
+    nima: { technical: 7.4, aesthetic: 7.2, regionTechnical: [7.6] },
+    durationMs: 14,
+  },
+  'demo-group-1': {
+    assetId: 'demo-group-1',
+    globalSharpness: 148,
+    regionSharpness: [152, 134, 146],
+    clipHigh: 0.03,
+    clipLow: 0.04,
+    meanLuma: 0.47,
+    aesthetics: { overall: 0.28, isUtility: false },
+    nima: { technical: 6.1, aesthetic: 5.8, regionTechnical: [6.3, 5.4, 6.0] },
+    durationMs: 19,
+  },
+  'demo-shot-1': {
+    assetId: 'demo-shot-1',
+    globalSharpness: 210,
+    regionSharpness: [],
+    clipHigh: 0.18,
+    clipLow: 0.01,
+    meanLuma: 0.72,
+    aesthetics: { overall: -0.52, isUtility: true },
+    nima: { technical: 5.2, aesthetic: 3.1 },
+    durationMs: 11,
+  },
+  'demo-life-1': {
+    assetId: 'demo-life-1',
+    globalSharpness: 21,
+    regionSharpness: [18],
+    clipHigh: 0.68,
+    clipLow: 0.01,
+    meanLuma: 0.89,
+    aesthetics: { overall: -0.45, isUtility: false },
+    nima: { technical: 2.6, aesthetic: 3.4, regionTechnical: [2.4] },
+    durationMs: 13,
+  },
+  'demo-std-3x2': {
+    assetId: 'demo-std-3x2',
+    globalSharpness: 132,
+    regionSharpness: [140],
+    clipHigh: 0.34,
+    clipLow: 0.02,
+    meanLuma: 0.78,
+    aesthetics: { overall: 0.12, isUtility: false },
+    nima: { technical: 5.5, aesthetic: 5.2, regionTechnical: [5.7] },
+    durationMs: 13,
+  },
+  'demo-std-2x3': {
+    assetId: 'demo-std-2x3',
+    globalSharpness: 176,
+    regionSharpness: [204],
+    clipHigh: 0.02,
+    clipLow: 0.02,
+    meanLuma: 0.48,
+    aesthetics: { overall: 0.59, isUtility: false },
+    nima: { technical: 7.2, aesthetic: 6.9, regionTechnical: [7.5] },
+    durationMs: 14,
+  },
+  'demo-std-21x9': {
+    assetId: 'demo-std-21x9',
+    globalSharpness: 118,
+    regionSharpness: [],
+    clipHigh: 0.0,
+    clipLow: 0.64,
+    meanLuma: 0.09,
+    aesthetics: { overall: -0.25, isUtility: false },
+    nima: { technical: 4.3, aesthetic: 4.1 },
+    durationMs: 12,
+  },
+  'demo-std-1x3-shot': {
+    assetId: 'demo-std-1x3-shot',
+    globalSharpness: 196,
+    regionSharpness: [],
+    clipHigh: 0.22,
+    clipLow: 0.01,
+    meanLuma: 0.76,
+    aesthetics: { overall: -0.6, isUtility: true },
+    nima: { technical: 5.0, aesthetic: 2.9 },
+    durationMs: 11,
+  },
+};
+
+export function getDemoQualityAnalysisResult(
+  asset: Pick<CullAsset, 'id'>,
+): QualityAnalysisResult | null {
+  return DEMO_QUALITY_ANALYSIS_MAP[asset.id] ?? null;
 }

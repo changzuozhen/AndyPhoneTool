@@ -2526,7 +2526,7 @@ export function resolveFaceInspectPillModel(params: {
   };
 }
 
-export type DeckQuickFilterMode = 'all' | 'unreviewed' | 'keep_plus' | 'rejected';
+export type DeckQuickFilterMode = 'all' | 'unreviewed' | 'keep_plus' | 'rejected' | 'suspect';
 
 export function getDeckQuickFilterLabel(
   mode: DeckQuickFilterMode,
@@ -2541,6 +2541,8 @@ export function getDeckQuickFilterLabel(
       return isNasMode ? '3★+' : '保留+';
     case 'rejected':
       return isNasMode ? '1★ 淘汰' : '待删';
+    case 'suspect':
+      return '⚠ 疑点';
   }
 }
 
@@ -2642,9 +2644,13 @@ export function matchesDeckQuickFilter(params: {
   reviewedDecision?: CullDecision | null;
   isSessionSkipped?: boolean;
   filterMode: DeckQuickFilterMode;
+  suspectAssetIds?: ReadonlySet<string>;
 }): boolean {
-  const { asset, pending, reviewedDecision, isSessionSkipped, filterMode } = params;
+  const { asset, pending, reviewedDecision, isSessionSkipped, filterMode, suspectAssetIds } = params;
   if (filterMode === 'all') return true;
+  if (filterMode === 'suspect') {
+    return Boolean(suspectAssetIds?.has(asset.id));
+  }
   const mark = resolveCurrentAssetMark({ asset, pending, reviewedDecision, isSessionSkipped });
   if (filterMode === 'unreviewed') {
     return mark.decision === null || mark.decision === 'skip';
@@ -2667,6 +2673,7 @@ export function findNextFilteredIndex(params: {
   pendingMutations?: Record<string, PendingMutation>;
   reviewedIds?: Record<string, CullDecision>;
   sessionSkippedIds?: readonly string[];
+  suspectAssetIds?: ReadonlySet<string>;
   wrap?: boolean;
 }): number {
   const {
@@ -2677,6 +2684,7 @@ export function findNextFilteredIndex(params: {
     pendingMutations,
     reviewedIds,
     sessionSkippedIds,
+    suspectAssetIds,
     wrap = false,
   } = params;
   const len = assets.length;
@@ -2692,6 +2700,7 @@ export function findNextFilteredIndex(params: {
       reviewedDecision: reviewedIds?.[asset.id] ?? null,
       isSessionSkipped: skippedSet ? skippedSet.has(asset.id) : false,
       filterMode,
+      suspectAssetIds,
     });
   };
 
