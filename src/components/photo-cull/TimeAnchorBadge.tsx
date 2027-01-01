@@ -9,7 +9,7 @@ import * as Haptics from 'expo-haptics';
 import React from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { AppTheme, Primitives } from '@/constants/theme';
+import { AppTheme } from '@/constants/theme';
 import {
   formatTimeAnchorBadge,
   type TimeAnchor,
@@ -152,9 +152,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    backgroundColor: Primitives.amber.softBg,
+    backgroundColor: 'rgba(18, 15, 10, 0.88)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: Primitives.amber.border,
+    borderColor: 'rgba(255, 184, 77, 0.55)',
     flexShrink: 0,
   },
   pillCompact: {
@@ -164,17 +164,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    backgroundColor: Primitives.amber.softBg,
+    backgroundColor: 'rgba(18, 15, 10, 0.88)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: Primitives.amber.border,
+    borderColor: 'rgba(255, 184, 77, 0.55)',
     flexShrink: 0,
   },
   pillBefore: {
-    backgroundColor: Primitives.blue.softBg,
-    borderColor: Primitives.blue.subtleBorder,
+    backgroundColor: 'rgba(14, 18, 26, 0.90)',
+    borderColor: 'rgba(116, 184, 255, 0.55)',
   },
   pillMilestone: {
-    backgroundColor: 'rgba(255, 179, 71, 0.24)',
+    backgroundColor: 'rgba(34, 24, 10, 0.92)',
     borderWidth: 1,
     borderColor: AppTheme.accentWarm,
   },
@@ -185,22 +185,22 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   primaryDefault: {
-    color: AppTheme.accentWarm,
+    color: '#FFCB70',
     fontSize: 10.5,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
   primaryCompact: {
-    color: AppTheme.accentWarm,
+    color: '#FFCB70',
     fontSize: 11,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
   textBefore: {
-    color: AppTheme.accent,
+    color: '#8FC4FF',
   },
   textBeforeMuted: {
-    color: 'rgba(77, 163, 255, 0.85)',
+    color: 'rgba(168, 210, 255, 0.92)',
   },
   textMilestone: {
     color: '#FFE2A8',
@@ -223,21 +223,21 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     marginBottom: 2,
     gap: 1,
-    backgroundColor: Primitives.amber.softBg,
+    backgroundColor: 'rgba(18, 15, 10, 0.88)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: Primitives.amber.border,
+    borderColor: 'rgba(255, 184, 77, 0.55)',
   },
   cardWrapBefore: {
-    backgroundColor: Primitives.blue.softBg,
-    borderColor: Primitives.blue.subtleBorder,
+    backgroundColor: 'rgba(14, 18, 26, 0.90)',
+    borderColor: 'rgba(116, 184, 255, 0.55)',
   },
   cardWrapMilestone: {
-    backgroundColor: 'rgba(255, 179, 71, 0.24)',
+    backgroundColor: 'rgba(34, 24, 10, 0.92)',
     borderWidth: 1,
     borderColor: AppTheme.accentWarm,
   },
   cardPrimary: {
-    color: AppTheme.accentWarm,
+    color: '#FFCB70',
     fontSize: 11,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],

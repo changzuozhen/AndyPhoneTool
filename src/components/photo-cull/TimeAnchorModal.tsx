@@ -22,12 +22,15 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
+import {
+  WheelDateTimePicker,
+  type WheelDateTimeParts,
+} from '@/components/photo-cull/WheelDateTimePicker';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme, Primitives } from '@/constants/theme';
 import {
   TIME_ANCHOR_EMOJI_PRESETS,
   computeCalendarElapsed,
-  formatAnchorDateTimeDisplay,
   formatTimeAnchorDetail,
   formatTimestampInTzParts,
   formatTzOffsetLabel,
@@ -40,8 +43,6 @@ import {
 
 const ACCESSORY_IDS = {
   label: 'time-anchor-label-kb',
-  date: 'time-anchor-date-kb',
-  time: 'time-anchor-time-kb',
 } as const;
 
 const COMMON_TZ_OFFSETS = [480, 540, 0, -300, -480] as const;
@@ -61,6 +62,22 @@ function pad2(n: number): string {
   return String(Math.floor(Math.abs(n))).padStart(2, '0');
 }
 
+function partsToPickerState(parts: {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+}): WheelDateTimeParts {
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour,
+    minute: parts.minute,
+  };
+}
+
 export function TimeAnchorModal({
   visible,
   editingAnchor,
@@ -74,15 +91,17 @@ export function TimeAnchorModal({
   const insets = useSafeAreaInsets();
   const [label, setLabel] = useState('');
   const [emoji, setEmoji] = useState('👶');
-  const [dateStr, setDateStr] = useState('');
-  const [timeStr, setTimeStr] = useState('00:00');
+  const [pickerParts, setPickerParts] = useState<WheelDateTimeParts>(() =>
+    partsToPickerState(formatTimestampInTzParts(Date.now(), getDeviceTzOffsetMinutes())),
+  );
   const [tzOffsetMinutes, setTzOffsetMinutes] = useState<number>(() => getDeviceTzOffsetMinutes());
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const labelRef = useRef<TextInputInstance>(null);
-  const dateRef = useRef<TextInputInstance>(null);
-  const timeRef = useRef<TextInputInstance>(null);
   const iosAccessory = (id: string) => (Platform.OS === 'ios' ? id : undefined);
+
+  const dateStr = `${pickerParts.year}-${pad2(pickerParts.month)}-${pad2(pickerParts.day)}`;
+  const timeStr = `${pad2(pickerParts.hour)}:${pad2(pickerParts.minute)}`;
 
   const tzCandidates = useMemo(() => {
     const deviceOffset = getDeviceTzOffsetMinutes();
@@ -104,14 +123,17 @@ export function TimeAnchorModal({
     if (!visible) return;
     setValidationError(null);
     if (editingAnchor) {
-      const display = formatAnchorDateTimeDisplay(editingAnchor);
+      const resolvedOffset =
+        editingAnchor.tzOffsetMinutes ??
+        getDeviceTzOffsetMinutes(new Date(editingAnchor.anchorTimestampMs));
       setLabel(editingAnchor.label);
       setEmoji(editingAnchor.emoji);
-      setDateStr(display.dateDisplay);
-      setTimeStr(display.timeDisplay);
-      setTzOffsetMinutes(
-        editingAnchor.tzOffsetMinutes ?? getDeviceTzOffsetMinutes(new Date(editingAnchor.anchorTimestampMs)),
+      setPickerParts(
+        partsToPickerState(
+          formatTimestampInTzParts(editingAnchor.anchorTimestampMs, resolvedOffset),
+        ),
       );
+      setTzOffsetMinutes(resolvedOffset);
     } else if (
       typeof initialTimestampMs === 'number' &&
       Number.isFinite(initialTimestampMs) &&
@@ -123,15 +145,13 @@ export function TimeAnchorModal({
       const parts = formatTimestampInTzParts(initialTimestampMs, resolvedOffset);
       setLabel('');
       setEmoji('👶');
-      setDateStr(`${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`);
-      setTimeStr(`${pad2(parts.hour)}:${pad2(parts.minute)}`);
+      setPickerParts(partsToPickerState(parts));
       setTzOffsetMinutes(resolvedOffset);
     } else {
       const deviceOffset = getDeviceTzOffsetMinutes();
       setLabel('');
       setEmoji('👶');
-      setDateStr('');
-      setTimeStr('08:00');
+      setPickerParts(partsToPickerState(formatTimestampInTzParts(Date.now(), deviceOffset)));
       setTzOffsetMinutes(deviceOffset);
     }
   }, [editingAnchor, initialTimestampMs, initialTzOffset, visible]);
@@ -235,10 +255,10 @@ export function TimeAnchorModal({
                     placeholder="如：宝宝、领养日、结婚纪念"
                     placeholderTextColor={AppTheme.textSecondary}
                     maxLength={24}
-                    returnKeyType="next"
-                    submitBehavior="submit"
+                    returnKeyType="done"
+                    submitBehavior="blurAndSubmit"
                     inputAccessoryViewID={iosAccessory(ACCESSORY_IDS.label)}
-                    onSubmitEditing={() => dateRef.current?.focus()}
+                    onSubmitEditing={() => Keyboard.dismiss()}
                     style={styles.input}
                   />
                 </View>
@@ -264,51 +284,19 @@ export function TimeAnchorModal({
                   </View>
                 </View>
 
-                <View style={styles.dateTimeRow}>
-                  <View style={[styles.fieldGroup, styles.dateCol]}>
-                    <Text style={styles.label}>日期（YYYY-MM-DD）</Text>
-                    <TextInput
-                      ref={dateRef}
-                      value={dateStr}
-                      onChangeText={(t) => {
-                        setDateStr(t);
-                        setValidationError(null);
-                      }}
-                      placeholder="2026-05-01"
-                      placeholderTextColor={AppTheme.textSecondary}
-                      keyboardType={Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'default'}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      returnKeyType="next"
-                      submitBehavior="submit"
-                      inputAccessoryViewID={iosAccessory(ACCESSORY_IDS.date)}
-                      onSubmitEditing={() => timeRef.current?.focus()}
-                      style={[styles.input, styles.monoInput]}
-                    />
-                  </View>
-
-                  <View style={[styles.fieldGroup, styles.timeCol]}>
-                    <Text style={styles.label}>时间（HH:mm）</Text>
-                    <TextInput
-                      ref={timeRef}
-                      value={timeStr}
-                      onChangeText={(t) => {
-                        setTimeStr(t);
-                        setValidationError(null);
-                      }}
-                      placeholder="08:30"
-                      placeholderTextColor={AppTheme.textSecondary}
-                      keyboardType={Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'default'}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      returnKeyType="done"
-                      submitBehavior="blurAndSubmit"
-                      inputAccessoryViewID={iosAccessory(ACCESSORY_IDS.time)}
-                      onSubmitEditing={handleSubmit}
-                      style={[styles.input, styles.monoInput]}
-                    />
-                  </View>
-                </View>
+                <WheelDateTimePicker
+                  value={pickerParts}
+                  onChange={(next) => {
+                    setPickerParts(next);
+                    setValidationError(null);
+                  }}
+                  onNowPress={() => {
+                    setPickerParts(
+                      partsToPickerState(formatTimestampInTzParts(Date.now(), tzOffsetMinutes)),
+                    );
+                    setValidationError(null);
+                  }}
+                />
 
                 <View style={styles.fieldGroup}>
                   <Text style={styles.label}>基准时区</Text>
@@ -371,8 +359,6 @@ export function TimeAnchorModal({
         </KeyboardAvoidingView>
       </View>
       <KeyboardDoneAccessory nativeID={ACCESSORY_IDS.label} />
-      <KeyboardDoneAccessory nativeID={ACCESSORY_IDS.date} />
-      <KeyboardDoneAccessory nativeID={ACCESSORY_IDS.time} />
     </Modal>
   );
 }
@@ -428,19 +414,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 13,
-  },
-  monoInput: {
-    fontVariant: ['tabular-nums'],
-  },
-  dateTimeRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  dateCol: {
-    flex: 1.4,
-  },
-  timeCol: {
-    flex: 1,
   },
   emojiRow: {
     flexDirection: 'row',
