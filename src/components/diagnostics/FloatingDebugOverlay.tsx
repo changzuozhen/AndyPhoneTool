@@ -83,6 +83,7 @@ const QUICK_ROUTES = [
   '/tools/device-info',
   '/tools/storage-center',
   '/tools/design-system',
+  '/tools/nas-sync-probe',
 ];
 
 export interface FloatingDebugOverlayProps {

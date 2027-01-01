@@ -2430,6 +2430,13 @@ export default function GlobalSettingsScreen() {
                   </Pressable>
                 </View>
               </View>
+              <InteractiveRow
+                title="NAS 同步与星级过滤验证"
+                subtitle="执行 P1–P10 只读探测并落盘报告，用于收口 TODO 待确认项"
+                icon="flask-outline"
+                trailing="chevron"
+                onPress={() => router.push('/tools/nas-sync-probe' as Href)}
+              />
             </View>
           ) : null}
 
