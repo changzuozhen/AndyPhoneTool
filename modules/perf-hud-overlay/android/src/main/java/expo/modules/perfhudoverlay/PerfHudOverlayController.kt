@@ -417,7 +417,7 @@ class PerfHudOverlayController {
       val isCard = config.layout == "card" && !config.onlyShowOnAlert
       val maxWidth = max(dp(ctx, 140f).toInt(), decor.width - insetLeft - insetRight - margin * 2)
       lp.width = if (isCard) {
-        min(maxWidth, dp(ctx, when (config.size) { "lg" -> 316f; "sm" -> 250f; else -> 284f }).toInt())
+        min(maxWidth, dp(ctx, when (config.size) { "lg" -> 352f; "sm" -> 276f; else -> 318f }).toInt())
       } else {
         FrameLayout.LayoutParams.WRAP_CONTENT
       }
@@ -425,8 +425,8 @@ class PerfHudOverlayController {
       lp.gravity = (if (customEdge == "right") Gravity.END else Gravity.START) or Gravity.TOP
       lp.leftMargin = insetLeft + margin
       lp.rightMargin = insetRight + margin
-      val extraH = if (view.activeAlertCount > 0) 16f else 0f
-      val estH = dp(ctx, (if (isCard) 54f else 30f) + extraH).toInt()
+      val extraH = if (view.activeAlertCount > 0) 18f else 0f
+      val estH = dp(ctx, (if (isCard) 64f else 30f) + extraH).toInt()
       val effectiveH = if (view.height > 0) view.height else estH
       val minY = insetTop + margin
       val maxY = max(minY, decor.height - insetBottom - margin - effectiveH)

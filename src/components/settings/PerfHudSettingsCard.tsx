@@ -146,9 +146,27 @@ export function PerfHudSettingsCard() {
             </View>
             {config.layout === 'card' ? (
               <View style={styles.previewSparkRow}>
-                <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(74,222,128,0.28)' }]} />
-                <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(96,165,250,0.28)' }]} />
-                <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(251,191,36,0.28)' }]} />
+                <View style={styles.previewSparkCell}>
+                  <View style={styles.previewSparkHeader}>
+                    <Text style={styles.previewSparkTitle}>FPS</Text>
+                    <Text style={[styles.previewSparkVal, { color: '#6BEB9E' }]}>120</Text>
+                  </View>
+                  <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(74,222,128,0.34)' }]} />
+                </View>
+                <View style={styles.previewSparkCell}>
+                  <View style={styles.previewSparkHeader}>
+                    <Text style={styles.previewSparkTitle}>CPU</Text>
+                    <Text style={[styles.previewSparkVal, { color: '#60A5FA' }]}>18%</Text>
+                  </View>
+                  <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(96,165,250,0.34)' }]} />
+                </View>
+                <View style={styles.previewSparkCell}>
+                  <View style={styles.previewSparkHeader}>
+                    <Text style={styles.previewSparkTitle}>NET</Text>
+                    <Text style={[styles.previewSparkVal, { color: '#FFBD47' }]}>↓6.4M/s</Text>
+                  </View>
+                  <View style={[styles.previewSparkTrack, { backgroundColor: 'rgba(251,191,36,0.34)' }]} />
+                </View>
               </View>
             ) : null}
           </View>
@@ -587,11 +605,30 @@ const styles = StyleSheet.create({
   },
   previewSparkRow: {
     flexDirection: 'row',
-    gap: 6,
-    height: 10,
+    gap: 8,
+  },
+  previewSparkCell: {
+    flex: 1,
+    gap: 2,
+  },
+  previewSparkHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  previewSparkTitle: {
+    color: 'rgba(255,255,255,0.55)',
+    fontSize: 8,
+    fontWeight: '600',
+    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace' }),
+  },
+  previewSparkVal: {
+    fontSize: 8,
+    fontWeight: '700',
+    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace' }),
   },
   previewSparkTrack: {
-    flex: 1,
+    height: 10,
     borderRadius: 3,
   },
   previewCaption: {

@@ -24,12 +24,14 @@ private final class PerfHudSparklineView: UIView {
   }
 
   override func draw(_ rect: CGRect) {
-    guard values.count >= 2 else { return }
-    let barCount = min(values.count, 20)
-    let slice = Array(values.suffix(barCount))
+    guard values.count >= 2, rect.width > 2 else { return }
+    let minBarWidth: CGFloat = 1.5
     let gap: CGFloat = 1.5
+    let maxFit = max(2, Int((rect.width + gap) / (minBarWidth + gap)))
+    let barCount = min(values.count, min(20, maxFit))
+    let slice = Array(values.suffix(barCount))
     let totalGap = gap * CGFloat(max(0, barCount - 1))
-    let barWidth = max(1.5, (rect.width - totalGap) / CGFloat(barCount))
+    let barWidth = max(1.0, (rect.width - totalGap) / CGFloat(barCount))
 
     for (idx, val) in slice.enumerated() {
       let ratio = CGFloat(min(1.0, max(0.08, val / maxScale)))
@@ -160,6 +162,8 @@ private final class PerfHudMetricChipView: UIView {
   private let label = UILabel()
   private let ecgView = PerfHudEcgWaveformView()
   private var ecgHeightConstraint: NSLayoutConstraint!
+  private var leadingPadConstraint: NSLayoutConstraint!
+  private var trailingPadConstraint: NSLayoutConstraint!
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -175,7 +179,7 @@ private final class PerfHudMetricChipView: UIView {
     addSubview(stack)
 
     label.adjustsFontSizeToFitWidth = true
-    label.minimumScaleFactor = 0.76
+    label.minimumScaleFactor = 0.72
     label.lineBreakMode = .byClipping
     label.textAlignment = .center
     stack.addArrangedSubview(label)
@@ -185,11 +189,13 @@ private final class PerfHudMetricChipView: UIView {
     ecgHeightConstraint.isActive = true
     stack.addArrangedSubview(ecgView)
 
+    leadingPadConstraint = stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1.5)
+    trailingPadConstraint = stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1.5)
     NSLayoutConstraint.activate([
       stack.topAnchor.constraint(equalTo: topAnchor, constant: 1.5),
       stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1.5),
-      stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4.5),
-      stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4.5),
+      leadingPadConstraint,
+      trailingPadConstraint,
     ])
   }
 
@@ -216,6 +222,10 @@ private final class PerfHudMetricChipView: UIView {
     let isWarn = effectiveSev == .warn
     let isCrit = effectiveSev == .critical
     let isAlert = isWarn || isCrit
+
+    let hPad: CGFloat = isAlert ? 4.5 : 1.5
+    leadingPadConstraint.constant = hPad
+    trailingPadConstraint.constant = -hPad
 
     label.textAlignment = textAlignment
 
@@ -289,6 +299,13 @@ private final class PerfHudMetricChipView: UIView {
   }
 }
 
+private struct PerfHudSparkCell {
+  let container: UIView
+  let valueLabel: UILabel
+  let peakLabel: UILabel
+  let sparkView: PerfHudSparklineView
+}
+
 final class PerfHudOverlayView: UIView {
   private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
   private let bgOverlay = UIView()
@@ -298,6 +315,9 @@ final class PerfHudOverlayView: UIView {
   private let fpsSpark = PerfHudSparklineView()
   private let cpuSpark = PerfHudSparklineView()
   private let netSpark = PerfHudSparklineView()
+  private var fpsSparkCell: PerfHudSparkCell!
+  private var cpuSparkCell: PerfHudSparkCell!
+  private var netSparkCell: PerfHudSparkCell!
   private let collapsedDot = UIView()
 
   private var config = PerfHudConfig()
@@ -351,10 +371,13 @@ final class PerfHudOverlayView: UIView {
     sparklineRow.alignment = .fill
     sparklineRow.distribution = .fillEqually
     sparklineRow.spacing = 8
-    sparklineRow.heightAnchor.constraint(equalToConstant: 18).isActive = true
-    sparklineRow.addArrangedSubview(makeSparkContainer(title: "FPS", view: fpsSpark))
-    sparklineRow.addArrangedSubview(makeSparkContainer(title: "CPU", view: cpuSpark))
-    sparklineRow.addArrangedSubview(makeSparkContainer(title: "NET", view: netSpark))
+    sparklineRow.heightAnchor.constraint(equalToConstant: 27).isActive = true
+    fpsSparkCell = makeSparkCell(title: "FPS", view: fpsSpark)
+    cpuSparkCell = makeSparkCell(title: "CPU", view: cpuSpark)
+    netSparkCell = makeSparkCell(title: "NET", view: netSpark)
+    sparklineRow.addArrangedSubview(fpsSparkCell.container)
+    sparklineRow.addArrangedSubview(cpuSparkCell.container)
+    sparklineRow.addArrangedSubview(netSparkCell.container)
     contentStack.addArrangedSubview(sparklineRow)
 
     collapsedDot.translatesAutoresizingMaskIntoConstraints = false
@@ -404,26 +427,72 @@ final class PerfHudOverlayView: UIView {
     singleTapGesture?.require(toFail: gesture)
   }
 
-  private func makeSparkContainer(title: String, view: PerfHudSparklineView) -> UIView {
+  private func makeSparkCell(title: String, view: PerfHudSparklineView) -> PerfHudSparkCell {
     let wrap = UIView()
-    let lbl = UILabel()
-    lbl.text = title
-    lbl.font = .monospacedSystemFont(ofSize: 8.5, weight: .semibold)
-    lbl.textColor = UIColor.white.withAlphaComponent(0.55)
-    lbl.translatesAutoresizingMaskIntoConstraints = false
+    wrap.isUserInteractionEnabled = false
+
+    let headerRow = UIStackView()
+    headerRow.axis = .horizontal
+    headerRow.alignment = .center
+    headerRow.distribution = .fill
+    headerRow.spacing = 2
+    headerRow.translatesAutoresizingMaskIntoConstraints = false
+    headerRow.isUserInteractionEnabled = false
+
+    let titleLbl = UILabel()
+    titleLbl.text = title
+    titleLbl.font = .monospacedSystemFont(ofSize: 7.5, weight: .semibold)
+    titleLbl.textColor = UIColor.white.withAlphaComponent(0.55)
+    titleLbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+    titleLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    let valueLbl = UILabel()
+    valueLbl.text = "—"
+    valueLbl.font = .monospacedSystemFont(ofSize: 7.5, weight: .bold)
+    valueLbl.textColor = UIColor.white.withAlphaComponent(0.90)
+    valueLbl.textAlignment = .right
+    valueLbl.adjustsFontSizeToFitWidth = true
+    valueLbl.minimumScaleFactor = 0.78
+    valueLbl.lineBreakMode = .byClipping
+    valueLbl.setContentHuggingPriority(.required, for: .horizontal)
+    valueLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+    headerRow.addArrangedSubview(titleLbl)
+    headerRow.addArrangedSubview(valueLbl)
+
+    let barRow = UIStackView()
+    barRow.axis = .horizontal
+    barRow.alignment = .fill
+    barRow.distribution = .fill
+    barRow.spacing = 3
+    barRow.translatesAutoresizingMaskIntoConstraints = false
+    barRow.isUserInteractionEnabled = false
+
+    let peakLbl = UILabel()
+    peakLbl.font = .monospacedSystemFont(ofSize: 6.5, weight: .medium)
+    peakLbl.textColor = UIColor.white.withAlphaComponent(0.52)
+    peakLbl.textAlignment = .left
+    peakLbl.isHidden = true
+    peakLbl.setContentHuggingPriority(.required, for: .horizontal)
+    peakLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+
     view.translatesAutoresizingMaskIntoConstraints = false
-    wrap.addSubview(lbl)
-    wrap.addSubview(view)
+    barRow.addArrangedSubview(peakLbl)
+    barRow.addArrangedSubview(view)
+
+    wrap.addSubview(headerRow)
+    wrap.addSubview(barRow)
     NSLayoutConstraint.activate([
-      lbl.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
-      lbl.centerYAnchor.constraint(equalTo: wrap.centerYAnchor),
-      lbl.widthAnchor.constraint(equalToConstant: 20),
-      view.leadingAnchor.constraint(equalTo: lbl.trailingAnchor, constant: 2),
-      view.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
-      view.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 1),
-      view.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -1),
+      headerRow.topAnchor.constraint(equalTo: wrap.topAnchor),
+      headerRow.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+      headerRow.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+      headerRow.heightAnchor.constraint(equalToConstant: 11),
+      barRow.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 2),
+      barRow.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+      barRow.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+      barRow.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
     ])
-    return wrap
+    return PerfHudSparkCell(container: wrap, valueLabel: valueLbl, peakLabel: peakLbl, sparkView: view)
   }
 
   @objc private func handleTap() {
@@ -539,8 +608,8 @@ final class PerfHudOverlayView: UIView {
       metricsRow.removeArrangedSubview(view)
       view.removeFromSuperview()
     }
-    metricsRow.distribution = isStrip ? .fillEqually : .fill
-    metricsRow.spacing = isStrip ? 4 : (config.size == "sm" ? 5 : 6)
+    metricsRow.distribution = isStrip ? .fillEqually : (isCard ? .equalSpacing : .fill)
+    metricsRow.spacing = isStrip ? 4 : (isCard ? 4 : (config.size == "sm" ? 5 : 6))
 
     for key in visibleMetrics {
       let chip = PerfHudMetricChipView()
@@ -571,10 +640,30 @@ final class PerfHudOverlayView: UIView {
       let cpuHist = histories["cpu"] ?? []
       let dlHist = histories["net"] ?? []
       let fpsMax = Double(max(60, lastSample.targetFps ?? 60))
-      let netMax = max(256 * 1024, dlHist.max() ?? 256 * 1024)
-      fpsSpark.update(values: fpsHist, maxScale: fpsMax, color: sparkColor(for: severity(for: "fps"), fallback: UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1)))
-      cpuSpark.update(values: cpuHist, maxScale: 100, color: sparkColor(for: severity(for: "cpu"), fallback: UIColor(red: 0.38, green: 0.70, blue: 1.0, alpha: 1)))
-      netSpark.update(values: dlHist, maxScale: netMax, color: sparkColor(for: severity(for: "net"), fallback: UIColor(red: 0.98, green: 0.75, blue: 0.28, alpha: 1)))
+      let netPeak = dlHist.max() ?? 0
+      let netMax = max(256 * 1024, netPeak)
+      let fpsColor = sparkColor(for: severity(for: "fps"), fallback: UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1))
+      let cpuColor = sparkColor(for: severity(for: "cpu"), fallback: UIColor(red: 0.38, green: 0.70, blue: 1.0, alpha: 1))
+      let netColor = sparkColor(for: severity(for: "net"), fallback: UIColor(red: 0.98, green: 0.75, blue: 0.28, alpha: 1))
+
+      fpsSparkCell.valueLabel.text = PerfHudFormat.valueText(for: "fps", sample: lastSample)
+      fpsSparkCell.valueLabel.textColor = fpsColor
+      fpsSpark.update(values: fpsHist, maxScale: fpsMax, color: fpsColor)
+
+      cpuSparkCell.valueLabel.text = PerfHudFormat.valueText(for: "cpu", sample: lastSample)
+      cpuSparkCell.valueLabel.textColor = cpuColor
+      cpuSpark.update(values: cpuHist, maxScale: 100, color: cpuColor)
+
+      let dlBps = max(0, lastSample.downloadBps)
+      netSparkCell.valueLabel.text = "↓\(PerfHudFormat.speedCompact(dlBps))/s"
+      netSparkCell.valueLabel.textColor = dlBps > 0 ? netColor : netColor.withAlphaComponent(0.62)
+      if netPeak > 0 {
+        netSparkCell.peakLabel.isHidden = false
+        netSparkCell.peakLabel.text = "峰\(PerfHudFormat.speedCompact(Int64(netPeak.rounded())))"
+      } else {
+        netSparkCell.peakLabel.isHidden = true
+      }
+      netSpark.update(values: dlHist, maxScale: netMax, color: netColor)
     }
   }
 

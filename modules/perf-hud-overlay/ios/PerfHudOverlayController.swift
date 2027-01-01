@@ -297,12 +297,12 @@ final class PerfHudOverlayController {
     } else {
       let visibleCount = config.onlyShowOnAlert ? max(1, hudView.activeAlertCount) : config.metrics.count
       let hasAlerts = hudView.activeAlertCount > 0
-      let extraH: CGFloat = hasAlerts ? 16 : 0
+      let extraH: CGFloat = hasAlerts ? 18 : 0
       let maxWidth = max(140, bounds.width - insets.left - insets.right - edgeMargin * 2)
       let isCard = config.layout == "card" && !config.onlyShowOnAlert
       let desiredWidth: CGFloat = {
         if isCard {
-          return min(maxWidth, config.size == "lg" ? 316 : (config.size == "sm" ? 250 : 284))
+          return min(maxWidth, config.size == "lg" ? 352 : (config.size == "sm" ? 276 : 318))
         }
         let perItem: CGFloat = config.showLabels ? (hasAlerts ? 66 : 60) : (hasAlerts ? 48 : 42)
         let estimated = CGFloat(visibleCount) * perItem + 24
@@ -310,7 +310,7 @@ final class PerfHudOverlayController {
       }()
       let height: CGFloat = {
         if isCard {
-          return (config.size == "lg" ? 58 : (config.size == "sm" ? 48 : 52)) + extraH
+          return (config.size == "lg" ? 68 : (config.size == "sm" ? 56 : 62)) + extraH
         }
         return (config.size == "lg" ? 34 : (config.size == "sm" ? 26 : 30)) + extraH
       }()

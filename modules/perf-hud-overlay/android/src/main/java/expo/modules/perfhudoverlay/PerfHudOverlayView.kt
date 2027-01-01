@@ -37,12 +37,14 @@ private class PerfHudSparklineBarView(context: Context) : View(context) {
 
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
-    if (values.size < 2) return
-    val slice = values.takeLast(20)
-    val count = slice.size
+    if (values.size < 2 || width <= 2) return
+    val minBarWidth = dp(1.5f)
     val gap = dp(1.5f)
+    val maxFit = max(2, ((width + gap) / (minBarWidth + gap)).toInt())
+    val slice = values.takeLast(min(20, maxFit))
+    val count = slice.size
     val totalGap = gap * max(0, count - 1)
-    val barWidth = max(dp(1.5f), (width - totalGap) / count.toFloat())
+    val barWidth = max(dp(1f), (width - totalGap) / count.toFloat())
     val baseR = Color.red(barColor)
     val baseG = Color.green(barColor)
     val baseB = Color.blue(barColor)
@@ -147,12 +149,22 @@ private class PerfHudEcgWaveformView(context: Context) : View(context) {
     TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 }
 
+private class PerfHudSparkCell(
+  val container: LinearLayout,
+  val valueView: TextView,
+  val peakView: TextView,
+  val barView: PerfHudSparklineBarView,
+)
+
 class PerfHudOverlayView(context: Context) : LinearLayout(context) {
   private val metricsRow = LinearLayout(context)
   private val sparkRow = LinearLayout(context)
   private val fpsSpark = PerfHudSparklineBarView(context)
   private val cpuSpark = PerfHudSparklineBarView(context)
   private val netSpark = PerfHudSparklineBarView(context)
+  private val fpsSparkCell: PerfHudSparkCell
+  private val cpuSparkCell: PerfHudSparkCell
+  private val netSparkCell: PerfHudSparkCell
   private val collapsedDot = View(context)
   private val bgDrawable = GradientDrawable()
 
@@ -175,15 +187,18 @@ class PerfHudOverlayView(context: Context) : LinearLayout(context) {
 
     sparkRow.orientation = HORIZONTAL
     sparkRow.gravity = Gravity.CENTER_VERTICAL
-    val sparkParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(18f).toInt()).apply {
+    val sparkParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(27f).toInt()).apply {
       topMargin = dp(4f).toInt()
     }
-    sparkRow.addView(makeSparkCell("FPS", fpsSpark), LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-    sparkRow.addView(makeSparkCell("CPU", cpuSpark), LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-      marginStart = dp(6f).toInt()
+    fpsSparkCell = makeSparkCell("FPS", fpsSpark)
+    cpuSparkCell = makeSparkCell("CPU", cpuSpark)
+    netSparkCell = makeSparkCell("NET", netSpark)
+    sparkRow.addView(fpsSparkCell.container, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+    sparkRow.addView(cpuSparkCell.container, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+      marginStart = dp(8f).toInt()
     })
-    sparkRow.addView(makeSparkCell("NET", netSpark), LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-      marginStart = dp(6f).toInt()
+    sparkRow.addView(netSparkCell.container, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+      marginStart = dp(8f).toInt()
     })
     addView(sparkRow, sparkParams)
 
@@ -195,20 +210,57 @@ class PerfHudOverlayView(context: Context) : LinearLayout(context) {
     addView(collapsedDot, LayoutParams(dp(7f).toInt(), dp(7f).toInt()))
   }
 
-  private fun makeSparkCell(label: String, barView: PerfHudSparklineBarView): LinearLayout {
-    return LinearLayout(context).apply {
+  private fun makeSparkCell(label: String, barView: PerfHudSparklineBarView): PerfHudSparkCell {
+    val header = LinearLayout(context).apply {
       orientation = HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      val tv = TextView(context).apply {
-        text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
-        typeface = Typeface.MONOSPACE
-        setTextColor(Color.argb(145, 255, 255, 255))
-        layoutParams = LayoutParams(dp(22f).toInt(), LayoutParams.WRAP_CONTENT)
-      }
-      addView(tv)
-      addView(barView, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
     }
+    val titleTv = TextView(context).apply {
+      text = label
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
+      typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+      setTextColor(Color.argb(145, 255, 255, 255))
+      maxLines = 1
+    }
+    val valueTv = TextView(context).apply {
+      text = "—"
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
+      typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+      fontFeatureSettings = "tnum"
+      setTextColor(Color.argb(230, 255, 255, 255))
+      gravity = Gravity.END
+      maxLines = 1
+    }
+    header.addView(titleTv, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+    header.addView(valueTv, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+      marginStart = dp(2f).toInt()
+    })
+
+    val barRow = LinearLayout(context).apply {
+      orientation = HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+    }
+    val peakTv = TextView(context).apply {
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 6.5f)
+      typeface = Typeface.MONOSPACE
+      fontFeatureSettings = "tnum"
+      setTextColor(Color.argb(135, 255, 255, 255))
+      maxLines = 1
+      visibility = GONE
+    }
+    barRow.addView(peakTv, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+      marginEnd = dp(3f).toInt()
+    })
+    barRow.addView(barView, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+
+    val container = LinearLayout(context).apply {
+      orientation = VERTICAL
+      addView(header, LayoutParams(LayoutParams.MATCH_PARENT, dp(11f).toInt()))
+      addView(barRow, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+        topMargin = dp(2f).toInt()
+      })
+    }
+    return PerfHudSparkCell(container, valueTv, peakTv, barView)
   }
 
   fun apply(
@@ -337,10 +389,32 @@ class PerfHudOverlayView(context: Context) : LinearLayout(context) {
     sparkRow.visibility = if (isCard) VISIBLE else GONE
     if (isCard) {
       val fpsMax = max(60.0, (sample.targetFps ?: 60).toDouble())
-      val netMax = max(256.0 * 1024.0, bundle.dlHistory.maxOrNull() ?: 0.0)
-      fpsSpark.update(bundle.fpsHistory, fpsMax, sparkColorFor(sevOf("fps"), Color.parseColor("#4ADE80")))
-      cpuSpark.update(bundle.cpuHistory, 100.0, sparkColorFor(sevOf("cpu"), Color.parseColor("#60A5FA")))
-      netSpark.update(bundle.dlHistory, netMax, sparkColorFor(sevOf("net"), Color.parseColor("#FBBF24")))
+      val netPeak = bundle.dlHistory.maxOrNull() ?: 0.0
+      val netMax = max(256.0 * 1024.0, netPeak)
+      val fpsColor = sparkColorFor(sevOf("fps"), Color.parseColor("#4ADE80"))
+      val cpuColor = sparkColorFor(sevOf("cpu"), Color.parseColor("#60A5FA"))
+      val netColor = sparkColorFor(sevOf("net"), Color.parseColor("#FBBF24"))
+
+      fpsSparkCell.valueView.text = PerfHudFormat.valueText("fps", sample)
+      fpsSparkCell.valueView.setTextColor(fpsColor)
+      fpsSpark.update(bundle.fpsHistory, fpsMax, fpsColor)
+
+      cpuSparkCell.valueView.text = PerfHudFormat.valueText("cpu", sample)
+      cpuSparkCell.valueView.setTextColor(cpuColor)
+      cpuSpark.update(bundle.cpuHistory, 100.0, cpuColor)
+
+      val dlBps = max(0L, sample.downloadBps)
+      netSparkCell.valueView.text = "↓${PerfHudFormat.speedCompact(dlBps)}/s"
+      netSparkCell.valueView.setTextColor(
+        if (dlBps > 0L) netColor else Color.argb(160, Color.red(netColor), Color.green(netColor), Color.blue(netColor))
+      )
+      if (netPeak > 0.0) {
+        netSparkCell.peakView.visibility = VISIBLE
+        netSparkCell.peakView.text = "峰${PerfHudFormat.speedCompact(Math.round(netPeak))}"
+      } else {
+        netSparkCell.peakView.visibility = GONE
+      }
+      netSpark.update(bundle.dlHistory, netMax, netColor)
     }
   }
 
