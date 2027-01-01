@@ -27,7 +27,7 @@ public class AppIconSwitcherModule: Module {
         if current == normalizedName {
           promise.resolve([
             "ok": true,
-            "iconName": normalizedName ?? NSNull(),
+            "iconName": Self.boxedIconName(normalizedName),
           ])
           return
         }
@@ -35,7 +35,7 @@ public class AppIconSwitcherModule: Module {
         guard application.supportsAlternateIcons else {
           promise.resolve([
             "ok": false,
-            "iconName": current ?? NSNull(),
+            "iconName": Self.boxedIconName(current),
             "error": "Alternate app icons are not supported on this device",
           ])
           return
@@ -45,18 +45,25 @@ public class AppIconSwitcherModule: Module {
           if let error {
             promise.resolve([
               "ok": false,
-              "iconName": application.alternateIconName ?? NSNull(),
+              "iconName": Self.boxedIconName(application.alternateIconName),
               "error": error.localizedDescription,
             ])
           } else {
             promise.resolve([
               "ok": true,
-              "iconName": normalizedName ?? NSNull(),
+              "iconName": Self.boxedIconName(normalizedName),
             ])
           }
         }
       }
     }
+  }
+
+  private static func boxedIconName(_ name: String?) -> Any {
+    if let name {
+      return name
+    }
+    return NSNull()
   }
 
   private static func runOnMainSync<T>(_ block: () -> T) -> T {
