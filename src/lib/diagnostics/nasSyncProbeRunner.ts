@@ -82,6 +82,7 @@ interface RawSynoItem {
   time?: number;
   type?: string;
   folder_id?: number;
+  owner_user_id?: number;
   additional?: {
     rating?: number;
   };
@@ -580,44 +581,72 @@ async function runP4PersonalFolderFilter(ctx: ProbeExecutionContext): Promise<Pr
 
   let targetFolderId: number | null = null;
   let targetFolderBaseCount: number | null = null;
+  let targetFolderHasRated = false;
+  let fallbackFolderId: number | null = null;
+  let fallbackFolderBaseCount: number | null = null;
+  let scannedCount = 0;
   try {
+    const inspectCandidateFolder = async (fid: number): Promise<boolean> => {
+      if (scannedCount >= 40) return false;
+      scannedCount += 1;
+      const c = await callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: '1',
+        method: 'count',
+        folder_id: String(fid),
+      });
+      if (!c.success || typeof c.data?.count !== 'number' || c.data.count <= 0) {
+        return false;
+      }
+      if (fallbackFolderId === null) {
+        fallbackFolderId = fid;
+        fallbackFolderBaseCount = c.data.count;
+      }
+      const rc = await callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vList,
+        method: 'count_with_filter',
+        folder: JSON.stringify([fid]),
+        rating: '[1,2,3,4,5]',
+      });
+      if (rc.success && typeof rc.data?.count === 'number' && rc.data.count > 0) {
+        targetFolderId = fid;
+        targetFolderBaseCount = c.data.count;
+        targetFolderHasRated = true;
+        return true;
+      }
+      return false;
+    };
+
     const rootFolders = await listNasPhotoFolders(ctx.cfg, ctx.sid, {
       space: 'personal',
       parentId: 0,
       limit: 30,
     });
     for (const folder of rootFolders) {
-      const c = await callSyno<{ count?: number }>(ctx, {
-        api: 'SYNO.Foto.Browse.Item',
-        version: '1',
-        method: 'count',
-        folder_id: String(folder.id),
-      });
-      if (c.success && typeof c.data?.count === 'number' && c.data.count > 0) {
-        targetFolderId = folder.id;
-        targetFolderBaseCount = c.data.count;
-        break;
-      }
-      // 深入一层寻找有直接文件的子目录
+      if (await inspectCandidateFolder(folder.id)) break;
       const sub = await listNasPhotoFolders(ctx.cfg, ctx.sid, {
         space: 'personal',
         parentId: folder.id,
         limit: 15,
       });
       for (const child of sub) {
-        const sc = await callSyno<{ count?: number }>(ctx, {
-          api: 'SYNO.Foto.Browse.Item',
-          version: '1',
-          method: 'count',
-          folder_id: String(child.id),
+        if (await inspectCandidateFolder(child.id)) break;
+        const grand = await listNasPhotoFolders(ctx.cfg, ctx.sid, {
+          space: 'personal',
+          parentId: child.id,
+          limit: 10,
         });
-        if (sc.success && typeof sc.data?.count === 'number' && sc.data.count > 0) {
-          targetFolderId = child.id;
-          targetFolderBaseCount = sc.data.count;
-          break;
+        for (const leaf of grand) {
+          if (await inspectCandidateFolder(leaf.id)) break;
         }
+        if (targetFolderId !== null) break;
       }
       if (targetFolderId !== null) break;
+    }
+    if (targetFolderId === null && fallbackFolderId !== null) {
+      targetFolderId = fallbackFolderId;
+      targetFolderBaseCount = fallbackFolderBaseCount;
     }
   } catch (err) {
     const info = formatErrorInfo(err);
@@ -638,9 +667,9 @@ async function runP4PersonalFolderFilter(ctx: ProbeExecutionContext): Promise<Pr
       id: 'P4_personal_folder_filter',
       title: getStepMeta('P4_personal_folder_filter').title,
       status: 'skipped',
-      summary: '个人空间未找到直接包含文件的样本目录（前 2 层）',
+      summary: '个人空间未找到直接包含文件的样本目录（前 3 层）',
       durationMs: Date.now() - startedAt,
-      details: {},
+      details: { scannedCount },
     };
   }
 
@@ -673,7 +702,7 @@ async function runP4PersonalFolderFilter(ctx: ProbeExecutionContext): Promise<Pr
       folder: folderJson,
       rating: '[1,2,3,4,5]',
       offset: '0',
-      limit: '20',
+      limit: '25',
       additional: '["rating"]',
     }),
   ]);
@@ -691,9 +720,11 @@ async function runP4PersonalFolderFilter(ctx: ProbeExecutionContext): Promise<Pr
       ? unratedCount.data.count
       : null;
   const sampleItems = ratedSample.data?.list ?? [];
+  const sampleDist = summarizeRatingDistribution(sampleItems.map(extractItemRating));
   const allMatchFolder = sampleItems.every(
     (it) => it.folder_id === undefined || it.folder_id === targetFolderId,
   );
+  const allRatedValid = sampleDist.mismatchAgainst([1, 2, 3, 4, 5]) === 0;
   const baseMatches = filterAllVal !== null && filterAllVal === targetFolderBaseCount;
   const sumMatches =
     ratedVal !== null &&
@@ -703,31 +734,30 @@ async function runP4PersonalFolderFilter(ctx: ProbeExecutionContext): Promise<Pr
 
   const status: ProbeStepResult['status'] = !ratedSample.success
     ? 'fail'
-    : baseMatches && allMatchFolder
-      ? sumMatches || !unratedCount.success
-        ? 'pass'
-        : 'warn'
+    : baseMatches && allMatchFolder && allRatedValid && sumMatches
+      ? 'pass'
       : 'warn';
 
   return {
     id: 'P4_personal_folder_filter',
     title: getStepMeta('P4_personal_folder_filter').title,
     status,
-    summary: `folder=[${targetFolderId}] 原数=${targetFolderBaseCount} · filter全=${filterAllVal ?? '?'} · 已标=${ratedVal ?? '?'} · 0★=${unratedVal ?? '不支持'}`,
+    summary: `folder=[${targetFolderId}] 原数=${targetFolderBaseCount} · filter全=${filterAllVal ?? '?'} · 已标=${ratedVal ?? '?'} · 0★=${unratedVal ?? '?'} · 含标星样本=${targetFolderHasRated}`,
     durationMs: Date.now() - startedAt,
     details: {
       folderId: targetFolderId,
+      scannedCount,
+      foundRatedFolder: targetFolderHasRated,
       baseCount: targetFolderBaseCount,
       filterAllCount: filterAllVal,
       ratedCount: ratedVal,
       unratedCount: unratedVal,
-      unratedOk: unratedCount.success,
-      unratedError: unratedCount.success ? null : summarizeApiError(unratedCount),
       ratedSampleLen: sampleItems.length,
       allMatchFolder,
+      allRatedValid,
       baseMatches,
       sumMatches,
-      ratedSampleByStar: summarizeRatingDistribution(sampleItems.map(extractItemRating)).byStar,
+      ratedSampleByStar: sampleDist.byStar,
     },
   };
 }
@@ -893,8 +923,37 @@ async function ensureFirstAlbum(ctx: ProbeExecutionContext): Promise<void> {
 async function runP6AlbumFilterCompat(ctx: ProbeExecutionContext): Promise<ProbeStepResult> {
   const startedAt = Date.now();
   await ensureApiInfo(ctx);
-  await ensureFirstAlbum(ctx);
-  if (!ctx.firstAlbum) {
+  const vList = pickPreferredVersion(ctx.apiInfo, 'SYNO.Foto.Browse.Item', 2, 2);
+  const vBrowse = pickPreferredVersion(ctx.apiInfo, 'SYNO.Foto.Browse.Item', 4, 2);
+
+  let albums: { id: number; itemCount: number; type?: string; shared?: boolean; hasPassphrase: boolean }[] = [];
+  try {
+    const rawAlbums = await listNasPersonalAlbums(ctx.cfg, ctx.sid, { offset: 0, limit: 100 });
+    albums = rawAlbums
+      .filter((a) => a.itemCount > 0)
+      .sort((a, b) => b.itemCount - a.itemCount)
+      .map((a) => ({
+        id: a.id,
+        itemCount: a.itemCount,
+        type: a.type,
+        shared: a.shared,
+        hasPassphrase: Boolean(a.passphrase),
+      }));
+  } catch (err) {
+    const info = formatErrorInfo(err);
+    return {
+      id: 'P6_album_filter_compat',
+      title: getStepMeta('P6_album_filter_compat').title,
+      status: 'fail',
+      summary: `获取相册列表失败：${info.detail}`,
+      durationMs: Date.now() - startedAt,
+      errorCode: info.code,
+      errorDetail: info.detail,
+      details: {},
+    };
+  }
+
+  if (albums.length === 0) {
     return {
       id: 'P6_album_filter_compat',
       title: getStepMeta('P6_album_filter_compat').title,
@@ -904,10 +963,14 @@ async function runP6AlbumFilterCompat(ctx: ProbeExecutionContext): Promise<Probe
       details: {},
     };
   }
-  const vList = pickPreferredVersion(ctx.apiInfo, 'SYNO.Foto.Browse.Item', 2, 2);
-  const albumIdStr = String(ctx.firstAlbum.id);
 
-  // 先确认全库已标星数（用于判定是否被静默忽略退化为全库）
+  const largestCond = albums.find((a) => a.type === 'condition') ?? null;
+  const largestNormal = albums.find((a) => a.type === 'normal') ?? null;
+  const targets = [largestCond, largestNormal].filter(
+    (a): a is NonNullable<typeof a> => a !== null,
+  );
+  if (targets.length === 0) targets.push(albums[0]);
+
   if (ctx.personalRatedCount === null) {
     const g = await callSyno<{ count?: number }>(ctx, {
       api: 'SYNO.Foto.Browse.Item',
@@ -919,59 +982,170 @@ async function runP6AlbumFilterCompat(ctx: ProbeExecutionContext): Promise<Probe
       g.success && typeof g.data?.count === 'number' ? g.data.count : null;
   }
 
-  const [countRes, listRes] = await Promise.all([
-    callSyno<{ count?: number }>(ctx, {
-      api: 'SYNO.Foto.Browse.Item',
-      version: vList,
-      method: 'count_with_filter',
-      album_id: albumIdStr,
-      rating: '[1,2,3,4,5]',
-    }),
-    callSyno<{ list?: RawSynoItem[] }>(ctx, {
-      api: 'SYNO.Foto.Browse.Item',
-      version: vList,
-      method: 'list_with_filter',
-      album_id: albumIdStr,
-      rating: '[1,2,3,4,5]',
-      offset: '0',
-      limit: '15',
-      additional: '["rating"]',
-    }),
-  ]);
-
-  const compat = evaluateAlbumFilterCompatibility({
-    albumItemCount: ctx.firstAlbum.itemCount,
-    globalRatedCount: ctx.personalRatedCount,
-    success: countRes.success || listRes.success,
-    albumProbeCount:
-      countRes.success && typeof countRes.data?.count === 'number'
-        ? countRes.data.count
-        : null,
-    sampleItemCount: listRes.data?.list?.length ?? 0,
-    errorCode: !countRes.success ? countRes.error?.code : listRes.error?.code,
+  // 取全局已标星样本 ID（前 50），用于判断返回项是否与全库重合（被忽略）
+  const globalSampleRes = await callSyno<{ list?: RawSynoItem[] }>(ctx, {
+    api: 'SYNO.Foto.Browse.Item',
+    version: vList,
+    method: 'list_with_filter',
+    rating: '[1,2,3,4,5]',
+    offset: '0',
+    limit: '50',
+    sort_by: 'takentime',
+    sort_direction: 'desc',
+    additional: '["rating"]',
   });
+  const globalSampleIds = new Set(
+    (globalSampleRes.data?.list ?? []).map((it) => it.id).filter((id): id is number => typeof id === 'number'),
+  );
 
-  const status: ProbeStepResult['status'] =
-    compat.verdict === 'error_rejected'
-      ? 'unsupported'
-      : compat.verdict === 'silently_ignored_global'
-        ? 'warn'
-        : compat.verdict === 'scoped_or_supported'
-          ? 'pass'
-          : 'warn';
+  const probeOneAlbum = async (album: typeof albums[number]) => {
+    const aid = String(album.id);
+    const [
+      baseAlbumCount,
+      filterNoRatingCount,
+      filterRatedCount,
+      filterUnratedCount,
+      filterArrayAlbumCount,
+      filterRatedList,
+      browseDescSample,
+    ] = await Promise.all([
+      callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: '1',
+        method: 'count',
+        album_id: aid,
+      }),
+      callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vList,
+        method: 'count_with_filter',
+        album_id: aid,
+      }),
+      callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vList,
+        method: 'count_with_filter',
+        album_id: aid,
+        rating: '[1,2,3,4,5]',
+      }),
+      callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vList,
+        method: 'count_with_filter',
+        album_id: aid,
+        rating: '[0]',
+      }),
+      callSyno<{ count?: number }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vList,
+        method: 'count_with_filter',
+        album: JSON.stringify([album.id]),
+        rating: '[1,2,3,4,5]',
+      }),
+      callSyno<{ list?: RawSynoItem[] }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vList,
+        method: 'list_with_filter',
+        album_id: aid,
+        rating: '[1,2,3,4,5]',
+        offset: '0',
+        limit: '30',
+        sort_by: 'takentime',
+        sort_direction: 'desc',
+        additional: '["rating"]',
+      }),
+      callSyno<{ list?: RawSynoItem[] }>(ctx, {
+        api: 'SYNO.Foto.Browse.Item',
+        version: vBrowse,
+        method: 'list',
+        album_id: aid,
+        offset: '0',
+        limit: '500',
+        sort_by: 'takentime',
+        sort_direction: 'desc',
+        additional: '["rating"]',
+      }),
+    ]);
+
+    const ratedItems = filterRatedList.data?.list ?? [];
+    const ratedIds = ratedItems.map((it) => it.id).filter((id): id is number => typeof id === 'number');
+    const uniqueRatedIds = new Set(ratedIds);
+    const browseIds = new Set(
+      (browseDescSample.data?.list ?? [])
+        .map((it) => it.id)
+        .filter((id): id is number => typeof id === 'number'),
+    );
+    const ownerZeroCount = ratedItems.filter((it) => it.owner_user_id === 0).length;
+    const ownerNonZeroCount = ratedItems.filter(
+      (it) => typeof it.owner_user_id === 'number' && it.owner_user_id > 0,
+    ).length;
+    const uniqueFolderIds = new Set(
+      ratedItems.map((it) => it.folder_id).filter((id): id is number => typeof id === 'number'),
+    );
+    const inGlobalTop50 = ratedIds.filter((id) => globalSampleIds.has(id)).length;
+    const inBrowseTop500 = ratedIds.filter((id) => browseIds.has(id)).length;
+    const ratedProbeCount =
+      filterRatedCount.success && typeof filterRatedCount.data?.count === 'number'
+        ? filterRatedCount.data.count
+        : null;
+    const compat = evaluateAlbumFilterCompatibility({
+      albumItemCount: album.itemCount,
+      globalRatedCount: ctx.personalRatedCount,
+      success: filterRatedCount.success || filterRatedList.success,
+      albumProbeCount: ratedProbeCount,
+      sampleItemCount: ratedItems.length,
+      errorCode: !filterRatedCount.success
+        ? filterRatedCount.error?.code
+        : filterRatedList.error?.code,
+    });
+
+    return {
+      album,
+      baseAlbumCount: baseAlbumCount.success ? baseAlbumCount.data?.count ?? null : summarizeApiError(baseAlbumCount),
+      filterNoRatingCount: filterNoRatingCount.success
+        ? filterNoRatingCount.data?.count ?? null
+        : summarizeApiError(filterNoRatingCount),
+      filterRatedCount: filterRatedCount.success
+        ? filterRatedCount.data?.count ?? null
+        : summarizeApiError(filterRatedCount),
+      filterUnratedCount: filterUnratedCount.success
+        ? filterUnratedCount.data?.count ?? null
+        : summarizeApiError(filterUnratedCount),
+      filterArrayAlbumCount: filterArrayAlbumCount.success
+        ? filterArrayAlbumCount.data?.count ?? null
+        : summarizeApiError(filterArrayAlbumCount),
+      sampleStats: {
+        len: ratedItems.length,
+        uniqueIds: uniqueRatedIds.size,
+        ownerZeroCount,
+        ownerNonZeroCount,
+        uniqueFolderCount: uniqueFolderIds.size,
+        inGlobalTop50,
+        inBrowseTop500,
+        byStar: summarizeRatingDistribution(ratedItems.map(extractItemRating)).byStar,
+      },
+      compat,
+    };
+  };
+
+  const results = [];
+  for (const t of targets) {
+    results.push(await probeOneAlbum(t));
+  }
 
   return {
     id: 'P6_album_filter_compat',
     title: getStepMeta('P6_album_filter_compat').title,
-    status,
-    summary: `[${compat.verdict}] ${compat.reason}`,
+    status: results.some((r) => r.compat.verdict === 'inconclusive' || r.compat.verdict === 'silently_ignored_global')
+      ? 'warn'
+      : 'pass',
+    summary: `已深度对比 ${results.length} 个相册（含 condition/normal，全库已标=${ctx.personalRatedCount ?? '?'}）`,
     durationMs: Date.now() - startedAt,
     details: {
-      album: ctx.firstAlbum,
-      versionUsed: vList,
-      compat,
-      countError: countRes.success ? null : summarizeApiError(countRes),
-      listError: listRes.success ? null : summarizeApiError(listRes),
+      totalNonEmptyAlbums: albums.length,
+      globalRatedCount: ctx.personalRatedCount,
+      globalTotalCount: ctx.personalTotalCount,
+      results,
     },
   };
 }
@@ -1087,6 +1261,12 @@ async function runP8SyncShardsAudit(cfg: NasServerConfig): Promise<ProbeStepResu
               presetCount: parsedShard.cameraPresets.length,
               recentScopeCount: parsedShard.recentNasScopes.length,
               pendingRatingCount: parsedShard.pendingNasRatings?.length ?? 0,
+              pendingActiveCount: (parsedShard.pendingNasRatings ?? []).filter(
+                (p) => !(typeof p.clearedAt === 'number' && p.clearedAt >= p.updatedAt),
+              ).length,
+              pendingTombstoneCount: (parsedShard.pendingNasRatings ?? []).filter(
+                (p) => typeof p.clearedAt === 'number' && p.clearedAt >= p.updatedAt,
+              ).length,
               lastNasSession: formatSessionSummaryForLog(parsedShard.lastNasSession),
             }
           : {}),
@@ -1188,7 +1368,7 @@ async function runP9AlbumPagingBenchmark(
 async function runP10ConditionAlbums(ctx: ProbeExecutionContext): Promise<ProbeStepResult> {
   const startedAt = Date.now();
   await ensureApiInfo(ctx);
-  const vCond = pickPreferredVersion(ctx.apiInfo, 'SYNO.Foto.Browse.ConditionAlbum', 2, 1);
+  const vCond = pickPreferredVersion(ctx.apiInfo, 'SYNO.Foto.Browse.ConditionAlbum', 4, 2);
 
   const res = await callSyno<{ list?: RawAlbumEntry[] }>(ctx, {
     api: 'SYNO.Foto.Browse.ConditionAlbum',
@@ -1196,7 +1376,6 @@ async function runP10ConditionAlbums(ctx: ProbeExecutionContext): Promise<ProbeS
     method: 'list',
     offset: '0',
     limit: '50',
-    additional: '["condition"]',
   });
 
   if (!res.success) {
@@ -1228,21 +1407,138 @@ async function runP10ConditionAlbums(ctx: ProbeExecutionContext): Promise<ProbeS
       id: al.id,
       itemCount: al.item_count ?? 0,
       shared: Boolean(al.shared),
+      rowKeys: Object.keys(al).sort(),
       conditionKeys: condKeys,
       hasRatingRule,
     };
   });
 
+  // 尝试用 ConditionAlbum.get 读取首个条件相册的 condition 结构（只读、仅留键名与是否含 rating）
+  let getSample: Record<string, unknown> | null = null;
+  if (list[0]) {
+    const gRes = await callSyno<{ album?: RawAlbumEntry; list?: RawAlbumEntry[] }>(ctx, {
+      api: 'SYNO.Foto.Browse.ConditionAlbum',
+      version: vCond,
+      method: 'get',
+      id: String(list[0].id),
+    });
+    if (gRes.success && gRes.data) {
+      const target = gRes.data.album ?? gRes.data.list?.[0] ?? (gRes.data as unknown as RawAlbumEntry);
+      const cond = target?.condition;
+      getSample = {
+        ok: true,
+        rowKeys: target && typeof target === 'object' ? Object.keys(target).sort() : [],
+        conditionKeys:
+          cond && typeof cond === 'object' && !Array.isArray(cond)
+            ? Object.keys(cond as Record<string, unknown>).sort()
+            : [],
+        hasRatingRule:
+          cond && typeof cond === 'object'
+            ? JSON.stringify(cond).toLowerCase().includes('rating')
+            : false,
+      };
+    } else {
+      getSample = { ok: false, error: summarizeApiError(gRes) };
+    }
+  }
+
   return {
     id: 'P10_condition_albums',
     title: getStepMeta('P10_condition_albums').title,
     status: 'pass',
-    summary: `共 ${list.length} 个条件相册（前 5 个含 rating 规则 ${sampleShapes.filter((s) => s.hasRatingRule).length} 个）`,
+    summary: `共 ${list.length} 个条件相册（version=${vCond}，无 additional 参数）`,
     durationMs: Date.now() - startedAt,
     details: {
       versionUsed: vCond,
       totalReturned: list.length,
       sampleShapes,
+      getSample,
+    },
+  };
+}
+
+async function runP11ExactStarBreakdown(ctx: ProbeExecutionContext): Promise<ProbeStepResult> {
+  const startedAt = Date.now();
+  await ensureApiInfo(ctx);
+  const vList = pickPreferredVersion(ctx.apiInfo, 'SYNO.Foto.Browse.Item', 2, 2);
+
+  const [totalRes, allRatedRes, starResponses, twoStarSample] = await Promise.all([
+    callSyno<{ count?: number }>(ctx, {
+      api: 'SYNO.Foto.Browse.Item',
+      version: '1',
+      method: 'count',
+    }),
+    callSyno<{ count?: number }>(ctx, {
+      api: 'SYNO.Foto.Browse.Item',
+      version: vList,
+      method: 'count_with_filter',
+      rating: '[1,2,3,4,5]',
+    }),
+    Promise.all(
+      [0, 1, 2, 3, 4, 5].map((star) =>
+        callSyno<{ count?: number }>(ctx, {
+          api: 'SYNO.Foto.Browse.Item',
+          version: vList,
+          method: 'count_with_filter',
+          rating: JSON.stringify([star]),
+        }).then((r) => ({
+          star,
+          ok: r.success,
+          count: r.success && typeof r.data?.count === 'number' ? r.data.count : null,
+          ms: r.durationMs,
+        })),
+      ),
+    ),
+    callSyno<{ list?: RawSynoItem[] }>(ctx, {
+      api: 'SYNO.Foto.Browse.Item',
+      version: vList,
+      method: 'list_with_filter',
+      rating: '[2]',
+      offset: '0',
+      limit: '20',
+      additional: '["rating"]',
+    }),
+  ]);
+
+  const byStar: Record<string, number | null> = {};
+  let sumAll = 0;
+  let allOk = true;
+  for (const s of starResponses) {
+    byStar[String(s.star)] = s.count;
+    if (s.count === null) allOk = false;
+    else sumAll += s.count;
+  }
+  const totalCount =
+    totalRes.success && typeof totalRes.data?.count === 'number' ? totalRes.data.count : null;
+  const allRatedCount =
+    allRatedRes.success && typeof allRatedRes.data?.count === 'number'
+      ? allRatedRes.data.count
+      : null;
+  const twoStarDist = summarizeRatingDistribution(
+    (twoStarSample.data?.list ?? []).map(extractItemRating),
+  );
+  const exactTotalMatch = allOk && totalCount !== null && sumAll === totalCount;
+  const twoStarPure = twoStarSample.success && twoStarDist.mismatchAgainst([2]) === 0;
+
+  return {
+    id: 'P11_exact_star_breakdown',
+    title: getStepMeta('P11_exact_star_breakdown').title,
+    status: exactTotalMatch && twoStarPure ? 'pass' : 'warn',
+    summary: `0..5★ 求和=${sumAll} vs total=${totalCount ?? '?'}（2★=${byStar['2'] ?? '?'}，抽样纯2★=${twoStarPure}）`,
+    durationMs: Date.now() - startedAt,
+    details: {
+      totalCount,
+      allRatedCount,
+      byStar,
+      sumAll,
+      exactTotalMatch,
+      twoStarSampleLen: twoStarSample.data?.list?.length ?? 0,
+      twoStarSampleByStar: twoStarDist.byStar,
+      twoStarPure,
+      timingsMs: starResponses.reduce<Record<string, number>>((acc, s) => {
+        acc[String(s.star)] = s.ms;
+        return acc;
+      }, {}),
     },
   };
 }
@@ -1313,6 +1609,9 @@ export async function runNasSyncProbeSuite(
             break;
           case 'P10_condition_albums':
             result = await runP10ConditionAlbums(ctx);
+            break;
+          case 'P11_exact_star_breakdown':
+            result = await runP11ExactStarBreakdown(ctx);
             break;
         }
       } catch (err) {

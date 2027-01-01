@@ -14,7 +14,8 @@ export type ProbeStepId =
   | 'P7_search_filter_schema'
   | 'P8_sync_shards_audit'
   | 'P9_album_paging_benchmark'
-  | 'P10_condition_albums';
+  | 'P10_condition_albums'
+  | 'P11_exact_star_breakdown';
 
 export type ProbeStatus =
   | 'pending'
@@ -331,7 +332,13 @@ export const PROBE_STEP_CATALOG: readonly {
     id: 'P10_condition_albums',
     code: 'P10',
     title: '条件相册只读探测',
-    description: '检查 ConditionAlbum.list 数量与 rating 规则字段结构',
+    description: '检查 ConditionAlbum.list/get（不传非法 additional）数量与字段结构',
+  },
+  {
+    id: 'P11_exact_star_breakdown',
+    code: 'P11',
+    title: '全库 0★–5★ 精确分布核对',
+    description: '逐星级统计 count_with_filter 并抽样校验 2★ 真实存在性',
   },
 ];
 
