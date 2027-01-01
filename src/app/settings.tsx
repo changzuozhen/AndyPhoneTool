@@ -23,6 +23,7 @@ import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
+import { AppIconSettingsCard } from '@/components/settings/AppIconSettingsCard';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import type { HandoffApplySummary } from '@/lib/handoff/handoffRuntime';
@@ -106,6 +107,7 @@ import type { OverlayConfig, OverlayIntervalMs } from 'net-speed-overlay';
 
 type SettingsFilterKey =
   | 'all'
+  | 'appearance'
   | 'storage'
   | 'nas'
   | 'photo_cull'
@@ -131,6 +133,7 @@ const MONO_FONT = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
 const FILTER_PILLS: readonly { key: SettingsFilterKey; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
   { key: 'all', label: '全部', icon: 'apps-outline' },
+  { key: 'appearance', label: '外观与图标', icon: 'color-palette-outline' },
   { key: 'storage', label: '存储限额', icon: 'file-tray-stacked-outline' },
   { key: 'nas', label: '群晖 NAS', icon: 'server-outline' },
   { key: 'photo_cull', label: '相册整理', icon: 'images-outline' },
@@ -858,6 +861,17 @@ export default function GlobalSettingsScreen() {
                   <Text style={styles.handoffSecondaryBtnText}>扫码接收配置</Text>
                 </Pressable>
               </View>
+            </View>
+          ) : null}
+
+          {/* Section 0: 外观、图标与开机图 */}
+          {showSection('appearance') ? (
+            <View style={styles.section}>
+              <SectionHeader title="外观、图标与开机图" />
+              <AppIconSettingsCard
+                buildProvenance={buildProvenance}
+                onFeedback={showBanner}
+              />
             </View>
           ) : null}
 

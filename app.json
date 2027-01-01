@@ -29,7 +29,7 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#0F1117",
         "foregroundImage": "./src/assets/images/android-icon-foreground.png",
         "backgroundImage": "./src/assets/images/android-icon-background.png",
         "monochromeImage": "./src/assets/images/android-icon-monochrome.png"
@@ -52,6 +52,7 @@
       "./plugins/withIosDeploymentTarget.js",
       "./plugins/withBuildProvenance.js",
       "./plugins/withNetSpeedOverlay.js",
+      "./plugins/withAppIconThemes.js",
       [
         "expo-media-library",
         {

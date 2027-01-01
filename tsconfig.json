@@ -20,6 +20,9 @@
       ],
       "lan-handoff": [
         "./modules/lan-handoff/index.ts"
+      ],
+      "app-icon-switcher": [
+        "./modules/app-icon-switcher/index.ts"
       ]
     }
   },

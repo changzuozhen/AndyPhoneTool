@@ -770,6 +770,33 @@ export function classifyAsyncStorageEntry(
       };
     }
 
+    case 'andy_tool_app_icon_prefs_v1': {
+      const parsed = parseJsonSafe(rawValue);
+      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+      const theme =
+        obj?.selectedTheme === 'multitool' ||
+        obj?.selectedTheme === 'deck' ||
+        obj?.selectedTheme === 'prism' ||
+        obj?.selectedTheme === 'dial'
+          ? obj.selectedTheme
+          : 'dial';
+      const debugLabel = obj?.debugInfoMode === true ? '开' : '关';
+      return {
+        key,
+        title: '外观与桌面图标偏好',
+        moduleLabel: '首页与网速',
+        category: 'preferences_config',
+        bytes,
+        itemCount: obj ? Object.keys(obj).length : null,
+        summaryText: parsed.ok
+          ? `主题: ${theme} · 调试图标模式: ${debugLabel}`
+          : 'JSON 解析异常',
+        parseHealthy: parsed.ok,
+        canClearInL3: false,
+        protectedReason: '用户选择的品牌图标主题与调试图标开关偏好',
+      };
+    }
+
     case STORAGE_CACHE_POLICY_KEY: {
       const parsed = parseJsonSafe(rawValue);
       const policy = sanitizeStorageCachePolicy(parsed.value);
