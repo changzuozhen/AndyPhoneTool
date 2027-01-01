@@ -4,6 +4,7 @@
  * - 支持全库时间线（Browse.Item / Browse.Timeline）、文件夹目录树逐级下钻（Browse.Folder）与个人空间相册（Browse.Album）；
  * - 支持 offset+limit 增量分页（移除 160 硬截断）、sm/m/xl 缩略图分级（兼容 Relay 中继降流）与同目录同词干成组写回星标。
  */
+import { logActionEvent } from '@/lib/diagnostics/appLogger';
 import {
   extractSynologyErrorReason,
   isSynologySessionExpiredCode,
@@ -28,6 +29,7 @@ import {
   shouldRetrySynologyBrowseWithoutSort,
   type SynologyApiVersionEntry,
 } from './cullEngine';
+import { analyzeNasPageRawDuplicates } from './duplicateDiagnostics';
 import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy';
 import type {
   CullAsset,
@@ -575,8 +577,10 @@ export async function fetchNasPhotoAssetsPage(
       ? `相册 · ${options.albumName}`
       : autoSelectedFolder?.path || cleanFolderPath || undefined;
 
+  const cacheKeyById = new Map<number, string>();
   const rawItems: SynologyRawItem[] = rawList.map((it) => {
     const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+    cacheKeyById.set(it.id, cacheKey);
     const smallThumbUrl = buildSynologyThumbnailUrl({
       baseUrl,
       space,
@@ -618,6 +622,36 @@ export async function fetchNasPhotoAssetsPage(
     space,
     enableStemGrouping: options.enableStemGrouping ?? true,
   });
+
+  const firstRaw = rawList[0];
+  const pageDiag = analyzeNasPageRawDuplicates(rawItems, grouped, {
+    space,
+    browseMode: options.browseMode ?? 'timeline',
+    offset,
+    limit,
+    albumId: options.browseMode === 'album' ? options.albumId : undefined,
+    albumName: options.browseMode === 'album' ? options.albumName : undefined,
+    folderId: resolvedFolderId,
+    sortOrder: options.sortOrder,
+    enableStemGrouping: options.enableStemGrouping ?? true,
+    cacheKeyById,
+    rawItemKeys: firstRaw ? Object.keys(firstRaw) : undefined,
+    rawAdditionalKeys:
+      firstRaw?.additional && typeof firstRaw.additional === 'object'
+        ? Object.keys(firstRaw.additional)
+        : undefined,
+  });
+  logActionEvent(
+    'cull.nas.page_diag',
+    `NAS 分页诊断 offset=${offset} raw=${rawList.length} grouped=${grouped.length}` +
+      (pageDiag.hasAnomalies
+        ? `（精确重复组 ${pageDiag.meta.exactDupGroups} / 同秒同尺寸组 ${pageDiag.meta.sameTimeSizeResGroups}）`
+        : ''),
+    {
+      level: pageDiag.hasAnomalies ? 'warn' : 'info',
+      meta: pageDiag.meta,
+    },
+  );
 
   let totalCount: number | null | undefined;
   if (options.includeTotalCount) {

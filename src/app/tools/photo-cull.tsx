@@ -139,6 +139,10 @@ import {
   type AnnotatedReviewEntry,
 } from '@/lib/photo-cull/cullEngine';
 import {
+  analyzePoolCrossPageDuplicates,
+  analyzeReviewListDuplicates,
+} from '@/lib/photo-cull/duplicateDiagnostics';
+import {
   buildCompactCullContextBackup,
   buildCullScopeBookmarkKey,
   buildNasPendingServerKey,
@@ -1418,6 +1422,15 @@ export default function PhotoCullScreen() {
   const handleUndo = useCallback(() => {
     if (deckState.history.length === 0) return;
     const lastEntry = deckState.history[deckState.history.length - 1];
+    logActionEvent('cull.deck.undo', `撤销评审操作：${lastEntry?.assetFilename ?? ''}`, {
+      meta: {
+        kind: lastEntry?.kind,
+        assetId: lastEntry?.assetId,
+        decision: lastEntry?.decision,
+        prevIndex: lastEntry?.prevIndex,
+        currentIndex: deckState.currentIndex,
+      },
+    });
     const wasAlreadyCloudSynced = Boolean(
       lastEntry &&
         lastEntry.source === 'synology' &&
@@ -2746,6 +2759,12 @@ export default function PhotoCullScreen() {
                 folderPath: effectiveFolderPath || '/',
                 folderId: effectiveFolderId,
                 albumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+                albumName: effectiveBrowseMode === 'album' ? effectiveAlbum?.name : undefined,
+                albumType: effectiveBrowseMode === 'album' ? effectiveAlbum?.type : undefined,
+                albumShared: effectiveBrowseMode === 'album' ? effectiveAlbum?.shared : undefined,
+                albumItemCount:
+                  effectiveBrowseMode === 'album' ? effectiveAlbum?.itemCount : undefined,
+                enableStemGrouping: effectiveStemGrouping,
                 hasPassphrase:
                   effectiveBrowseMode === 'album' && Boolean(effectiveAlbum?.passphrase?.trim()),
                 ratingFilter: effectiveRatingFilter,
@@ -2785,6 +2804,7 @@ export default function PhotoCullScreen() {
       let activeNasCfg = effectiveCfg;
       try {
         let loaded: CullAsset[] = [];
+        let rawTotalFetched = 0;
         let nextOffset = 0;
         let more = false;
         let startOffset = 0;
@@ -2921,6 +2941,7 @@ export default function PhotoCullScreen() {
             if (reqEpoch !== requestEpochRef.current) return;
           }
           loaded = page.assets;
+          rawTotalFetched += page.rawCount;
           nextOffset = page.nextOffset;
           more = page.hasMore;
           nasTotalCount = page.totalCount ?? null;
@@ -2945,6 +2966,7 @@ export default function PhotoCullScreen() {
               enableStemGrouping: effectiveStemGrouping,
             });
             if (reqEpoch !== requestEpochRef.current) return;
+            rawTotalFetched += secondPage.rawCount;
             loaded = mergePaginatedAssets(loaded, secondPage.assets);
             nextOffset = secondPage.nextOffset;
             more = secondPage.hasMore;
@@ -2994,6 +3016,7 @@ export default function PhotoCullScreen() {
                       },
                     );
                     if (reqEpoch !== requestEpochRef.current) return;
+                    rawTotalFetched += backPage.rawCount;
                     loaded = mergePaginatedAssets(backPage.assets, loaded);
                     startOffset = backStart;
                   } else if (active === 'local') {
@@ -3057,6 +3080,7 @@ export default function PhotoCullScreen() {
                 enableStemGrouping: effectiveStemGrouping,
               });
               if (reqEpoch !== requestEpochRef.current) return;
+              rawTotalFetched += extraPage.rawCount;
               loaded = mergePaginatedAssets(loaded, extraPage.assets);
               nextOffset = extraPage.nextOffset;
               more = extraPage.hasMore;
@@ -3150,11 +3174,34 @@ export default function PhotoCullScreen() {
           meta: {
             reqEpoch,
             source: active,
+            rawCount: active === 'synology' ? rawTotalFetched : loaded.length,
             loadedCount: loaded.length,
             deckCount: filteredDeck.length,
+            startOffset,
+            nextOffset,
             hasMore: more,
           },
         });
+        if (active === 'synology' && loaded.length > 0) {
+          const poolDiag = analyzePoolCrossPageDuplicates(loaded, {
+            phase: 'refresh',
+            source: active,
+            offset: startOffset,
+            hasMore: more,
+            albumId: effectiveBrowseMode === 'album' ? effectiveAlbum?.id : undefined,
+            ratingFilter: effectiveRatingFilter,
+          });
+          logActionEvent(
+            'cull.pool.dup_diag',
+            poolDiag.hasAnomalies
+              ? `池内重复诊断 (refresh)：精确重复组 ${poolDiag.meta.exactDupGroups} / 跨页拆组 ${poolDiag.meta.crossPageStemSplitGroups}`
+              : `池内重复诊断 (refresh)：未见重复（${loaded.length}）`,
+            {
+              level: poolDiag.hasAnomalies ? 'warn' : 'info',
+              meta: poolDiag.meta,
+            },
+          );
+        }
         if (autoSelectedNotice) {
           setCommitNotice(autoSelectedNotice);
         }
@@ -3403,6 +3450,29 @@ export default function PhotoCullScreen() {
         if (incomingFiltered.length > 0) {
           dispatchDeck({ type: 'APPEND_ASSETS', assets: incomingFiltered });
         }
+        if (source === 'synology') {
+          const poolDiag = analyzePoolCrossPageDuplicates(merged, {
+            phase: 'load_more',
+            source,
+            offset: nextPageOffset,
+            incomingCount: incoming.length,
+            addedDeckCount: incomingFiltered.length,
+            hasMore: updatedHasMore,
+            albumId:
+              !activePreset && nasBrowseMode === 'album' ? nasSelectedAlbum?.id : undefined,
+            ratingFilter: nasRatingFilter,
+          });
+          logActionEvent(
+            'cull.pool.dup_diag',
+            poolDiag.hasAnomalies
+              ? `池内重复诊断 (load_more)：精确重复组 ${poolDiag.meta.exactDupGroups} / 跨页拆组 ${poolDiag.meta.crossPageStemSplitGroups}`
+              : `池内重复诊断 (load_more)：offset=${nextPageOffset} merged=${merged.length}`,
+            {
+              level: poolDiag.hasAnomalies ? 'warn' : 'info',
+              meta: poolDiag.meta,
+            },
+          );
+        }
       }
     } catch (err) {
       if (loadEpoch !== requestEpochRef.current) return;
@@ -3524,6 +3594,28 @@ export default function PhotoCullScreen() {
             if (options?.stepBackAfterPrepend) {
               dispatchDeck({ type: 'STEP_RELATIVE', delta: -1 });
             }
+          }
+          if (source === 'synology') {
+            const poolDiag = analyzePoolCrossPageDuplicates(merged, {
+              phase: 'load_earlier',
+              source,
+              offset: prevStart,
+              incomingCount: incoming.length,
+              addedDeckCount: incomingFiltered.length,
+              albumId:
+                !activePreset && nasBrowseMode === 'album' ? nasSelectedAlbum?.id : undefined,
+              ratingFilter: nasRatingFilter,
+            });
+            logActionEvent(
+              'cull.pool.dup_diag',
+              poolDiag.hasAnomalies
+                ? `池内重复诊断 (load_earlier)：精确重复组 ${poolDiag.meta.exactDupGroups} / 跨页拆组 ${poolDiag.meta.crossPageStemSplitGroups}`
+                : `池内重复诊断 (load_earlier)：offset=${prevStart} merged=${merged.length}`,
+              {
+                level: poolDiag.hasAnomalies ? 'warn' : 'info',
+                meta: poolDiag.meta,
+              },
+            );
           }
         }
       } catch (err) {
@@ -4381,8 +4473,26 @@ export default function PhotoCullScreen() {
       }
       const cap = pendingCapsuleRef.current;
       pendingCapsuleRef.current = null;
-      if (cap && cap.decision === decision) {
-        dispatchDeck({ type: 'DECIDE_CURRENT', decision, capsule: cap });
+      const curDeck = ownedDeckRef.current.deck;
+      const curAsset = curDeck.assets[curDeck.currentIndex];
+      const appliedCap = cap && cap.decision === decision ? cap : undefined;
+      if (curAsset) {
+        logActionEvent('cull.deck.decide', `滑卡判片：${decision} (${curAsset.filename})`, {
+          meta: {
+            idx: curDeck.currentIndex,
+            deckLen: curDeck.assets.length,
+            assetId: curAsset.id,
+            itemIds: curAsset.synologyItemIds,
+            folderId: curAsset.folderId,
+            decision,
+            starRating: appliedCap?.starRating,
+            prevRating: curAsset.rating ?? 0,
+            fileSize: curAsset.fileSize,
+          },
+        });
+      }
+      if (appliedCap) {
+        dispatchDeck({ type: 'DECIDE_CURRENT', decision, capsule: appliedCap });
       } else {
         dispatchDeck({ type: 'DECIDE_CURRENT', decision });
       }
@@ -6275,6 +6385,24 @@ export default function PhotoCullScreen() {
 
   const prevViewModeRef = useRef<'home' | 'deck' | 'review'>(viewMode);
   useEffect(() => {
+    if (viewMode !== 'review') return;
+    const revDiag = analyzeReviewListDuplicates(activeReviewDisplayEntries, {
+      source,
+      sourceMode: reviewSourceMode,
+      tab: reviewTab,
+    });
+    logActionEvent(
+      'cull.review.dup_diag',
+      revDiag.hasAnomalies
+        ? `复查列表重复诊断 (${reviewSourceMode}/${reviewTab})：精确重复组 ${revDiag.meta.exactDupGroups} / 重叠 ID 组 ${revDiag.meta.overlapItemIdGroups}`
+        : `复查列表重复诊断 (${reviewSourceMode}/${reviewTab})：未见重复（${activeReviewDisplayEntries.length}）`,
+      {
+        level: revDiag.hasAnomalies ? 'warn' : 'info',
+        meta: revDiag.meta,
+      },
+    );
+  }, [activeReviewDisplayEntries, reviewSourceMode, reviewTab, source, viewMode]);
+  useEffect(() => {
     const prev = prevViewModeRef.current;
     if (prev !== viewMode) {
       logActionEvent('cull.view.switch', `相册整理视图切换：${prev} -> ${viewMode}`, {
@@ -7550,6 +7678,17 @@ export default function PhotoCullScreen() {
                     if (faceInspectState.active) {
                       preserveFaceInspectAcrossStepRef.current = true;
                     }
+                    const fromIdx = deckState.currentIndex;
+                    const toIdx = Math.min(Math.max(0, fromIdx + delta), Math.max(0, deckState.assets.length - 1));
+                    logActionEvent('cull.deck.step', `切卡：${fromIdx + 1} -> ${toIdx + 1}`, {
+                      meta: {
+                        delta,
+                        fromIdx,
+                        toIdx,
+                        fromItemIds: deckState.assets[fromIdx]?.synologyItemIds,
+                        toItemIds: deckState.assets[toIdx]?.synologyItemIds,
+                      },
+                    });
                     dispatchDeck({ type: 'STEP_RELATIVE', delta });
                   }}
                   onEdgeTapFeedback={triggerEdgeTapFeedback}
@@ -9236,6 +9375,17 @@ export default function PhotoCullScreen() {
                   if (faceInspectState.active) {
                     preserveFaceInspectAcrossStepRef.current = true;
                   }
+                  const fromIdx = deckState.currentIndex;
+                  const toIdx = Math.min(Math.max(0, fromIdx + delta), Math.max(0, deckState.assets.length - 1));
+                  logActionEvent('cull.deck.step', `切卡：${fromIdx + 1} -> ${toIdx + 1}`, {
+                    meta: {
+                      delta,
+                      fromIdx,
+                      toIdx,
+                      fromItemIds: deckState.assets[fromIdx]?.synologyItemIds,
+                      toItemIds: deckState.assets[toIdx]?.synologyItemIds,
+                    },
+                  });
                   dispatchDeck({ type: 'STEP_RELATIVE', delta });
                 }}
                 onEdgeTapFeedback={triggerEdgeTapFeedback}
