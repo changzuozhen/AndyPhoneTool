@@ -3,6 +3,7 @@ import { useFonts } from 'expo-font';
 import * as Linking from 'expo-linking';
 import { DarkTheme, type Href, Stack, ThemeProvider, usePathname, useRouter } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
+import { StatusBar } from 'expo-status-bar';
 import { useEffect, useRef } from 'react';
 import { AppState } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -226,6 +227,7 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <ThemeProvider value={navigationTheme}>
+        <StatusBar style="light" />
         <AppDiagnosticsObserver />
         <Stack>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />

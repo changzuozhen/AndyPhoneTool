@@ -8682,26 +8682,25 @@ export default function PhotoCullScreen() {
             )}
           <View
             onLayout={(e) => {
-            const { width, height } = e.nativeEvent.layout;
-            if (width > 0 && height > 0) {
-              setStageLayout((prev) =>
-                Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
-                  ? prev
-                  : { width, height },
-              );
-            }
-          }}
-          style={[
-            styles.deckStage,
-            isFullStageWidth && styles.deckStageFull,
-            !isFullStageWidth &&
-              layout.isWide && {
-                maxWidth: layout.photoStageMaxWidth,
-                width: '100%',
-                alignSelf: 'center',
-              },
-          ]}
-        >
+              const { width, height } = e.nativeEvent.layout;
+              if (width > 0 && height > 0) {
+                setStageLayout((prev) =>
+                  Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
+                    ? prev
+                    : { width, height },
+                );
+              }
+            }}
+            style={[
+              styles.deckStage,
+              isFullStageWidth && styles.deckStageFull,
+              !isFullStageWidth &&
+                layout.isWide && {
+                  maxWidth: layout.photoStageMaxWidth,
+                  width: '100%',
+                },
+            ]}
+          >
           {currentAsset ? (
             <>
               {prevAsset && (
@@ -12429,8 +12428,25 @@ const styles = StyleSheet.create({
   },
   slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
   slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
-  dockedStageRow: { flex: 1, flexDirection: 'row' },
-  deckStage: { flex: 1, marginHorizontal: 0, marginTop: 6, marginBottom: 0 },
+  dockedStageRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    justifyContent: 'center',
+    minHeight: 0,
+    overflow: 'hidden',
+  },
+  deckStage: {
+    flex: 1,
+    alignSelf: 'stretch',
+    height: '100%',
+    minWidth: 0,
+    minHeight: 0,
+    marginHorizontal: 0,
+    marginTop: 6,
+    marginBottom: 0,
+    overflow: 'hidden',
+  },
   deckStageFull: { marginTop: 0 },
   floatingTopBannerStack: {
     position: 'absolute',
