@@ -18,7 +18,7 @@
         "NSPhotoLibraryAddUsageDescription": "AndyPhoneTool 需要相册写入权限，以便将选中的照片加入您指定的相册。",
         "NSMicrophoneUsageDescription": "AndyPhoneTool 需要访问麦克风以在手电筒相机录像时录制声音。",
         "NSMotionUsageDescription": "用于设备信息中心读取加速度计、陀螺仪和磁力计传感器实时数据",
-        "NSLocalNetworkUsageDescription": "AndyPhoneTool 需要访问局域网内的 Synology NAS，以管理下载任务与审阅相册。",
+        "NSLocalNetworkUsageDescription": "AndyPhoneTool 需要访问局域网，以连接 Synology NAS 及在您的设备间扫码同步配置与审片进度。",
         "LSApplicationQueriesSchemes": [
           "synology-securesignin"
         ],

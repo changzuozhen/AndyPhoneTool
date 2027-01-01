@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -278,6 +279,33 @@ test('classifyAsyncStorageEntry handles all 16 known keys, redacts sensitive fie
   assert.equal(unknown.moduleLabel, '未归类残留');
   assert.equal(unknown.canClearInL3, true);
   assert.equal(unknown.summaryText.includes('secret-raw-token'), false);
+
+  const syncIdentity = classifyAsyncStorageEntry(
+    'andy_sync_device_identity_v1',
+    JSON.stringify({
+      deviceId: 'iphone-secret-id-123',
+      deviceLabel: 'My Personal iPhone',
+      createdAt: 1700000000000,
+    }),
+  );
+  assert.equal(syncIdentity.moduleLabel, '相册整理');
+  assert.equal(syncIdentity.canClearInL3, false);
+  assert.equal(syncIdentity.parseHealthy, true);
+  assert.equal(syncIdentity.summaryText.includes('iphone-secret-id-123'), false);
+  assert.equal(syncIdentity.summaryText.includes('My Personal iPhone'), false);
+
+  const syncIdentityCorrupt = classifyAsyncStorageEntry(
+    'andy_sync_device_identity_v1',
+    '{not-json',
+  );
+  assert.equal(syncIdentityCorrupt.parseHealthy, false);
+  assert.equal(syncIdentityCorrupt.canClearInL3, false);
+
+  const inspectorSource = readFileSync(
+    new URL('../src/lib/storage/storageInspector.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(inspectorSource, /slotKey:\s*'andy_nas_fs_sid_v1'/);
 });
 
 test('planDiskCachePruning removes orphan .tmp and duplicate .img first, preserves protected URIs, and LRU-evicts to targetBytes', () => {

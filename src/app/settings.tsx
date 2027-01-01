@@ -18,12 +18,14 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { DeviceHandoffModal } from '@/components/handoff/DeviceHandoffModal';
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
+import type { HandoffApplySummary } from '@/lib/handoff/handoffRuntime';
 import {
   requestOpenFloatingDebugDrawer,
   updateFloatingDebugPreferences,
@@ -200,6 +202,10 @@ export default function GlobalSettingsScreen() {
   const [banner, setBanner] = useState<BannerState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [webConfirm, setWebConfirm] = useState<WebConfirmState | null>(null);
+  const [handoffModalState, setHandoffModalState] = useState<{
+    visible: boolean;
+    mode: 'send' | 'receive';
+  }>({ visible: false, mode: 'send' });
 
   // Section 1: Storage & image cache quota
   const [storagePolicy, setStoragePolicy] = useState<StorageCachePolicyPrefs>(
@@ -808,6 +814,53 @@ export default function GlobalSettingsScreen() {
         showsVerticalScrollIndicator={false}
       >
         <ResponsiveContainer maxWidth={960} style={styles.body}>
+          {/* 快捷入口：跨设备扫码同步 */}
+          {activeFilter === 'all' || activeFilter === 'nas' || activeFilter === 'hub' ? (
+            <View style={styles.handoffCard}>
+              <View style={styles.handoffHead}>
+                <View style={styles.handoffIconWrap}>
+                  <Ionicons name="qr-code-outline" size={20} color={AppTheme.accent} />
+                </View>
+                <View style={styles.handoffTextCol}>
+                  <Text style={styles.handoffTitle}>跨设备扫码同步</Text>
+                  <Text style={styles.handoffSubtitle}>
+                    局域网免密直传 / 离线口令单码 · 同步 NAS 配置、审片预设、书签与偏好（不共享 _sid）
+                  </Text>
+                </View>
+              </View>
+              <View style={[styles.handoffBtnRow, layout.isCompact && styles.dualBtnColumn]}>
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.handoffPrimaryBtn,
+                    !layout.isCompact && styles.flexBtn,
+                    pressed && styles.pressed,
+                  ]}
+                  onPress={() => {
+                    haptic('selection');
+                    setHandoffModalState({ visible: true, mode: 'send' });
+                  }}
+                >
+                  <Ionicons name="share-outline" size={16} color="#090D14" />
+                  <Text style={styles.handoffPrimaryBtnText}>分享配置到新设备</Text>
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.handoffSecondaryBtn,
+                    !layout.isCompact && styles.flexBtn,
+                    pressed && styles.pressed,
+                  ]}
+                  onPress={() => {
+                    haptic('selection');
+                    setHandoffModalState({ visible: true, mode: 'receive' });
+                  }}
+                >
+                  <Ionicons name="scan-outline" size={16} color={AppTheme.accent} />
+                  <Text style={styles.handoffSecondaryBtnText}>扫码接收配置</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
           {/* Section 1: 置顶 · 存储空间与图片缓存限额 */}
           {showSection('storage') ? (
             <View style={styles.section}>
@@ -1810,6 +1863,27 @@ export default function GlobalSettingsScreen() {
         </ResponsiveContainer>
       </ScrollView>
 
+      {/* 跨设备扫码接续弹窗 */}
+      <DeviceHandoffModal
+        visible={handoffModalState.visible}
+        initialMode={handoffModalState.mode}
+        onClose={() => setHandoffModalState((prev) => ({ ...prev, visible: false }))}
+        onImportApplied={(summary: HandoffApplySummary) => {
+          void refreshAll();
+          if (summary.twoFactorRequired) {
+            showBanner(
+              'warn',
+              `已接续 ${summary.senderLabel} 的配置（需输入 2FA 动态码完成 NAS 登录）`,
+            );
+          } else {
+            showBanner(
+              'success',
+              `已接续 ${summary.senderLabel} 的配置（${summary.presetsImported} 预设 · ${summary.bookmarksImported} 书签）`,
+            );
+          }
+        }}
+      />
+
       {/* iOS 数字键盘顶部完成按钮 */}
       <KeyboardDoneAccessory nativeID={CUSTOM_MB_ACCESSORY_ID} onDone={handleApplyCustomMb} />
 
@@ -2600,6 +2674,77 @@ const styles = StyleSheet.create({
   modalConfirmText: {
     color: '#fff',
     fontSize: 14,
+    fontWeight: '700',
+  },
+  handoffCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(77,163,255,0.3)',
+    padding: 14,
+    gap: 12,
+  },
+  handoffHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  handoffIconWrap: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: 'rgba(77,163,255,0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  handoffTextCol: {
+    flex: 1,
+    gap: 3,
+  },
+  handoffTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  handoffSubtitle: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  handoffBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  handoffPrimaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 42,
+    borderRadius: 11,
+    backgroundColor: AppTheme.accent,
+    paddingHorizontal: 14,
+  },
+  handoffPrimaryBtnText: {
+    color: '#090D14',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  handoffSecondaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 42,
+    borderRadius: 11,
+    borderWidth: 1,
+    borderColor: AppTheme.accent,
+    backgroundColor: 'rgba(77,163,255,0.08)',
+    paddingHorizontal: 14,
+  },
+  handoffSecondaryBtnText: {
+    color: AppTheme.accent,
+    fontSize: 13,
     fontWeight: '700',
   },
 });

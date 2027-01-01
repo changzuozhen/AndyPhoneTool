@@ -427,3 +427,15 @@ export interface FaceDetectionResult {
 
 - 每个 P0–P11 子阶段验收通过后，运行 `npm run verify` 并提交清晰的中文 Conventional Commit，及时推送远端分支以保持多台开发机同步。
 - 若本机或他机同时更新原生模块（如 `modules/`），切换设备后按 `docs/setup.md` 与 `npm run tool` 执行对应构建。
+
+---
+
+## 9. 跨设备扫码接续与 NAS 云端分片同步（P12）
+
+在 `SYNO.Foto` / `SYNO.FotoTeam` 审片会话之外，新增独立的 `SYNO.FileStation` 会话与每设备分片文件，实现 iPhone ↔ iPad 间的无冲突续审与零手动输入初始化：
+
+- **独立 FileStation 会话与凭据边界**：`src/lib/synology/nasKeychain.ts` 将 `SynologySessionName` 扩展为 `'DownloadStation' | 'Foto' | 'FileStation'`（会话键 `andy_nas_fs_sid_v1`），复用共享密码与可信设备 `device_id` 按需惰性登录，遇 `105/106/107/119` 自动静默续期并重试一次。`src/lib/synology/fileStationClient.ts` 通过 `NasTlsClient.getTextAsync` + `uploadSynologyMultipart`（`application/json`）读写同步 JSON，**严禁**走 `downloadToCacheAsync` 图片缓存或打印原始正文。
+- **每设备独立 JSON 分片**：同步路径为 `/home/.andyphonetool/sync/devices/<deviceId>.json`（设备身份持久化于 `andy_sync_device_identity_v1`，受存储治理保护不参与 L3 清理）。分片仅含 `schemaVersion: 1`、`bookmarks`（仅 `source === 'synology'`，上限 24 条，`sessionSkippedIds` 尾截 500）、`cameraPresets`（按 `id` 结合 `updatedAt` / `deletedAt` tombstone LWW 合并）、`recentNasScopes`（去重保留 6 条，合并时**保留本机已解锁相册 `passphrase`**）与脱敏后的 `lastNasSession`；严禁包含 `passphrase`、`synoPending`、URL 或 `_sid`。
+- **拉取/推送时机与内存 `mtime` 缓存**：`src/lib/photo-cull/nasCullSyncRuntime.ts` 维护按 `${serverKey}::${fileName}` 隔离的 `mtime` 缓存，仅下载变更分片。`src/app/tools/photo-cull.tsx` 在初始水合完成、回前台（≥8s 节流）及进入 NAS 滑卡台时静默拉取；在滑卡书签变更（6s 防抖）、退出 `deck -> home`、预设增删改置顶及退后台时异步推送（离线或 `105/402` 权限不足静默跳过不阻断手势）。
+- **自动跳转最新进度 + 一键撤回**：若远端同 `scopeKey` 分片的 `updatedAt` 新于本机对比基准且解析位置不同（`resolveAutoJumpDecision` 复用 `resolveResumeDeckIndex` 三级游标解析），自动跳转至 `targetIndex` 并在滑卡台顶部弹出 10s 可关闭浮条（`已自动同步至 <设备名> 最新进度（第 X / Y 张）` + **`撤回原位置`** 按钮）。
+- **跨端扫码接续入口**：整理台数据源切换条下方提供 `跨端扫码同步` 与 `扫码接续` 快捷入口，拉起 `<DeviceHandoffModal />` 完成局域网免密直传（L2 `AES-256-GCM`）或离线 6 位口令单码（L1 `PBKDF2`），接收端独立签发新 `_sid` 并即时刷新本机预设、范围与云端分片。

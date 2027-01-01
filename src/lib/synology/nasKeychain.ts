@@ -35,7 +35,7 @@ import {
 import { resolveQuickConnectEndpoint } from './quickConnect';
 import type { QuickConnectRouteKind } from './quickConnectLogic';
 
-export type SynologySessionName = 'DownloadStation' | 'Foto';
+export type SynologySessionName = 'DownloadStation' | 'Foto' | 'FileStation';
 
 export const DEFAULT_NAS_DEVICE_NAME = 'AndyPhoneTool';
 
@@ -169,8 +169,21 @@ const CONFIG_SECRET_BACKUP_KEY = 'andy_nas_server_config_backup_v1';
 const PASSWORD_KEY = 'andy_nas_password_v1';
 const DS_SID_KEY = 'andy_nas_ds_sid_v1';
 const FOTO_SID_KEY = 'andy_nas_foto_sid_v1';
+const FS_SID_KEY = 'andy_nas_fs_sid_v1';
 const TRUSTED_CERTS_KEY = 'andy_nas_trusted_certs_v1';
 const DEVICE_TOKENS_KEY = 'andy_nas_device_tokens_v1';
+
+function getSessionKey(sessionName: SynologySessionName): string {
+  switch (sessionName) {
+    case 'DownloadStation':
+      return DS_SID_KEY;
+    case 'FileStation':
+      return FS_SID_KEY;
+    case 'Foto':
+    default:
+      return FOTO_SID_KEY;
+  }
+}
 
 // Web 预览模式下仅保活于当前内存会话，不持久化敏感信息
 const webMemorySecrets = new Map<string, string>();
@@ -292,11 +305,11 @@ export async function getStoredPassword(): Promise<string | null> {
 }
 
 export async function getStoredSid(sessionName: SynologySessionName): Promise<string | null> {
-  return getSecret(sessionName === 'DownloadStation' ? DS_SID_KEY : FOTO_SID_KEY);
+  return getSecret(getSessionKey(sessionName));
 }
 
 export async function clearStoredSid(sessionName: SynologySessionName): Promise<void> {
-  await deleteSecret(sessionName === 'DownloadStation' ? DS_SID_KEY : FOTO_SID_KEY);
+  await deleteSecret(getSessionKey(sessionName));
   notifyNasAuthChanges();
 }
 
@@ -305,6 +318,7 @@ export async function clearAllNasSecrets(): Promise<void> {
     deleteSecret(PASSWORD_KEY),
     deleteSecret(DS_SID_KEY),
     deleteSecret(FOTO_SID_KEY),
+    deleteSecret(FS_SID_KEY),
     deleteSecret(TRUSTED_CERTS_KEY),
     deleteSecret(DEVICE_TOKENS_KEY),
     deleteSecret(CONFIG_SECRET_BACKUP_KEY),
@@ -770,7 +784,7 @@ export async function postSynologyForm<T>(
   }
 }
 
-export async function uploadSynologyMultipart(
+export async function uploadSynologyMultipart<T = unknown>(
   baseUrl: string,
   cgiPathWithQuery: string,
   fields: [string, string][],
@@ -782,7 +796,7 @@ export async function uploadSynologyMultipart(
     file?: File;
   },
   timeoutMs = 30_000,
-): Promise<{ success: boolean; error?: { code?: number } }> {
+): Promise<{ success: boolean; data?: T; error?: { code?: number } }> {
   const fullUrl = `${baseUrl}${cgiPathWithQuery}`;
   const endpoint = parseEndpointFromUrl(baseUrl);
   const startedAt = Date.now();
@@ -790,6 +804,7 @@ export async function uploadSynologyMultipart(
   const safeParams = sanitizeSynologyParamsForLog(fields);
   const apiName = String(safeParams.api ?? 'SYNO.DownloadStation2.Task');
   const methodName = String(safeParams.method ?? 'create');
+  const resolvedMimeType = file.mimeType || 'application/x-bittorrent';
 
   const recordMultipart = (outcome: {
     transport: 'native' | 'fetch';
@@ -834,7 +849,7 @@ export async function uploadSynologyMultipart(
       fileFieldName: file.fieldName,
       fileUri: file.uri,
       fileName: file.name,
-      mimeType: file.mimeType || 'application/x-bittorrent',
+      mimeType: resolvedMimeType,
       ...(pinnedSha256 ? { pinnedSha256 } : {}),
       timeoutMs,
     });
@@ -859,7 +874,11 @@ export async function uploadSynologyMultipart(
         handleNativeTlsFailure(fullUrl, endpoint, nativeRes, pinnedSha256);
       }
       try {
-        const parsed = JSON.parse(nativeRes.bodyText) as { success: boolean; error?: { code?: number } };
+        const parsed = JSON.parse(nativeRes.bodyText) as {
+          success: boolean;
+          data?: T;
+          error?: { code?: number };
+        };
         recordMultipart({
           transport: 'native',
           status: nativeRes.status,
@@ -891,7 +910,7 @@ export async function uploadSynologyMultipart(
     form.append(file.fieldName, {
       uri: file.uri,
       name: file.name,
-      type: file.mimeType || 'application/x-bittorrent',
+      type: resolvedMimeType,
     } as unknown as Blob);
   }
 
@@ -931,7 +950,11 @@ export async function uploadSynologyMultipart(
     });
     throw new Error(`HTTP ${response.status}`);
   }
-  const parsed = (await response.json()) as { success: boolean; error?: { code?: number } };
+  const parsed = (await response.json()) as {
+    success: boolean;
+    data?: T;
+    error?: { code?: number };
+  };
   recordMultipart({
     transport: 'fetch',
     status: response.status,
@@ -1105,7 +1128,7 @@ export async function loginSynologySession(
     );
   }
 
-  await setSecret(sessionName === 'DownloadStation' ? DS_SID_KEY : FOTO_SID_KEY, resp.data.sid);
+  await setSecret(getSessionKey(sessionName), resp.data.sid);
   if (rememberPassword && password) {
     await setSecret(PASSWORD_KEY, password);
   }
@@ -1205,6 +1228,10 @@ export async function logoutAllSynologySessions(options?: {
     clearDeviceTrust: options?.clearDeviceTrust,
     clearImageCache: false,
   });
+  await logoutSynologySession(cfg, 'FileStation', {
+    clearDeviceTrust: false,
+    clearImageCache: false,
+  }).catch(() => {});
   const dsRes = await logoutSynologySession(cfg, 'DownloadStation', {
     clearDeviceTrust: options?.clearDeviceTrust,
     clearImageCache: options?.clearImageCache,
@@ -1248,5 +1275,223 @@ export async function trySilentRelogin(
       reason: 'error',
       message: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+export interface NasHandoffCredentialsExport {
+  serverConfig: NasServerConfig | null;
+  trustedCerts: Record<string, string>;
+  hasSavedPassword: boolean;
+  password?: string;
+  deviceToken?: string;
+}
+
+export interface ImportNasHandoffResult {
+  configSaved: boolean;
+  loggedInFoto: boolean;
+  twoFactorRequired: boolean;
+  loginError?: string;
+}
+
+function hasUsableNasServer(cfg: NasServerConfig | null | undefined): cfg is NasServerConfig {
+  if (!cfg) return false;
+  if (cfg.host && cfg.host.trim().length > 0) return true;
+  return cfg.connectionMode === 'quickconnect' && Boolean(cfg.quickConnectId?.trim());
+}
+
+function stripLegacyNasConfigFields(cfg: NasServerConfig): NasServerConfig {
+  const { photosSpace: _legacySpace, photosFolder: _legacyFolder, ...cleanCfg } = cfg;
+  return cleanCfg;
+}
+
+/**
+ * 导出用于跨设备 Handoff 的 NAS 连接配置与可选凭据：
+ * - 仅在 `options.includeSecrets === true` 时包含密码与当前服务器/账号的 device_id（did）；
+ * - 绝不导出任何 `_sid`。
+ */
+export async function exportNasCredentialsForHandoff(options: {
+  includeSecrets: boolean;
+}): Promise<NasHandoffCredentialsExport> {
+  const [config, trustedCertsRaw, savedPassword] = await Promise.all([
+    loadNasConfig().catch(() => ({ ...DEFAULT_NAS_CONFIG })),
+    readTrustedCertMap().catch(() => ({} as Record<string, string>)),
+    getStoredPassword().catch(() => null),
+  ]);
+
+  const cleanConfig = hasUsableNasServer(config) ? stripLegacyNasConfigFields(config) : null;
+  const trustedCerts: Record<string, string> = {};
+  for (const [key, value] of Object.entries(trustedCertsRaw)) {
+    if (!key || typeof value !== 'string') continue;
+    const normalized = normalizeCertFingerprint(value);
+    if (normalized) {
+      trustedCerts[key] = normalized;
+    }
+  }
+  const hasSavedPassword = Boolean(savedPassword && savedPassword.length > 0);
+
+  const result: NasHandoffCredentialsExport = {
+    serverConfig: cleanConfig,
+    trustedCerts,
+    hasSavedPassword,
+  };
+
+  if (options.includeSecrets) {
+    if (savedPassword && savedPassword.length > 0) {
+      result.password = savedPassword;
+    }
+    if (cleanConfig && cleanConfig.account.trim()) {
+      const deviceToken = await getStoredDeviceIdForConfig(cleanConfig).catch(() => null);
+      if (deviceToken && deviceToken.trim()) {
+        result.deviceToken = deviceToken.trim();
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 导入来自其他设备的 NAS 配置与可选凭据，并在条件允许时独立签发新的 Foto / FileStation `_sid`。
+ * 任何网络、2FA 或权限错误均安全捕获并返回结构化结果，绝不抛出未捕获异常。
+ */
+export async function importNasCredentialsFromHandoff(
+  payload: NasHandoffCredentialsExport,
+): Promise<ImportNasHandoffResult> {
+  const result: ImportNasHandoffResult = {
+    configSaved: false,
+    loggedInFoto: false,
+    twoFactorRequired: false,
+  };
+
+  try {
+    const prevCfg = await loadNasConfig().catch(() => ({ ...DEFAULT_NAS_CONFIG }));
+    const prevTarget = resolveDeviceTrustTarget(prevCfg);
+    const prevIdentityKey = buildNasDeviceTrustKey(
+      prevTarget.host,
+      prevTarget.port,
+      prevTarget.account,
+    );
+
+    // 1) 合并受信任的 HTTPS 证书指纹
+    if (payload.trustedCerts && typeof payload.trustedCerts === 'object') {
+      const existingCerts = await readTrustedCertMap().catch(() => ({} as Record<string, string>));
+      let certsChanged = false;
+      for (const [key, rawFp] of Object.entries(payload.trustedCerts)) {
+        if (!key || typeof rawFp !== 'string') continue;
+        const normalizedFp = normalizeCertFingerprint(rawFp);
+        if (!normalizedFp) continue;
+        if (existingCerts[key] !== normalizedFp) {
+          existingCerts[key] = normalizedFp;
+          certsChanged = true;
+        }
+      }
+      if (certsChanged) {
+        await setSecret(TRUSTED_CERTS_KEY, JSON.stringify(existingCerts));
+      }
+    }
+
+    // 2) 保存服务器配置，并在服务器/账号变更时清理本地过期 _sid
+    let activeCfg: NasServerConfig | null = hasUsableNasServer(prevCfg)
+      ? stripLegacyNasConfigFields(prevCfg)
+      : null;
+
+    if (hasUsableNasServer(payload.serverConfig)) {
+      const rawCfg = payload.serverConfig;
+      const normalized = normalizeNasServerEndpoint(rawCfg.host, rawCfg.scheme, rawCfg.port);
+      const nextCfg = stripLegacyNasConfigFields({
+        ...DEFAULT_NAS_CONFIG,
+        ...rawCfg,
+        scheme: normalized.scheme,
+        host: normalized.host,
+        port: normalized.port,
+        account: (rawCfg.account ?? '').trim(),
+        connectionMode: rawCfg.connectionMode === 'quickconnect' ? 'quickconnect' : 'direct',
+        quickConnectId: (rawCfg.quickConnectId ?? '').trim(),
+      });
+
+      const nextTarget = resolveDeviceTrustTarget(nextCfg);
+      const nextIdentityKey = buildNasDeviceTrustKey(
+        nextTarget.host,
+        nextTarget.port,
+        nextTarget.account,
+      );
+
+      await saveNasConfig(nextCfg);
+      result.configSaved = true;
+      activeCfg = nextCfg;
+
+      if (prevIdentityKey !== nextIdentityKey) {
+        await Promise.all([
+          deleteSecret(FOTO_SID_KEY),
+          deleteSecret(DS_SID_KEY),
+          deleteSecret(FS_SID_KEY),
+        ]);
+      }
+    }
+
+    // 3) 若携带密码则落盘，并按需保存 device_id 后尝试独立登录 Foto（与 best-effort FileStation）
+    const incomingPassword =
+      typeof payload.password === 'string' && payload.password.length > 0
+        ? payload.password
+        : null;
+
+    if (incomingPassword) {
+      await setSecret(PASSWORD_KEY, incomingPassword);
+
+      if (activeCfg && activeCfg.account.trim()) {
+        if (typeof payload.deviceToken === 'string' && payload.deviceToken.trim()) {
+          const trustTarget = resolveDeviceTrustTarget(activeCfg);
+          await saveStoredDeviceId(
+            trustTarget.host,
+            trustTarget.port,
+            trustTarget.account,
+            payload.deviceToken.trim(),
+          );
+        }
+
+        let loginCfg = activeCfg;
+        if (
+          !loginCfg.host.trim() &&
+          loginCfg.connectionMode === 'quickconnect' &&
+          loginCfg.quickConnectId.trim()
+        ) {
+          try {
+            loginCfg = await resolveQuickConnectConfig(loginCfg);
+            await saveNasConfig(loginCfg);
+          } catch (qcErr) {
+            result.loginError = qcErr instanceof Error ? qcErr.message : String(qcErr);
+            notifyNasAuthChanges();
+            return result;
+          }
+        }
+
+        if (loginCfg.host.trim()) {
+          try {
+            await loginSynologySession(loginCfg, incomingPassword, 'Foto', {
+              rememberPassword: true,
+            });
+            result.loggedInFoto = true;
+
+            // 最佳努力为 FileStation 签发独立 _sid，供后续多端进度同步静默使用
+            await loginSynologySession(loginCfg, incomingPassword, 'FileStation', {
+              rememberPassword: true,
+            }).catch(() => {});
+          } catch (err) {
+            if (err instanceof SynologyTwoFactorRequiredError) {
+              result.twoFactorRequired = true;
+              result.loginError = err.message;
+            } else {
+              result.loginError = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
+      }
+    }
+
+    notifyNasAuthChanges();
+    return result;
+  } catch (err) {
+    result.loginError = err instanceof Error ? err.message : String(err);
+    return result;
   }
 }

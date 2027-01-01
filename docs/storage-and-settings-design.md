@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `src/lib/storage/storageTypes.ts` | 纯 TS，零 RN / `expo-*` 依赖 | 定义 `ImageCachePresetMb`、`StorageCachePolicyPrefs`、`SandboxBucketId`、`CleanupTierId`、`AsyncStorageKeyReport`、`KeychainSlotReport`、`StorageFindingCode`、`LocalStorageSnapshot`、`TieredCleanupPlan`、`StorageCleanupReceipt` 等共用契约类型 |
 | `src/lib/storage/storagePolicy.ts` | 纯 TS，零 RN / `expo-*` 依赖（仅 `import type`） | 提供配额夹逼与预算拆分（`clampImageCacheMb`、`computeImageCacheByteBudgets`）、防双重落盘判定（`resolveImageViewCachePolicy`、`resolvePrefetchActionForLocalFile`）、沙盒顶层分类（`classifySandboxTopEntry`）、`AsyncStorage` 分类与脱敏摘要（`classifyAsyncStorageEntry`）、LRU 裁剪规划（`planDiskCachePruning`）、11 项健康诊断（`evaluateStorageHealthFindings`）与分级清理计划（`buildTieredCleanupPlans`） |
-| `src/lib/storage/storageInspector.ts` | RN / Expo 运行时 | 持久化与订阅缓存策略（`loadStorageCachePolicy`、`saveStorageCachePolicy`、`subscribeStorageCachePolicy`）；全量扫描沙盒（`Paths.cache`、Android 外部缓存 `NasTlsClient.getExternalCacheDirUri()`、`Paths.document`，最大深度 `6`）、`AsyncStorage` 与 7 个 `SecureStore` 槽位（`inspectLocalStorageSnapshot`）；执行双写镜像对齐（`reconcileStorageKeychainMirrors`）；执行 `prune_quota` / `face_cache_only` / `L1` / `L2` / `L3` 分级清理（`executeStorageCleanup`） |
+| `src/lib/storage/storageInspector.ts` | RN / Expo 运行时 | 持久化与订阅缓存策略（`loadStorageCachePolicy`、`saveStorageCachePolicy`、`subscribeStorageCachePolicy`）；全量扫描沙盒（`Paths.cache`、Android 外部缓存 `NasTlsClient.getExternalCacheDirUri()`、`Paths.document`，最大深度 `6`）、`AsyncStorage` 与 8 个 `SecureStore` 槽位（`inspectLocalStorageSnapshot`）；执行双写镜像对齐（`reconcileStorageKeychainMirrors`）；执行 `prune_quota` / `face_cache_only` / `L1` / `L2` / `L3` 分级清理（`executeStorageCleanup`） |
 | `src/app/tools/storage-center.tsx` | Modal 页面路由 | 呈现总览 KPI 与空间分布条、图片缓存配额切换（含自定义 MB 与后台自动裁剪开关）、异常健康发现卡片与一键修复、分层明细 Tab（沙盒分桶 / `AsyncStorage` / `Keychain`）及 L1–L3 分级清理交互；顶部 `ScreenHeader` 右侧提供跳转 `/settings` 与重新扫描快捷按钮 |
 
 > **跨端兼容与安全边界**：`src/lib/storage/storageTypes.ts` 与 `src/lib/storage/storagePolicy.ts` 保持零运行时依赖，供 App 与 `node --test` 直接共用。`Web` 预览模式下不扫描原生沙盒目录，不持久化 `SecureStore` 钥匙串。
@@ -49,9 +49,9 @@
 
 ---
 
-### 1.3 16 项受审计 `AsyncStorage` 键与 7 个 `Keychain` 槽位
+### 1.3 17 项受审计 `AsyncStorage` 键与 8 个 `Keychain` 槽位
 
-#### 受审计 `AsyncStorage` 键清单（16 项）
+#### 受审计 `AsyncStorage` 键清单（17 项）
 
 `classifyAsyncStorageEntry(key, rawValue)` 对所有键执行 UTF-8 字节统计、JSON 结构健康检查与脱敏摘要生成（绝不在 `summaryText` 中输出主机名、IP、QuickConnect ID、账号、相册名、路径或原始值）：
 
@@ -73,22 +73,24 @@
 | 14 | `andyphonetool:tool-hub-prefs:v1` | 首页与网速 | `preferences_config` | 否 | 工具首页布局与置顶偏好项数量 |
 | 15 | `andy_net_speed_overlay_prefs_v1` | 首页与网速 | `preferences_config` | 否 | 网速悬浮窗显示配置项数量 |
 | 16 | `andy_tool_storage_cache_policy_v1` | 本地存储 | `preferences_config` | 否 | 图片缓存上限（MB）与后台自动裁剪开关（L1–L3 强制保护） |
+| 17 | `andy_sync_device_identity_v1` | 相册整理 | `preferences_config` | 否 | 跨设备同步本机标识（随机 `deviceId` 与型号标签，不含敏感凭据） |
 
-> 未命中上述 16 项清单的其余键归入 `unknown_residue`（未归类键值残留），仅展示字节数与 JSON 健康状态，支持在 `L3` 中按需勾选清理。
+> 未命中上述 17 项清单的其余键归入 `unknown_residue`（未归类键值残留），仅展示字节数与 JSON 健康状态，支持在 `L3` 中按需勾选清理。
 
-#### `Keychain` 槽位审计（7 项）
+#### `Keychain` 槽位审计（8 项）
 
-`src/lib/storage/storageInspector.ts` 中 `KEYCHAIN_AUDIT_SLOTS` 审计 7 个 `expo-secure-store` 槽位，均设定 `maxRecommendedBytes: 2048`（2 KB 建议上限）：
+`src/lib/storage/storageInspector.ts` 中 `KEYCHAIN_AUDIT_SLOTS` 审计 8 个 `expo-secure-store` 槽位，均设定 `maxRecommendedBytes: 2048`（2 KB 建议上限）：
 
 | # | `slotKey` | 标题 | `isBackupMirror` | 镜像一致性检查 |
 | --- | --- | --- | --- | --- |
 | 1 | `andy_nas_password_v1` | NAS 登录密码 | 否 | `not_applicable` |
 | 2 | `andy_nas_foto_sid_v1` | Photos 会话令牌 | 否 | `not_applicable` |
 | 3 | `andy_nas_ds_sid_v1` | DownloadStation 会话令牌 | 否 | `not_applicable` |
-| 4 | `andy_nas_trusted_certs_v1` | HTTPS 固定证书指纹 | 否 | `not_applicable` |
-| 5 | `andy_nas_device_tokens_v1` | 2FA 可信设备令牌 | 否 | `not_applicable` |
-| 6 | `andy_nas_server_config_backup_v1` | NAS 连接配置镜像备份 | 是 | `evaluateNasMirrorStatus`（比对规范化后的 `scheme`/`host`/`port`/`account`/`connectionMode`/`quickConnectId` 签名） |
-| 7 | `andy_photo_cull_context_backup_v1` | 相册整理上下文紧凑备份 | 是 | `evaluateCullContextMirrorStatus`（比对主存储 `lastSession` 与书签/范围/预设和紧凑备份的同步状态） |
+| 4 | `andy_nas_fs_sid_v1` | FileStation 会话令牌 | 否 | `not_applicable` |
+| 5 | `andy_nas_trusted_certs_v1` | HTTPS 固定证书指纹 | 否 | `not_applicable` |
+| 6 | `andy_nas_device_tokens_v1` | 2FA 可信设备令牌 | 否 | `not_applicable` |
+| 7 | `andy_nas_server_config_backup_v1` | NAS 连接配置镜像备份 | 是 | `evaluateNasMirrorStatus`（比对规范化后的 `scheme`/`host`/`port`/`account`/`connectionMode`/`quickConnectId` 签名） |
+| 8 | `andy_photo_cull_context_backup_v1` | 相册整理上下文紧凑备份 | 是 | `evaluateCullContextMirrorStatus`（比对主存储 `lastSession` 与书签/范围/预设和紧凑备份的同步状态） |
 
 - **2 KB 预警阈值**：`KEYCHAIN_BACKUP_WARN_THRESHOLD_BYTES = 1800`。当 `slot.present` 为真且 `slot.bytes >= Math.min(1800, Math.round(slot.maxRecommendedBytes * 0.9))`（对 `2048 B` 槽位即 `>= 1800 B`）时，触发 `KEYCHAIN_SLOT_NEAR_2KB` 告警，提示单条值逼近系统 Keychain/SecureStore 约 `2 KB` 上限。
 - **双写自愈与对齐（`reconcileStorageKeychainMirrors`）**：
@@ -193,7 +195,7 @@
 | --- | --- | --- |
 | 定位 | 高频开关与五档图片缓存配额入口（秒开轻量测量 `measureQuickImageCacheUsage`） | 全量审计、异常诊断与深度清理工作台（全盘沙盒/键值/钥匙串扫描 `inspectLocalStorageSnapshot`） |
 | 缓存配额 | 支持五档预设、自定义 `32–2048 MB`、后台自动裁剪开关、下调即时裁剪与「立即按限额裁剪缓存」 | 共享同一策略源与即时裁剪逻辑，并支持在设备空间告急时一键应用 `64 MB` 紧凑配额（`apply_compact_64mb`） |
-| 审计与清理 | 不展开 8 分桶 / 16 键 / 7 槽位明细，不提供 L2/L3 破坏性清理，底部直跳 `/tools/storage-center` | 提供 8 分桶、16 键、7 槽位透明视图、11 项健康发现、双写镜像对齐与 L1–L3 分级清理 |
+| 审计与清理 | 不展开 8 分桶 / 17 键 / 8 槽位明细，不提供 L2/L3 破坏性清理，底部直跳 `/tools/storage-center` | 提供 8 分桶、17 键、8 槽位透明视图、11 项健康发现、双写镜像对齐与 L1–L3 分级清理 |
 
 ---
 
@@ -239,3 +241,40 @@
 2. **键值审计脱敏（`classifyAsyncStorageEntry`）**：所有 `summaryText` 仅汇总枚举模式、布尔开关与条数/字节数，不回显原始配置值。
 3. **桥接载荷脱敏（`sanitizeBridgeValue`）**：`appDebugRegistry` 统一通过 `redactLogMeta` 清洗所有快照与动作返回值。
 4. **日志与快照零凭据**：`storageInspector.ts` 仅读取 `SecureStore` 值存在性与 UTF-8 字节长度（除镜像一致性比对在内存中完成外），绝不将明文写入快照、回执或日志。
+
+---
+
+## 3. 跨设备扫码同步（`/settings` 与 `photo-cull` 共享）
+
+为了在多台设备（如 iPhone 与 iPad，含跨 iOS / Android）间零中转同步 NAS 配置、相机审片预设、NAS 续审书签与全局/浮窗偏好，全局设置页顶部提供「跨设备扫码同步」卡片（在「全部」「群晖 NAS」「工作台」筛选下可见），包含「分享配置到新设备」与「扫码接收配置」两个入口。
+
+### 3.1 模块分工
+
+| 模块路径 | 运行约束 | 核心职责 |
+| --- | --- | --- |
+| `modules/lan-handoff` | 本地 Expo 原生模块（iOS Swift / Android Kotlin） | 实现 L2 局域网免密直传（TCP 一次性密文通道）与 L1 离线口令单码加解密；两端协议与密文格式字节级互通 |
+| `src/lib/handoff/qrEncoder.ts` | 纯 TS，零 RN / 外部依赖 | 标准 ISO/IEC 18004 QR 编码器（UTF-8 Byte 模式、ECC `L`/`M`、版本 `1..20` 自动选型、GF(256) RS 纠错、BCH 格式/版本校验与 8 掩码惩罚优选） |
+| `src/lib/handoff/handoffBundle.ts` | 纯 TS，零 RN / Expo 依赖 | 定义 `DeviceHandoffBundleV1` 协议；提供脱敏打包（`buildSanitizedHandoffBundle`）与幂等合并（`mergeImportedHandoffBundle`） |
+| `src/lib/handoff/handoffRuntime.ts` | RN / Expo 运行时 | 采集并持久化本机配置，调用 `exportNasCredentialsForHandoff` / `importNasCredentialsFromHandoff`，同步刷新 `netSpeedOverlay` / `toolPreferences` / `pin_exif_hud` 等订阅总线 |
+| `src/components/handoff/QrCodeMatrix.tsx` | RN 组件 | 固定 4 模块白底静区与整数像素边长，按行游程合并深色模块绘制高对比度二维码（零 WebView） |
+| `src/components/handoff/DeviceHandoffModal.tsx` | RN Modal（响应式 `maxWidth: 620`） | 双 Tab 交互（「分享配置到新设备」/「扫码接续此设备」），自动销毁监听会话并集成 `expo-camera` 防抖扫码 |
+
+### 3.2 双层传输与加密契约
+
+- **L2 局域网免密直传（推荐，`aph2://`）**：
+  - 发送端生成随机 32B 对称密钥 `k` 与 16B 会话令牌 `t`，使用 `AES-256-GCM`（`AAD = UTF-8(t)`，格式 `[12B iv][ciphertext][16B tag]`）加密 JSON 数据包；
+  - 仅绑定一次性随机端口 TCP 服务并枚举非 VPN 私有 IPv4 候选地址，二维码仅承载连接元数据 `{ v: 2, ips, p, t, k }`；
+  - 服务端对接收令牌执行恒定时间比对（未命中不消费会话，防止局域网扫描 DoS），命中后原子标记 `consumed`、下发带 4B 大端长度前缀的密文并立即销毁内存密钥与套接字；
+  - 弹窗关闭、切 Tab 或 App 退入后台时自动调用 `stopHandoffSessionAsync()`，默认 TTL 到期自动销毁并支持一键刷新。
+- **L1 离线口令单码（跨网兜底，`aph1://`）**：
+  - 启用 `compactMode: true`（省略 `sessionSkippedIds`、仅携带最新 2 条 NAS 书签并按优先级裁减辅助列表以控制在单码容量内）；
+  - 使用 6 位随机一次性数字口令经 `PBKDF2-HMAC-SHA256`（100,000 次迭代，随机 16B `salt`）派生 32B 密钥，以 `AES-256-GCM`（`AAD = "aph1"`）加密为 `aph1://<base64url([16B salt][12B iv][ciphertext][16B tag])>`；接收端扫码后在弹窗内输入 6 位口令解密应用。
+
+### 3.3 安全边界与独立二次确认
+
+1. **两项敏感凭据默认关闭且分别弹窗二次确认**：
+   - **「包含 NAS 登录密码与 2FA 免验令牌」**：默认 `false`；开启时独立弹出 `Alert.alert` 二次确认，仅在确认后才携带 `password` 与当前服务器/账号的 `deviceToken`。
+   - **「包含加密相册访问口令」**：默认 `false`；开启时独立弹出 `Alert.alert` 二次确认，仅在确认后才携带 `lastSession.nasAlbum.passphrase` 与 `recentNasScopes[].album.passphrase`。
+2. **永不导出 `_sid` 或本机相册 ID**：发送端严格过滤掉 `source !== 'synology'` 的书签，且从不导出任何 DSM `_sid` 会话令牌。接收端拿到可选 `password`/`deviceToken` 后通过 `importNasCredentialsFromHandoff` 独立签发本设备新会话（若 DSM 仍要求 2FA 动态码，则安全降级并提示用户补充 OTP）。
+3. **无损合并保护本地状态**：接收端合并时保留所有本机相册（`local`）书签，按 `updatedAt` LWW 合并 `synology` 书签，`toolHub.pinnedIds` 取并集（上限 24），且当导入的 `recentNasScopes` 或 `lastSession.nasAlbum` 不含口令时严格保留本地已解锁的 `album.passphrase`。
+4. **导入后即时刷新**：`settings.tsx` 的 `onImportApplied` 回调立即触发 `refreshAll()` 刷新 NAS 状态、相册偏好、网速浮窗及存储摘要，无需重开设置页。

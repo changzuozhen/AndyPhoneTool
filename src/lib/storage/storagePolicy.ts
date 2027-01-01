@@ -602,6 +602,27 @@ export function classifyAsyncStorageEntry(
       };
     }
 
+    case 'andy_sync_device_identity_v1': {
+      const parsed = parseJsonSafe(rawValue);
+      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+      const hasDeviceId = typeof obj?.deviceId === 'string' && obj.deviceId.trim().length > 0;
+      const hasLabel = typeof obj?.deviceLabel === 'string' && obj.deviceLabel.trim().length > 0;
+      return {
+        key,
+        title: '多端同步设备标识',
+        moduleLabel: '相册整理',
+        category: 'preferences_config',
+        bytes,
+        itemCount: obj ? Object.keys(obj).length : null,
+        summaryText: parsed.ok
+          ? `设备 ID 已配置: ${hasDeviceId ? '是' : '否'} · 标签已配置: ${hasLabel ? '是' : '否'}`
+          : 'JSON 解析异常',
+        parseHealthy: parsed.ok,
+        canClearInL3: false,
+        protectedReason: '标识本机在 NAS 多端同步目录中的分片文件名，避免产生孤儿分片',
+      };
+    }
+
     case 'andyphonetool.photo_cull.pin_exif_hud.v1': {
       const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
       return {

@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "apple"],
+  "apple": {
+    "modules": ["LanHandoffModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.lanhandoff.LanHandoffModule"]
+  }
+}

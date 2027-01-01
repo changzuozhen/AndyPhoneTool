@@ -134,6 +134,12 @@ const KEYCHAIN_AUDIT_SLOTS: readonly KeychainSlotSpec[] = [
     isBackupMirror: false,
   },
   {
+    slotKey: 'andy_nas_fs_sid_v1',
+    title: 'FileStation 会话令牌',
+    maxRecommendedBytes: 2048,
+    isBackupMirror: false,
+  },
+  {
     slotKey: 'andy_nas_trusted_certs_v1',
     title: 'HTTPS 固定证书指纹',
     maxRecommendedBytes: 2048,

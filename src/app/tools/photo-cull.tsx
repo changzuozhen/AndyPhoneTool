@@ -44,6 +44,7 @@ import Animated, {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { FloatingDebugOverlay } from '@/components/diagnostics/FloatingDebugOverlay';
+import { DeviceHandoffModal } from '@/components/handoff/DeviceHandoffModal';
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import {
   NasCertTrustCard,
@@ -148,6 +149,14 @@ import {
   upsertResumeBookmark,
 } from '@/lib/photo-cull/cullPersistence';
 import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
+import type { HandoffApplySummary } from '@/lib/handoff/handoffRuntime';
+import {
+  pullAndMergeNasCullSync,
+  pushLocalNasCullShard,
+  resolveAutoJumpDecisionWithPersistence,
+  type PullAndMergeNasCullSyncResult,
+} from '@/lib/photo-cull/nasCullSyncRuntime';
+import type { RemoteBookmarkCandidate } from '@/lib/photo-cull/nasCullSync';
 import {
   computeDirectSeekWindowOffset,
   estimateBookmarkRawAnchorOffset,
@@ -605,6 +614,26 @@ export default function PhotoCullScreen() {
   const [nasCfg, setNasCfg] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
   const [fotoSid, setFotoSid] = useState<string | null>(null);
   const [nasModalOpen, setNasModalOpen] = useState(false);
+  const [handoffModalState, setHandoffModalState] = useState<{
+    open: boolean;
+    mode: 'send' | 'receive';
+  }>({ open: false, mode: 'send' });
+  const [cloudAutoJumpBanner, setCloudAutoJumpBanner] = useState<{
+    deviceLabel: string;
+    targetIndex: number;
+    totalCount: number;
+    previousIndex: number;
+  } | null>(null);
+  const cloudAutoJumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const appliedRemoteBookmarkTsByScopeRef = useRef<Record<string, number>>({});
+  const latestRemoteBookmarksRef = useRef<Record<string, RemoteBookmarkCandidate>>({});
+  const lastCloudPullAtRef = useRef<number>(0);
+  const cloudPullInFlightRef = useRef<boolean>(false);
+  const cloudPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastLocalSessionChangedAtRef = useRef<number>(0);
+  const syncAppStateRef = useRef(AppState.currentState);
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
   const [nasLoginStep, setNasLoginStep] = useState<'credentials' | 'otp'>('credentials');
   const [connectionMode, setConnectionMode] = useState<'direct' | 'quickconnect'>('direct');
   const [qcIdInput, setQcIdInput] = useState('');
@@ -1929,6 +1958,7 @@ export default function PhotoCullScreen() {
       autoSyncNasRatings,
       lastSession,
     }).catch(() => {});
+    lastLocalSessionChangedAtRef.current = Date.now();
   }, [
     activeMonthKey,
     activePresetId,
@@ -2674,6 +2704,45 @@ export default function PhotoCullScreen() {
               filteredDeck.length - 1,
             ),
           });
+        } else if (
+          active === 'synology' &&
+          !nasOverrides?.forceFromStart &&
+          filteredDeck.length > 0
+        ) {
+          const cachedRemote = latestRemoteBookmarksRef.current[expectedScopeKey];
+          const lastAppliedTs = appliedRemoteBookmarkTsByScopeRef.current[expectedScopeKey] ?? 0;
+          if (cachedRemote && cachedRemote.bookmark.updatedAt > lastAppliedTs) {
+            const currentLocalIdx = bookmarkForScope
+              ? resolveResumeDeckIndex(filteredDeck, bookmarkForScope, sortOrder)
+              : 0;
+            const autoJump = resolveAutoJumpDecisionWithPersistence({
+              scopeKey: expectedScopeKey,
+              assets: filteredDeck,
+              localBookmark: bookmarkForScope,
+              remoteCandidate: cachedRemote,
+              currentLocalIndex: currentLocalIdx,
+              sortOrder,
+            });
+            if (autoJump.shouldAutoJump) {
+              appliedRemoteBookmarkTsByScopeRef.current[expectedScopeKey] =
+                autoJump.remoteUpdatedAt;
+              dispatchDeck({ type: 'JUMP_TO_INDEX', index: autoJump.targetIndex });
+              if (cloudAutoJumpTimerRef.current) clearTimeout(cloudAutoJumpTimerRef.current);
+              setCloudAutoJumpBanner({
+                deviceLabel: autoJump.deviceLabel,
+                targetIndex: autoJump.targetIndex,
+                totalCount: filteredDeck.length,
+                previousIndex: autoJump.previousIndex,
+              });
+              cloudAutoJumpTimerRef.current = setTimeout(() => {
+                cloudAutoJumpTimerRef.current = null;
+                setCloudAutoJumpBanner(null);
+              }, 10_000);
+              logActionEvent('nas.sync.auto_jump', `已自动同步至 ${autoJump.deviceLabel} 最新进度`, {
+                meta: { targetIndex: autoJump.targetIndex, previousIndex: autoJump.previousIndex },
+              });
+            }
+          }
         }
         logActionEvent('cull.refresh.done', `评审范围加载完成：共 ${loaded.length} 张，当前待筛 ${filteredDeck.length}`, {
           durationMs: Date.now() - refreshStartedAt,
@@ -3198,10 +3267,286 @@ export default function PhotoCullScreen() {
     });
   };
 
+  const showCloudAutoJumpBanner = useCallback(
+    (payload: {
+      deviceLabel: string;
+      targetIndex: number;
+      totalCount: number;
+      previousIndex: number;
+    }) => {
+      if (cloudAutoJumpTimerRef.current) {
+        clearTimeout(cloudAutoJumpTimerRef.current);
+      }
+      setCloudAutoJumpBanner(payload);
+      cloudAutoJumpTimerRef.current = setTimeout(() => {
+        cloudAutoJumpTimerRef.current = null;
+        setCloudAutoJumpBanner(null);
+      }, 10_000);
+    },
+    [],
+  );
+
+  const handleUndoCloudAutoJump = useCallback(() => {
+    if (!cloudAutoJumpBanner) return;
+    const prevIdx = cloudAutoJumpBanner.previousIndex;
+    if (cloudAutoJumpTimerRef.current) {
+      clearTimeout(cloudAutoJumpTimerRef.current);
+      cloudAutoJumpTimerRef.current = null;
+    }
+    setCloudAutoJumpBanner(null);
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    const maxIdx = Math.max(0, ownedDeckRef.current.deck.assets.length - 1);
+    dispatchDeck({ type: 'JUMP_TO_INDEX', index: Math.min(Math.max(0, prevIdx), maxIdx) });
+  }, [cloudAutoJumpBanner]);
+
+  const triggerCloudPushNow = useCallback((cfgOverride?: NasServerConfig) => {
+    if (cloudPushTimerRef.current) {
+      clearTimeout(cloudPushTimerRef.current);
+      cloudPushTimerRef.current = null;
+    }
+    const cfg = cfgOverride ?? nasCfgRef.current;
+    if (!cfg.host.trim()) return;
+    void pushLocalNasCullShard({ serverConfig: cfg }).catch(() => {});
+  }, []);
+
+  const triggerCloudPushDebounced = useCallback((delayMs = 6_000) => {
+    const cfg = nasCfgRef.current;
+    if (!cfg.host.trim()) return;
+    if (cloudPushTimerRef.current) {
+      clearTimeout(cloudPushTimerRef.current);
+    }
+    cloudPushTimerRef.current = setTimeout(() => {
+      cloudPushTimerRef.current = null;
+      if (!nasCfgRef.current.host.trim()) return;
+      void pushLocalNasCullShard({ serverConfig: nasCfgRef.current }).catch(() => {});
+    }, delayMs);
+  }, []);
+
+  const triggerCloudPull = useCallback(
+    async (opts?: {
+      force?: boolean;
+      cfgOverride?: NasServerConfig;
+      applyAutoJump?: boolean;
+    }): Promise<PullAndMergeNasCullSyncResult | null> => {
+      const cfg = opts?.cfgOverride ?? nasCfgRef.current;
+      if (!cfg.host.trim()) return null;
+      const now = Date.now();
+      if (!opts?.force && now - lastCloudPullAtRef.current < 8_000) {
+        return null;
+      }
+      if (cloudPullInFlightRef.current) return null;
+      cloudPullInFlightRef.current = true;
+      lastCloudPullAtRef.current = now;
+      try {
+        const res = await pullAndMergeNasCullSync({
+          serverConfig: cfg,
+          force: opts?.force,
+        });
+        if (!res.ok) return res;
+
+        latestRemoteBookmarksRef.current = res.latestRemoteBookmarksByScope;
+
+        if (res.changed.cameraPresets) {
+          setCameraPresets(sortCameraPresets(res.cameraPresets));
+        }
+        if (res.changed.recentNasScopes) {
+          recentNasScopesRef.current = res.recentNasScopes;
+          setRecentNasScopes(res.recentNasScopes);
+        }
+        if (res.changed.bookmarks) {
+          resumeBookmarksRef.current = res.bookmarks;
+          setResumeBookmarks(res.bookmarks);
+        }
+
+        // 在整理台且无活跃滑卡时，若远端最近会话更新，同步上下文以更新底部续审条
+        if (
+          viewModeRef.current === 'home' &&
+          res.latestRemoteNasSession &&
+          res.latestRemoteNasSession.updatedAt > lastLocalSessionChangedAtRef.current
+        ) {
+          const rs = res.latestRemoteNasSession.session;
+          if (rs.source === 'synology') {
+            const matchedPreset = rs.activePresetId
+              ? res.cameraPresets.find((p) => p.id === rs.activePresetId) ?? null
+              : null;
+            setSource('synology');
+            setScope(rs.scope || 'nas_folder');
+            setActiveMonthKey(rs.monthKey ?? null);
+            setNasSpace(matchedPreset ? matchedPreset.space : rs.nasSpace);
+            setNasBrowseMode(matchedPreset ? 'folder' : rs.nasBrowseMode);
+            setNasSelectedFolder(
+              matchedPreset ? { path: matchedPreset.folderPath } : rs.nasFolder ?? null,
+            );
+            setNasSelectedAlbum(matchedPreset ? null : rs.nasAlbum ?? null);
+            setNasRatingFilter(rs.nasRatingFilter);
+            setActivePresetId(matchedPreset ? matchedPreset.id : null);
+          }
+        }
+
+        // 若正在查看 NAS 滑卡台，检测并自动跳转至其他设备的最新进度（带撤回条）
+        if (
+          opts?.applyAutoJump !== false &&
+          viewModeRef.current === 'deck' &&
+          ownedDeckRef.current.source === 'synology' &&
+          ownedDeckRef.current.deck.assets.length > 0
+        ) {
+          const activeScopeKey = ownedDeckRef.current.scopeKey;
+          const remoteCandidate = res.latestRemoteBookmarksByScope[activeScopeKey];
+          const lastAppliedTs = appliedRemoteBookmarkTsByScopeRef.current[activeScopeKey] ?? 0;
+          if (remoteCandidate && remoteCandidate.bookmark.updatedAt > lastAppliedTs) {
+            const localBm = res.previousLocalBookmarksByScope[activeScopeKey] ?? null;
+            const autoJump = resolveAutoJumpDecisionWithPersistence({
+              scopeKey: activeScopeKey,
+              assets: ownedDeckRef.current.deck.assets,
+              localBookmark: localBm,
+              remoteCandidate,
+              currentLocalIndex: ownedDeckRef.current.deck.currentIndex,
+              sortOrder: sortOrderRef.current,
+            });
+            if (autoJump.shouldAutoJump) {
+              appliedRemoteBookmarkTsByScopeRef.current[activeScopeKey] =
+                autoJump.remoteUpdatedAt;
+              dispatchDeck({ type: 'JUMP_TO_INDEX', index: autoJump.targetIndex });
+              showCloudAutoJumpBanner({
+                deviceLabel: autoJump.deviceLabel,
+                targetIndex: autoJump.targetIndex,
+                totalCount: ownedDeckRef.current.deck.assets.length,
+                previousIndex: autoJump.previousIndex,
+              });
+              logActionEvent(
+                'nas.sync.auto_jump',
+                `已自动同步至 ${autoJump.deviceLabel} 最新进度`,
+                {
+                  meta: {
+                    targetIndex: autoJump.targetIndex,
+                    previousIndex: autoJump.previousIndex,
+                  },
+                },
+              );
+            }
+          }
+        }
+
+        return res;
+      } catch {
+        return null;
+      } finally {
+        cloudPullInFlightRef.current = false;
+      }
+    },
+    [showCloudAutoJumpBanner],
+  );
+
+  // 初始水合完成后静默拉取一次 NAS 多端进度分片
+  useEffect(() => {
+    if (!storageHydrated || !nasCfg.host.trim()) return;
+    void triggerCloudPull({ force: true, applyAutoJump: true });
+  }, [nasCfg.host, storageHydrated, triggerCloudPull]);
+
+  // 清理云同步防抖与自动跳转提示定时器
+  useEffect(() => {
+    return () => {
+      if (cloudAutoJumpTimerRef.current) {
+        clearTimeout(cloudAutoJumpTimerRef.current);
+        cloudAutoJumpTimerRef.current = null;
+      }
+      if (cloudPushTimerRef.current) {
+        clearTimeout(cloudPushTimerRef.current);
+        cloudPushTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // 前后台切换：回前台节流拉取远端分片（支持自动跳转）；退后台立即补推本机分片
+  useEffect(() => {
+    syncAppStateRef.current = AppState.currentState;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const prevState = syncAppStateRef.current;
+      syncAppStateRef.current = nextState;
+      if (!storageHydratedRef.current) return;
+      if (prevState !== 'active' && nextState === 'active') {
+        void triggerCloudPull({ applyAutoJump: true });
+      } else if (prevState === 'active' && nextState !== 'active') {
+        if (sourceRef.current === 'synology' && nasCfgRef.current.host.trim()) {
+          triggerCloudPushNow();
+        }
+      }
+    });
+    return () => sub.remove();
+  }, [triggerCloudPull, triggerCloudPushNow]);
+
+  const handleHandoffImportApplied = useCallback(
+    (summary: HandoffApplySummary) => {
+      void (async () => {
+        try {
+          const [cfg, sid, pass] = await Promise.all([
+            loadNasConfig(),
+            getStoredSid('Foto'),
+            getStoredPassword(),
+          ]);
+          const hydrated = await hydratePhotoCullStorage(AsyncStorage, cfg);
+          const sortedPresets = sortCameraPresets(hydrated.cameraPresets);
+          setCameraPresets(sortedPresets);
+          setRecentNasScopes(hydrated.recentNasScopes);
+          recentNasScopesRef.current = hydrated.recentNasScopes;
+          setResumeBookmarks(hydrated.resumeBookmarks);
+          resumeBookmarksRef.current = hydrated.resumeBookmarks;
+          setGestureMode(hydrated.prefs.gestureMode);
+          setSortOrder(hydrated.prefs.sortOrder);
+          setAutoSyncNasRatings(hydrated.prefs.autoSyncNasRatings ?? true);
+          setNasCfg(cfg);
+          setConnectionMode(cfg.connectionMode ?? 'direct');
+          setQcIdInput(cfg.quickConnectId ?? '');
+          setHostInput(cfg.host);
+          setPortInput(String(cfg.port));
+          setSchemeInput(cfg.scheme);
+          setAccountInput(cfg.account);
+          if (pass) setPasswordInput(pass);
+          setFotoSid(sid);
+          const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
+          setHasTrustedDevice(Boolean(trustedDid));
+
+          const ls = hydrated.prefs.lastSession;
+          if (ls?.source === 'synology') {
+            const matchedPreset = ls.activePresetId
+              ? sortedPresets.find((p) => p.id === ls.activePresetId) ?? null
+              : null;
+            setSource('synology');
+            setScope(ls.scope || 'nas_folder');
+            setActiveMonthKey(ls.monthKey ?? null);
+            setNasSpace(matchedPreset ? matchedPreset.space : ls.nasSpace);
+            setNasBrowseMode(matchedPreset ? 'folder' : ls.nasBrowseMode);
+            setNasSelectedFolder(
+              matchedPreset ? { path: matchedPreset.folderPath } : ls.nasFolder ?? null,
+            );
+            setNasSelectedAlbum(matchedPreset ? null : ls.nasAlbum ?? null);
+            setNasRatingFilter(ls.nasRatingFilter);
+            setActivePresetId(matchedPreset ? matchedPreset.id : null);
+          }
+
+          setCommitNotice(
+            summary.twoFactorRequired
+              ? `已导入「${summary.senderLabel}」配置，请完成 2FA 验证登录 NAS`
+              : `已导入「${summary.senderLabel}」配置与相册预设`,
+          );
+          if (cfg.host.trim()) {
+            void triggerCloudPull({ force: true, cfgOverride: cfg, applyAutoJump: true });
+          }
+        } catch {
+          // 忽略单个状态刷新异常，不阻塞关窗体验
+        }
+      })();
+    },
+    [triggerCloudPull],
+  );
+
   const handleSavePreset = (draft: Omit<CameraReviewPreset, 'id'> & { id?: string }) => {
     const nextList = upsertCameraPreset(cameraPresets, draft);
     setCameraPresets(nextList);
     void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
+    triggerCloudPushNow();
     setPresetModalState({ open: false, editing: null, initialDraft: null });
     const saved =
       (draft.id ? nextList.find((p) => p.id === draft.id) : null) ??
@@ -3216,6 +3561,7 @@ export default function PhotoCullScreen() {
     const nextList = deleteCameraPreset(cameraPresets, presetId);
     setCameraPresets(nextList);
     void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
+    triggerCloudPushNow();
     setPresetModalState({ open: false, editing: null, initialDraft: null });
     if (activePresetId === presetId) {
       handleActivatePreset(null);
@@ -3227,6 +3573,7 @@ export default function PhotoCullScreen() {
     const nextList = togglePinCameraPreset(cameraPresets, presetId);
     setCameraPresets(nextList);
     void saveCameraPresetsV1(AsyncStorage, nextList).catch(() => {});
+    triggerCloudPushNow();
   };
 
   const openScopeDeck = (nextScope: CullScopeId, monthKey: string | null = null) => {
@@ -5072,6 +5419,12 @@ export default function PhotoCullScreen() {
       ) {
         void flushNasPendingCloudSync('exit');
       }
+      if (prev === 'deck' && viewMode === 'home' && source === 'synology') {
+        triggerCloudPushNow();
+      }
+      if (viewMode === 'deck' && source === 'synology') {
+        void triggerCloudPull({ applyAutoJump: true });
+      }
       prevViewModeRef.current = viewMode;
       if (viewMode === 'home') {
         refreshQuickCacheUsage();
@@ -5084,6 +5437,8 @@ export default function PhotoCullScreen() {
     flushNasPendingCloudSync,
     refreshQuickCacheUsage,
     source,
+    triggerCloudPull,
+    triggerCloudPushNow,
     viewMode,
   ]);
 
@@ -5169,6 +5524,9 @@ export default function PhotoCullScreen() {
     bookmarkSaveTimerRef.current = setTimeout(() => {
       void saveResumeBookmarksV1(AsyncStorage, nextMap).catch(() => {});
     }, 250);
+    if (ownedDeck.source === 'synology') {
+      triggerCloudPushDebounced(6_000);
+    }
   }, [
     activePreset,
     activeScopeTitle,
@@ -5178,6 +5536,7 @@ export default function PhotoCullScreen() {
     nextPageOffset,
     ownedDeck,
     storageHydrated,
+    triggerCloudPushDebounced,
     viewMode,
     windowStartOffset,
   ]);
@@ -5820,6 +6179,37 @@ export default function PhotoCullScreen() {
               onPress={() => setResumedBannerText(null)}
               hitSlop={8}
               accessibilityLabel="关闭续审提示"
+            >
+              <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+            </Pressable>
+          </View>
+        )}
+
+        {cloudAutoJumpBanner && (
+          <View style={styles.cloudAutoJumpBanner}>
+            <Ionicons name="sync-circle" size={15} color={AppTheme.accent} />
+            <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+              {`已自动同步至 ${cloudAutoJumpBanner.deviceLabel} 最新进度（第 ${cloudAutoJumpBanner.targetIndex + 1} / ${cloudAutoJumpBanner.totalCount} 张）`}
+            </Text>
+            <Pressable
+              onPress={handleUndoCloudAutoJump}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="撤回原位置"
+              style={styles.cloudAutoJumpUndoBtn}
+            >
+              <Text style={styles.cloudAutoJumpUndoText}>撤回原位置</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                if (cloudAutoJumpTimerRef.current) {
+                  clearTimeout(cloudAutoJumpTimerRef.current);
+                  cloudAutoJumpTimerRef.current = null;
+                }
+                setCloudAutoJumpBanner(null);
+              }}
+              hitSlop={8}
+              accessibilityLabel="关闭自动同步提示"
             >
               <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
             </Pressable>
@@ -6915,6 +7305,28 @@ export default function PhotoCullScreen() {
               </Text>
             </Pressable>
           ))}
+        </View>
+
+        <View style={styles.handoffEntryRow}>
+          <Pressable
+            onPress={() => setHandoffModalState({ open: true, mode: 'send' })}
+            accessibilityRole="button"
+            accessibilityLabel="跨端扫码同步"
+            style={({ pressed }) => [styles.handoffEntryPill, pressed && { opacity: 0.8 }]}
+          >
+            <Ionicons name="qr-code-outline" size={14} color={AppTheme.accent} />
+            <Text style={styles.handoffEntryText}>跨端扫码同步</Text>
+            <Ionicons name="chevron-forward" size={13} color={AppTheme.textSecondary} />
+          </Pressable>
+          <Pressable
+            onPress={() => setHandoffModalState({ open: true, mode: 'receive' })}
+            accessibilityRole="button"
+            accessibilityLabel="扫码接续此设备"
+            style={({ pressed }) => [styles.handoffScanPill, pressed && { opacity: 0.8 }]}
+          >
+            <Ionicons name="scan-outline" size={14} color={AppTheme.accentWarm} />
+            <Text style={styles.handoffScanText}>扫码接续</Text>
+          </Pressable>
         </View>
 
         {source === 'synology' && (
@@ -8309,6 +8721,13 @@ export default function PhotoCullScreen() {
         )}
       </Modal>
 
+      <DeviceHandoffModal
+        visible={handoffModalState.open}
+        initialMode={handoffModalState.mode}
+        onClose={() => setHandoffModalState((prev) => ({ ...prev, open: false }))}
+        onImportApplied={handleHandoffImportApplied}
+      />
+
       <CameraPresetModal
         visible={presetModalState.open}
         editingPreset={presetModalState.editing}
@@ -9271,6 +9690,79 @@ const styles = StyleSheet.create({
     color: AppTheme.accentWarm,
     fontSize: 12,
     fontWeight: '800',
+  },
+  cloudAutoJumpBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 12,
+    marginTop: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: 'rgba(77,163,255,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(77,163,255,0.42)',
+  },
+  cloudAutoJumpText: {
+    flex: 1,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 16,
+  },
+  cloudAutoJumpUndoBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    backgroundColor: 'rgba(77,163,255,0.22)',
+    borderWidth: 1,
+    borderColor: 'rgba(77,163,255,0.5)',
+  },
+  cloudAutoJumpUndoText: {
+    color: AppTheme.accent,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  handoffEntryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  handoffEntryPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: 'rgba(77,163,255,0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(77,163,255,0.28)',
+  },
+  handoffEntryText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  handoffScanPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255,179,71,0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.32)',
+  },
+  handoffScanText: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '700',
   },
 
   pinnedHudWrap: {
