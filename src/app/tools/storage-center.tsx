@@ -20,7 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   type CacheGcStatus,
@@ -79,6 +79,7 @@ const MUTED_SYSTEM_BAR_COLOR = '#6B7280';
 const UNKNOWN_RESIDUE_BAR_COLOR = '#94A3B8';
 const FACE_INDEX_BAR_COLOR = '#A78BFA';
 const MONO_FONT = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
+const COMPACT_BTN_HIT_SLOP = computeMinTouchHitSlop(32);
 
 function formatPresetLabel(mb: number): string {
   if (mb >= 1024 && mb % 1024 === 0) {
@@ -101,6 +102,7 @@ function getSeverityStyle(severity: StorageFindingSeverity): {
   color: string;
   bg: string;
   border: string;
+  badgeBg: string;
   icon: keyof typeof Ionicons.glyphMap;
   label: string;
 } {
@@ -108,24 +110,27 @@ function getSeverityStyle(severity: StorageFindingSeverity): {
     case 'danger':
       return {
         color: AppTheme.danger,
-        bg: 'rgba(255,107,107,0.1)',
+        bg: DesignTokens.readOnly.badgeDangerBg,
         border: 'rgba(255,107,107,0.35)',
+        badgeBg: DesignTokens.readOnly.badgeDangerBg,
         icon: 'alert-circle-outline',
         label: '高风险',
       };
     case 'warn':
       return {
         color: AppTheme.accentWarm,
-        bg: 'rgba(255,179,71,0.1)',
+        bg: DesignTokens.readOnly.badgeWarmBg,
         border: 'rgba(255,179,71,0.35)',
+        badgeBg: DesignTokens.readOnly.badgeWarmBg,
         icon: 'warning-outline',
         label: '需关注',
       };
     default:
       return {
         color: AppTheme.accent,
-        bg: 'rgba(77,163,255,0.1)',
+        bg: DesignTokens.readOnly.badgeAccentBg,
         border: 'rgba(77,163,255,0.32)',
+        badgeBg: DesignTokens.readOnly.badgeAccentBg,
         icon: 'information-circle-outline',
         label: '提示',
       };
@@ -141,26 +146,26 @@ function getCleanabilityBadge(cleanability: StorageBucketReport['cleanability'])
     case 'L1_safe':
       return {
         label: 'L1 安全可清',
-        color: AppTheme.success,
-        bg: 'rgba(74,222,128,0.14)',
+        color: DesignTokens.readOnly.badgeSuccessFg,
+        bg: DesignTokens.readOnly.badgeSuccessBg,
       };
     case 'L2_diag':
       return {
         label: 'L2 诊断日志',
-        color: AppTheme.accentWarm,
-        bg: 'rgba(255,179,71,0.14)',
+        color: DesignTokens.readOnly.badgeWarmFg,
+        bg: DesignTokens.readOnly.badgeWarmBg,
       };
     case 'readonly_system':
       return {
         label: '系统托管只读',
-        color: AppTheme.textSecondary,
-        bg: 'rgba(156,163,175,0.14)',
+        color: DesignTokens.readOnly.badgeNeutralFg,
+        bg: DesignTokens.readOnly.badgeNeutralBg,
       };
     default:
       return {
         label: '人工核查',
-        color: AppTheme.danger,
-        bg: 'rgba(255,107,107,0.14)',
+        color: DesignTokens.readOnly.badgeDangerFg,
+        bg: DesignTokens.readOnly.badgeDangerBg,
       };
   }
 }
@@ -174,26 +179,26 @@ function getMirrorStatusBadge(status: KeychainSlotReport['mirrorSyncStatus']): {
     case 'synced':
       return {
         label: '双写已对齐',
-        color: AppTheme.success,
-        bg: 'rgba(74,222,128,0.14)',
+        color: DesignTokens.readOnly.badgeSuccessFg,
+        bg: DesignTokens.readOnly.badgeSuccessBg,
       };
     case 'missing_mirror':
       return {
         label: '缺失镜像备份',
-        color: AppTheme.accentWarm,
-        bg: 'rgba(255,179,71,0.16)',
+        color: DesignTokens.readOnly.badgeWarmFg,
+        bg: DesignTokens.readOnly.badgeWarmBg,
       };
     case 'primary_missing':
       return {
         label: '主存储缺失',
-        color: AppTheme.danger,
-        bg: 'rgba(255,107,107,0.16)',
+        color: DesignTokens.readOnly.badgeDangerFg,
+        bg: DesignTokens.readOnly.badgeDangerBg,
       };
     default:
       return {
         label: '独立槽位',
-        color: AppTheme.textSecondary,
-        bg: 'rgba(156,163,175,0.12)',
+        color: DesignTokens.readOnly.badgeNeutralFg,
+        bg: DesignTokens.readOnly.badgeNeutralBg,
       };
   }
 }
@@ -787,18 +792,25 @@ export default function StorageCenterScreen() {
             <Text style={styles.inlineConfirmBody}>{pendingConfirm.message}</Text>
             <View style={styles.inlineConfirmActions}>
               <Pressable
-                style={styles.inlineCancelBtn}
+                style={({ pressed }) => [styles.inlineCancelBtn, pressed && styles.pressed]}
+                hitSlop={COMPACT_BTN_HIT_SLOP}
+                accessibilityRole="button"
+                accessibilityLabel="取消清理"
                 onPress={() => setPendingConfirm(null)}
               >
                 <Text style={styles.inlineCancelText}>取消</Text>
               </Pressable>
               <Pressable
-                style={[
+                style={({ pressed }) => [
                   styles.inlineProceedBtn,
                   pendingConfirm.tier === 'L3'
                     ? { backgroundColor: AppTheme.danger }
                     : { backgroundColor: AppTheme.accentWarm },
+                  pressed && styles.pressed,
                 ]}
+                hitSlop={COMPACT_BTN_HIT_SLOP}
+                accessibilityRole="button"
+                accessibilityLabel={pendingConfirm.confirmLabel}
                 onPress={() =>
                   void runCleanup(pendingConfirm.tier, pendingConfirm.l3Selection)
                 }
@@ -839,7 +851,9 @@ export default function StorageCenterScreen() {
               <Ionicons name="alert-circle-outline" size={28} color={AppTheme.danger} />
               <Text style={styles.loadingTitle}>暂时无法获取存储快照</Text>
               <Pressable
-                style={styles.primaryActionBtn}
+                style={({ pressed }) => [styles.primaryActionBtn, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="重试扫描"
                 onPress={() => void loadSnapshot('initial')}
               >
                 <Text style={styles.primaryActionBtnText}>重试扫描</Text>
@@ -1576,7 +1590,7 @@ function FindingCard({
       <View style={styles.findingHeader}>
         <Ionicons name={sev.icon} size={18} color={sev.color} />
         <Text style={[styles.findingTitle, { color: sev.color }]}>{finding.title}</Text>
-        <View style={[styles.severityPill, { borderColor: sev.border }]}>
+        <View style={[styles.severityPill, { backgroundColor: sev.badgeBg }]}>
           <Text style={[styles.severityPillText, { color: sev.color }]}>{sev.label}</Text>
         </View>
       </View>
@@ -1630,10 +1644,10 @@ function CleanupPlanCard({
         : AppTheme.danger;
   const toneBg =
     plan.riskTone === 'safe'
-      ? 'rgba(74,222,128,0.14)'
+      ? DesignTokens.readOnly.badgeSuccessBg
       : plan.riskTone === 'moderate'
-        ? 'rgba(255,179,71,0.14)'
-        : 'rgba(255,107,107,0.14)';
+        ? DesignTokens.readOnly.badgeWarmBg
+        : DesignTokens.readOnly.badgeDangerBg;
 
   const isL3 = plan.tier === 'L3';
   const l3HasSelection =
@@ -1672,12 +1686,9 @@ function CleanupPlanCard({
                   {
                     backgroundColor:
                       plan.riskTone === 'destructive'
-                        ? 'rgba(255,107,107,0.12)'
-                        : 'rgba(255,179,71,0.12)',
-                    borderColor:
-                      plan.riskTone === 'destructive'
-                        ? 'rgba(255,107,107,0.32)'
-                        : 'rgba(255,179,71,0.32)',
+                        ? DesignTokens.readOnly.badgeDangerBg
+                        : DesignTokens.readOnly.badgeWarmBg,
+                    borderColor: DesignTokens.readOnly.hairlineBorder,
                   },
                 ]}
               >
@@ -1884,7 +1895,14 @@ function SegmentButton({
 }) {
   return (
     <Pressable
-      style={[styles.segmentBtn, active && styles.segmentBtnActive]}
+      style={({ pressed }) => [
+        styles.segmentBtn,
+        active && styles.segmentBtnActive,
+        pressed && styles.pressed,
+      ]}
+      hitSlop={COMPACT_BTN_HIT_SLOP}
+      accessibilityRole="tab"
+      accessibilityState={{ selected: active }}
       onPress={onPress}
     >
       <Text
@@ -1913,9 +1931,14 @@ function BucketRow({
   return (
     <View style={[styles.listRow, !isLast && styles.listRowBorder]}>
       <Pressable
-        style={styles.bucketHeader}
+        style={({ pressed }) => [
+          styles.bucketHeader,
+          pressed && hasSamples && styles.pressed,
+        ]}
         onPress={hasSamples ? onToggle : undefined}
         disabled={!hasSamples}
+        accessibilityRole={hasSamples ? 'button' : undefined}
+        accessibilityState={hasSamples ? { expanded } : undefined}
       >
         <View style={{ flex: 1, gap: 4 }}>
           <View style={styles.rowTitleLine}>
@@ -2147,10 +2170,10 @@ const styles = StyleSheet.create({
     backgroundColor: AppTheme.surface,
   },
   pressed: {
-    opacity: 0.78,
+    opacity: DesignTokens.interactive.pressedOpacity,
   },
   btnDisabled: {
-    opacity: 0.45,
+    opacity: DesignTokens.interactive.disabledOpacity,
   },
   bannerOuter: {
     paddingHorizontal: AppLayout.screenPaddingX,
@@ -2467,8 +2490,9 @@ const styles = StyleSheet.create({
   severityPill: {
     paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 999,
+    borderRadius: DesignTokens.radius.sm,
     borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   severityPillText: {
     fontSize: 10,
@@ -2530,15 +2554,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: 'rgba(74,222,128,0.1)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeSuccessBg,
     borderWidth: 1,
-    borderColor: 'rgba(74,222,128,0.28)',
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   verifiedPillText: {
-    color: AppTheme.success,
+    color: DesignTokens.readOnly.badgeSuccessFg,
     fontSize: 11,
     fontWeight: '600',
   },
@@ -2552,19 +2576,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.sm,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   quotaBadgesCol: {
     alignItems: 'flex-end',
     flexShrink: 0,
   },
   gcStatusPillRunning: {
-    backgroundColor: 'rgba(77,163,255,0.16)',
+    backgroundColor: DesignTokens.readOnly.badgeAccentBg,
   },
   gcStatusPillPending: {
-    backgroundColor: 'rgba(255,179,71,0.16)',
+    backgroundColor: DesignTokens.readOnly.badgeWarmBg,
   },
   gcNoticeText: {
     color: AppTheme.textSecondary,
@@ -2778,10 +2804,10 @@ const styles = StyleSheet.create({
   receiptChip: {
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: AppTheme.surface,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: AppTheme.border,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   receiptChipText: {
     color: AppTheme.textSecondary,
@@ -2826,9 +2852,11 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   badgePill: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 999,
+    borderRadius: DesignTokens.radius.sm,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   badgePillText: {
     fontSize: 10,
@@ -2843,9 +2871,9 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   scopeTag: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.sm,
     borderWidth: 1,
   },
   scopeTagText: {
@@ -2856,15 +2884,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: 'rgba(74,222,128,0.1)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeSuccessBg,
     borderWidth: 1,
-    borderColor: 'rgba(74,222,128,0.28)',
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   preserveTagText: {
-    color: AppTheme.success,
+    color: DesignTokens.readOnly.badgeSuccessFg,
     fontSize: 11,
     fontWeight: '600',
   },
@@ -3000,22 +3028,26 @@ const styles = StyleSheet.create({
   warnMiniBadge: {
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: 'rgba(255,179,71,0.14)',
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeWarmBg,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   warnMiniBadgeText: {
-    color: AppTheme.accentWarm,
+    color: DesignTokens.readOnly.badgeWarmFg,
     fontSize: 10,
     fontWeight: '700',
   },
   dangerMiniBadge: {
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: 'rgba(255,107,107,0.14)',
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeDangerBg,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   dangerMiniBadgeText: {
-    color: AppTheme.danger,
+    color: DesignTokens.readOnly.badgeDangerFg,
     fontSize: 10,
     fontWeight: '700',
   },
@@ -3042,13 +3074,13 @@ const styles = StyleSheet.create({
   moduleTag: {
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: AppTheme.surfaceElevated,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: AppTheme.border,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   moduleTagText: {
-    color: AppTheme.textSecondary,
+    color: DesignTokens.readOnly.badgeNeutralFg,
     fontSize: 10,
     fontWeight: '600',
   },

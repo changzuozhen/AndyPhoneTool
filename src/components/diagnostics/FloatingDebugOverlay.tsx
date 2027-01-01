@@ -17,7 +17,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppTheme } from '@/constants/theme';
+import { AppTheme, DesignTokens } from '@/constants/theme';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import {
   getAppLogsDirectory,
@@ -82,6 +82,7 @@ const QUICK_ROUTES = [
   '/tools/nas-download',
   '/tools/device-info',
   '/tools/storage-center',
+  '/tools/design-system',
 ];
 
 export interface FloatingDebugOverlayProps {
@@ -391,7 +392,7 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                   setDrawerOpen(false);
                   router.push('/settings' as Href);
                 }}
-                style={styles.headerSettingsBtn}
+                style={({ pressed }) => [styles.headerSettingsBtn, pressed && styles.pressed]}
                 hitSlop={8}
                 accessibilityRole="button"
                 accessibilityLabel="打开全局设置"
@@ -399,7 +400,13 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                 <Ionicons name="settings-outline" size={14} color={AppTheme.accent} />
                 <Text style={styles.headerSettingsText}>全局设置</Text>
               </Pressable>
-              <Pressable onPress={() => setDrawerOpen(false)} style={styles.closeBtn} hitSlop={8}>
+              <Pressable
+                onPress={() => setDrawerOpen(false)}
+                style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="关闭调试抽屉"
+              >
                 <Ionicons name="close" size={18} color={AppTheme.textPrimary} />
               </Pressable>
             </View>
@@ -431,7 +438,13 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         setEntries(getMemoryLogEntries());
                       }
                     }}
-                    style={[styles.tabItem, active && styles.tabItemActive]}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    style={({ pressed }) => [
+                      styles.tabItem,
+                      active && styles.tabItemActive,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text style={[styles.tabText, active && styles.tabTextActive]}>
                       {tab.label}
@@ -446,7 +459,9 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                 <View style={styles.toolbarRow}>
                   <Pressable
                     onPress={() => void handleRunAction('logs.mark')}
-                    style={styles.toolPrimaryBtn}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [styles.toolPrimaryBtn, pressed && styles.pressed]}
                   >
                     <Ionicons name="flag-outline" size={13} color={AppTheme.background} />
                     <Text style={styles.toolPrimaryText}>打点</Text>
@@ -457,7 +472,9 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         flashFeedback(ok ? '已复制诊断报告' : '复制失败')
                       );
                     }}
-                    style={styles.toolGhostBtn}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [styles.toolGhostBtn, pressed && styles.pressed]}
                   >
                     <Text style={styles.toolGhostText}>复制诊断</Text>
                   </Pressable>
@@ -467,13 +484,17 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         flashFeedback(ok ? '已调起系统导出' : '导出失败')
                       );
                     }}
-                    style={styles.toolGhostBtn}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [styles.toolGhostBtn, pressed && styles.pressed]}
                   >
                     <Text style={styles.toolGhostText}>导出日志</Text>
                   </Pressable>
                   <Pressable
                     onPress={() => void handleRunAction('logs.clear')}
-                    style={styles.toolDangerBtn}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [styles.toolDangerBtn, pressed && styles.pressed]}
                   >
                     <Text style={styles.toolDangerText}>清空</Text>
                   </Pressable>
@@ -491,7 +512,14 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                       <Pressable
                         key={f.key}
                         onPress={() => setChannelFilter(f.key)}
-                        style={[styles.chip, active && styles.chipActive]}
+                        hitSlop={4}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        style={({ pressed }) => [
+                          styles.chip,
+                          active && styles.chipActive,
+                          pressed && styles.pressed,
+                        ]}
                       >
                         <Text style={[styles.chipText, active && styles.chipTextActive]}>
                           {f.label}
@@ -501,7 +529,14 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                   })}
                   <Pressable
                     onPress={() => setErrorsOnly((v) => !v)}
-                    style={[styles.chip, errorsOnly && styles.chipDangerActive]}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: errorsOnly }}
+                    style={({ pressed }) => [
+                      styles.chip,
+                      errorsOnly && styles.chipDangerActive,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text style={[styles.chipText, errorsOnly && styles.chipTextActive]}>
                       仅 warn/err
@@ -551,7 +586,9 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                 <View style={styles.toolbarRow}>
                   <Pressable
                     onPress={() => void handleRunAction('diag.snapshot')}
-                    style={styles.toolPrimaryBtn}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [styles.toolPrimaryBtn, pressed && styles.pressed]}
                   >
                     <Ionicons name="refresh" size={13} color={AppTheme.background} />
                     <Text style={styles.toolPrimaryText}>刷新并落盘快照</Text>
@@ -563,7 +600,9 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         flashFeedback('已复制 State JSON')
                       );
                     }}
-                    style={styles.toolGhostBtn}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [styles.toolGhostBtn, pressed && styles.pressed]}
                   >
                     <Text style={styles.toolGhostText}>复制 JSON</Text>
                   </Pressable>
@@ -612,9 +651,13 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                       <Pressable
                         key={route}
                         onPress={() => setActionParamText(route)}
-                        style={[
+                        hitSlop={4}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: actionParamText === route }}
+                        style={({ pressed }) => [
                           styles.chip,
                           actionParamText === route && styles.chipActive,
+                          pressed && styles.pressed,
                         ]}
                       >
                         <Text
@@ -635,7 +678,14 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                   >
                     <Pressable
                       onPress={() => void updatePerfMonitorPreferences({ liveFpsEnabled: !perfPrefs.liveFpsEnabled })}
-                      style={[styles.chip, perfPrefs.liveFpsEnabled && styles.chipActive]}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: perfPrefs.liveFpsEnabled }}
+                      style={({ pressed }) => [
+                        styles.chip,
+                        perfPrefs.liveFpsEnabled && styles.chipActive,
+                        pressed && styles.pressed,
+                      ]}
                     >
                       <Text style={[styles.chipText, perfPrefs.liveFpsEnabled && styles.chipTextActive]}>
                         FPS {perfPrefs.liveFpsEnabled ? '开' : '关'}
@@ -643,7 +693,14 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                     </Pressable>
                     <Pressable
                       onPress={() => void updatePerfMonitorPreferences({ liveSensorsEnabled: !perfPrefs.liveSensorsEnabled })}
-                      style={[styles.chip, perfPrefs.liveSensorsEnabled && styles.chipActive]}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: perfPrefs.liveSensorsEnabled }}
+                      style={({ pressed }) => [
+                        styles.chip,
+                        perfPrefs.liveSensorsEnabled && styles.chipActive,
+                        pressed && styles.pressed,
+                      ]}
                     >
                       <Text style={[styles.chipText, perfPrefs.liveSensorsEnabled && styles.chipTextActive]}>
                         传感器 {perfPrefs.liveSensorsEnabled ? '开' : '关'}
@@ -651,7 +708,14 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                     </Pressable>
                     <Pressable
                       onPress={() => void updatePerfMonitorPreferences({ telemetryPollingEnabled: !perfPrefs.telemetryPollingEnabled })}
-                      style={[styles.chip, perfPrefs.telemetryPollingEnabled && styles.chipActive]}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: perfPrefs.telemetryPollingEnabled }}
+                      style={({ pressed }) => [
+                        styles.chip,
+                        perfPrefs.telemetryPollingEnabled && styles.chipActive,
+                        pressed && styles.pressed,
+                      ]}
                     >
                       <Text style={[styles.chipText, perfPrefs.telemetryPollingEnabled && styles.chipTextActive]}>
                         定时轮询 {perfPrefs.telemetryPollingEnabled ? '开' : '关'}
@@ -659,7 +723,14 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                     </Pressable>
                     <Pressable
                       onPress={() => void setAllPerfMonitorsEnabled(enabledPerfCount === 0)}
-                      style={[styles.chip, enabledPerfCount > 0 && styles.chipDangerActive]}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: enabledPerfCount > 0 }}
+                      style={({ pressed }) => [
+                        styles.chip,
+                        enabledPerfCount > 0 && styles.chipDangerActive,
+                        pressed && styles.pressed,
+                      ]}
                     >
                       <Text style={[styles.chipText, enabledPerfCount > 0 && styles.chipTextActive]}>
                         {enabledPerfCount > 0 ? `全关 (${enabledPerfCount}/3)` : '全开监控'}
@@ -686,6 +757,7 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                     <Pressable
                       key={act.name}
                       onPress={() => void handleRunAction(act.name)}
+                      accessibilityRole="button"
                       style={({ pressed }) => [
                         styles.actionRow,
                         pressed && { opacity: 0.78 },
@@ -734,7 +806,13 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         flashFeedback('已写入 state-snapshot.json')
                       );
                     }}
-                    style={[styles.toolPrimaryBtn, { alignSelf: 'flex-start', marginTop: 4 }]}
+                    hitSlop={4}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.toolPrimaryBtn,
+                      { alignSelf: 'flex-start', marginTop: 4 },
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text style={styles.toolPrimaryText}>立即落盘 state-snapshot.json</Text>
                   </Pressable>
@@ -768,13 +846,17 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                   <View style={styles.toolbarRow}>
                     <Pressable
                       onPress={() => void handleRunAction('bridge.connect')}
-                      style={styles.toolPrimaryBtn}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      style={({ pressed }) => [styles.toolPrimaryBtn, pressed && styles.pressed]}
                     >
                       <Text style={styles.toolPrimaryText}>连接 Live Server</Text>
                     </Pressable>
                     <Pressable
                       onPress={() => void handleRunAction('bridge.disconnect')}
-                      style={styles.toolDangerBtn}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      style={({ pressed }) => [styles.toolDangerBtn, pressed && styles.pressed]}
                     >
                       <Text style={styles.toolDangerText}>断开</Text>
                     </Pressable>
@@ -802,6 +884,9 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
 }
 
 const styles = StyleSheet.create({
+  pressed: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+  },
   pillContainer: {
     position: 'absolute',
     left: 0,
@@ -1142,9 +1227,10 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
   actionGroupBadge: {
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderRadius: DesignTokens.radius.xs,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
     paddingHorizontal: 7,
     paddingVertical: 2,
   },

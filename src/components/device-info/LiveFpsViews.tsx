@@ -1,7 +1,8 @@
+import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import { useLiveFps } from '@/lib/device-info/liveFpsSampler';
 
 interface LiveFpsDashTileProps {
@@ -41,7 +42,16 @@ export const LiveFpsDashTile = React.memo(function LiveFpsDashTile({
 
   const content = (
     <>
-      <Text style={styles.dashTitle}>显示与帧率</Text>
+      <View style={styles.dashTitleRow}>
+        <Text style={styles.dashTitle}>显示与帧率</Text>
+        {onPress ? (
+          <Ionicons
+            name="chevron-forward"
+            size={13}
+            color={enabled ? DesignTokens.text.accent : DesignTokens.text.tertiary}
+          />
+        ) : null}
+      </View>
       <Text
         style={[styles.dashPrimary, !enabled && styles.dashPrimaryMuted]}
         numberOfLines={1}
@@ -69,12 +79,13 @@ export const LiveFpsDashTile = React.memo(function LiveFpsDashTile({
     return (
       <Pressable
         style={({ pressed }) => [
-          styles.dashTile,
+          styles.dashTileInteractive,
           expanded && styles.dashTileExpanded,
-          pressed && { opacity: 0.8 },
+          pressed && styles.dashTilePressed,
         ]}
         onPress={onPress}
         accessibilityRole="button"
+        accessibilityState={{ selected: enabled }}
         accessibilityLabel="切换实时 FPS 采样"
       >
         {content}
@@ -83,7 +94,9 @@ export const LiveFpsDashTile = React.memo(function LiveFpsDashTile({
   }
 
   return (
-    <View style={[styles.dashTile, expanded && styles.dashTileExpanded]}>{content}</View>
+    <View style={[styles.dashTileReadOnly, expanded && styles.dashTileExpanded]}>
+      {content}
+    </View>
   );
 });
 
@@ -107,31 +120,56 @@ export const LiveFpsValueRow = React.memo(function LiveFpsValueRow({
 
   return (
     <Pressable
-      style={styles.infoRow}
+      style={({ pressed }) => [styles.infoRow, pressed && styles.infoRowPressed]}
       onPress={() => onCopy('当前 UI 渲染帧率', display)}
+      accessibilityRole="button"
+      accessibilityLabel={`复制当前 UI 渲染帧率：${display}`}
     >
       <Text style={styles.infoLabel}>当前 UI 渲染帧率</Text>
-      <Text
-        style={[styles.infoValue, !enabled && styles.infoValueMuted]}
-        numberOfLines={2}
-      >
-        {display}
-      </Text>
+      <View style={styles.infoValueGroup}>
+        <Text
+          style={[styles.infoValue, !enabled && styles.infoValueMuted]}
+          numberOfLines={2}
+        >
+          {display}
+        </Text>
+        <Ionicons
+          name="copy-outline"
+          size={13}
+          color={DesignTokens.text.tertiary}
+          style={styles.copyIcon}
+        />
+      </View>
     </Pressable>
   );
 });
 
 const styles = StyleSheet.create({
-  dashTile: {
+  dashTileInteractive: {
     width: '48.4%',
     flexGrow: 1,
     flexBasis: 190,
     padding: 13,
     borderRadius: AppLayout.cardRadius,
-    backgroundColor: AppTheme.surface,
+    backgroundColor: DesignTokens.interactive.secondaryBg,
     borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.interactive.secondaryBorder,
     gap: 5,
+  },
+  dashTileReadOnly: {
+    width: '48.4%',
+    flexGrow: 1,
+    flexBasis: 190,
+    padding: 13,
+    borderRadius: AppLayout.cardRadius,
+    backgroundColor: DesignTokens.surface.recessed,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.recessedBorder,
+    gap: 5,
+  },
+  dashTilePressed: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+    transform: [{ scale: DesignTokens.interactive.pressedScale }],
   },
   dashTileExpanded: {
     width: undefined,
@@ -139,6 +177,12 @@ const styles = StyleSheet.create({
     flexBasis: 0,
     flexShrink: 1,
     minWidth: 0,
+  },
+  dashTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
   },
   dashTitle: {
     color: AppTheme.textSecondary,
@@ -177,10 +221,21 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     paddingHorizontal: 12,
     gap: 12,
+    borderRadius: DesignTokens.radius.sm,
+  },
+  infoRowPressed: {
+    backgroundColor: DesignTokens.interactive.rowPressedBg,
   },
   infoLabel: {
     color: AppTheme.textSecondary,
     fontSize: 13,
+  },
+  infoValueGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    flexShrink: 1,
+    gap: 6,
   },
   infoValue: {
     flexShrink: 1,
@@ -189,6 +244,9 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'right',
     fontVariant: ['tabular-nums'],
+  },
+  copyIcon: {
+    opacity: 0.72,
   },
   infoValueMuted: {
     color: AppTheme.textSecondary,

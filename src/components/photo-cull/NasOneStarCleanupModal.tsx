@@ -19,7 +19,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppTheme } from '@/constants/theme';
+import { AppTheme, DesignTokens } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   buildNasCleanupManifest,
@@ -39,6 +39,8 @@ interface Props {
   lastResult: DeleteNasPhotoGroupsResult | null;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   onExecuteCleanup: (groups: NasCleanupGroupItem[]) => Promise<void>;
+  onRescueThreeStar?: (asset: CullAsset) => void;
+  onPreviewAsset?: (asset: CullAsset) => void;
   onClose: () => void;
 }
 
@@ -50,6 +52,8 @@ export function NasOneStarCleanupModal({
   lastResult,
   mapAssetUri,
   onExecuteCleanup,
+  onRescueThreeStar,
+  onPreviewAsset,
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
@@ -252,12 +256,23 @@ export function NasOneStarCleanupModal({
                       >
                         {checked && <Ionicons name="checkmark" size={13} color="#090D14" />}
                       </View>
-                      <Image
-                        source={{ uri: mapped.thumbUri || mapped.uri }}
-                        style={styles.thumb}
-                        contentFit="cover"
-                        cachePolicy={resolveImageViewCachePolicy(mapped.thumbUri || mapped.uri)}
-                      />
+                      <Pressable
+                        onPress={(e) => {
+                          e.stopPropagation?.();
+                          onPreviewAsset?.(cand);
+                        }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`查看大图核对 ${group.title}`}
+                        style={({ pressed }) => [pressed && { opacity: 0.78 }]}
+                      >
+                        <Image
+                          source={{ uri: mapped.thumbUri || mapped.uri }}
+                          style={styles.thumb}
+                          contentFit="cover"
+                          cachePolicy={resolveImageViewCachePolicy(mapped.thumbUri || mapped.uri)}
+                        />
+                      </Pressable>
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text style={styles.groupTitle} numberOfLines={1}>
                           {group.title}
@@ -266,6 +281,25 @@ export function NasOneStarCleanupModal({
                           {group.subtitle} · 合计 {formatBytes(group.totalBytes)}
                         </Text>
                       </View>
+                      {onRescueThreeStar && !starOnlyGuard ? (
+                        <Pressable
+                          onPress={(e) => {
+                            e.stopPropagation?.();
+                            onRescueThreeStar(cand);
+                          }}
+                          disabled={busy}
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={`救回 ${group.title} 为 3★ 入库`}
+                          style={({ pressed }) => [
+                            styles.rescueThreeStarBtn,
+                            pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
+                          ]}
+                        >
+                          <Ionicons name="arrow-undo" size={11} color={AppTheme.success} />
+                          <Text style={styles.rescueThreeStarText}>救回3★</Text>
+                        </Pressable>
+                      ) : null}
                     </View>
 
                     {/* 展开显示组内全部连带文件（.JPG / .ARW / .MP4 / M01.XML） */}
@@ -425,10 +459,10 @@ const styles = StyleSheet.create({
   summaryCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: AppTheme.background,
+    backgroundColor: DesignTokens.surface.recessed,
     borderRadius: 13,
     borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.readOnly.recessedBorder,
     paddingVertical: 10,
     paddingHorizontal: 8,
   },
@@ -562,6 +596,22 @@ const styles = StyleSheet.create({
     color: AppTheme.danger,
     fontSize: 11,
     fontWeight: '600',
+  },
+  rescueThreeStarBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    minHeight: 28,
+    paddingHorizontal: 9,
+    borderRadius: DesignTokens.radius.pill,
+    borderWidth: 1,
+    borderColor: 'rgba(74,222,128,0.45)',
+    backgroundColor: 'rgba(74,222,128,0.12)',
+  },
+  rescueThreeStarText: {
+    color: AppTheme.success,
+    fontSize: 11,
+    fontWeight: '700',
   },
 
   checkbox: {

@@ -37,7 +37,7 @@ import Animated, {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { PrimaryButton } from '@/components/PrimaryButton';
-import { AppTheme } from '@/constants/theme';
+import { AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   buildPreviewFocusMargins,
@@ -64,6 +64,9 @@ import {
 } from '@/lib/camera-flash/cameraHelpers';
 
 const AnimatedCameraView = Animated.createAnimatedComponent(CameraView);
+const SETTINGS_CHIP_HIT_SLOP = computeMinTouchHitSlop(24);
+const INLINE_LINK_HIT_SLOP = computeMinTouchHitSlop(20);
+const TOP_PILL_HIT_SLOP = computeMinTouchHitSlop(34, 34);
 
 type FeedbackBanner =
   | {
@@ -1055,7 +1058,11 @@ export default function CameraFlashToolScreen() {
             }
           />
         </View>
-        <Pressable style={styles.secondaryButton} onPress={() => router.back()}>
+        <Pressable
+          style={({ pressed }) => [styles.secondaryButton, pressed && styles.pressed]}
+          accessibilityRole="button"
+          hitSlop={computeMinTouchHitSlop(34)}
+          onPress={() => router.back()}>
           <Text style={styles.secondaryButtonText}>返回</Text>
         </Pressable>
       </View>
@@ -1140,7 +1147,7 @@ export default function CameraFlashToolScreen() {
           <Pressable
             accessibilityLabel="返回"
             accessibilityRole="button"
-            style={styles.backButton}
+            style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}
             onPress={handleBackPress}
             hitSlop={8}>
             <Ionicons name="chevron-back" size={24} color="#fff" />
@@ -1171,11 +1178,13 @@ export default function CameraFlashToolScreen() {
                 }
                 accessibilityRole="button"
                 disabled={isRecording}
+                hitSlop={TOP_PILL_HIT_SLOP}
                 onPress={() => void handleMicTogglePress()}
-                style={[
+                style={({ pressed }) => [
                   styles.topPillButton,
                   micPolicy.mute && styles.topPillButtonWarn,
                   isRecording && styles.disabledControl,
+                  pressed && !isRecording && styles.pressed,
                 ]}>
                 <Ionicons
                   name={micPolicy.mute ? 'mic-off' : 'mic'}
@@ -1258,6 +1267,7 @@ export default function CameraFlashToolScreen() {
                     accessibilityLabel="关闭提示"
                     accessibilityRole="button"
                     hitSlop={8}
+                    style={({ pressed }) => [pressed && styles.pressed]}
                     onPress={() => {
                       clearFeedbackTimer();
                       setFeedbackBanner(null);
@@ -1279,7 +1289,8 @@ export default function CameraFlashToolScreen() {
                     <Pressable
                       accessibilityLabel="前往系统设置"
                       accessibilityRole="button"
-                      style={styles.settingsChip}
+                      hitSlop={SETTINGS_CHIP_HIT_SLOP}
+                      style={({ pressed }) => [styles.settingsChip, pressed && styles.pressed]}
                       onPress={() => void Linking.openSettings()}>
                       <Text style={styles.settingsChipText}>去设置</Text>
                     </Pressable>
@@ -1288,6 +1299,7 @@ export default function CameraFlashToolScreen() {
                     accessibilityLabel="关闭错误提示"
                     accessibilityRole="button"
                     hitSlop={8}
+                    style={({ pressed }) => [pressed && styles.pressed]}
                     onPress={() => {
                       clearFeedbackTimer();
                       setFeedbackBanner(null);
@@ -1348,7 +1360,11 @@ export default function CameraFlashToolScreen() {
               accessibilityState={{ selected: !isMirrorMode, disabled: !canSwitchMode }}
               disabled={!canSwitchMode}
               onPress={() => handleModeChange('rear')}
-              style={[styles.modeOption, !isMirrorMode && styles.modeOptionActive]}>
+              style={({ pressed }) => [
+                styles.modeOption,
+                !isMirrorMode && styles.modeOptionActive,
+                pressed && canSwitchMode && styles.pressed,
+              ]}>
               <Ionicons
                 name="flashlight-outline"
                 size={15}
@@ -1369,7 +1385,11 @@ export default function CameraFlashToolScreen() {
               accessibilityState={{ selected: isMirrorMode, disabled: !canSwitchMode }}
               disabled={!canSwitchMode}
               onPress={() => handleModeChange('mirror')}
-              style={[styles.modeOption, isMirrorMode && styles.modeOptionActive]}>
+              style={({ pressed }) => [
+                styles.modeOption,
+                isMirrorMode && styles.modeOptionActive,
+                pressed && canSwitchMode && styles.pressed,
+              ]}>
               <Ionicons
                 name="person-outline"
                 size={15}
@@ -1403,9 +1423,10 @@ export default function CameraFlashToolScreen() {
                 }}
                 disabled={!canSwitchMode}
                 onPress={() => handleCaptureModeChange('picture')}
-                style={[
+                style={({ pressed }) => [
                   styles.captureModeOption,
                   captureMode === 'picture' && styles.captureModeOptionActive,
+                  pressed && canSwitchMode && styles.pressed,
                 ]}>
                 <Ionicons
                   name="camera-outline"
@@ -1436,9 +1457,10 @@ export default function CameraFlashToolScreen() {
                 }}
                 disabled={!canSwitchMode}
                 onPress={() => handleCaptureModeChange('video')}
-                style={[
+                style={({ pressed }) => [
                   styles.captureModeOption,
                   captureMode === 'video' && styles.captureModeOptionVideoActive,
+                  pressed && canSwitchMode && styles.pressed,
                 ]}>
                 <Ionicons
                   name="videocam-outline"
@@ -1477,10 +1499,11 @@ export default function CameraFlashToolScreen() {
                     showFeedback({ kind: 'saved', capture: lastCapture }, 4000);
                   }
                 }}
-                style={[
+                style={({ pressed }) => [
                   styles.thumbSlotButton,
                   mirrorIlluminated && styles.sideButtonMirror,
                   !lastCapture && styles.thumbSlotEmpty,
+                  pressed && Boolean(lastCapture) && styles.pressedScale,
                 ]}>
                 {lastCapture ? (
                   lastCapture.kind === 'photo' ? (
@@ -1574,10 +1597,11 @@ export default function CameraFlashToolScreen() {
                     setRearTorchEnabled((enabled) => !enabled);
                   }
                 }}
-                style={[
+                style={({ pressed }) => [
                   styles.lightToggleButton,
                   mirrorIlluminated && styles.sideButtonMirror,
                   lightEnabled && styles.lightToggleActive,
+                  pressed && styles.pressedScale,
                 ]}>
                 <Ionicons
                   name={
@@ -1671,8 +1695,11 @@ export default function CameraFlashToolScreen() {
                 <Pressable
                   accessibilityLabel="打开设置开启麦克风"
                   accessibilityRole="button"
+                  hitSlop={INLINE_LINK_HIT_SLOP}
+                  style={({ pressed }) => [styles.inlineLinkBtn, pressed && styles.pressed]}
                   onPress={() => void Linking.openSettings()}>
                   <Text style={styles.inlineLinkText}>去设置</Text>
+                  <Ionicons name="chevron-forward" size={12} color={AppTheme.accent} />
                 </Pressable>
               ) : null}
             </View>
@@ -1880,13 +1907,20 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     flex: 1,
   },
+  pressed: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+  },
+  pressedScale: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+    transform: [{ scale: DesignTokens.interactive.pressedScale }],
+  },
   recordingBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 18,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.sm,
     backgroundColor: 'rgba(185, 28, 28, 0.92)',
   },
   recordingDot: {
@@ -1932,10 +1966,12 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(255,179,71,0.55)',
   },
   zoomBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 12,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.sm,
     backgroundColor: AppTheme.overlayButton,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   zoomText: {
     color: '#fff',
@@ -2011,10 +2047,12 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   settingsChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.pill,
     backgroundColor: 'rgba(255,255,255,0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.28)',
   },
   settingsChipText: {
     color: '#fff',
@@ -2282,14 +2320,18 @@ const styles = StyleSheet.create({
   focusPill: {
     paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 8,
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   focusPillMirror: {
     backgroundColor: '#ECEFF4',
+    borderColor: 'rgba(17,19,24,0.1)',
   },
   focusPillActive: {
-    backgroundColor: 'rgba(255, 179, 71, 0.22)',
+    backgroundColor: DesignTokens.readOnly.badgeWarmBg,
+    borderColor: 'rgba(255, 179, 71, 0.24)',
   },
   focusPillText: {
     color: AppTheme.textSecondary,
@@ -2316,6 +2358,11 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11,
     lineHeight: 16,
+  },
+  inlineLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
   },
   inlineLinkText: {
     color: AppTheme.accent,

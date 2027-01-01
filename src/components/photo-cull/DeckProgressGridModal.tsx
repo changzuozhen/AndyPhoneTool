@@ -25,7 +25,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppTheme } from '@/constants/theme';
+import { AppTheme, DesignTokens } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
 import {
@@ -83,6 +83,7 @@ export interface DeckProgressGridModalProps {
   onResolveVisibleThumbs?: (assets: CullAsset[]) => void;
   onToggleAutoSync?: () => void;
   onFlushCloudSync?: () => void;
+  onOpenAnnotatedReview?: () => void;
   onClose: () => void;
 }
 
@@ -333,6 +334,7 @@ export function DeckProgressGridModal({
   onResolveVisibleThumbs,
   onToggleAutoSync,
   onFlushCloudSync,
+  onOpenAnnotatedReview,
   onClose,
 }: DeckProgressGridModalProps): React.JSX.Element {
   const insets = useSafeAreaInsets();
@@ -1138,6 +1140,27 @@ export function DeckProgressGridModal({
               <View style={styles.recoverySpacer} />
             )}
 
+            {onOpenAnnotatedReview && breakdown.loadedAnnotatedCount > 0 ? (
+              <Pressable
+                onPress={() => {
+                  selectionHaptic();
+                  onOpenAnnotatedReview();
+                }}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={`核对已标注照片，共 ${breakdown.loadedAnnotatedCount} 张`}
+                style={({ pressed }) => [
+                  styles.auditReviewBtn,
+                  pressed && styles.btnPressed,
+                ]}
+              >
+                <Ionicons name="checkmark-done-outline" size={12} color={AppTheme.accentWarm} />
+                <Text style={styles.auditReviewBtnText}>
+                  核对已标 ({breakdown.loadedAnnotatedCount})
+                </Text>
+              </Pressable>
+            ) : null}
+
             <Pressable
               onPress={() => {
                 selectionHaptic();
@@ -1319,8 +1342,8 @@ const styles = StyleSheet.create({
   annotationPill: {
     paddingHorizontal: 6,
     paddingVertical: 1.5,
-    borderRadius: 999,
-    borderWidth: 1,
+    borderRadius: DesignTokens.radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   annotationPillText: {
     fontSize: 10,
@@ -1441,11 +1464,11 @@ const styles = StyleSheet.create({
   },
   filterChip: {
     minHeight: 30,
-    paddingHorizontal: 10,
-    borderRadius: 9,
+    paddingHorizontal: 11,
+    borderRadius: DesignTokens.radius.pill,
     borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.surface,
+    borderColor: DesignTokens.interactive.pillIdleBorder,
+    backgroundColor: DesignTokens.interactive.pillIdleBg,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1503,6 +1526,23 @@ const styles = StyleSheet.create({
     color: AppTheme.textPrimary,
     fontSize: 11,
     fontWeight: '700',
+  },
+  auditReviewBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minHeight: 28,
+    paddingHorizontal: 10,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: 'rgba(255,179,71,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.44)',
+  },
+  auditReviewBtnText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
 
   gridContainer: {

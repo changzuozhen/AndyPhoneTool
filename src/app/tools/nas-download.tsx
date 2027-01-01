@@ -43,7 +43,7 @@ import { PrimaryButton } from '@/components/PrimaryButton';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { logActionEvent } from '@/lib/diagnostics/appLogger';
 import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
@@ -140,6 +140,10 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
   hash_checking: { label: '校验中', color: AppTheme.accent },
   error: { label: '异常', color: AppTheme.danger },
 };
+
+const HEADER_BTN_HIT_SLOP = computeMinTouchHitSlop(36, 36);
+const CHIP_HIT_SLOP = computeMinTouchHitSlop(30);
+const COMPACT_BTN_HIT_SLOP = computeMinTouchHitSlop(28);
 
 export default function NasDownloadScreen() {
   const router = useRouter();
@@ -1190,21 +1194,33 @@ export default function NasDownloadScreen() {
           <View style={styles.headerActions}>
             <Pressable
               onPress={() => router.push('/settings' as Href)}
-              style={styles.headerBtn}
-              hitSlop={6}
+              style={({ pressed }) => [styles.headerBtn, pressed && styles.pressed]}
+              hitSlop={HEADER_BTN_HIT_SLOP}
               accessibilityRole="button"
               accessibilityLabel="打开全局设置"
             >
               <Ionicons name="settings-outline" size={18} color={AppTheme.textPrimary} />
             </Pressable>
-            <Pressable onPress={openLoginModal} style={styles.headerBtn}>
+            <Pressable
+              onPress={openLoginModal}
+              style={({ pressed }) => [styles.headerBtn, pressed && styles.pressed]}
+              hitSlop={HEADER_BTN_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel={sid ? 'NAS 连接设置（已连接）' : '连接群晖 NAS'}
+            >
               <Ionicons
                 name={sid ? 'key' : 'key-outline'}
                 size={18}
                 color={sid ? AppTheme.success : AppTheme.textSecondary}
               />
             </Pressable>
-            <Pressable onPress={openAddModal} style={styles.headerBtn}>
+            <Pressable
+              onPress={openAddModal}
+              style={({ pressed }) => [styles.headerBtn, pressed && styles.pressed]}
+              hitSlop={HEADER_BTN_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel="新建下载任务"
+            >
               <Ionicons name="add" size={20} color={AppTheme.accent} />
             </Pressable>
           </View>
@@ -1227,7 +1243,14 @@ export default function NasDownloadScreen() {
                 });
                 setMode(m.id);
               }}
-              style={[styles.modeBtn, mode === m.id && styles.modeBtnActive]}
+              hitSlop={COMPACT_BTN_HIT_SLOP}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: mode === m.id }}
+              style={({ pressed }) => [
+                styles.modeBtn,
+                mode === m.id && styles.modeBtnActive,
+                pressed && styles.pressed,
+              ]}
             >
               <Text style={[styles.modeText, mode === m.id && styles.modeTextActive]}>{m.label}</Text>
             </Pressable>
@@ -1266,15 +1289,17 @@ export default function NasDownloadScreen() {
               <>
                 <Pressable
                   onPress={() => void copyDiagnosticReportToClipboard()}
-                  hitSlop={6}
-                  style={styles.diagGhostBtn}
+                  hitSlop={COMPACT_BTN_HIT_SLOP}
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.diagGhostBtn, pressed && styles.pressed]}
                 >
                   <Text style={styles.diagGhostText}>复制诊断</Text>
                 </Pressable>
                 <Pressable
                   onPress={() => void exportDiagnosticLogFile()}
-                  hitSlop={6}
-                  style={styles.diagExportBtn}
+                  hitSlop={COMPACT_BTN_HIT_SLOP}
+                  accessibilityRole="button"
+                  style={({ pressed }) => [styles.diagExportBtn, pressed && styles.pressed]}
                 >
                   <Text style={styles.diagExportText}>导出日志</Text>
                 </Pressable>
@@ -1293,7 +1318,13 @@ export default function NasDownloadScreen() {
                   ? `${config.quickConnectId} · ${formatQuickConnectRouteLabel(config.resolvedRoute)}`
                   : config.host || '未连接 NAS'}
             </Text>
-            <Pressable onPress={() => void refreshTasks(false)}>
+            <Pressable
+              onPress={() => void refreshTasks(false)}
+              hitSlop={computeMinTouchHitSlop(20, 20)}
+              accessibilityRole="button"
+              accessibilityLabel="刷新下载任务"
+              style={({ pressed }) => [styles.heroRefreshBtn, pressed && styles.pressed]}
+            >
               {loading ? (
                 <ActivityIndicator size="small" color={AppTheme.accent} />
               ) : (
@@ -1331,7 +1362,14 @@ export default function NasDownloadScreen() {
               <Pressable
                 key={f.key}
                 onPress={() => setFilter(f.key)}
-                style={[styles.filterPill, active && styles.filterActive]}
+                hitSlop={CHIP_HIT_SLOP}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                style={({ pressed }) => [
+                  styles.filterPill,
+                  active && styles.filterActive,
+                  pressed && styles.pressed,
+                ]}
               >
                 <Text style={[styles.filterText, active && styles.filterTextActive]}>{f.label}</Text>
               </Pressable>
@@ -1390,7 +1428,10 @@ export default function NasDownloadScreen() {
               <View style={styles.taskActions}>
                 <Pressable
                   onPress={() => void handleTaskAction(task, isPaused ? 'resume' : 'pause')}
-                  style={styles.actionChip}
+                  hitSlop={CHIP_HIT_SLOP}
+                  accessibilityRole="button"
+                  accessibilityLabel={isPaused ? '继续下载任务' : '暂停下载任务'}
+                  style={({ pressed }) => [styles.actionChip, pressed && styles.pressed]}
                 >
                   <Ionicons
                     name={isPaused ? 'play' : 'pause'}
@@ -1401,7 +1442,14 @@ export default function NasDownloadScreen() {
                 </Pressable>
                 <Pressable
                   onPress={() => void handleTaskAction(task, 'delete')}
-                  style={[styles.actionChip, { borderColor: AppTheme.stop }]}
+                  hitSlop={CHIP_HIT_SLOP}
+                  accessibilityRole="button"
+                  accessibilityLabel="移除下载任务"
+                  style={({ pressed }) => [
+                    styles.actionChip,
+                    { borderColor: AppTheme.stop },
+                    pressed && styles.pressed,
+                  ]}
                 >
                   <Ionicons name="trash-outline" size={13} color={AppTheme.danger} />
                   <Text style={[styles.actionChipText, { color: AppTheme.danger }]}>移除</Text>
@@ -1527,7 +1575,14 @@ export default function NasDownloadScreen() {
                               clearLoginErrors();
                               setPendingCertTrust(null);
                             }}
-                            style={[styles.segBtn, connectionMode === m.id && styles.segActive]}
+                            hitSlop={COMPACT_BTN_HIT_SLOP}
+                            accessibilityRole="tab"
+                            accessibilityState={{ selected: connectionMode === m.id }}
+                            style={({ pressed }) => [
+                              styles.segBtn,
+                              connectionMode === m.id && styles.segActive,
+                              pressed && styles.pressed,
+                            ]}
                           >
                             <Text style={[styles.segText, connectionMode === m.id && styles.segTextActive]}>
                               {m.label}
@@ -1579,7 +1634,14 @@ export default function NasDownloadScreen() {
                                     setPortInput(s === 'https' ? '5001' : '5000');
                                   }
                                 }}
-                                style={[styles.segBtn, schemeInput === s && styles.segActive]}
+                                hitSlop={COMPACT_BTN_HIT_SLOP}
+                                accessibilityRole="tab"
+                                accessibilityState={{ selected: schemeInput === s }}
+                                style={({ pressed }) => [
+                                  styles.segBtn,
+                                  schemeInput === s && styles.segActive,
+                                  pressed && styles.pressed,
+                                ]}
                               >
                                 <Text style={[styles.segText, schemeInput === s && styles.segTextActive]}>
                                   {s.toUpperCase()}
@@ -1628,7 +1690,12 @@ export default function NasDownloadScreen() {
                                       clearLoginErrors();
                                       setPendingCertTrust(null);
                                     }}
-                                    style={styles.inlineActionBtn}
+                                    hitSlop={COMPACT_BTN_HIT_SLOP}
+                                    accessibilityRole="button"
+                                    style={({ pressed }) => [
+                                      styles.inlineActionBtn,
+                                      pressed && styles.pressed,
+                                    ]}
                                   >
                                     <Text style={styles.inlineActionBtnText}>改用 QuickConnect 模式登录</Text>
                                   </Pressable>
@@ -1849,11 +1916,21 @@ export default function NasDownloadScreen() {
                   showsVerticalScrollIndicator={false}
                 >
                   <View style={styles.quickBtnRow}>
-                    <Pressable onPress={() => void handlePasteClipboard()} style={styles.secondaryBtn}>
+                    <Pressable
+                      onPress={() => void handlePasteClipboard()}
+                      hitSlop={COMPACT_BTN_HIT_SLOP}
+                      accessibilityRole="button"
+                      style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed]}
+                    >
                       <Ionicons name="clipboard-outline" size={14} color={AppTheme.accent} />
                       <Text style={styles.secondaryText}>粘贴剪贴板链接</Text>
                     </Pressable>
-                    <Pressable onPress={() => void handlePickTorrent()} style={styles.secondaryBtn}>
+                    <Pressable
+                      onPress={() => void handlePickTorrent()}
+                      hitSlop={COMPACT_BTN_HIT_SLOP}
+                      accessibilityRole="button"
+                      style={({ pressed }) => [styles.secondaryBtn, pressed && styles.pressed]}
+                    >
                       <Ionicons name="document-attach-outline" size={14} color={AppTheme.accentWarm} />
                       <Text style={styles.secondaryText}>选择 .torrent 文件</Text>
                     </Pressable>
@@ -1904,7 +1981,13 @@ export default function NasDownloadScreen() {
                       onSubmitEditing={handleDestSubmit}
                       style={[styles.input, { flex: 1 }]}
                     />
-                    <Pressable onPress={() => void openFolderPicker()} style={styles.browseBtn}>
+                    <Pressable
+                      onPress={() => void openFolderPicker()}
+                      hitSlop={computeMinTouchHitSlop(42, 42)}
+                      accessibilityRole="button"
+                      accessibilityLabel="浏览 NAS 目标目录"
+                      style={({ pressed }) => [styles.browseBtn, pressed && styles.pressed]}
+                    >
                       <Ionicons name="folder-open-outline" size={18} color={AppTheme.textPrimary} />
                     </Pressable>
                   </View>
@@ -1919,13 +2002,17 @@ export default function NasDownloadScreen() {
                         <View style={{ flexDirection: 'row', gap: 6 }}>
                           <Pressable
                             onPress={() => void copyDiagnosticReportToClipboard()}
-                            style={styles.diagGhostBtn}
+                            hitSlop={COMPACT_BTN_HIT_SLOP}
+                            accessibilityRole="button"
+                            style={({ pressed }) => [styles.diagGhostBtn, pressed && styles.pressed]}
                           >
                             <Text style={styles.diagGhostText}>复制诊断</Text>
                           </Pressable>
                           <Pressable
                             onPress={() => void exportDiagnosticLogFile()}
-                            style={styles.diagExportBtn}
+                            hitSlop={COMPACT_BTN_HIT_SLOP}
+                            accessibilityRole="button"
+                            style={({ pressed }) => [styles.diagExportBtn, pressed && styles.pressed]}
                           >
                             <Text style={styles.diagExportText}>导出日志</Text>
                           </Pressable>
@@ -1977,16 +2064,30 @@ export default function NasDownloadScreen() {
               <ScrollView style={{ maxHeight: 280 }}>
                 {folders.map((f) => (
                   <View key={f.path} style={styles.folderRow}>
-                    <Pressable onPress={() => void enterFolder(f)} style={styles.folderMain}>
+                    <Pressable
+                      onPress={() => void enterFolder(f)}
+                      hitSlop={COMPACT_BTN_HIT_SLOP}
+                      accessibilityRole="button"
+                      accessibilityLabel={`打开目录 ${f.name}`}
+                      style={({ pressed }) => [styles.folderMain, pressed && styles.pressed]}
+                    >
                       <Ionicons name="folder" size={16} color={AppTheme.accentWarm} />
                       <Text style={styles.folderName}>{f.name}</Text>
+                      <Ionicons
+                        name="chevron-forward"
+                        size={14}
+                        color={DesignTokens.text.tertiary}
+                      />
                     </Pressable>
                     <Pressable
                       onPress={() => {
                         setDestInput(f.path.replace(/^\/+/, ''));
                         setFolderModalOpen(false);
                       }}
-                      style={styles.chooseBtn}
+                      hitSlop={COMPACT_BTN_HIT_SLOP}
+                      accessibilityRole="button"
+                      accessibilityLabel={`选择目录 ${f.name}`}
+                      style={({ pressed }) => [styles.chooseBtn, pressed && styles.pressed]}
                     >
                       <Text style={styles.chooseText}>选此目录</Text>
                     </Pressable>
@@ -2084,13 +2185,20 @@ const styles = StyleSheet.create({
     color: AppTheme.danger,
     fontSize: 12,
   },
+  pressed: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+  },
+  heroRefreshBtn: {
+    padding: 4,
+    borderRadius: DesignTokens.radius.sm,
+  },
   diagGhostBtn: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 10,
     paddingVertical: 5,
-    borderRadius: 999,
+    borderRadius: DesignTokens.radius.pill,
     borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.35)',
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderColor: DesignTokens.interactive.destructiveSoftBorder,
+    backgroundColor: 'transparent',
   },
   diagGhostText: {
     color: AppTheme.textPrimary,
@@ -2098,12 +2206,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   diagExportBtn: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 10,
     paddingVertical: 5,
-    borderRadius: 999,
+    borderRadius: DesignTokens.radius.pill,
     borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.55)',
-    backgroundColor: 'rgba(255,107,107,0.16)',
+    borderColor: DesignTokens.interactive.destructiveSoftBorder,
+    backgroundColor: DesignTokens.interactive.destructiveSoftBg,
   },
   diagExportText: {
     color: AppTheme.danger,

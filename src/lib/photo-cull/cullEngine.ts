@@ -726,6 +726,19 @@ export type DeckAction =
   | { type: 'RESCUE_PENDING'; assetId: string }
   | { type: 'RESCUE_BATCH'; assetIds: string[] }
   | { type: 'UPDATE_PENDING_STAR'; assetId: string; starRating: 1 | 3 | 4 | 5; now?: number }
+  | {
+      type: 'RETAG_ASSET';
+      assetId: string;
+      asset: CullAsset;
+      target:
+        | { kind: 'nas_star'; starRating: 0 | 1 | 3 | 4 | 5 }
+        | {
+            kind: 'local_decision';
+            decision: 'keep' | 'trash' | 'favorite' | 'unreviewed';
+            targetAlbumName?: string;
+          };
+      now?: number;
+    }
   | { type: 'REMOVE_DELETED_ASSETS'; removedIds: string[] }
   | { type: 'TOGGLE_ZOOM_LOCK'; scale?: number }
   | { type: 'SET_ZOOM_LOCK'; locked: boolean; scale?: number }
@@ -1057,6 +1070,165 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
             starRating: action.starRating,
             prevPending,
             newPending: updatedPending,
+          },
+        ],
+      };
+    }
+
+    case 'RETAG_ASSET': {
+      const { assetId, asset, target } = action;
+      const deckAssetIdx = state.assets.findIndex((a) => a.id === assetId);
+      const deckAsset = deckAssetIdx >= 0 ? state.assets[deckAssetIdx] : undefined;
+      const prevPending = state.pendingMutations[assetId] ?? null;
+      const prevDecision = state.reviewedIds[assetId];
+      const prevAssetRating = deckAsset ? deckAsset.rating : asset.rating;
+      const nextReviewed = { ...state.reviewedIds };
+      const nextPending = { ...state.pendingMutations };
+      const now = action.now ?? Date.now();
+
+      if (target.kind === 'nas_star') {
+        const rating = target.starRating;
+        const effectiveAsset = deckAsset ?? prevPending?.asset ?? asset;
+        if (rating === 0) {
+          delete nextReviewed[assetId];
+          const zeroPending: PendingMutation = {
+            assetId,
+            asset: effectiveAsset,
+            decision: 'skip',
+            starRating: 0,
+            createdAt: now,
+          };
+          nextPending[assetId] = zeroPending;
+          const nextAssets =
+            deckAssetIdx >= 0
+              ? state.assets.map((a, idx) => (idx === deckAssetIdx ? { ...a, rating: 0 } : a))
+              : state.assets;
+          return {
+            ...state,
+            assets: nextAssets,
+            reviewedIds: nextReviewed,
+            pendingMutations: nextPending,
+            history: [
+              ...state.history,
+              {
+                kind: 'retag',
+                source: 'synology',
+                assetId,
+                assetFilename: effectiveAsset.filename,
+                prevIndex: state.currentIndex,
+                prevDecision,
+                prevAssetRating,
+                decision: 'skip',
+                capsuleLabel: '0★ 未标星',
+                starRating: 0,
+                prevPending,
+                newPending: zeroPending,
+              },
+            ],
+          };
+        }
+
+        const nextDecision = mapNasRatingToDecision(rating);
+        const nextLabel = formatNasStarLabel(rating);
+        const updatedPending: PendingMutation = {
+          assetId,
+          asset: effectiveAsset,
+          decision: nextDecision,
+          starRating: rating,
+          createdAt: now,
+        };
+        nextReviewed[assetId] = nextDecision;
+        nextPending[assetId] = updatedPending;
+        return {
+          ...state,
+          reviewedIds: nextReviewed,
+          pendingMutations: nextPending,
+          history: [
+            ...state.history,
+            {
+              kind: 'retag',
+              source: 'synology',
+              assetId,
+              assetFilename: effectiveAsset.filename,
+              prevIndex: state.currentIndex,
+              prevDecision,
+              prevAssetRating,
+              decision: nextDecision,
+              capsuleLabel: nextLabel,
+              starRating: rating,
+              prevPending,
+              newPending: updatedPending,
+            },
+          ],
+        };
+      }
+
+      // local_decision: 支持在 keep / trash / favorite / unreviewed / 相册归类 间幂等互改
+      const effectiveAsset = deckAsset ?? prevPending?.asset ?? asset;
+      if (target.decision === 'unreviewed') {
+        delete nextReviewed[assetId];
+        delete nextPending[assetId];
+        return {
+          ...state,
+          reviewedIds: nextReviewed,
+          pendingMutations: nextPending,
+          history: [
+            ...state.history,
+            {
+              kind: 'rescue',
+              source: effectiveAsset.source,
+              assetId,
+              assetFilename: effectiveAsset.filename,
+              prevIndex: state.currentIndex,
+              prevDecision,
+              prevAssetRating,
+              decision: undefined,
+              prevPending,
+              newPending: null,
+            },
+          ],
+        };
+      }
+
+      const nextDecision = target.decision;
+      const targetAlbumName = target.targetAlbumName;
+      nextReviewed[assetId] = nextDecision;
+
+      let createdPending: PendingMutation | null = null;
+      if (nextDecision === 'trash' || nextDecision === 'favorite' || Boolean(targetAlbumName)) {
+        createdPending = {
+          assetId,
+          asset: effectiveAsset,
+          decision: nextDecision,
+          targetAlbumName,
+          createdAt: now,
+        };
+        nextPending[assetId] = createdPending;
+      } else {
+        delete nextPending[assetId];
+      }
+
+      return {
+        ...state,
+        reviewedIds: nextReviewed,
+        pendingMutations: nextPending,
+        history: [
+          ...state.history,
+          {
+            kind: 'retag',
+            source: effectiveAsset.source,
+            assetId,
+            assetFilename: effectiveAsset.filename,
+            prevIndex: state.currentIndex,
+            prevDecision,
+            prevAssetRating,
+            decision: nextDecision,
+            targetAlbumName,
+            capsuleLabel: targetAlbumName
+              ? `归入「${targetAlbumName}」`
+              : DECISION_LABELS[nextDecision],
+            prevPending,
+            newPending: createdPending,
           },
         ],
       };
@@ -1417,6 +1589,13 @@ export function matchesReviewFilter(item: PendingMutation, filter: ReviewFilterI
   if (filter === 'star_4') return item.starRating === 4;
   if (filter === 'star_5') return item.starRating === 5;
   if (filter === 'trash') return item.decision === 'trash' && typeof item.starRating !== 'number';
+  if (filter === 'keep') {
+    return (
+      item.decision === 'keep' &&
+      !item.targetAlbumName &&
+      typeof item.starRating !== 'number'
+    );
+  }
   if (filter === 'star') return typeof item.starRating === 'number';
   if (filter === 'album') {
     return (
@@ -1445,6 +1624,7 @@ export function computePendingTabCounts(
   const counts: Record<ReviewFilterId, number> = {
     all: items.length,
     trash: 0,
+    keep: 0,
     favorite: 0,
     album: 0,
     star: 0,
@@ -1455,6 +1635,7 @@ export function computePendingTabCounts(
   };
   for (const item of items) {
     if (matchesReviewFilter(item, 'trash')) counts.trash += 1;
+    if (matchesReviewFilter(item, 'keep')) counts.keep += 1;
     if (matchesReviewFilter(item, 'favorite')) counts.favorite += 1;
     if (matchesReviewFilter(item, 'album')) counts.album += 1;
     if (matchesReviewFilter(item, 'star')) counts.star += 1;
@@ -1462,6 +1643,155 @@ export function computePendingTabCounts(
     if (matchesReviewFilter(item, 'star_3')) counts.star_3 += 1;
     if (matchesReviewFilter(item, 'star_4')) counts.star_4 += 1;
     if (matchesReviewFilter(item, 'star_5')) counts.star_5 += 1;
+  }
+  return counts;
+}
+
+export interface AnnotatedReviewEntry {
+  assetId: string;
+  asset: CullAsset;
+  decision: CullDecision;
+  starRating?: number;
+  targetAlbumName?: string;
+  isPendingSync: boolean;
+  isCloudSynced: boolean;
+  updatedAt: number;
+}
+
+/**
+ * 合并全部已标注照片（涵盖已上云 NAS 星标、本机已保留 `keep` 照片及未提交 `pendingMutations` 草稿），
+ * 解决自动上云后复查页「空窗」痛点，并供「连续大图核对舞台」统一消费。
+ */
+export function buildAllAnnotatedEntries(params: {
+  source: 'local' | 'synology' | 'demo';
+  loadedAssets: readonly CullAsset[];
+  reviewedIds: Record<string, CullDecision>;
+  pendingMutations: Record<string, PendingMutation>;
+}): AnnotatedReviewEntry[] {
+  const byId = new Map<string, AnnotatedReviewEntry>();
+
+  for (const asset of params.loadedAssets) {
+    const pending = params.pendingMutations[asset.id];
+    if (pending) {
+      if (params.source === 'synology' && pending.starRating === 0) {
+        continue;
+      }
+      byId.set(asset.id, {
+        assetId: asset.id,
+        asset: pending.asset ?? asset,
+        decision: pending.decision,
+        starRating: pending.starRating,
+        targetAlbumName: pending.targetAlbumName,
+        isPendingSync: true,
+        isCloudSynced: false,
+        updatedAt: pending.createdAt,
+      });
+      continue;
+    }
+
+    if (params.source === 'synology') {
+      const rating = asset.rating ?? 0;
+      if (rating > 0) {
+        byId.set(asset.id, {
+          assetId: asset.id,
+          asset,
+          decision: mapNasRatingToDecision(rating),
+          starRating: rating,
+          isPendingSync: false,
+          isCloudSynced: true,
+          updatedAt: asset.createdAt,
+        });
+      }
+    } else {
+      const dec = params.reviewedIds[asset.id];
+      if (dec && dec !== 'skip') {
+        byId.set(asset.id, {
+          assetId: asset.id,
+          asset,
+          decision: dec,
+          isPendingSync: false,
+          isCloudSynced: false,
+          updatedAt: asset.createdAt,
+        });
+      }
+    }
+  }
+
+  for (const pending of Object.values(params.pendingMutations)) {
+    if (byId.has(pending.assetId)) continue;
+    if (params.source === 'synology' && pending.starRating === 0) continue;
+    byId.set(pending.assetId, {
+      assetId: pending.assetId,
+      asset: pending.asset,
+      decision: pending.decision,
+      starRating: pending.starRating,
+      targetAlbumName: pending.targetAlbumName,
+      isPendingSync: true,
+      isCloudSynced: false,
+      updatedAt: pending.createdAt,
+    });
+  }
+
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function matchesAnnotatedReviewFilter(
+  entry: AnnotatedReviewEntry,
+  filter: ReviewFilterId,
+): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'star_1') return entry.starRating === 1;
+  if (filter === 'star_3') return entry.starRating === 2 || entry.starRating === 3;
+  if (filter === 'star_4') return entry.starRating === 4;
+  if (filter === 'star_5') return typeof entry.starRating === 'number' && entry.starRating >= 5;
+  if (filter === 'star') return typeof entry.starRating === 'number' && entry.starRating > 0;
+  if (filter === 'trash') return entry.decision === 'trash' && typeof entry.starRating !== 'number';
+  if (filter === 'keep') {
+    return (
+      entry.decision === 'keep' &&
+      !entry.targetAlbumName &&
+      typeof entry.starRating !== 'number'
+    );
+  }
+  if (filter === 'album') {
+    return (
+      Boolean(entry.targetAlbumName) &&
+      entry.decision !== 'trash' &&
+      typeof entry.starRating !== 'number' &&
+      !(entry.decision === 'favorite' && entry.targetAlbumName === DEFAULT_FAVORITE_ALBUM)
+    );
+  }
+  if (filter === 'favorite') {
+    return entry.decision === 'favorite' && typeof entry.starRating !== 'number';
+  }
+  return true;
+}
+
+export function computeAnnotatedTabCounts(
+  items: readonly AnnotatedReviewEntry[],
+): Record<ReviewFilterId, number> {
+  const counts: Record<ReviewFilterId, number> = {
+    all: items.length,
+    trash: 0,
+    keep: 0,
+    favorite: 0,
+    album: 0,
+    star: 0,
+    star_1: 0,
+    star_3: 0,
+    star_4: 0,
+    star_5: 0,
+  };
+  for (const item of items) {
+    if (matchesAnnotatedReviewFilter(item, 'trash')) counts.trash += 1;
+    if (matchesAnnotatedReviewFilter(item, 'keep')) counts.keep += 1;
+    if (matchesAnnotatedReviewFilter(item, 'favorite')) counts.favorite += 1;
+    if (matchesAnnotatedReviewFilter(item, 'album')) counts.album += 1;
+    if (matchesAnnotatedReviewFilter(item, 'star')) counts.star += 1;
+    if (matchesAnnotatedReviewFilter(item, 'star_1')) counts.star_1 += 1;
+    if (matchesAnnotatedReviewFilter(item, 'star_3')) counts.star_3 += 1;
+    if (matchesAnnotatedReviewFilter(item, 'star_4')) counts.star_4 += 1;
+    if (matchesAnnotatedReviewFilter(item, 'star_5')) counts.star_5 += 1;
   }
   return counts;
 }

@@ -1,56 +1,31 @@
-import { Pressable, StyleSheet, Text } from 'react-native';
+import React from 'react';
 
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { ActionButton } from './ui/ActionButton';
 
 type PrimaryButtonProps = {
   label: string;
   onPress: () => void;
   disabled?: boolean;
-  variant?: 'primary' | 'stop';
+  loading?: boolean;
+  variant?: 'primary' | 'warm' | 'stop' | 'destructive';
 };
 
 export function PrimaryButton({
   label,
   onPress,
   disabled = false,
+  loading = false,
   variant = 'primary',
-}: PrimaryButtonProps) {
+}: PrimaryButtonProps): React.JSX.Element {
   return (
-    <Pressable
-      accessibilityLabel={label}
-      accessibilityRole="button"
-      style={[
-        styles.button,
-        variant === 'stop' && styles.stop,
-        disabled && styles.disabled,
-      ]}
+    <ActionButton
+      label={label}
+      onPress={onPress}
       disabled={disabled}
-      onPress={onPress}>
-      <Text style={styles.label}>{label}</Text>
-    </Pressable>
+      loading={loading}
+      variant={variant}
+      size="lg"
+      fullWidth
+    />
   );
 }
-
-const styles = StyleSheet.create({
-  button: {
-    alignSelf: 'stretch',
-    width: '100%',
-    minHeight: AppLayout.buttonHeight,
-    borderRadius: AppLayout.buttonRadius,
-    backgroundColor: AppTheme.accent,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  stop: {
-    backgroundColor: AppTheme.stop,
-  },
-  disabled: {
-    opacity: 0.45,
-  },
-  label: {
-    color: '#fff',
-    fontSize: 15,
-    fontWeight: '700',
-  },
-});

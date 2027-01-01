@@ -16,7 +16,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ToolCard } from '@/components/ToolCard';
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import {
   TOOL_CATEGORIES,
   TOOLS,
@@ -33,7 +33,10 @@ import {
   recordRecentToolId,
   togglePinnedToolId,
 } from '@/lib/tools/toolIndex';
-import { matchesSettingsQuickJumpQuery } from '@/lib/settings/settingsModel';
+import {
+  matchesDesignSystemQuickJumpQuery,
+  matchesSettingsQuickJumpQuery,
+} from '@/lib/settings/settingsModel';
 import {
   loadToolHubPreferences,
   saveToolHubPreferences,
@@ -273,6 +276,10 @@ export default function HomeScreen() {
     () => matchesSettingsQuickJumpQuery(query),
     [query],
   );
+  const showDesignSystemQuickJump = useMemo(
+    () => matchesDesignSystemQuickJumpQuery(query),
+    [query],
+  );
 
   const formFactorLabel = getFormFactorBadgeLabel(
     layout.formFactor,
@@ -378,11 +385,15 @@ export default function HomeScreen() {
 
               {buildProvenance ? (
                 <Pressable
-                  style={[
+                  style={({ pressed }) => [
                     styles.provenancePill,
                     buildProvenance.dirty && styles.provenancePillDirty,
+                    pressed && styles.pillPressed,
                   ]}
                   onPress={() => router.push('/tools/device-info')}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="查看构建溯源与设备信息"
                 >
                   <View
                     style={[
@@ -444,8 +455,11 @@ export default function HomeScreen() {
               {query.length > 0 ? (
                 <Pressable
                   onPress={() => setQuery('')}
-                  hitSlop={8}
-                  style={styles.searchClearBtn}
+                  hitSlop={10}
+                  style={({ pressed }) => [
+                    styles.searchClearBtn,
+                    pressed && styles.pillPressed,
+                  ]}
                   accessibilityRole="button"
                   accessibilityLabel="清空搜索"
                 >
@@ -558,6 +572,9 @@ export default function HomeScreen() {
                 <Pressable
                   key={`pin-${tool.id}`}
                   onPress={() => handleQuickOpen(tool)}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={`打开置顶工具 ${tool.title}`}
                   style={({ pressed }) => [
                     styles.quickChip,
                     styles.quickChipPinned,
@@ -574,6 +591,9 @@ export default function HomeScreen() {
                 <Pressable
                   key={`recent-${tool.id}`}
                   onPress={() => handleQuickOpen(tool)}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={`打开最近使用工具 ${tool.title}`}
                   style={({ pressed }) => [
                     styles.quickChip,
                     pressed && styles.pillPressed,
@@ -608,6 +628,25 @@ export default function HomeScreen() {
                 <Text style={styles.settingsJumpTitle}>前往全局设置中心</Text>
                 <Text style={styles.settingsJumpSub} numberOfLines={1}>
                   图片缓存配额、NAS 共享会话、相册偏好、浮窗与诊断设置
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={AppTheme.accent} />
+            </Pressable>
+          ) : null}
+          {showDesignSystemQuickJump ? (
+            <Pressable
+              onPress={() => router.push('/tools/design-system' as Href)}
+              style={({ pressed }) => [styles.settingsJumpBanner, pressed && styles.pillPressed]}
+              accessibilityRole="button"
+              accessibilityLabel="前往 Design Tokens 与组件规范"
+            >
+              <View style={styles.settingsJumpIconWrap}>
+                <Ionicons name="color-palette-outline" size={18} color={AppTheme.accent} />
+              </View>
+              <View style={styles.settingsJumpBody}>
+                <Text style={styles.settingsJumpTitle}>Design Tokens 与组件规范预览</Text>
+                <Text style={styles.settingsJumpSub} numberOfLines={1}>
+                  调色板、可交互 vs 只读视觉规范及组件实时沙盒
                 </Text>
               </View>
               <Ionicons name="chevron-forward" size={16} color={AppTheme.accent} />
@@ -683,7 +722,13 @@ export default function HomeScreen() {
                     {indexResult.items.length} 项
                   </Text>
                 </View>
-                <Pressable onPress={handleResetFilters} hitSlop={8}>
+                <Pressable
+                  onPress={handleResetFilters}
+                  hitSlop={10}
+                  accessibilityRole="button"
+                  accessibilityLabel="重置筛选"
+                  style={({ pressed }) => pressed && styles.pillPressed}
+                >
                   <Text style={styles.resetLink}>重置</Text>
                 </Pressable>
               </View>
@@ -695,7 +740,7 @@ export default function HomeScreen() {
         <View style={styles.extensionCard}>
           <View style={styles.extensionIconWrap}>
             <Ionicons
-              name="add-circle-outline"
+              name="information-circle-outline"
               size={22}
               color={AppTheme.textSecondary}
             />
@@ -840,12 +885,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: 'rgba(77, 163, 255, 0.12)',
-    borderWidth: 1,
-    borderColor: 'rgba(77, 163, 255, 0.28)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeAccentBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   formFactorText: {
     color: AppTheme.accent,
@@ -1116,10 +1161,9 @@ const styles = StyleSheet.create({
     gap: 14,
     padding: 16,
     borderRadius: AppLayout.toolCardRadius,
-    backgroundColor: 'rgba(26, 29, 38, 0.55)',
+    backgroundColor: DesignTokens.surface.recessed,
     borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.readOnly.recessedBorder,
   },
   extensionIconWrap: {
     width: 36,
@@ -1147,10 +1191,10 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   extensionCountPill: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 999,
-    backgroundColor: AppTheme.surfaceElevated,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
   },
   extensionCountText: {
     color: AppTheme.textSecondary,

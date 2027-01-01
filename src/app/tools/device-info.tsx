@@ -30,7 +30,7 @@ import { SensorLabSection } from '@/components/device-info/SensorLabSection';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { maskEndpointIp } from '@/lib/build-provenance/buildProvenance';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
@@ -116,6 +116,10 @@ const BATTERY_STATE_LABEL: Record<number, string> = {
   [BatteryState.FULL]: '已充满',
   [BatteryState.NOT_CHARGING]: '未充电',
 };
+
+const CHIP_HIT_SLOP = computeMinTouchHitSlop(28);
+const FILTER_PILL_HIT_SLOP = computeMinTouchHitSlop(30);
+const DRAWER_BTN_HIT_SLOP = computeMinTouchHitSlop(28);
 
 function formatUptime(ms: number): string {
   const totalMinutes = Math.floor(ms / 60000);
@@ -426,7 +430,14 @@ export default function DeviceInfoScreen() {
       <ResponsiveContainer maxWidth={1080}>
         <View style={styles.toolbar}>
           <Pressable
-            style={[styles.toolChip, maskSensitive && styles.toolChipActive]}
+            style={({ pressed }) => [
+              styles.toolChip,
+              maskSensitive && styles.toolChipActive,
+              pressed && styles.pressed,
+            ]}
+            hitSlop={CHIP_HIT_SLOP}
+            accessibilityRole="button"
+            accessibilityState={{ selected: maskSensitive }}
             onPress={() => setMaskSensitive((prev) => !prev)}>
             <Ionicons
               name={maskSensitive ? 'eye-off-outline' : 'eye-outline'}
@@ -444,21 +455,31 @@ export default function DeviceInfoScreen() {
 
           <View style={styles.toolbarRight}>
             <Pressable
-              style={styles.toolChip}
+              style={({ pressed }) => [styles.toolChip, pressed && styles.pressed]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
               onPress={() => refreshStaticAndTelemetry(true).catch(() => {})}>
               <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
               <Text style={styles.toolChipText}>刷新</Text>
             </Pressable>
 
-            <Pressable style={styles.toolChip} onPress={() => void handleExportLogs()}>
+            <Pressable
+              style={({ pressed }) => [styles.toolChip, pressed && styles.pressed]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
+              onPress={() => void handleExportLogs()}>
               <Ionicons name="share-outline" size={14} color={AppTheme.accentWarm} />
               <Text style={[styles.toolChipText, { color: AppTheme.accentWarm }]}>
                 {exportBusy ? '准备中' : '导出日志'}
               </Text>
             </Pressable>
 
-            <Pressable style={styles.reportButton} onPress={() => void handleCopyReport()}>
-              <Ionicons name="copy-outline" size={14} color={AppTheme.background} />
+            <Pressable
+              style={({ pressed }) => [styles.reportButton, pressed && styles.pressed]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
+              onPress={() => void handleCopyReport()}>
+              <Ionicons name="copy-outline" size={14} color={DesignTokens.text.onBright} />
               <Text style={styles.reportButtonText}>复制报告</Text>
             </Pressable>
           </View>
@@ -545,10 +566,14 @@ export default function DeviceInfoScreen() {
               </Text>
             </View>
             <Pressable
-              style={[
+              style={({ pressed }) => [
                 styles.toolChip,
                 enabledPerfCount > 0 && styles.toolChipActive,
+                pressed && styles.pressed,
               ]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityState={{ selected: enabledPerfCount > 0 }}
               onPress={() => void setAllPerfMonitorsEnabled(enabledPerfCount === 0)}
             >
               <Ionicons
@@ -568,7 +593,14 @@ export default function DeviceInfoScreen() {
           </View>
           <View style={styles.perfChipRow}>
             <Pressable
-              style={[styles.toolChip, perfPrefs.liveFpsEnabled && styles.toolChipActive]}
+              style={({ pressed }) => [
+                styles.toolChip,
+                perfPrefs.liveFpsEnabled && styles.toolChipActive,
+                pressed && styles.pressed,
+              ]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityState={{ selected: perfPrefs.liveFpsEnabled }}
               onPress={() =>
                 void updatePerfMonitorPreferences({ liveFpsEnabled: !perfPrefs.liveFpsEnabled })
               }
@@ -589,7 +621,14 @@ export default function DeviceInfoScreen() {
             </Pressable>
 
             <Pressable
-              style={[styles.toolChip, perfPrefs.liveSensorsEnabled && styles.toolChipActive]}
+              style={({ pressed }) => [
+                styles.toolChip,
+                perfPrefs.liveSensorsEnabled && styles.toolChipActive,
+                pressed && styles.pressed,
+              ]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityState={{ selected: perfPrefs.liveSensorsEnabled }}
               onPress={() =>
                 void updatePerfMonitorPreferences({
                   liveSensorsEnabled: !perfPrefs.liveSensorsEnabled,
@@ -612,10 +651,14 @@ export default function DeviceInfoScreen() {
             </Pressable>
 
             <Pressable
-              style={[
+              style={({ pressed }) => [
                 styles.toolChip,
                 perfPrefs.telemetryPollingEnabled && styles.toolChipActive,
+                pressed && styles.pressed,
               ]}
+              hitSlop={CHIP_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityState={{ selected: perfPrefs.telemetryPollingEnabled }}
               onPress={() =>
                 void updatePerfMonitorPreferences({
                   telemetryPollingEnabled: !perfPrefs.telemetryPollingEnabled,
@@ -654,7 +697,14 @@ export default function DeviceInfoScreen() {
             return (
               <Pressable
                 key={item.key}
-                style={[styles.filterPill, selected && styles.filterPillActive]}
+                style={({ pressed }) => [
+                  styles.filterPill,
+                  selected && styles.filterPillActive,
+                  pressed && styles.pressed,
+                ]}
+                hitSlop={FILTER_PILL_HIT_SLOP}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
                 onPress={() => setCategory(item.key)}>
                 <Text
                   style={[
@@ -690,7 +740,9 @@ export default function DeviceInfoScreen() {
                   </Text>
                 </View>
                 <Pressable
-                  style={styles.openDrawerBtn}
+                  style={({ pressed }) => [styles.openDrawerBtn, pressed && styles.pressed]}
+                  hitSlop={DRAWER_BTN_HIT_SLOP}
+                  accessibilityRole="button"
                   onPress={() => {
                     if (!floatingDebugPrefs.enabled) {
                       void updateFloatingDebugPreferences({ enabled: true }).then(() =>
@@ -779,7 +831,12 @@ export default function DeviceInfoScreen() {
                     return (
                       <Pressable
                         key={`${item.seq}-${item.ts}`}
-                        style={styles.logEntryCard}
+                        style={({ pressed }) => [
+                          styles.logEntryCard,
+                          pressed && styles.copyPressedBg,
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`复制日志 ${item.event}`}
                         onPress={() => copyText(item.event, JSON.stringify(item, null, 2))}
                       >
                         <View style={styles.logEntryTop}>
@@ -793,6 +850,12 @@ export default function DeviceInfoScreen() {
                             {item.iso.slice(11, 19)}
                             {item.durationMs !== undefined ? ` · ${item.durationMs}ms` : ''}
                           </Text>
+                          <Ionicons
+                            name="copy-outline"
+                            size={12}
+                            color={DesignTokens.text.tertiary}
+                            style={styles.copyIcon}
+                          />
                         </View>
                         <Text style={styles.logMsgText} numberOfLines={2}>
                           {item.message}
@@ -1100,7 +1163,12 @@ export default function DeviceInfoScreen() {
                     return (
                       <Pressable
                         key={iface.name}
-                        style={styles.ifaceCard}
+                        style={({ pressed }) => [
+                          styles.ifaceCard,
+                          pressed && styles.copyPressedBg,
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel={`复制网卡信息 ${iface.name}`}
                         onPress={() =>
                           copyText(
                             iface.name,
@@ -1111,14 +1179,22 @@ export default function DeviceInfoScreen() {
                           <Text style={styles.ifaceName}>
                             {iface.name} · {iface.kind.toUpperCase()}
                           </Text>
-                          <Text
-                            style={[
-                              styles.ifaceState,
-                              { color: iface.up ? AppTheme.success : AppTheme.textSecondary },
-                            ]}>
-                            {iface.up ? 'UP' : 'DOWN'}
-                            {iface.mtu ? ` · MTU ${iface.mtu}` : ''}
-                          </Text>
+                          <View style={styles.ifaceRightMeta}>
+                            <Text
+                              style={[
+                                styles.ifaceState,
+                                { color: iface.up ? AppTheme.success : AppTheme.textSecondary },
+                              ]}>
+                              {iface.up ? 'UP' : 'DOWN'}
+                              {iface.mtu ? ` · MTU ${iface.mtu}` : ''}
+                            </Text>
+                            <Ionicons
+                              name="copy-outline"
+                              size={12}
+                              color={DesignTokens.text.tertiary}
+                              style={styles.copyIcon}
+                            />
+                          </View>
                         </View>
                         {v4 ? <Text style={styles.ifaceAddr}>IPv4: {v4}{iface.netmask ? ` (${iface.netmask})` : ''}</Text> : null}
                         {v6 ? <Text style={styles.ifaceAddr}>IPv6: {v6}</Text> : null}
@@ -1219,14 +1295,28 @@ const InfoRow = React.memo(function InfoRow({
 }) {
   return (
     <Pressable
-      style={[styles.infoRow, !last && styles.infoRowBorder]}
+      style={({ pressed }) => [
+        styles.infoRow,
+        !last && styles.infoRowBorder,
+        pressed && styles.copyPressedBg,
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={`复制${label}：${value}`}
       onPress={() => onCopy(label, value)}>
       <Text style={styles.infoLabel}>{label}</Text>
-      <Text
-        style={[styles.infoValue, valueColor ? { color: valueColor } : null]}
-        numberOfLines={2}>
-        {value}
-      </Text>
+      <View style={styles.infoValueGroup}>
+        <Text
+          style={[styles.infoValue, valueColor ? { color: valueColor } : null]}
+          numberOfLines={2}>
+          {value}
+        </Text>
+        <Ionicons
+          name="copy-outline"
+          size={13}
+          color={DesignTokens.text.tertiary}
+          style={styles.copyIcon}
+        />
+      </View>
     </Pressable>
   );
 });
@@ -1256,28 +1346,37 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
+  pressed: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+  },
+  copyPressedBg: {
+    backgroundColor: DesignTokens.interactive.rowPressedBg,
+  },
+  copyIcon: {
+    opacity: 0.72,
+  },
   toolChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: AppTheme.surface,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: DesignTokens.interactive.pillIdleBg,
     borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.interactive.pillIdleBorder,
   },
   toolChipActive: {
-    borderColor: AppTheme.accent,
-    backgroundColor: 'rgba(77, 163, 255, 0.14)',
+    borderColor: DesignTokens.interactive.pillActiveBorder,
+    backgroundColor: DesignTokens.interactive.pillActiveBg,
   },
   toolChipText: {
-    color: AppTheme.textSecondary,
+    color: DesignTokens.interactive.pillIdleFg,
     fontSize: 12,
     fontWeight: '600',
   },
   toolChipTextActive: {
-    color: AppTheme.accent,
+    color: DesignTokens.interactive.pillActiveFg,
   },
   reportButton: {
     flexDirection: 'row',
@@ -1285,11 +1384,11 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: 999,
+    borderRadius: DesignTokens.radius.pill,
     backgroundColor: AppTheme.accent,
   },
   reportButtonText: {
-    color: AppTheme.background,
+    color: DesignTokens.text.onBright,
     fontSize: 12,
     fontWeight: '700',
   },
@@ -1330,9 +1429,9 @@ const styles = StyleSheet.create({
     flexBasis: 190,
     padding: 13,
     borderRadius: AppLayout.cardRadius,
-    backgroundColor: AppTheme.surface,
+    backgroundColor: DesignTokens.surface.recessed,
     borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.readOnly.recessedBorder,
     gap: 5,
   },
   dashTileExpanded: {
@@ -1446,6 +1545,13 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 13,
   },
+  infoValueGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    flexShrink: 1,
+    gap: 6,
+  },
   infoValue: {
     flexShrink: 1,
     color: AppTheme.textPrimary,
@@ -1464,12 +1570,19 @@ const styles = StyleSheet.create({
     padding: 10,
     borderRadius: 10,
     backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: DesignTokens.border.subtle,
     gap: 3,
   },
   ifaceTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  ifaceRightMeta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   ifaceName: {
     color: AppTheme.textPrimary,

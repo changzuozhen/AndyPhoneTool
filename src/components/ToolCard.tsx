@@ -10,7 +10,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import type { ToolDefinition } from '@/constants/tools';
 import type { ToolCompatibilityNote } from '@/lib/tools/toolIndex';
 
@@ -43,19 +43,19 @@ function getCompatibilityStyle(tone: ToolCompatibilityNote['tone']) {
     case 'ideal':
       return {
         color: AppTheme.success,
-        bg: 'rgba(74, 222, 128, 0.12)',
+        bg: DesignTokens.readOnly.badgeSuccessBg,
         dot: AppTheme.success,
       };
     case 'mobile-first':
       return {
         color: AppTheme.accentWarm,
-        bg: 'rgba(255, 179, 71, 0.14)',
+        bg: DesignTokens.readOnly.badgeWarmBg,
         dot: AppTheme.accentWarm,
       };
     default:
       return {
         color: AppTheme.textSecondary,
-        bg: 'rgba(156, 163, 175, 0.12)',
+        bg: DesignTokens.readOnly.badgeNeutralBg,
         dot: AppTheme.textSecondary,
       };
   }
@@ -74,7 +74,7 @@ export function ToolCard({
   const accent = tool.accentColor || AppTheme.accentWarm;
   const iconBg = withAlpha(accent, 0.14);
   const iconBorder = withAlpha(accent, 0.28);
-  const badgeBg = withAlpha(accent, 0.16);
+  const badgeBg = withAlpha(accent, 0.11);
   const compatStyle = compatibilityNote
     ? getCompatibilityStyle(compatibilityNote.tone)
     : null;
@@ -190,6 +190,7 @@ export function ToolCard({
             onPress={handlePinPress}
             hitSlop={8}
             accessibilityRole="button"
+            accessibilityState={{ selected: pinned }}
             accessibilityLabel={pinned ? `取消置顶${tool.title}` : `置顶${tool.title}`}
           >
             <Ionicons
@@ -280,6 +281,7 @@ export function ToolCard({
           onPress={handlePinPress}
           hitSlop={8}
           accessibilityRole="button"
+          accessibilityState={{ selected: pinned }}
           accessibilityLabel={pinned ? `取消置顶${tool.title}` : `置顶${tool.title}`}
         >
           <Ionicons
@@ -415,12 +417,12 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   tagPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    backgroundColor: AppTheme.surfaceElevated,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.06)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   tagText: {
     color: AppTheme.textSecondary,
@@ -437,9 +439,9 @@ const styles = StyleSheet.create({
     borderTopColor: 'rgba(255,255,255,0.07)',
   },
   badgePill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.sm,
   },
   badgeText: {
     fontSize: 11,
@@ -450,9 +452,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.sm,
     alignSelf: 'flex-start',
   },
   compatDot: {

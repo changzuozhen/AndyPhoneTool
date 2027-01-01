@@ -24,7 +24,8 @@ import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppIconSettingsCard } from '@/components/settings/AppIconSettingsCard';
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { InteractiveRow } from '@/components/ui';
+import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import type { HandoffApplySummary } from '@/lib/handoff/handoffRuntime';
 import {
@@ -842,6 +843,9 @@ export default function GlobalSettingsScreen() {
                     active && styles.filterPillActive,
                     pressed && styles.pressed,
                   ]}
+                  hitSlop={{ top: 6, bottom: 6, left: 2, right: 2 }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   onPress={() => {
                     haptic('selection');
                     setActiveFilter(pill.key);
@@ -975,6 +979,13 @@ export default function GlobalSettingsScreen() {
                 buildProvenance={buildProvenance}
                 onFeedback={showBanner}
               />
+              <InteractiveRow
+                title="Design Tokens 与组件规范预览"
+                subtitle="查看调色板、可交互 vs 只读视觉规范及组件实时沙盒"
+                icon="color-palette-outline"
+                trailing="chevron"
+                onPress={() => router.push('/tools/design-system' as Href)}
+              />
             </View>
           ) : null}
 
@@ -985,6 +996,9 @@ export default function GlobalSettingsScreen() {
                 <SectionHeader title="存储空间与图片缓存限额" />
                 <Pressable
                   style={({ pressed }) => [styles.inlineRefreshBtn, pressed && styles.pressed]}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="刷新缓存占用"
                   onPress={() => {
                     haptic('selection');
                     void refreshCacheUsage({ force: true });
@@ -1475,6 +1489,7 @@ export default function GlobalSettingsScreen() {
                     </View>
                     <Pressable
                       style={({ pressed }) => [styles.deckExpandBtn, pressed && styles.pressed]}
+                      hitSlop={8}
                       onPress={() => {
                         haptic('selection');
                         setDeckDisplayExpanded((prev) => !prev);
@@ -2005,6 +2020,9 @@ export default function GlobalSettingsScreen() {
                     </Text>
                     <Pressable
                       style={({ pressed }) => [styles.inlineRefreshBtn, pressed && styles.pressed]}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel={enabledPerfCount > 0 ? '关闭全部性能监控' : '开启全部性能监控'}
                       onPress={() => {
                         haptic('selection');
                         void setAllPerfMonitorsEnabled(enabledPerfCount === 0);
@@ -2334,16 +2352,23 @@ export default function GlobalSettingsScreen() {
             <Text style={styles.modalBody}>{webConfirm?.message}</Text>
             <View style={styles.modalActions}>
               <Pressable
-                style={styles.modalCancelBtn}
+                style={({ pressed }) => [styles.modalCancelBtn, pressed && styles.pressed]}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="取消"
                 onPress={() => setWebConfirm(null)}
               >
                 <Text style={styles.modalCancelText}>取消</Text>
               </Pressable>
               <Pressable
-                style={[
+                style={({ pressed }) => [
                   styles.modalConfirmBtn,
                   webConfirm?.destructive && { backgroundColor: AppTheme.danger },
+                  pressed && styles.pressed,
                 ]}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={webConfirm?.confirmLabel ?? '确认'}
                 onPress={() => {
                   const target = webConfirm;
                   setWebConfirm(null);
@@ -2435,6 +2460,9 @@ function ShortcutChip({
   return (
     <Pressable
       style={({ pressed }) => [styles.shortcutChip, pressed && styles.pressed]}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={label}
       onPress={onPress}
     >
       <Ionicons name={icon} size={14} color={AppTheme.accent} />
@@ -2612,9 +2640,9 @@ const styles = StyleSheet.create({
     fontFamily: MONO_FONT,
   },
   statusBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.sm,
   },
   statusBadgeText: {
     fontSize: 11,
@@ -2878,16 +2906,16 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     flexBasis: '46%',
     minWidth: 130,
-    backgroundColor: AppTheme.surfaceElevated,
+    backgroundColor: DesignTokens.surface.recessed,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.readOnly.recessedBorder,
     paddingHorizontal: 10,
     paddingVertical: 8,
     gap: 3,
   },
   nasStatusPillActive: {
-    borderColor: 'rgba(74,222,128,0.3)',
+    borderColor: 'rgba(74,222,128,0.22)',
   },
   nasStatusPillHead: {
     flexDirection: 'row',
@@ -3020,11 +3048,9 @@ const styles = StyleSheet.create({
   },
   deckCustomBadge: {
     paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: 999,
-    backgroundColor: 'rgba(77,163,255,0.14)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(77,163,255,0.45)',
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeAccentBg,
   },
   deckCustomBadgeText: {
     color: AppTheme.accent,
@@ -3060,10 +3086,10 @@ const styles = StyleSheet.create({
   },
   statTile: {
     flex: 1,
-    backgroundColor: AppTheme.surfaceElevated,
+    backgroundColor: DesignTokens.surface.recessed,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: AppTheme.border,
+    borderColor: DesignTokens.readOnly.recessedBorder,
     paddingVertical: 12,
     paddingHorizontal: 14,
     alignItems: 'center',

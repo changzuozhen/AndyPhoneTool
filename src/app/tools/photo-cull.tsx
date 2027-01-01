@@ -57,9 +57,14 @@ import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
+import { SegmentedControl } from '@/components/ui';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
+import {
+  CullAuditStageModal,
+  type RetagTarget,
+} from '@/components/photo-cull/CullAuditStageModal';
 import { CullGestureGuideOverlay } from '@/components/photo-cull/CullGestureGuideOverlay';
 import { DeckDisplaySheet } from '@/components/photo-cull/DeckDisplaySheet';
 import { DeckExitConfirmSheet } from '@/components/photo-cull/DeckExitConfirmSheet';
@@ -93,7 +98,9 @@ import {
   exportDiagnosticLogFile,
 } from '@/lib/diagnostics/diagnosticExport';
 import {
+  buildAllAnnotatedEntries,
   buildEffectiveReviewedMap,
+  computeAnnotatedTabCounts,
   computeLocalCommitMutations,
   computeMonthSlices,
   computePendingTabCounts,
@@ -113,6 +120,7 @@ import {
   formatLastActionLabel,
   formatNasStarLabel,
   getCapsuleMonogram,
+  matchesAnnotatedReviewFilter,
   mergePaginatedAssets,
   reconcileLocalPersistedReviewedIds,
   reconcileNasCleanupCandidates,
@@ -121,6 +129,7 @@ import {
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   shouldOfferPostCommitCleanup,
+  type AnnotatedReviewEntry,
 } from '@/lib/photo-cull/cullEngine';
 import {
   buildCompactCullContextBackup,
@@ -411,6 +420,7 @@ const SCOPES: { id: CullScopeId; title: string; desc: string; icon: string; tint
 const LOCAL_REVIEW_TABS: { id: ReviewFilterId; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'trash', label: '待删' },
+  { id: 'keep', label: '保留' },
   { id: 'favorite', label: '精选' },
   { id: 'album', label: '相册' },
 ];
@@ -529,6 +539,11 @@ export default function PhotoCullScreen() {
   const recentNasScopesRef = useRef<RecentNasScopeEntry[]>([]);
   recentNasScopesRef.current = recentNasScopes;
   const [reviewReturnView, setReviewReturnView] = useState<'home' | 'deck'>('home');
+  const [reviewSourceMode, setReviewSourceMode] = useState<'annotated' | 'pending'>('annotated');
+  const [auditStageState, setAuditStageState] = useState<{
+    open: boolean;
+    initialAssetId: string | null;
+  }>({ open: false, initialAssetId: null });
   const [exitSheetOpen, setExitSheetOpen] = useState(false);
   const [resumedBannerText, setResumedBannerText] = useState<string | null>(null);
   const bookmarkSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1352,6 +1367,41 @@ export default function PhotoCullScreen() {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       }
       dispatchDeck({ type: 'RESCUE_PENDING', assetId });
+    },
+    [dispatchDeck],
+  );
+
+  const handleRetagAsset = useCallback(
+    (entry: AnnotatedReviewEntry, target: RetagTarget) => {
+      dispatchDeck({
+        type: 'RETAG_ASSET',
+        assetId: entry.assetId,
+        asset: entry.asset,
+        target,
+      });
+
+      if (target.kind === 'nas_star') {
+        const nextStar = target.starRating;
+        setAllAssets((prev) =>
+          prev.map((a) => (a.id === entry.assetId ? { ...a, rating: nextStar } : a)),
+        );
+        setPostCommitOneStarAssets((prev) => {
+          if (nextStar === 1) {
+            const exists = prev.some((a) => a.id === entry.assetId);
+            return exists
+              ? prev.map((a) => (a.id === entry.assetId ? { ...a, rating: 1 } : a))
+              : [...prev, { ...entry.asset, rating: 1 }];
+          }
+          return prev.filter((a) => a.id !== entry.assetId);
+        });
+        logActionEvent('cull.audit.retag', `核对改标 NAS 星标 -> ${nextStar}★`, {
+          meta: { nextStar },
+        });
+      } else {
+        logActionEvent('cull.audit.retag', `核对改标本机决策 -> ${target.decision}`, {
+          meta: { decision: target.decision },
+        });
+      }
     },
     [dispatchDeck],
   );
@@ -4907,6 +4957,28 @@ export default function PhotoCullScreen() {
       lastResult={lastCleanupResult}
       mapAssetUri={mapAssetUri}
       onExecuteCleanup={handleExecuteNasCleanup}
+      onRescueThreeStar={(asset) => {
+        if (Platform.OS !== 'web') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        }
+        handleRetagAsset(
+          {
+            assetId: asset.id,
+            asset,
+            decision: 'trash',
+            starRating: 1,
+            isPendingSync: false,
+            isCloudSynced: true,
+            updatedAt: Date.now(),
+          },
+          { kind: 'nas_star', starRating: 3 },
+        );
+        setCleanupCandidates((prev) => prev.filter((it) => it.id !== asset.id));
+        setCommitNotice(`已将「${asset.groupStem || asset.filename}」救回为 3★ 入库并移出待清理池`);
+      }}
+      onPreviewAsset={(asset) => {
+        setAuditStageState({ open: true, initialAssetId: asset.id });
+      }}
       onClose={() => {
         if (!cleanupBusy) {
           setCleanupModalOpen(false);
@@ -5151,14 +5223,53 @@ export default function PhotoCullScreen() {
     () => computeMonthSlices(allAssets, reviewedIds),
     [allAssets, reviewedIds],
   );
+  const allAnnotatedEntries = useMemo(
+    () =>
+      buildAllAnnotatedEntries({
+        source,
+        loadedAssets: allAssets,
+        reviewedIds,
+        pendingMutations: deckState.pendingMutations,
+      }),
+    [allAssets, deckState.pendingMutations, reviewedIds, source],
+  );
+  const annotatedTabCounts = useMemo(
+    () => computeAnnotatedTabCounts(allAnnotatedEntries),
+    [allAnnotatedEntries],
+  );
+  const filteredAnnotatedEntries = useMemo(
+    () =>
+      allAnnotatedEntries.filter((entry) =>
+        matchesAnnotatedReviewFilter(entry, reviewTab),
+      ),
+    [allAnnotatedEntries, reviewTab],
+  );
   const reviewTabCounts = useMemo(
-    () => computePendingTabCounts(pendingItems),
-    [pendingItems],
+    () =>
+      reviewSourceMode === 'annotated'
+        ? annotatedTabCounts
+        : computePendingTabCounts(pendingItems),
+    [annotatedTabCounts, pendingItems, reviewSourceMode],
   );
   const filteredReviewItems = useMemo(
     () => filterPendingByTab(pendingItems, reviewTab),
     [pendingItems, reviewTab],
   );
+  const activeReviewDisplayEntries = useMemo<AnnotatedReviewEntry[]>(() => {
+    if (reviewSourceMode === 'annotated') {
+      return filteredAnnotatedEntries;
+    }
+    return filteredReviewItems.map((item) => ({
+      assetId: item.assetId,
+      asset: item.asset,
+      decision: item.decision,
+      starRating: item.starRating,
+      targetAlbumName: item.targetAlbumName,
+      isPendingSync: true,
+      isCloudSynced: false,
+      updatedAt: item.createdAt,
+    }));
+  }, [filteredAnnotatedEntries, filteredReviewItems, reviewSourceMode]);
   const selectedReviewList = useMemo(
     () => filteredReviewItems.filter((it) => selectedReviewIds[it.assetId]),
     [filteredReviewItems, selectedReviewIds],
@@ -6115,6 +6226,13 @@ export default function PhotoCullScreen() {
       onResolveVisibleThumbs={handleResolveVisibleGridThumbs}
       onToggleAutoSync={isNasMode ? handleToggleAutoSyncNasRatings : undefined}
       onFlushCloudSync={isNasMode ? () => void flushNasPendingCloudSync('manual') : undefined}
+      onOpenAnnotatedReview={() => {
+        setProgressGridOpen(false);
+        setReviewSourceMode('annotated');
+        setReviewTab('all');
+        setReviewReturnView(viewMode === 'deck' ? 'deck' : 'home');
+        setViewMode('review');
+      }}
       onClose={() => setProgressGridOpen(false)}
     />
   );
@@ -7125,6 +7243,25 @@ export default function PhotoCullScreen() {
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
+        <CullAuditStageModal
+          visible={auditStageState.open}
+          source={source}
+          filterLabel={
+            activeReviewTabs.find((t) => t.id === reviewTab)?.label ?? '已标注'
+          }
+          entries={activeReviewDisplayEntries}
+          initialAssetId={auditStageState.initialAssetId}
+          undoCount={undoCount}
+          mapAssetUri={mapAssetUri}
+          onRetag={handleRetagAsset}
+          onUndo={handleUndo}
+          onOpenInfo={handleOpenPhotoInfoFromPreview}
+          onJumpToDeck={(assetId) => {
+            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
+            setViewMode('deck');
+          }}
+          onClose={() => setAuditStageState({ open: false, initialAssetId: null })}
+        />
         {photoInfoOverlayElement}
         <DeckExitConfirmSheet
           visible={exitSheetOpen}
@@ -7219,21 +7356,82 @@ export default function PhotoCullScreen() {
         />
 
         <ResponsiveContainer style={styles.reviewTopMeta}>
-          {isNasMode ? (
-            <Text style={styles.reviewFreedHeadline}>
-              待同步星标 <Text style={{ color: AppTheme.accentWarm }}>{pendingItems.length} 张</Text>
-              <Text style={{ color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                {' '}
-                · 不删除原文件
+          <SegmentedControl
+            size="sm"
+            tone="warm"
+            value={reviewSourceMode}
+            onChange={(next) => {
+              setReviewSourceMode(next);
+              setSelectedReviewIds({});
+              setMultiSelectMode(false);
+            }}
+            options={[
+              {
+                value: 'annotated',
+                label: '全部已标',
+                count: allAnnotatedEntries.length,
+                icon: 'checkmark-done-outline',
+              },
+              {
+                value: 'pending',
+                label: isNasMode ? '待同步' : '待提交',
+                count: pendingItems.length,
+                icon: isNasMode ? 'cloud-upload-outline' : 'layers-outline',
+              },
+            ]}
+          />
+          <View style={styles.reviewHeadlineRow}>
+            {isNasMode ? (
+              <Text style={styles.reviewFreedHeadline}>
+                {reviewSourceMode === 'annotated' ? '已标 ' : '待同步星标 '}
+                <Text style={{ color: AppTheme.accentWarm }}>
+                  {activeReviewDisplayEntries.length} 张
+                </Text>
+                <Text style={{ color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' }}>
+                  {reviewSourceMode === 'annotated'
+                    ? ' · 含☁️已上云与待同步'
+                    : ' · 不删除原文件'}
+                </Text>
               </Text>
-            </Text>
-          ) : (
-            <Text style={styles.reviewFreedHeadline}>
-              预计清理 <Text style={{ color: AppTheme.accentWarm }}>{formatBytes(trashBytes)}</Text>
-            </Text>
-          )}
+            ) : (
+              <Text style={styles.reviewFreedHeadline}>
+                {reviewSourceMode === 'annotated' ? (
+                  <>
+                    已标注 <Text style={{ color: AppTheme.accentWarm }}>{activeReviewDisplayEntries.length} 张</Text>
+                  </>
+                ) : (
+                  <>
+                    预计清理 <Text style={{ color: AppTheme.accentWarm }}>{formatBytes(trashBytes)}</Text>
+                  </>
+                )}
+              </Text>
+            )}
+            {activeReviewDisplayEntries.length > 0 && !multiSelectMode ? (
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+                  setAuditStageState({
+                    open: true,
+                    initialAssetId: activeReviewDisplayEntries[0].assetId,
+                  });
+                }}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={`逐张核对当前 ${activeReviewDisplayEntries.length} 张照片`}
+                style={({ pressed }) => [
+                  styles.auditStartBtn,
+                  pressed && { opacity: 0.8, transform: [{ scale: 0.97 }] },
+                ]}
+              >
+                <Ionicons name="play" size={12} color="#090D14" />
+                <Text style={styles.auditStartBtnText}>逐张核对</Text>
+              </Pressable>
+            ) : null}
+          </View>
           <Text style={styles.reviewSubHint}>
-            {multiSelectMode ? '点选缩略图批量撤回' : '点击查看大图 · 长按进入多选'}
+            {multiSelectMode
+              ? '点选缩略图批量撤回'
+              : '点击进连续核对舞台（左右划切图 · 双指放大 · 一键纠错）· 长按多选'}
           </Text>
         </ResponsiveContainer>
 
@@ -7333,8 +7531,8 @@ export default function PhotoCullScreen() {
         )}
 
         <FlatList
-          key={`review-grid-${reviewColumns}`}
-          data={filteredReviewItems}
+          key={`review-grid-${reviewColumns}-${reviewSourceMode}`}
+          data={activeReviewDisplayEntries}
           keyExtractor={(it) => it.assetId}
           numColumns={reviewColumns}
           style={[
@@ -7345,14 +7543,16 @@ export default function PhotoCullScreen() {
             },
           ]}
           contentContainerStyle={styles.reviewGrid}
-          columnWrapperStyle={filteredReviewItems.length > 0 ? { gap: 3 } : undefined}
+          columnWrapperStyle={activeReviewDisplayEntries.length > 0 ? { gap: 3 } : undefined}
           ListEmptyComponent={
             <View style={styles.emptyReviewBox}>
               <Ionicons name="images-outline" size={38} color={AppTheme.textSecondary} />
               <Text style={styles.emptyDesc}>
-                {pendingItems.length === 0
-                  ? '当前没有待提交的删除、精选或星标记录'
-                  : '当前筛选分类下暂无记录'}
+                {reviewSourceMode === 'annotated'
+                  ? '当前分类下暂无已标注照片'
+                  : pendingItems.length === 0
+                    ? '当前没有待提交的删除、精选或星标记录'
+                    : '当前筛选分类下暂无记录'}
               </Text>
             </View>
           }
@@ -7364,7 +7564,7 @@ export default function PhotoCullScreen() {
               typeof item.starRating === 'number'
                 ? item.starRating === 1
                   ? AppTheme.danger
-                  : item.starRating === 3
+                  : item.starRating === 3 || item.starRating === 2
                     ? AppTheme.success
                     : item.starRating === 4
                       ? AppTheme.accent
@@ -7373,13 +7573,21 @@ export default function PhotoCullScreen() {
                   ? AppTheme.danger
                   : item.targetAlbumName
                     ? AppTheme.accent
-                    : AppTheme.accentWarm;
-            const badgeLabel =
+                    : item.decision === 'keep'
+                      ? AppTheme.success
+                      : AppTheme.accentWarm;
+            const rawLabel =
               typeof item.starRating === 'number'
                 ? formatNasStarLabel(item.starRating)
                 : item.decision === 'trash'
                   ? '待删'
-                  : item.targetAlbumName || '精选';
+                  : item.targetAlbumName || (item.decision === 'keep' ? '保留' : '精选');
+            const badgeLabel =
+              isNasMode && item.isCloudSynced
+                ? `☁️ ${rawLabel}`
+                : isNasMode && item.isPendingSync
+                  ? `待·${rawLabel}`
+                  : rawLabel;
             const mappedAsset = mapAssetUri(item.asset);
 
             return (
@@ -7388,7 +7596,7 @@ export default function PhotoCullScreen() {
                   if (multiSelectMode) {
                     handleToggleSelectReview(item.assetId);
                   } else {
-                    setPreviewState({ mode: 'review', asset: item.asset });
+                    setAuditStageState({ open: true, initialAssetId: item.assetId });
                   }
                 }}
                 onLongPress={() => {
@@ -7578,6 +7786,25 @@ export default function PhotoCullScreen() {
           }
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
+        />
+        <CullAuditStageModal
+          visible={auditStageState.open}
+          source={source}
+          filterLabel={
+            activeReviewTabs.find((t) => t.id === reviewTab)?.label ?? '已标注'
+          }
+          entries={activeReviewDisplayEntries}
+          initialAssetId={auditStageState.initialAssetId}
+          undoCount={undoCount}
+          mapAssetUri={mapAssetUri}
+          onRetag={handleRetagAsset}
+          onUndo={handleUndo}
+          onOpenInfo={handleOpenPhotoInfoFromPreview}
+          onJumpToDeck={(assetId) => {
+            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
+            setViewMode('deck');
+          }}
+          onClose={() => setAuditStageState({ open: false, initialAssetId: null })}
         />
         {photoInfoOverlayElement}
         <NasLogoutConfirmModal
@@ -8305,6 +8532,7 @@ export default function PhotoCullScreen() {
                       ? [
                           {
                             key: 'star5',
+                            reviewTab: 'star_5' as ReviewFilterId,
                             label: `★5 精选 ${annotationBreakdown.nasStars.star5}`,
                             count: annotationBreakdown.nasStars.star5,
                             color: AppTheme.accentWarm,
@@ -8313,6 +8541,7 @@ export default function PhotoCullScreen() {
                           },
                           {
                             key: 'star4',
+                            reviewTab: 'star_4' as ReviewFilterId,
                             label: `★4 优选 ${annotationBreakdown.nasStars.star4}`,
                             count: annotationBreakdown.nasStars.star4,
                             color: AppTheme.accent,
@@ -8321,6 +8550,7 @@ export default function PhotoCullScreen() {
                           },
                           {
                             key: 'star3',
+                            reviewTab: 'star_3' as ReviewFilterId,
                             label: `★3 入库 ${annotationBreakdown.nasStars.star3}`,
                             count: annotationBreakdown.nasStars.star3,
                             color: AppTheme.success,
@@ -8329,6 +8559,7 @@ export default function PhotoCullScreen() {
                           },
                           {
                             key: 'star1',
+                            reviewTab: 'star_1' as ReviewFilterId,
                             label: `1★ 淘汰 ${annotationBreakdown.nasStars.star1}`,
                             count: annotationBreakdown.nasStars.star1,
                             color: AppTheme.danger,
@@ -8339,6 +8570,7 @@ export default function PhotoCullScreen() {
                       : [
                           {
                             key: 'keep',
+                            reviewTab: 'keep' as ReviewFilterId,
                             label: `保留 ${annotationBreakdown.localDecisions.keep}`,
                             count: annotationBreakdown.localDecisions.keep,
                             color: AppTheme.success,
@@ -8347,6 +8579,7 @@ export default function PhotoCullScreen() {
                           },
                           {
                             key: 'favorite',
+                            reviewTab: 'favorite' as ReviewFilterId,
                             label: `精选 ${annotationBreakdown.localDecisions.favorite}`,
                             count: annotationBreakdown.localDecisions.favorite,
                             color: AppTheme.accentWarm,
@@ -8355,6 +8588,7 @@ export default function PhotoCullScreen() {
                           },
                           {
                             key: 'trash',
+                            reviewTab: 'trash' as ReviewFilterId,
                             label: `待删 ${annotationBreakdown.localDecisions.trash}`,
                             count: annotationBreakdown.localDecisions.trash,
                             color: AppTheme.danger,
@@ -8365,17 +8599,31 @@ export default function PhotoCullScreen() {
                     )
                       .filter((chip) => chip.count > 0)
                       .map((chip) => (
-                        <View
+                        <Pressable
                           key={chip.key}
-                          style={[
+                          onPress={() => {
+                            if (Platform.OS !== 'web') {
+                              void Haptics.selectionAsync().catch(() => {});
+                            }
+                            setReviewSourceMode('annotated');
+                            setReviewTab(chip.reviewTab);
+                            setReviewReturnView('home');
+                            setViewMode('review');
+                          }}
+                          hitSlop={5}
+                          accessibilityRole="button"
+                          accessibilityLabel={`查看并核对 ${chip.label}`}
+                          style={({ pressed }) => [
                             styles.heroStatChip,
                             { backgroundColor: chip.bg, borderColor: chip.border },
+                            pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
                           ]}
                         >
                           <Text style={[styles.heroStatChipText, { color: chip.color }]}>
                             {chip.label}
                           </Text>
-                        </View>
+                          <Ionicons name="chevron-forward" size={11} color={chip.color} />
+                        </Pressable>
                       ))}
                   </View>
                 )}
@@ -9728,10 +9976,33 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   heroStatChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
     borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  auditStartBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minHeight: 28,
+    paddingHorizontal: 11,
+    borderRadius: 999,
+    backgroundColor: AppTheme.accentWarm,
+  },
+  auditStartBtnText: {
+    color: '#090D14',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  reviewHeadlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
   },
   heroStatChipText: {
     fontSize: 11,

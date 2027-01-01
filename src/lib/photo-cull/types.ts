@@ -47,6 +47,7 @@ export type CullGestureMode = 'four_way' | 'phoom_up';
 export type ReviewFilterId =
   | 'all'
   | 'trash'
+  | 'keep'
   | 'favorite'
   | 'album'
   | 'star'

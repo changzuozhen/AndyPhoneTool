@@ -20,7 +20,7 @@ import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { StatusRow } from '@/components/StatusRow';
-import { AppLayout, AppTheme } from '@/constants/theme';
+import { AppLayout, AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   appendSpeedHistory,
@@ -71,6 +71,9 @@ const STYLE_OPTIONS: Array<{ id: OverlayDisplayStyle; label: string; desc: strin
 ];
 
 const INTERVAL_OPTIONS: OverlayIntervalMs[] = [500, 1000, 2000];
+const RESET_HIT_SLOP = computeMinTouchHitSlop(26);
+const SEGMENT_HIT_SLOP = computeMinTouchHitSlop(30);
+const PROBE_HIT_SLOP = computeMinTouchHitSlop(34);
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -347,7 +350,12 @@ export default function NetSpeedToolScreen() {
             {sample.interfaceName ? ` · ${sample.interfaceName}` : ''}
           </Text>
         </View>
-        <Pressable style={styles.resetButton} onPress={handleResetStats}>
+        <Pressable
+          style={({ pressed }) => [styles.resetButton, pressed && styles.pressed]}
+          onPress={handleResetStats}
+          hitSlop={RESET_HIT_SLOP}
+          accessibilityRole="button"
+          accessibilityLabel="清零网速统计">
           <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
           <Text style={styles.resetButtonText}>清零统计</Text>
         </Pressable>
@@ -494,8 +502,14 @@ export default function NetSpeedToolScreen() {
             return (
               <Pressable
                 key={item.id}
-                style={[styles.optionChip, selected && styles.optionChipActive]}
-                onPress={() => handlePatchConfig({ style: item.id })}>
+                style={({ pressed }) => [
+                  styles.optionChip,
+                  selected && styles.optionChipActive,
+                  pressed && styles.pressed,
+                ]}
+                onPress={() => handlePatchConfig({ style: item.id })}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}>
                 <Text
                   style={[
                     styles.optionChipTitle,
@@ -517,8 +531,15 @@ export default function NetSpeedToolScreen() {
               return (
                 <Pressable
                   key={ms}
-                  style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
-                  onPress={() => handlePatchConfig({ intervalMs: ms })}>
+                  style={({ pressed }) => [
+                    styles.segmentBtn,
+                    selected && styles.segmentBtnActive,
+                    pressed && styles.pressed,
+                  ]}
+                  onPress={() => handlePatchConfig({ intervalMs: ms })}
+                  hitSlop={SEGMENT_HIT_SLOP}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}>
                   <Text
                     style={[
                       styles.segmentText,
@@ -540,8 +561,15 @@ export default function NetSpeedToolScreen() {
               return (
                 <Pressable
                   key={unit}
-                  style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
-                  onPress={() => handlePatchConfig({ unitMode: unit })}>
+                  style={({ pressed }) => [
+                    styles.segmentBtn,
+                    selected && styles.segmentBtnActive,
+                    pressed && styles.pressed,
+                  ]}
+                  onPress={() => handlePatchConfig({ unitMode: unit })}
+                  hitSlop={SEGMENT_HIT_SLOP}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}>
                   <Text
                     style={[
                       styles.segmentText,
@@ -613,11 +641,18 @@ export default function NetSpeedToolScreen() {
             按当前连接测算多次 HTTP RTT 平均延迟与抖动
           </Text>
           <Pressable
-            style={[styles.probeBtn, probing && styles.probeBtnDisabled]}
+            style={({ pressed }) => [
+              styles.probeBtn,
+              probing && styles.probeBtnDisabled,
+              pressed && !probing && styles.pressed,
+            ]}
             disabled={probing}
-            onPress={handleProbeLatency}>
+            onPress={handleProbeLatency}
+            hitSlop={PROBE_HIT_SLOP}
+            accessibilityRole="button"
+            accessibilityLabel={probeResults.length > 0 ? '重新测速' : '立即测速'}>
             {probing ? (
-              <ActivityIndicator size="small" color={AppTheme.textPrimary} />
+              <ActivityIndicator size="small" color={DesignTokens.text.onBright} />
             ) : (
               <Text style={styles.probeBtnText}>
                 {probeResults.length > 0 ? '重新测速' : '立即测速'}
@@ -805,22 +840,27 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  pressed: {
+    opacity: DesignTokens.interactive.pressedOpacity,
+  },
   linkBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    borderRadius: 999,
-    backgroundColor: AppTheme.surfaceElevated,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.hairlineBorder,
   },
   linkDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   linkBadgeText: {
-    color: AppTheme.textPrimary,
+    color: DesignTokens.readOnly.badgeNeutralFg,
     fontSize: 12,
     fontWeight: '600',
   },
@@ -830,6 +870,7 @@ const styles = StyleSheet.create({
     gap: 4,
     paddingHorizontal: 8,
     paddingVertical: 4,
+    borderRadius: DesignTokens.radius.sm,
   },
   resetButtonText: {
     color: AppTheme.textSecondary,
@@ -1037,16 +1078,16 @@ const styles = StyleSheet.create({
   probeBtn: {
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: 10,
+    borderRadius: DesignTokens.radius.md,
     backgroundColor: AppTheme.accent,
     minWidth: 84,
     alignItems: 'center',
   },
   probeBtnDisabled: {
-    opacity: 0.6,
+    opacity: DesignTokens.interactive.disabledOpacity,
   },
   probeBtnText: {
-    color: AppTheme.background,
+    color: DesignTokens.text.onBright,
     fontSize: 12,
     fontWeight: '700',
   },

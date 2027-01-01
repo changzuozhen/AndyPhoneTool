@@ -979,6 +979,7 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
   assert.deepEqual(tabCounts, {
     all: 4,
     trash: 1,
+    keep: 0,
     favorite: 1,
     album: 1,
     star: 1,
@@ -998,6 +999,7 @@ test('PhotoCull: Phoom 交互增强（swipe-up 精选提交、月份切片/排�
   assert.deepEqual(computePendingTabCounts([...pendingList, favCapsulePending]), {
     all: 5,
     trash: 1,
+    keep: 0,
     favorite: 2,
     album: 1,
     star: 1,

@@ -239,3 +239,23 @@ export function matchesSettingsQuickJumpQuery(query: string): boolean {
   if (!normalized) return false;
   return SETTINGS_QUICK_JUMP_KEYWORDS.some((kw) => normalized.includes(kw));
 }
+
+const DESIGN_SYSTEM_QUICK_JUMP_KEYWORDS: readonly string[] = [
+  'design',
+  'token',
+  'tokens',
+  'affordance',
+  '组件规范',
+  '设计规范',
+  '设计语言',
+  '色板',
+  '调色板',
+  '组件预览',
+  '视觉规范',
+];
+
+export function matchesDesignSystemQuickJumpQuery(query: string): boolean {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return false;
+  return DESIGN_SYSTEM_QUICK_JUMP_KEYWORDS.some((kw) => normalized.includes(kw));
+}
