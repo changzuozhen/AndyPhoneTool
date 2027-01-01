@@ -78,6 +78,7 @@ import {
   DeckProgressGridModal,
   type CloudSyncStatusDisplay,
 } from '@/components/photo-cull/DeckProgressGridModal';
+import { CompareReviewStage } from '@/components/photo-cull/CompareReviewStage';
 import { FaceInspectFloatingPill } from '@/components/photo-cull/FaceInspectFloatingPill';
 import { GlobalOneStarCenterModal } from '@/components/photo-cull/GlobalOneStarCenterModal';
 import { NasDuplicateCleanupModal } from '@/components/photo-cull/NasDuplicateCleanupModal';
@@ -87,7 +88,10 @@ import {
   PhotoInfoOverlay,
   PinnedExifHudStrip,
 } from '@/components/photo-cull/PhotoInfoOverlay';
+import ImageQualityAnalyzer from 'image-quality-analyzer';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
+import { QualityScanSheet } from '@/components/photo-cull/QualityScanSheet';
+import { SuspectTriageModal } from '@/components/photo-cull/SuspectTriageModal';
 import { TimeAnchorBadge } from '@/components/photo-cull/TimeAnchorBadge';
 import { TimeAnchorModal } from '@/components/photo-cull/TimeAnchorModal';
 import {
@@ -198,7 +202,34 @@ import {
   estimateBookmarkRawAnchorOffset,
   formatDeckProgressDisplay,
 } from '@/lib/photo-cull/progressGridModel';
-import { getDemoFaceDetectionResult, loadDemoAssets } from '@/lib/photo-cull/demoProvider';
+import {
+  DEMO_QUALITY_ANALYSIS_MAP,
+  getDemoFaceDetectionResult,
+  loadDemoAssets,
+} from '@/lib/photo-cull/demoProvider';
+import {
+  clearQualityScanCheckpoint,
+  ensureQualityIndexHydrated,
+  getAllPersistedQualityEntriesSnapshot,
+  loadQualityFalsePositiveIds,
+  loadQualityScanCheckpoint,
+  markQualityFalsePositive,
+} from '@/lib/photo-cull/qualityIndexStore';
+import {
+  createIdleQualityScanProgress,
+  createQualityScanRunner,
+  type QualityScanBatchSize,
+  type QualityScanProgress,
+  type QualityScanRunner,
+} from '@/lib/photo-cull/qualityScanRuntime';
+import {
+  computeBurstGroupRankings,
+  evaluateAssetQuality,
+  getSuspectReasonLabel,
+  type QualityAssessment,
+  type QualityEngineMode,
+  type QualityMetricsInput,
+} from '@/lib/photo-cull/qualityScoring';
 import {
   FaceDetectionLruQueue,
   planFaceDetectionWindowOffsets,
@@ -402,6 +433,7 @@ const DECK_QUICK_FILTER_ORDER: readonly DeckQuickFilterMode[] = [
   'unreviewed',
   'keep_plus',
   'rejected',
+  'suspect',
 ];
 
 const DEFAULT_LOCAL_CAPSULES: QuickCapsule[] = [
@@ -574,6 +606,32 @@ export default function PhotoCullScreen() {
   const deckDisplayRef = useRef<DeckDisplayConfig>(deckDisplay);
   deckDisplayRef.current = deckDisplay;
   const [displaySheetOpen, setDisplaySheetOpen] = useState(false);
+  // 智能初筛 Q3–Q5 状态与扫描控制器
+  const [qualityScanSheetOpen, setQualityScanSheetOpen] = useState(false);
+  const [qualityEngineMode, setQualityEngineMode] = useState<QualityEngineMode>('system');
+  const [qualityScanBatchSize, setQualityScanBatchSize] = useState<QualityScanBatchSize>(200);
+  const [qualityKeepPreviewCached, setQualityKeepPreviewCached] = useState(false);
+  const [qualityCheckpointOffset, setQualityCheckpointOffset] = useState<number | null>(null);
+  const [qualityScanProgress, setQualityScanProgress] = useState<QualityScanProgress>(() =>
+    createIdleQualityScanProgress(0),
+  );
+  const qualityScanRunnerRef = useRef<QualityScanRunner | null>(null);
+  const [qualityIndexMap, setQualityIndexMap] = useState<
+    Record<string, QualityMetricsInput>
+  >({});
+  const [qualityFalsePositiveIds, setQualityFalsePositiveIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [suspectTriageOpen, setSuspectTriageOpen] = useState(false);
+  const [compareReviewState, setCompareReviewState] = useState<{
+    open: boolean;
+    suspectAssetId: string | null;
+    orderedSuspectIds: string[];
+  }>({
+    open: false,
+    suspectAssetId: null,
+    orderedSuspectIds: [],
+  });
   const [stageLayout, setStageLayout] = useState<{ width: number; height: number }>(() => ({
     width: screenWidth,
     height: Math.max(240, Math.round(screenHeight * 0.65)),
@@ -1016,6 +1074,12 @@ export default function PhotoCullScreen() {
   useEffect(() => {
     configureCullImageCachesOnce();
     void ensureFaceIndexHydrated();
+    void ensureQualityIndexHydrated().then(() => {
+      setQualityIndexMap(getAllPersistedQualityEntriesSnapshot());
+    });
+    void loadQualityFalsePositiveIds().then((ids) => {
+      setQualityFalsePositiveIds(ids);
+    });
     const unsubPolicy = subscribeStorageCachePolicy(setStoragePolicy);
     void loadStorageCachePolicy().then(setStoragePolicy).catch(() => {});
     const unsubFaceReset = registerFaceMemoryCacheResetHook((prefix) => {
@@ -1915,6 +1979,249 @@ export default function PhotoCullScreen() {
   const faceStepDirRef = useRef<'forward' | 'backward'>('forward');
   const scheduledFaceAssetIdRef = useRef<string | null>(null);
   const [faceDetectionMap, setFaceDetectionMap] = useState<Record<string, FaceDetectionResult>>({});
+
+  // ── 智能初筛 Q4+Q5 评估、疑点集合与可撤销批量/对比决策 ────────────────────────
+  const effectiveQualityIndex = useMemo<
+    Readonly<Record<string, QualityMetricsInput | undefined>>
+  >(() => {
+    if (source === 'demo') {
+      return DEMO_QUALITY_ANALYSIS_MAP;
+    }
+    return qualityIndexMap;
+  }, [qualityIndexMap, source]);
+
+  const qualityBurstRankings = useMemo(
+    () => computeBurstGroupRankings(allAssets, effectiveQualityIndex, faceDetectionMap),
+    [allAssets, effectiveQualityIndex, faceDetectionMap],
+  );
+
+  const qualityAssessmentsById = useMemo<Record<string, QualityAssessment>>(() => {
+    const map: Record<string, QualityAssessment> = {};
+    for (const asset of allAssets) {
+      const entry = effectiveQualityIndex[asset.id];
+      const faceResult = faceDetectionMap[asset.id];
+      if (!entry && !faceResult && !asset.burstGroupId) continue;
+      const burstInfo = asset.burstGroupId ? qualityBurstRankings[asset.burstGroupId] : null;
+      map[asset.id] = evaluateAssetQuality(
+        asset,
+        entry,
+        faceResult,
+        burstInfo,
+        qualityEngineMode,
+      );
+    }
+    return map;
+  }, [allAssets, effectiveQualityIndex, faceDetectionMap, qualityBurstRankings, qualityEngineMode]);
+
+  const suspectAssetIds = useMemo<Set<string>>(() => {
+    const set = new Set<string>();
+    for (const [assetId, assessment] of Object.entries(qualityAssessmentsById)) {
+      if (assessment.reasons.length > 0 && assessment.confidence) {
+        set.add(assetId);
+      }
+    }
+    return set;
+  }, [qualityAssessmentsById]);
+
+  const suspectAssetIdsRef = useRef<Set<string>>(suspectAssetIds);
+  suspectAssetIdsRef.current = suspectAssetIds;
+
+  const refreshQualityIndexSnapshot = useCallback(() => {
+    setQualityIndexMap(getAllPersistedQualityEntriesSnapshot());
+  }, []);
+
+  const handleOpenQualityScanSheet = useCallback(() => {
+    if (Platform.OS !== 'web') void Haptics.selectionAsync();
+    refreshQualityIndexSnapshot();
+    const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
+    void loadQualityScanCheckpoint(activeScopeKey).then((cp) => {
+      setQualityCheckpointOffset(cp && cp.offset > 0 ? cp.offset : null);
+    });
+    setSuspectTriageOpen(false);
+    setCompareReviewState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    setQualityScanSheetOpen(true);
+  }, [refreshQualityIndexSnapshot]);
+
+  const handleStartQualityScan = useCallback(
+    (startOffsetOverride?: number) => {
+      if (qualityScanRunnerRef.current?.getProgress().status === 'running') return;
+      const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
+      const startOffset =
+        typeof startOffsetOverride === 'number' && startOffsetOverride > 0
+          ? startOffsetOverride
+          : 0;
+      const runner = createQualityScanRunner({
+        scopeKey: activeScopeKey,
+        assets: allAssets,
+        source: sourceRef.current,
+        engine: qualityEngineMode,
+        batchSize: qualityScanBatchSize,
+        keepPreviewCached: qualityKeepPreviewCached,
+        nasCfg: sourceRef.current === 'synology' ? nasCfgRef.current : null,
+        startOffset,
+        getFaceResult: (asset) => faceDetectionMap[asset.id],
+        shouldYieldToCurrentCard: () =>
+          Boolean(
+            deckState.assets[deckState.currentIndex]?.id &&
+              scheduledFaceAssetIdRef.current === deckState.assets[deckState.currentIndex]?.id,
+          ),
+        onProgress: (progress) => {
+          setQualityScanProgress(progress);
+          if (progress.status === 'paused') {
+            setQualityCheckpointOffset(progress.currentOffset > 0 ? progress.currentOffset : null);
+          } else if (progress.status === 'completed') {
+            setQualityCheckpointOffset(null);
+          }
+        },
+        onBatchResults: () => {
+          refreshQualityIndexSnapshot();
+        },
+      });
+      qualityScanRunnerRef.current = runner;
+      void (startOffset > 0 ? runner.resume() : runner.start()).then(() => {
+        refreshQualityIndexSnapshot();
+      });
+    },
+    [
+      allAssets,
+      deckState.assets,
+      deckState.currentIndex,
+      faceDetectionMap,
+      qualityEngineMode,
+      qualityKeepPreviewCached,
+      qualityScanBatchSize,
+      refreshQualityIndexSnapshot,
+    ],
+  );
+
+  const handlePauseQualityScan = useCallback(() => {
+    qualityScanRunnerRef.current?.pause();
+  }, []);
+
+  const handleResumeQualityScan = useCallback(() => {
+    const existing = qualityScanRunnerRef.current;
+    if (existing && existing.getProgress().status === 'paused') {
+      void existing.resume().then(() => {
+        refreshQualityIndexSnapshot();
+      });
+      return;
+    }
+    handleStartQualityScan(qualityCheckpointOffset ?? 0);
+  }, [handleStartQualityScan, qualityCheckpointOffset, refreshQualityIndexSnapshot]);
+
+  const handleResetQualityCheckpoint = useCallback(() => {
+    qualityScanRunnerRef.current?.cancel();
+    qualityScanRunnerRef.current = null;
+    const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
+    void clearQualityScanCheckpoint(activeScopeKey);
+    setQualityCheckpointOffset(null);
+    setQualityScanProgress(createIdleQualityScanProgress(allAssets.length));
+  }, [allAssets.length]);
+
+  const handleOpenSuspectTriage = useCallback(() => {
+    if (Platform.OS !== 'web') void Haptics.selectionAsync();
+    setCompareReviewState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    setSuspectTriageOpen(true);
+  }, []);
+
+  const handleOpenCompareReview = useCallback(
+    (assetId: string, orderedSuspectIds: string[]) => {
+      setSuspectTriageOpen(false);
+      setCompareReviewState({
+        open: true,
+        suspectAssetId: assetId,
+        orderedSuspectIds,
+      });
+    },
+    [],
+  );
+
+  const handleToggleQualityFalsePositive = useCallback(
+    (assetId: string, flagged: boolean) => {
+      if (assetId.startsWith('demo-')) {
+        setQualityFalsePositiveIds((prev) => {
+          const next = new Set(prev);
+          if (flagged) next.add(assetId);
+          else next.delete(assetId);
+          return next;
+        });
+        return;
+      }
+      void markQualityFalsePositive(assetId, flagged).then((nextSet) => {
+        setQualityFalsePositiveIds(nextSet);
+      });
+    },
+    [],
+  );
+
+  const buildRetagEntry = useCallback(
+    (asset: CullAsset): AnnotatedReviewEntry => ({
+      assetId: asset.id,
+      asset,
+      decision: asset.source === 'synology' ? 'skip' : 'keep',
+      starRating: asset.rating,
+      isPendingSync: false,
+      isCloudSynced: asset.source === 'synology' && (asset.rating ?? 0) > 0,
+      updatedAt: Date.now(),
+    }),
+    [],
+  );
+
+  const handleRetagAssetFromCompare = useCallback(
+    (asset: CullAsset, target: RetagTarget) => {
+      handleRetagAsset(buildRetagEntry(asset), target);
+    },
+    [buildRetagEntry, handleRetagAsset],
+  );
+
+  const handleBatchRejectSuspects = useCallback(
+    (assetIds: string[]) => {
+      if (assetIds.length === 0) return;
+      const target: RetagTarget =
+        sourceRef.current === 'synology'
+          ? { kind: 'nas_star', starRating: 1 }
+          : { kind: 'local_decision', decision: 'trash' };
+      let count = 0;
+      for (const id of assetIds) {
+        const asset = allAssets.find((a) => a.id === id);
+        if (!asset) continue;
+        handleRetagAsset(buildRetagEntry(asset), target);
+        count += 1;
+      }
+      if (count > 0) {
+        logActionEvent(
+          'cull.quality.batch_reject',
+          `智能初筛批量淘汰 ${count} 张疑点照片`,
+          { meta: { count, source: sourceRef.current } },
+        );
+      }
+    },
+    [allAssets, buildRetagEntry, handleRetagAsset],
+  );
+
+  const handleBatchRejectBurstOthersFromCompare = useCallback(
+    (keepAssetId: string, rejectAssetIds: string[]) => {
+      const nasNow = sourceRef.current === 'synology';
+      const keepAsset = allAssets.find((a) => a.id === keepAssetId);
+      if (keepAsset) {
+        handleRetagAsset(
+          buildRetagEntry(keepAsset),
+          nasNow
+            ? { kind: 'nas_star', starRating: 3 }
+            : { kind: 'local_decision', decision: 'keep' },
+        );
+      }
+      const rejectTarget: RetagTarget = nasNow
+        ? { kind: 'nas_star', starRating: 1 }
+        : { kind: 'local_decision', decision: 'trash' };
+      for (const id of rejectAssetIds) {
+        const targetAsset = allAssets.find((a) => a.id === id);
+        if (!targetAsset) continue;
+        handleRetagAsset(buildRetagEntry(targetAsset), rejectTarget);
+      }
+    },
+    [allAssets, buildRetagEntry, handleRetagAsset],
+  );
   const [faceInspectState, setFaceInspectState] = useState<{ active: boolean; faceIndex: number }>({
     active: false,
     faceIndex: 0,
@@ -5166,6 +5473,7 @@ export default function PhotoCullScreen() {
             reviewedDecision: predicted.reviewedIds[curNext.id],
             isSessionSkipped: predicted.sessionSkippedIds.includes(curNext.id),
             filterMode: activeFilter,
+            suspectAssetIds: suspectAssetIdsRef.current,
           });
         if (!nextMatches) {
           const nextIdx = findNextFilteredIndex({
@@ -5176,6 +5484,7 @@ export default function PhotoCullScreen() {
             pendingMutations: predicted.pendingMutations,
             reviewedIds: predicted.reviewedIds,
             sessionSkippedIds: predicted.sessionSkippedIds,
+            suspectAssetIds: suspectAssetIdsRef.current,
             wrap: false,
           });
           if (nextIdx >= 0) {
@@ -5231,6 +5540,7 @@ export default function PhotoCullScreen() {
         reviewedDecision: curDeck.reviewedIds[curAsset.id],
         isSessionSkipped: curDeck.sessionSkippedIds.includes(curAsset.id),
         filterMode: nextFilter,
+        suspectAssetIds: suspectAssetIdsRef.current,
       });
     if (curMatches) {
       showBoundaryNotice(
@@ -5247,6 +5557,7 @@ export default function PhotoCullScreen() {
       pendingMutations: curDeck.pendingMutations,
       reviewedIds: curDeck.reviewedIds,
       sessionSkippedIds: curDeck.sessionSkippedIds,
+      suspectAssetIds: suspectAssetIdsRef.current,
       wrap: true,
     });
     if (nextIdx >= 0) {
@@ -5285,6 +5596,7 @@ export default function PhotoCullScreen() {
           pendingMutations: curDeck.pendingMutations,
           reviewedIds: curDeck.reviewedIds,
           sessionSkippedIds: curDeck.sessionSkippedIds,
+          suspectAssetIds: suspectAssetIdsRef.current,
           wrap: false,
         });
         if (nextIdx >= 0) {
@@ -5488,25 +5800,15 @@ export default function PhotoCullScreen() {
         const key = `${it.id}:${variant}`;
         inFlightThumbKeysRef.current.add(key);
         try {
-          const rawCandidates =
+          const targetUrl =
             variant === 'thumb'
-              ? [it.thumbUri, ...(it.thumbFallbackUris ?? []), it.uri]
-              : [it.previewUri, ...(it.previewFallbackUris ?? []), it.uri];
-          const seen = new Set<string>();
-          const candidates: string[] = [];
-          for (const u of rawCandidates) {
-            const clean = typeof u === 'string' ? u.trim() : '';
-            if (!clean || clean.startsWith('file://') || seen.has(clean)) continue;
-            seen.add(clean);
-            candidates.push(clean);
-          }
-          let localUri: string | null = null;
-          for (let i = 0; i < candidates.length; i += 1) {
-            if (reqEpoch !== requestEpochRef.current) return;
-            const cacheKey = i === 0 ? `${it.id}_${variant}` : `${it.id}_${variant}_fb${i}`;
-            localUri = await resolveNasThumbnailUriIfPinned(nasCfg, candidates[i], cacheKey);
-            if (localUri) break;
-          }
+              ? it.thumbUri || it.uri
+              : it.previewUri || it.uri;
+          const localUri = await resolveNasThumbnailUriIfPinned(
+            nasCfg,
+            targetUrl,
+            `${it.id}_${variant}`,
+          );
           if (localUri && reqEpoch === requestEpochRef.current) {
             updates[key] = localUri;
           }
@@ -6781,13 +7083,11 @@ export default function PhotoCullScreen() {
       visible={dupCleanupOpen}
       nasCfg={nasCfg}
       fotoSid={fotoSid}
-      albumPassphrase={!activePreset && nasBrowseMode === 'album' ? nasSelectedAlbum?.passphrase : undefined}
       presets={cameraPresets}
       defaultScope={defaultDupScanScope}
       mapAssetUri={mapAssetUri}
       onRequestThumbs={handleGlobalOneStarThumbs}
       onRequestPreview={handleGlobalOneStarPreviews}
-      onVideoFrameCached={handleVideoFrameCached}
       onFotoSidRefreshed={(sid) => setFotoSid(sid)}
       onOpenNasLogin={openNasModal}
       onMarkedOneStarAssets={handleDupMarkedOneStarAssets}
@@ -8489,6 +8789,95 @@ export default function PhotoCullScreen() {
     />
   );
 
+  // 智能初筛 Q4+Q5 弹窗组（单原生 Modal 互斥切换，零嵌套 Modal）
+  const suspectModalsElement = (
+    <>
+      <SuspectTriageModal
+        visible={suspectTriageOpen}
+        isNasMode={isNasMode}
+        engineMode={qualityEngineMode}
+        assets={allAssets}
+        assessmentsById={qualityAssessmentsById}
+        falsePositiveIds={qualityFalsePositiveIds}
+        pendingMutations={deckState.pendingMutations}
+        reviewedIds={deckState.reviewedIds}
+        undoCount={undoCount}
+        mapAssetUri={mapAssetUri}
+        onBatchReject={handleBatchRejectSuspects}
+        onOpenCompare={handleOpenCompareReview}
+        onUndo={handleUndo}
+        onOpenScanSheet={handleOpenQualityScanSheet}
+        onClose={() => setSuspectTriageOpen(false)}
+      />
+      <CompareReviewStage
+        visible={compareReviewState.open}
+        isNasMode={isNasMode}
+        engineMode={qualityEngineMode}
+        suspectAssetId={compareReviewState.suspectAssetId}
+        orderedSuspectIds={compareReviewState.orderedSuspectIds}
+        allAssets={allAssets}
+        qualityIndex={effectiveQualityIndex}
+        faceIndex={faceDetectionMap}
+        assessmentsById={qualityAssessmentsById}
+        falsePositiveIds={qualityFalsePositiveIds}
+        pendingMutations={deckState.pendingMutations}
+        reviewedIds={deckState.reviewedIds}
+        undoCount={undoCount}
+        mapAssetUri={mapAssetUri}
+        onRetagAsset={handleRetagAssetFromCompare}
+        onBatchRejectBurstOthers={handleBatchRejectBurstOthersFromCompare}
+        onToggleFalsePositive={handleToggleQualityFalsePositive}
+        onUndo={handleUndo}
+        onSelectSuspect={(assetId) =>
+          setCompareReviewState((prev) => ({
+            ...prev,
+            suspectAssetId: assetId,
+          }))
+        }
+        onBackToTriage={() => {
+          setCompareReviewState((prev) => ({ ...prev, open: false }));
+          setSuspectTriageOpen(true);
+        }}
+        onClose={() => setCompareReviewState((prev) => ({ ...prev, open: false }))}
+      />
+      <QualityScanSheet
+        visible={qualityScanSheetOpen}
+        onClose={() => setQualityScanSheetOpen(false)}
+        source={source}
+        totalCount={allAssets.length}
+        scannedCount={Object.keys(effectiveQualityIndex).filter((id) =>
+          allAssets.some((a) => a.id === id),
+        ).length}
+        checkpointOffset={qualityCheckpointOffset}
+        suspectCount={suspectAssetIds.size}
+        engine={qualityEngineMode}
+        onChangeEngine={setQualityEngineMode}
+        nimaModelReady={false}
+        batchSize={qualityScanBatchSize}
+        onChangeBatchSize={setQualityScanBatchSize}
+        keepPreviewCached={qualityKeepPreviewCached}
+        onChangeKeepPreviewCached={setQualityKeepPreviewCached}
+        nasRouteKind={isNasMode ? nasCfg.resolvedRoute : undefined}
+        imageCacheQuotaMb={storagePolicy.maxImageCacheMb}
+        onOpenStorageSettings={() => {
+          setQualityScanSheetOpen(false);
+          router.push('/settings/storage' as Href);
+        }}
+        progress={qualityScanProgress}
+        isSupported={source === 'demo' ? true : ImageQualityAnalyzer.isSupported()}
+        isAestheticsSupported={ImageQualityAnalyzer.isAestheticsSupported()}
+        onStartScan={() => handleStartQualityScan(0)}
+        onPauseScan={handlePauseQualityScan}
+        onResumeScan={handleResumeQualityScan}
+        onResetCheckpoint={handleResetQualityCheckpoint}
+        onOpenSuspectTriage={() => {
+          setQualityScanSheetOpen(false);
+          handleOpenSuspectTriage();
+        }}
+      />
+    </>
+  );
+
   // === 视图 2：全屏 Phoom 沉浸滑卡台 ===
   if (viewMode === 'deck') {
     const prevAsset = deckState.currentIndex > 0 ? deckState.assets[deckState.currentIndex - 1] : undefined;
@@ -8563,7 +8952,16 @@ export default function PhotoCullScreen() {
           reviewedDecision: deckState.reviewedIds[currentAsset.id],
           isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
           filterMode: deckQuickFilter,
+          suspectAssetIds,
         }));
+    const currentSuspectAssessment = currentAsset
+      ? qualityAssessmentsById[currentAsset.id]
+      : undefined;
+    const currentSuspectReasons = currentSuspectAssessment?.reasons ?? [];
+    const currentSuspectBadgeText =
+      currentSuspectReasons.length > 0
+        ? currentSuspectReasons.map(getSuspectReasonLabel).join(' · ')
+        : null;
     const quickFilterEmptyMatchCount =
       deckQuickFilter !== 'all' && !currentMatchesQuickFilter;
 
@@ -8655,6 +9053,63 @@ export default function PhotoCullScreen() {
         </Text>
       </Pressable>
     );
+
+    const suspectCount = suspectAssetIds.size;
+    const renderQualitySuspectPill = () => (
+      <Pressable
+        onPress={suspectCount > 0 ? handleOpenSuspectTriage : handleOpenQualityScanSheet}
+        onLongPress={handleOpenQualityScanSheet}
+        hitSlop={{ top: 5, bottom: 5, left: 6, right: 6 }}
+        accessibilityRole="button"
+        accessibilityLabel={
+          suspectCount > 0
+            ? `打开疑点总览，当前 ${suspectCount} 张疑点`
+            : '打开智能初筛扫描面板'
+        }
+        style={({ pressed }) => [
+          styles.deckQuickFilterPill,
+          styles.deckQuickFilterPillCompact,
+          suspectCount > 0 && styles.qualitySuspectPillActive,
+          pressed && { opacity: 0.78 },
+        ]}
+      >
+        <Text
+          style={[
+            styles.deckQuickFilterText,
+            suspectCount > 0 && styles.qualitySuspectPillText,
+          ]}
+          numberOfLines={1}
+        >
+          {suspectCount > 0 ? `⚠ 疑点 ${suspectCount}` : '⚠ 初筛'}
+        </Text>
+      </Pressable>
+    );
+
+    const renderCurrentSuspectCardBadge = (extraTopOffset = 0) =>
+      currentSuspectBadgeText && currentAsset && deckDisplay.showCardBadges ? (
+        <Pressable
+          onPress={() => {
+            const ordered = Array.from(suspectAssetIds);
+            handleOpenCompareReview(
+              currentAsset.id,
+              ordered.includes(currentAsset.id) ? ordered : [currentAsset.id, ...ordered],
+            );
+          }}
+          hitSlop={6}
+          accessibilityRole="button"
+          accessibilityLabel={`疑点原因：${currentSuspectBadgeText}，点按进入对比复核`}
+          style={({ pressed }) => [
+            styles.cardSuspectBadge,
+            { top: extraTopOffset },
+            pressed && { opacity: 0.82 },
+          ]}
+        >
+          <Ionicons name="warning" size={11} color="#FFD166" />
+          <Text style={styles.cardSuspectBadgeText} numberOfLines={1}>
+            {currentSuspectBadgeText}
+          </Text>
+        </Pressable>
+      ) : null;
 
     const renderEmptyQuickFilterBanner = () =>
       quickFilterEmptyMatchCount ? (
@@ -8877,6 +9332,7 @@ export default function PhotoCullScreen() {
           onClose={() => setGuideModalState((prev) => ({ ...prev, open: false }))}
         />
         {progressGridModalElement}
+        {suspectModalsElement}
       </>
     );
 
@@ -9368,6 +9824,7 @@ export default function PhotoCullScreen() {
                   pinnedSha256={pinnedFingerprint}
                   onVideoFrameCached={handleVideoFrameCached}
                 />
+                {renderCurrentSuspectCardBadge(insets.top + 88)}
                 {edgeFlashElements}
                 {boundaryNotice && (
                   <View
@@ -9809,6 +10266,7 @@ export default function PhotoCullScreen() {
                 ]}
               >
                 {renderQuickFilterPill(true)}
+                {renderQualitySuspectPill()}
               </View>
             )}
 
@@ -9958,6 +10416,7 @@ export default function PhotoCullScreen() {
               >
                 {showCollapsedFilmstripChip && renderCollapsedFilmstripPill()}
                 {renderQuickFilterPill(true)}
+                {renderQualitySuspectPill()}
                 {showCompactMetaChip && renderCompactMetaChip()}
                 {compactRowShowsUndo && renderCompactUndoChip()}
               </View>
@@ -11273,6 +11732,7 @@ export default function PhotoCullScreen() {
         {currentAsset && (
           <View style={styles.dockedQuickFilterBar}>
             {renderQuickFilterPill(true)}
+            {renderQualitySuspectPill()}
             {renderEmptyQuickFilterBanner()}
           </View>
         )}
@@ -11413,6 +11873,7 @@ export default function PhotoCullScreen() {
                 pinnedSha256={pinnedFingerprint}
                 onVideoFrameCached={handleVideoFrameCached}
               />
+              {renderCurrentSuspectCardBadge(12 + topOverlayInset)}
               {deckDisplay.showFacePill && (
                 <View
                   pointerEvents="box-none"
@@ -12341,6 +12802,7 @@ export default function PhotoCullScreen() {
           onClose={() => setGuideModalState((prev) => ({ ...prev, open: false }))}
         />
         {progressGridModalElement}
+        {suspectModalsElement}
       </View>
     );
   }
@@ -14817,6 +15279,7 @@ export default function PhotoCullScreen() {
       {dupCleanupModalElement}
       {photoInfoOverlayElement}
       {progressGridModalElement}
+      {suspectModalsElement}
       <FloatingDebugOverlay hostScope="modal-screen" />
     </View>
   );
@@ -15616,6 +16079,33 @@ const styles = StyleSheet.create({
   },
   deckQuickFilterTextActive: {
     color: '#090D14',
+    fontWeight: '800',
+  },
+  qualitySuspectPillActive: {
+    backgroundColor: 'rgba(220,38,38,0.86)',
+    borderColor: 'rgba(252,165,165,0.85)',
+  },
+  qualitySuspectPillText: {
+    color: '#FFFFFF',
+    fontWeight: '800',
+  },
+  cardSuspectBadge: {
+    position: 'absolute',
+    right: 12,
+    zIndex: 25,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(10,12,18,0.86)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,209,102,0.65)',
+  },
+  cardSuspectBadgeText: {
+    color: '#FDE68A',
+    fontSize: 11,
     fontWeight: '800',
   },
   quickFilterEmptyBanner: {
