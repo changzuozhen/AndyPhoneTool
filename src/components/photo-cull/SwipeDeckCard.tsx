@@ -41,7 +41,13 @@ import {
 } from '@/lib/photo-cull/cullEngine';
 import type { SynologyPhotosSpace } from '@/lib/photo-cull/types';
 import type { NasServerConfig } from '@/lib/synology/nasKeychain';
-import { DeckVideoPlayer, extractNasVideoCoverFrame } from './DeckVideoPlayer';
+import {
+  DeckVideoInlineControls,
+  DeckVideoPlayer,
+  extractNasVideoCoverFrame,
+  type DeckVideoControlState,
+  type DeckVideoPlayerHandle,
+} from './DeckVideoPlayer';
 import {
   computeFaceFocusTransform,
   findMagneticFaceAtTap,
@@ -368,6 +374,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const [coverRetryNonce, setCoverRetryNonce] = useState(0);
     const [extractingCover, setExtractingCover] = useState(false);
     const [isPlayingVideo, setIsPlayingVideo] = useState(false);
+    const [videoControlState, setVideoControlState] = useState<DeckVideoControlState | null>(null);
+    const videoPlayerRef = useRef<DeckVideoPlayerHandle | null>(null);
+    const isPlayingVideoRef = useRef(false);
+    isPlayingVideoRef.current = isPlayingVideo;
 
     const coverCandidates = useMemo(() => {
       const raw = [
@@ -408,11 +418,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     useEffect(() => {
       if (!isTop) {
         setIsPlayingVideo(false);
+        setVideoControlState(null);
       }
     }, [isTop]);
 
     useEffect(() => {
       setIsPlayingVideo(false);
+      setVideoControlState(null);
     }, [asset.id]);
 
     const extractedCoverAssetRef = useRef<string | null>(null);
@@ -624,6 +636,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     }, []);
 
     const notifyCenterTap = useCallback(() => {
+      if (isPlayingVideoRef.current) {
+        videoPlayerRef.current?.togglePlayPause();
+        return;
+      }
       onCenterTapRef.current?.();
     }, []);
 
@@ -1744,7 +1760,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       <>
         <GestureDetector gesture={composedGesture}>
           <Animated.View
-            pointerEvents={isTop && !isPlayingVideo ? 'auto' : 'none'}
+            pointerEvents={isTop ? 'auto' : 'none'}
           onLayout={(e) => {
             const { width, height } = e.nativeEvent.layout;
             if (width > 0) {
@@ -1879,6 +1895,30 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                   }}
                 />
               )}
+              {isTop && asset.mediaType === 'video' && isPlayingVideo && (
+                <View style={StyleSheet.absoluteFill} pointerEvents="none">
+                  <DeckVideoPlayer
+                    ref={videoPlayerRef}
+                    asset={asset}
+                    active={isTop && isPlayingVideo}
+                    nasCfg={nasCfg}
+                    fotoSid={fotoSid}
+                    nasSpace={nasSpace}
+                    passphrase={passphrase}
+                    pinnedSha256={pinnedSha256}
+                    autoPlay
+                    extractMissingCover={coverAllFailed}
+                    nativeControls={false}
+                    renderControls={false}
+                    onControlStateChange={setVideoControlState}
+                    onVideoFrameCached={onVideoFrameCached}
+                    onClose={() => {
+                      setIsPlayingVideo(false);
+                      setVideoControlState(null);
+                    }}
+                  />
+                </View>
+              )}
               {focusBoxStyle && (
                 <View pointerEvents="none" style={[styles.focusBox, focusBoxStyle]}>
                   <Text style={styles.focusTag}>AF</Text>
@@ -1948,7 +1988,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               pointerEvents="box-none"
             >
               <View style={styles.badgeRow} pointerEvents="none">
-                {showCardBadges && (
+                {showCardBadges && !isPlayingVideo && (
                   <>
                     {reviewBadge && reviewBadgeColors && (
                       <View
@@ -2221,39 +2261,16 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         </View>
       )}
 
-      {/* 按需挂载视频播放器（置于 GestureDetector 外，原生进度条/拖拽seek零手势冲突） */}
+      {/* 方案 B 精简控制层（置于 GestureDetector 外：顶部避让状态栏，底部仅控制条拦截 seek，主画面始终可滑卡） */}
       {isTop && asset.mediaType === 'video' && isPlayingVideo && (
-        <View
-          style={[
-            styles.cardStageWrap,
-            { paddingHorizontal: stageSideInset },
-          ]}
-        >
-          <View
-            style={[
-              styles.card,
-              isBorderless && styles.cardBorderless,
-              {
-                paddingTop: topOverlayInset > 0 ? topOverlayInset : 0,
-                paddingBottom: bottomOverlayInset > 0 ? bottomOverlayInset : 0,
-              },
-            ]}
-          >
-            <DeckVideoPlayer
-              asset={asset}
-              active={isTop && isPlayingVideo}
-              nasCfg={nasCfg}
-              fotoSid={fotoSid}
-              nasSpace={nasSpace}
-              passphrase={passphrase}
-              pinnedSha256={pinnedSha256}
-              autoPlay
-              extractMissingCover={coverAllFailed}
-              onVideoFrameCached={onVideoFrameCached}
-              onClose={() => setIsPlayingVideo(false)}
-            />
-          </View>
-        </View>
+        <DeckVideoInlineControls
+          state={videoControlState}
+          playerRef={videoPlayerRef}
+          topInset={topOverlayInset + 10}
+          leftInset={topOverlayLeftInset + 10}
+          rightInset={topOverlayRightInset + 10}
+          bottomInset={(edgeTapExclusions?.bottomExclusionH ?? 0) + 12}
+        />
       )}
       </>
     );
