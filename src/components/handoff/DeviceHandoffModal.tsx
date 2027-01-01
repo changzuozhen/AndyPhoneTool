@@ -35,6 +35,10 @@ import { PrimaryButton } from '@/components/PrimaryButton';
 import { QrCodeMatrix } from '@/components/handoff/QrCodeMatrix';
 import { AppTheme } from '@/constants/theme';
 import {
+  classifyHandoffReceiveError,
+  type HandoffReceiveErrorInfo,
+} from '@/lib/handoff/handoffError';
+import {
   applyImportedHandoffBundleJson,
   buildLocalHandoffBundleJson,
   collectLocalHandoffPreview,
@@ -49,14 +53,15 @@ type SendTransport = 'lan' | 'pin';
 
 type ReceivePhase =
   | { kind: 'scanning' }
-  | { kind: 'connecting_lan' }
+  | { kind: 'connecting_lan'; statusText?: string }
   | { kind: 'pin_prompt'; qrPayload: string; pin: string; error?: string; busy?: boolean }
   | { kind: 'applying' }
   | { kind: 'done'; summary: HandoffApplySummary }
-  | { kind: 'error'; message: string };
+  | { kind: 'error'; info: HandoffReceiveErrorInfo; canRetryCached: boolean };
 
 const PIN_INPUT_ACCESSORY_ID = 'device-handoff-pin-input-kb';
 const LAN_SESSION_TTL_SEC = 90;
+const AUTO_RETRY_ON_FOREGROUND_DELAY_MS = 350;
 
 interface Props {
   visible: boolean;
@@ -100,6 +105,34 @@ export function DeviceHandoffModal({
   const [receivePhase, setReceivePhase] = useState<ReceivePhase>({ kind: 'scanning' });
   const scanLockedRef = useRef(false);
   const sessionGenerationRef = useRef(0);
+  const cachedQrRef = useRef<string | null>(null);
+  const autoRetryUsedRef = useRef(false);
+  const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const receiveAttemptGenRef = useRef(0);
+  const appStateRef = useRef(AppState.currentState);
+  const mountedRef = useRef(true);
+  const modeRef = useRef<ModalMode>(mode);
+  const transportRef = useRef<SendTransport>(transport);
+  const receivePhaseRef = useRef<ReceivePhase>(receivePhase);
+
+  modeRef.current = mode;
+  transportRef.current = transport;
+  receivePhaseRef.current = receivePhase;
+
+  const clearAutoRetryTimer = useCallback(() => {
+    if (autoRetryTimerRef.current) {
+      clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+  }, []);
+
+  // aph2:// 含一次性 256-bit AES 密钥，重扫、切页、导入完成或关闭弹窗时必须清空
+  const clearCachedReceiveQr = useCallback(() => {
+    clearAutoRetryTimer();
+    receiveAttemptGenRef.current += 1;
+    cachedQrRef.current = null;
+    autoRetryUsedRef.current = false;
+  }, [clearAutoRetryTimer]);
 
   const stopLanSessionQuietly = useCallback(() => {
     sessionGenerationRef.current += 1;
@@ -108,10 +141,19 @@ export function DeviceHandoffModal({
     }
   }, [nativeSupported]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearCachedReceiveQr();
+    };
+  }, [clearCachedReceiveQr]);
+
   // 弹窗打开/关闭初始化
   useEffect(() => {
     if (!visible) {
       stopLanSessionQuietly();
+      clearCachedReceiveQr();
       scanLockedRef.current = false;
       setQrPayload(null);
       setQrError(null);
@@ -120,9 +162,11 @@ export function DeviceHandoffModal({
       setLanRemainingSec(0);
       setLanCandidates([]);
       setPinCopied(false);
+      setReceivePhase({ kind: 'scanning' });
       return;
     }
 
+    clearCachedReceiveQr();
     setMode(initialMode);
     setTransport('lan');
     setIncludeNasPassword(false);
@@ -135,20 +179,7 @@ export function DeviceHandoffModal({
     void collectLocalHandoffPreview()
       .then((info) => setPreview(info))
       .catch(() => setPreview(null));
-  }, [visible, initialMode, stopLanSessionQuietly]);
-
-  // App 切入后台时立即销毁局域网监听会话，防止敏感凭据悬空
-  useEffect(() => {
-    if (!visible) return;
-    const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active' && mode === 'send' && transport === 'lan') {
-        stopLanSessionQuietly();
-        setLanExpiresAtMs(0);
-        setLanRemainingSec(0);
-      }
-    });
-    return () => sub.remove();
-  }, [visible, mode, transport, stopLanSessionQuietly]);
+  }, [visible, initialMode, stopLanSessionQuietly, clearCachedReceiveQr]);
 
   // 生成发送端二维码（L2 局域网直传 或 L1 离线口令单码）
   const generateSendQr = useCallback(
@@ -312,24 +343,134 @@ export function DeviceHandoffModal({
     setTimeout(() => setPinCopied(false), 1800);
   };
 
-  // 接收端：应用已解密的 JSON
+  // 接收端：应用已解密的 JSON（一旦进入应用阶段即销毁缓存的 aph2:// 密钥）
   const finalizeReceivedJson = useCallback(
     async (decryptedJson: string) => {
+      clearCachedReceiveQr();
       setReceivePhase({ kind: 'applying' });
       try {
         const summary = await applyImportedHandoffBundleJson(decryptedJson);
+        if (!mountedRef.current) return;
         setReceivePhase({ kind: 'done', summary });
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         onImportApplied?.(summary);
       } catch (err) {
+        if (!mountedRef.current) return;
         setReceivePhase({
           kind: 'error',
-          message: err instanceof Error ? err.message : '导入配置失败，请重试。',
+          canRetryCached: false,
+          info: {
+            kind: 'unknown',
+            title: '导入配置失败',
+            description: err instanceof Error ? err.message : '导入配置失败，请重试。',
+            technicalDetail: '',
+            canRetry: false,
+            autoRetryOnForeground: false,
+            suggestOfflinePin: false,
+          },
         });
       }
     },
-    [onImportApplied],
+    [clearCachedReceiveQr, onImportApplied],
   );
+
+  const handleResetScanner = useCallback(() => {
+    Keyboard.dismiss();
+    clearCachedReceiveQr();
+    scanLockedRef.current = false;
+    setReceivePhase({ kind: 'scanning' });
+  }, [clearCachedReceiveQr]);
+
+  const runLanReceive = useCallback(
+    (qrPayloadValue: string, options?: { statusText?: string }) => {
+      clearAutoRetryTimer();
+      const attemptGen = ++receiveAttemptGenRef.current;
+      cachedQrRef.current = qrPayloadValue;
+      setReceivePhase({ kind: 'connecting_lan', statusText: options?.statusText });
+      void LanHandoff.receiveHandoffPayloadAsync(qrPayloadValue, 8000)
+        .then((json) => {
+          if (!mountedRef.current || attemptGen !== receiveAttemptGenRef.current) return;
+          return finalizeReceivedJson(json);
+        })
+        .catch((err) => {
+          if (!mountedRef.current || attemptGen !== receiveAttemptGenRef.current) return;
+          const info = classifyHandoffReceiveError(err);
+          const canRetryCached =
+            info.canRetry && Boolean(cachedQrRef.current?.startsWith('aph2://'));
+          if (!canRetryCached) {
+            cachedQrRef.current = null;
+            autoRetryUsedRef.current = false;
+          }
+          setReceivePhase({ kind: 'error', info, canRetryCached });
+        });
+    },
+    [clearAutoRetryTimer, finalizeReceivedJson],
+  );
+
+  const handleRetryLastScan = useCallback(
+    (options?: { statusText?: string }) => {
+      if (receivePhaseRef.current.kind === 'connecting_lan') return;
+      const cached = cachedQrRef.current;
+      if (!cached || !cached.startsWith('aph2://') || !nativeSupported) {
+        handleResetScanner();
+        return;
+      }
+      runLanReceive(cached, options);
+    },
+    [nativeSupported, runLanReceive, handleResetScanner],
+  );
+
+  // 监听前后台切换：
+  // 1) 发送端仅在真正进入 background 时销毁局域网监听会话（inactive 可能是系统本地网络权限弹窗）；
+  // 2) 接收端若因本地网络/路由未就绪失败（如首次授权弹窗返回后 errno=65），自动复用刚扫的二维码重试一次。
+  useEffect(() => {
+    if (!visible) return;
+    appStateRef.current = AppState.currentState;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const prevState = appStateRef.current;
+      appStateRef.current = nextState;
+
+      if (
+        nextState === 'background' &&
+        modeRef.current === 'send' &&
+        transportRef.current === 'lan'
+      ) {
+        stopLanSessionQuietly();
+        setLanExpiresAtMs(0);
+        setLanRemainingSec(0);
+        return;
+      }
+
+      const returnedToActive =
+        (prevState === 'inactive' || prevState === 'background') && nextState === 'active';
+      const currentPhase = receivePhaseRef.current;
+      if (
+        returnedToActive &&
+        modeRef.current === 'receive' &&
+        currentPhase.kind === 'error' &&
+        currentPhase.canRetryCached &&
+        currentPhase.info.autoRetryOnForeground &&
+        !autoRetryUsedRef.current &&
+        cachedQrRef.current?.startsWith('aph2://')
+      ) {
+        autoRetryUsedRef.current = true;
+        clearAutoRetryTimer();
+        autoRetryTimerRef.current = setTimeout(() => {
+          autoRetryTimerRef.current = null;
+          if (
+            !mountedRef.current ||
+            modeRef.current !== 'receive' ||
+            receivePhaseRef.current.kind !== 'error' ||
+            !cachedQrRef.current?.startsWith('aph2://')
+          ) {
+            return;
+          }
+          handleRetryLastScan({ statusText: '已检测到返回应用，正在自动重试…' });
+        }, AUTO_RETRY_ON_FOREGROUND_DELAY_MS);
+      }
+    });
+    return () => sub.remove();
+  }, [visible, stopLanSessionQuietly, clearAutoRetryTimer, handleRetryLastScan]);
 
   // 接收端：扫码回调（仅响应 aph2:// 与 aph1://，首次有效扫描防抖锁定）
   const handleBarcodeScanned = useCallback(
@@ -344,31 +485,32 @@ export function DeviceHandoffModal({
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
 
       if (!nativeSupported) {
+        clearCachedReceiveQr();
         setReceivePhase({
           kind: 'error',
-          message: '当前运行环境不支持解密接续二维码，请使用最新版本原生客户端。',
+          canRetryCached: false,
+          info: {
+            kind: 'session_gone',
+            title: '当前环境不支持解密',
+            description: '当前运行环境不支持解密接续二维码，请使用最新版本原生客户端。',
+            technicalDetail: '',
+            canRetry: false,
+            autoRetryOnForeground: false,
+            suggestOfflinePin: false,
+          },
         });
         return;
       }
 
       if (raw.startsWith('aph2://')) {
-        setReceivePhase({ kind: 'connecting_lan' });
-        void LanHandoff.receiveHandoffPayloadAsync(raw, 8000)
-          .then((json) => finalizeReceivedJson(json))
-          .catch((err) => {
-            setReceivePhase({
-              kind: 'error',
-              message:
-                err instanceof Error
-                  ? `局域网接收失败：${err.message}`
-                  : '局域网连接超时或二维码已过期，请刷新发送端二维码后重试。',
-            });
-          });
+        autoRetryUsedRef.current = false;
+        runLanReceive(raw);
       } else {
+        clearCachedReceiveQr();
         setReceivePhase({ kind: 'pin_prompt', qrPayload: raw, pin: '' });
       }
     },
-    [receivePhase.kind, nativeSupported, finalizeReceivedJson],
+    [receivePhase.kind, nativeSupported, clearCachedReceiveQr, runLanReceive],
   );
 
   // 接收端：提交 6 位离线口令解密 L1 单码
@@ -396,15 +538,10 @@ export function DeviceHandoffModal({
     }
   }, [receivePhase, finalizeReceivedJson]);
 
-  const handleResetScanner = () => {
-    Keyboard.dismiss();
-    scanLockedRef.current = false;
-    setReceivePhase({ kind: 'scanning' });
-  };
-
   const handleSwitchMode = (nextMode: ModalMode) => {
     if (nextMode === mode) return;
     Keyboard.dismiss();
+    clearCachedReceiveQr();
     if (mode === 'send') {
       stopLanSessionQuietly();
     }
@@ -417,6 +554,7 @@ export function DeviceHandoffModal({
 
   const handleClose = () => {
     Keyboard.dismiss();
+    clearCachedReceiveQr();
     stopLanSessionQuietly();
     onClose();
   };
@@ -793,7 +931,9 @@ export function DeviceHandoffModal({
                     ) : receivePhase.kind === 'connecting_lan' ? (
                       <View style={styles.centerBox}>
                         <ActivityIndicator size="large" color={AppTheme.accent} />
-                        <Text style={styles.emptyTitle}>正在局域网安全连接并解密…</Text>
+                        <Text style={styles.emptyTitle}>
+                          {receivePhase.statusText ?? '正在局域网安全连接并解密…'}
+                        </Text>
                         <Text style={styles.mutedText}>请确保两台设备位于同一 Wi-Fi / 局域网。</Text>
                       </View>
                     ) : receivePhase.kind === 'applying' ? (
@@ -898,12 +1038,47 @@ export function DeviceHandoffModal({
                       </View>
                     ) : (
                       <View style={styles.centerBox}>
-                        <Ionicons name="alert-circle" size={44} color={AppTheme.danger} />
-                        <Text style={styles.emptyTitle}>接续未完成</Text>
-                        <Text style={styles.mutedText}>{receivePhase.message}</Text>
-                        <View style={styles.actionWidth}>
-                          <PrimaryButton label="重新扫码" onPress={handleResetScanner} />
-                        </View>
+                        <Ionicons
+                          name={
+                            receivePhase.info.kind === 'local_network_or_route'
+                              ? 'wifi-outline'
+                              : 'alert-circle'
+                          }
+                          size={44}
+                          color={receivePhase.canRetryCached ? AppTheme.accentWarm : AppTheme.danger}
+                        />
+                        <Text style={styles.emptyTitle}>{receivePhase.info.title}</Text>
+                        <Text style={styles.mutedText}>{receivePhase.info.description}</Text>
+                        {receivePhase.info.technicalDetail ? (
+                          <View style={styles.techDetailPill}>
+                            <Text style={styles.techDetailText}>
+                              {receivePhase.info.technicalDetail}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {receivePhase.canRetryCached ? (
+                          <View style={styles.errorActionsStack}>
+                            <PrimaryButton
+                              label="重试连接"
+                              onPress={() => handleRetryLastScan()}
+                            />
+                            <Text style={styles.cachedQrHint}>
+                              已保留刚才扫到的二维码，无需重新扫码
+                            </Text>
+                            <Pressable onPress={handleResetScanner} style={styles.secondaryBtn}>
+                              <Text style={styles.secondaryBtnText}>重新扫码</Text>
+                            </Pressable>
+                            {receivePhase.info.suggestOfflinePin ? (
+                              <Text style={styles.offlineFallbackHint}>
+                                若仍无法连接（如访客 Wi-Fi 开启设备隔离），可让发送端切换至「离线口令单码 (跨网兜底)」。
+                              </Text>
+                            ) : null}
+                          </View>
+                        ) : (
+                          <View style={styles.actionWidth}>
+                            <PrimaryButton label="重新扫码" onPress={handleResetScanner} />
+                          </View>
+                        )}
                       </View>
                     )}
                   </View>
@@ -1351,6 +1526,42 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 280,
     marginTop: 6,
+  },
+  techDetailPill: {
+    maxWidth: '100%',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.surface,
+    marginTop: 2,
+  },
+  techDetailText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    textAlign: 'center',
+  },
+  errorActionsStack: {
+    width: '100%',
+    maxWidth: 300,
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 6,
+  },
+  cachedQrHint: {
+    color: AppTheme.accent,
+    fontSize: 11,
+    textAlign: 'center',
+    marginTop: -2,
+  },
+  offlineFallbackHint: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+    textAlign: 'center',
+    opacity: 0.85,
+    marginTop: 2,
   },
   pinPromptCard: {
     alignItems: 'center',

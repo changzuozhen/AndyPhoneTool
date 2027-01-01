@@ -7,6 +7,10 @@ import {
   mergeImportedHandoffBundle,
   type LocalHandoffMergeState,
 } from '../src/lib/handoff/handoffBundle.ts';
+import {
+  classifyHandoffReceiveError,
+  maskLanEndpoints,
+} from '../src/lib/handoff/handoffError.ts';
 import { encodeQrMatrix, type QrEccLevel, type QrMatrix } from '../src/lib/handoff/qrEncoder.ts';
 import type { CullResumeBookmark } from '../src/lib/photo-cull/types.ts';
 
@@ -556,4 +560,95 @@ test('mergeImportedHandoffBundle validates schema, preserves local passphrases &
   assert.equal(result.merged.photoCull.pinExifHud, true);
   assert.equal(result.merged.netSpeed.style, 'minimal');
   assert.equal(result.merged.netSpeed.unitMode, 'bit');
+});
+
+test('maskLanEndpoints masks IPv4 and IPv4:port literals without corrupting non-IP text', () => {
+  assert.equal(
+    maskLanEndpoints('Connect failed for 192.0.2.10:58606 (errno=65).'),
+    'Connect failed for <局域网地址> (errno=65).',
+  );
+  assert.equal(
+    maskLanEndpoints('Host 198.51.100.5 rejected connection'),
+    'Host <局域网地址> rejected connection',
+  );
+  assert.equal(
+    maskLanEndpoints('Protocol v2.1.0 error (errno=61)'),
+    'Protocol v2.1.0 error (errno=61)',
+  );
+  assert.equal(maskLanEndpoints(''), '');
+});
+
+test('classifyHandoffReceiveError maps local network errno=65/51/1, refused, timeout, session_gone, and unknown safely', () => {
+  const hostUnreach = classifyHandoffReceiveError(
+    new Error('Connect failed for 192.0.2.10:58606 (errno=65).'),
+  );
+  assert.equal(hostUnreach.kind, 'local_network_or_route');
+  assert.equal(hostUnreach.canRetry, true);
+  assert.equal(hostUnreach.autoRetryOnForeground, true);
+  assert.equal(hostUnreach.suggestOfflinePin, true);
+  assert.equal(hostUnreach.title, '未连上发送设备');
+  assert.match(hostUnreach.technicalDetail, /errno=65/);
+  assert.equal(hostUnreach.technicalDetail.includes('192.0.2.10'), false);
+
+  const asyncHostUnreach = classifyHandoffReceiveError(
+    new Error('Connection rejected for 198.51.100.5:58606 (errno=65).'),
+  );
+  assert.equal(asyncHostUnreach.kind, 'local_network_or_route');
+  assert.equal(asyncHostUnreach.autoRetryOnForeground, true);
+  assert.equal(asyncHostUnreach.technicalDetail.includes('198.51.100.5'), false);
+
+  const netUnreach = classifyHandoffReceiveError('Network is unreachable (errno=51)');
+  assert.equal(netUnreach.kind, 'local_network_or_route');
+  assert.equal(netUnreach.canRetry, true);
+  assert.equal(netUnreach.autoRetryOnForeground, true);
+  assert.match(netUnreach.technicalDetail, /errno=51/);
+
+  const eperm = classifyHandoffReceiveError('Operation not permitted (errno=1)');
+  assert.equal(eperm.kind, 'local_network_or_route');
+  assert.equal(eperm.canRetry, true);
+  assert.equal(eperm.autoRetryOnForeground, true);
+  assert.match(eperm.technicalDetail, /errno=1/);
+
+  const refused = classifyHandoffReceiveError(
+    new Error('Connection rejected for 192.0.2.20:51234 (errno=61).'),
+  );
+  assert.equal(refused.kind, 'connection_refused');
+  assert.equal(refused.canRetry, true);
+  assert.equal(refused.autoRetryOnForeground, false);
+  assert.match(refused.technicalDetail, /errno=61/);
+  assert.equal(refused.technicalDetail.includes('192.0.2.20'), false);
+
+  const timeout = classifyHandoffReceiveError('Connection timed out for 198.51.100.8:51234.');
+  assert.equal(timeout.kind, 'timeout');
+  assert.equal(timeout.canRetry, true);
+  assert.equal(timeout.autoRetryOnForeground, false);
+  assert.equal(timeout.technicalDetail, '连接超时');
+
+  const etimedout = classifyHandoffReceiveError('Socket failed (errno=60)');
+  assert.equal(etimedout.kind, 'timeout');
+  assert.equal(etimedout.canRetry, true);
+  assert.match(etimedout.technicalDetail, /errno=60/);
+
+  for (const goneMsg of [
+    'Session already consumed',
+    'QR code expired',
+    '二维码已过期',
+    'Invalid token in LAN handoff QR.',
+    'Failed to decrypt LAN handoff payload.',
+    '二维码格式错误',
+  ]) {
+    const gone = classifyHandoffReceiveError(goneMsg);
+    assert.equal(gone.kind, 'session_gone', `expected session_gone for: ${goneMsg}`);
+    assert.equal(gone.canRetry, false, `expected canRetry=false for: ${goneMsg}`);
+    assert.equal(gone.autoRetryOnForeground, false);
+  }
+
+  const unknown = classifyHandoffReceiveError(
+    new Error('Unexpected socket error at 203.0.113.9:60000'),
+  );
+  assert.equal(unknown.kind, 'unknown');
+  assert.equal(unknown.canRetry, true);
+  assert.equal(unknown.autoRetryOnForeground, false);
+  assert.equal(unknown.technicalDetail.includes('203.0.113.9'), false);
+  assert.match(unknown.technicalDetail, /<局域网地址>/);
 });
