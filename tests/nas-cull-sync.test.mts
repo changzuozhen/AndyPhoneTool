@@ -931,7 +931,7 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
     false,
   );
 
-  // 3) Legacy payload missing hudChromeMode & 8 new fields defaults cleanly, while explicit 'docked' preserves 'professional'
+  // 3) Legacy payload missing hudChromeMode & new fields defaults cleanly, while explicit 'docked' remains supported as 'custom'
   const {
     hudChromeMode: _omitProfHud,
     filmstripOrientation: _omitOri,
@@ -940,6 +940,7 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
     showTopProgressChip: _omitTpc,
     showTopModeChip: _omitTmc,
     showZoomLockBadge: _omitZlb,
+    showZoomMinimap: _omitZmm,
     showUndoChip: _omitUc,
     hudAutoFadeOnInteract: _omitFade,
     ...legacyProf
@@ -971,15 +972,54 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
   assert.equal(legacyTablet?.showTopProgressChip, true);
   assert.equal(legacyTablet?.showTopModeChip, true);
   assert.equal(legacyTablet?.showZoomLockBadge, true);
+  assert.equal(legacyTablet?.showZoomMinimap, true);
   assert.equal(legacyTablet?.showUndoChip, true);
   assert.equal(legacyTablet?.hudAutoFadeOnInteract, true);
-  assert.equal(legacyTablet?.presetId, 'custom');
+  assert.equal(legacyTablet?.presetId, 'professional');
   assert.equal(
     ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.hudChromeMode,
-    'docked',
+    'floating',
+  );
+  assert.equal(
+    ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.stageWidthMode,
+    'full',
+  );
+  assert.equal(
+    ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.floatOverlaysInStage,
+    true,
   );
   assert.equal(
     ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.presetId,
     'professional',
   );
+
+  // Explicit legacy docked payload preserves docked mode and detects 'custom'
+  const legacyDockedParsed = parseNasDeviceSyncShard({
+    schemaVersion: 1,
+    deviceId: 'legacy-docked-ipad',
+    deviceLabel: 'Legacy Docked iPad',
+    serverKey: SERVER_A,
+    updatedAt: 9600,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    lastNasSession: null,
+    preferences: {
+      deckDisplayByFormFactor: {
+        tablet: {
+          value: {
+            ...DECK_LAYOUT_PRESETS.professional,
+            hudChromeMode: 'docked',
+            stageWidthMode: 'framed',
+            floatOverlaysInStage: false,
+          },
+          updatedAt: 9600,
+        },
+      },
+    },
+  });
+  const legacyDockedTablet =
+    legacyDockedParsed?.preferences?.deckDisplayByFormFactor?.tablet?.value;
+  assert.equal(legacyDockedTablet?.hudChromeMode, 'docked');
+  assert.equal(legacyDockedTablet?.presetId, 'custom');
 });

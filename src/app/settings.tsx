@@ -1938,6 +1938,14 @@ export default function GlobalSettingsScreen() {
                           }
                         />
                         <SwitchRow
+                          title="定位小地图"
+                          subtitle="铺满裁切、放大或验脸时自动在空白角显示视口导航缩略图"
+                          value={deckDisplay.showZoomMinimap}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showZoomMinimap: v })
+                          }
+                        />
+                        <SwitchRow
                           title="接续横幅"
                           subtitle="存在未完成批次时在顶部展示一键续审提示"
                           value={deckDisplay.showResumeBanner}

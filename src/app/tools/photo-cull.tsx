@@ -91,6 +91,7 @@ import {
   type LockedViewportSnapshot,
   type SwipeDeckCardHandle,
 } from '@/components/photo-cull/SwipeDeckCard';
+import { ZoomMinimap } from '@/components/photo-cull/ZoomMinimap';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
@@ -213,7 +214,13 @@ import {
 import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
 import {
   computeAdaptiveStageLayout,
+  computeZoomMinimapPlacement,
   RIGHT_RAIL_WIDTH,
+  ZOOM_MINIMAP_TRIGGER_SCALE,
+  type DockPlacement,
+  type FilmstripLayoutMode,
+  type ZoomMinimapCorner,
+  type ZoomMinimapPlacement,
 } from '@/lib/photo-cull/adaptiveStageLayout';
 import {
   DEFAULT_DECK_DISPLAY_CONFIG,
@@ -300,6 +307,7 @@ import type {
   ZoomLockMode,
 } from '@/lib/photo-cull/types';
 import {
+  computeFocusPointTransform,
   evaluateManualZoomCarryOver,
   type ComparableAssetMeta,
   type ManualZoomAnchor,
@@ -754,6 +762,26 @@ export default function PhotoCullScreen() {
   const dragX = useSharedValue(0);
   const dragY = useSharedValue(0);
   const zoomSV = useSharedValue(1);
+  const panXSV = useSharedValue(0);
+  const panYSV = useSharedValue(0);
+  const [isZoomedForMinimap, setIsZoomedForMinimap] = useState(false);
+  const prevMinimapCornerRef = useRef<ZoomMinimapCorner | null>(null);
+  const topOverlayMinYRef = useRef<number | null>(null);
+  const latestLayoutProbeRef = useRef<{
+    viewportW: number;
+    viewportH: number;
+    dockPlacement: DockPlacement;
+    filmstripMode: FilmstripLayoutMode;
+    effectiveFit: 'contain' | 'cover';
+    minimapPlacement: ZoomMinimapPlacement | null;
+  }>({
+    viewportW: screenWidth,
+    viewportH: screenHeight,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+    effectiveFit: 'contain',
+    minimapPlacement: null,
+  });
   const hudVisibleSV = useSharedValue(1);
   const hudAutoFadeSV = useSharedValue(deckDisplay.hudAutoFadeOnInteract ? 1 : 0);
   const hudEvadingSV = useSharedValue(0);
@@ -833,6 +861,22 @@ export default function PhotoCullScreen() {
       }
     },
     [hudEvadingSV, hudOpacitySV, hudVisibleSV],
+  );
+
+  useAnimatedReaction(
+    () => zoomSV.value > ZOOM_MINIMAP_TRIGGER_SCALE,
+    (isZoomed, prev) => {
+      if (prev === null) {
+        if (isZoomed) {
+          runOnJS(setIsZoomedForMinimap)(true);
+        }
+        return;
+      }
+      if (isZoomed !== prev) {
+        runOnJS(setIsZoomedForMinimap)(isZoomed);
+      }
+    },
+    [zoomSV],
   );
 
   const hudAnimatedStyle = useAnimatedStyle(() => ({
@@ -1846,6 +1890,12 @@ export default function PhotoCullScreen() {
     }
     setBoundaryNotice(null);
   }, [currentDeckAssetId, dragX, dragY, viewMode]);
+
+  useEffect(() => {
+    setIsZoomedForMinimap(false);
+    panXSV.value = 0;
+    panYSV.value = 0;
+  }, [currentDeckAssetId, panXSV, panYSV, viewMode]);
 
   // 延迟 110ms 显示「识脸中…」轻胶囊，避免 0ms 缓存命中时闪烁
   useEffect(() => {
@@ -5364,6 +5414,255 @@ export default function PhotoCullScreen() {
     void saveDeckDisplayConfig(next).catch(() => {});
   }, []);
 
+  const debugHandlersRef = useRef({
+    insets,
+    viewMode,
+    source,
+    currentDeckAsset,
+    currentDeckIndex: deckState.currentIndex,
+    floatingViewport,
+    stageLayout,
+    screenWidth,
+    screenHeight,
+    rebuildDeckForSource,
+    dispatchDeck,
+    handleSelectDeckPreset,
+    handlePatchDeckDisplay,
+    handleEnterFaceInspect,
+    handleExitFaceInspect,
+    clearManualZoomAnchor,
+  });
+  debugHandlersRef.current = {
+    insets,
+    viewMode,
+    source,
+    currentDeckAsset,
+    currentDeckIndex: deckState.currentIndex,
+    floatingViewport,
+    stageLayout,
+    screenWidth,
+    screenHeight,
+    rebuildDeckForSource,
+    dispatchDeck,
+    handleSelectDeckPreset,
+    handlePatchDeckDisplay,
+    handleEnterFaceInspect,
+    handleExitFaceInspect,
+    clearManualZoomAnchor,
+  };
+
+  useEffect(() => {
+    return appDebugRegistry.registerActions([
+      {
+        name: 'photo_cull.enter_demo',
+        label: '进入演示沙盒',
+        description: '切换到离线演示沙盒并跳转到指定样片索引',
+        group: 'page',
+        run: (args) => {
+          const ctx = debugHandlersRef.current;
+          const demoAssets = loadDemoAssets();
+          const rawIdx =
+            typeof args?.assetIndex === 'number' && Number.isFinite(args.assetIndex)
+              ? Math.floor(args.assetIndex)
+              : 0;
+          const clampedIdx = Math.max(0, Math.min(rawIdx, Math.max(0, demoAssets.length - 1)));
+          const targetAsset = demoAssets[clampedIdx];
+
+          requestEpochRef.current += 1;
+          setErrorMsg(null);
+          setMissingPresetInfo(null);
+          setResumedBannerText(null);
+          setHudVisible(true);
+          setReviewTab('all');
+          setSelectedReviewIds({});
+          setMultiSelectMode(false);
+
+          const alreadyDemoDeck =
+            sourceRef.current === 'demo' &&
+            ownedDeckRef.current.scopeKey.startsWith('demo:') &&
+            targetAsset &&
+            ownedDeckRef.current.deck.assets.some((a) => a.id === targetAsset.id);
+
+          if (!alreadyDemoDeck) {
+            sourceRef.current = 'demo';
+            setSource('demo');
+            setScope('all');
+            setActiveMonthKey(null);
+            windowStartOffsetRef.current = 0;
+            setWindowStartOffset(0);
+            setAllAssets(demoAssets);
+            setNextPageOffset(demoAssets.length);
+            setHasMoreAssets(false);
+            setServerTotalItemCount(null);
+            const filtered = ctx.rebuildDeckForSource(
+              'demo',
+              'demo',
+              demoAssets,
+              'all',
+              sortOrderRef.current,
+              null,
+              nasRatingFilterRef.current,
+            );
+            if (targetAsset && filtered.some((a) => a.id === targetAsset.id)) {
+              ctx.dispatchDeck({ type: 'JUMP_TO_ASSET', assetId: targetAsset.id });
+            } else {
+              ctx.dispatchDeck({
+                type: 'JUMP_TO_INDEX',
+                index: Math.min(clampedIdx, Math.max(0, filtered.length - 1)),
+              });
+            }
+          } else if (targetAsset) {
+            ctx.dispatchDeck({ type: 'JUMP_TO_ASSET', assetId: targetAsset.id });
+          }
+
+          setViewMode('deck');
+          return {
+            source: 'demo',
+            viewMode: 'deck',
+            assetIndex: clampedIdx,
+            assetId: targetAsset?.id ?? null,
+          };
+        },
+      },
+      {
+        name: 'photo_cull.set_display',
+        label: '切换审片台显示配置',
+        description: '切换预设或覆盖 DeckDisplayConfig 字段',
+        group: 'page',
+        run: (args) => {
+          const ctx = debugHandlersRef.current;
+          const rawArgs = (args ?? {}) as Partial<DeckDisplayConfig> & {
+            presetId?: 'balanced' | 'immersive' | 'professional';
+          };
+          const { presetId, ...patch } = rawArgs;
+          const validPreset =
+            presetId === 'balanced' || presetId === 'immersive' || presetId === 'professional'
+              ? presetId
+              : undefined;
+          const hasOverrides = Object.keys(patch).length > 0;
+          if (validPreset && !hasOverrides) {
+            ctx.handleSelectDeckPreset(validPreset);
+          } else {
+            if (validPreset) {
+              ctx.handleSelectDeckPreset(validPreset);
+            }
+            if (hasOverrides) {
+              ctx.handlePatchDeckDisplay(patch);
+            }
+          }
+          return { config: deckDisplayRef.current };
+        },
+      },
+      {
+        name: 'photo_cull.set_inspect',
+        label: '控制放大与验脸巡检',
+        description: '支持 reset / face / zoom 三种模式',
+        group: 'page',
+        run: (args) => {
+          const ctx = debugHandlersRef.current;
+          const mode = args?.mode;
+          if (mode === 'reset') {
+            ctx.handleExitFaceInspect();
+            ctx.clearManualZoomAnchor();
+            topCardRef.current?.resetZoom?.();
+            return { mode: 'reset' };
+          }
+          if (mode === 'face') {
+            const rawFaceIdx =
+              typeof args?.faceIndex === 'number' && Number.isFinite(args.faceIndex)
+                ? Math.floor(args.faceIndex)
+                : 0;
+            ctx.handleEnterFaceInspect(rawFaceIdx);
+            return { mode: 'face', faceIndex: rawFaceIdx };
+          }
+          if (mode === 'zoom') {
+            ctx.handleExitFaceInspect();
+            const scale =
+              typeof args?.scale === 'number' && Number.isFinite(args.scale) ? args.scale : 2.5;
+            const focusX =
+              typeof args?.focusX === 'number' && Number.isFinite(args.focusX) ? args.focusX : 0.5;
+            const focusY =
+              typeof args?.focusY === 'number' && Number.isFinite(args.focusY) ? args.focusY : 0.5;
+            const snap = topCardRef.current?.getViewportSnapshot?.();
+            const isDocked = deckDisplayRef.current.hudChromeMode === 'docked';
+            const viewportW =
+              snap && snap.viewportW > 0
+                ? snap.viewportW
+                : isDocked
+                  ? ctx.stageLayout.width
+                  : ctx.floatingViewport.width > 0
+                    ? ctx.floatingViewport.width
+                    : ctx.screenWidth;
+            const viewportH =
+              snap && snap.viewportH > 0
+                ? snap.viewportH
+                : isDocked
+                  ? ctx.stageLayout.height
+                  : ctx.floatingViewport.height > 0
+                    ? ctx.floatingViewport.height
+                    : ctx.screenHeight;
+            const imageW =
+              snap && snap.imageW > 0 ? snap.imageW : ctx.currentDeckAsset?.width ?? 0;
+            const imageH =
+              snap && snap.imageH > 0 ? snap.imageH : ctx.currentDeckAsset?.height ?? 0;
+            const fitMode = latestLayoutProbeRef.current.effectiveFit;
+            const t = computeFocusPointTransform({
+              targetZoomScale: scale,
+              focusX,
+              focusY,
+              viewportW,
+              viewportH,
+              imageW,
+              imageH,
+              fitMode,
+            });
+            topCardRef.current?.setViewportTransform?.(t.scale, t.panX, t.panY, false);
+            return { mode: 'zoom', transform: t, fitMode };
+          }
+          throw new Error(`Unsupported photo_cull.set_inspect mode: ${String(mode)}`);
+        },
+      },
+      {
+        name: 'photo_cull.get_layout_probe',
+        label: '获取布局与小地图探针',
+        description: '返回当前审片台真实视口、安全区、小地图放置与状态栏碰撞检测快照',
+        group: 'page',
+        run: () => {
+          const ctx = debugHandlersRef.current;
+          const probe = latestLayoutProbeRef.current;
+          const topOverlayMinY = topOverlayMinYRef.current;
+          return {
+            viewportW: probe.viewportW,
+            viewportH: probe.viewportH,
+            insets: {
+              top: ctx.insets.top,
+              bottom: ctx.insets.bottom,
+              left: ctx.insets.left,
+              right: ctx.insets.right,
+            },
+            viewMode: ctx.viewMode,
+            source: ctx.source,
+            currentIndex: ctx.currentDeckIndex,
+            assetId: ctx.currentDeckAsset?.id ?? null,
+            hudChromeMode: deckDisplayRef.current.hudChromeMode,
+            dockPlacement: probe.dockPlacement,
+            filmstripMode: probe.filmstripMode,
+            effectiveFit: probe.effectiveFit,
+            showZoomMinimap: deckDisplayRef.current.showZoomMinimap,
+            minimapVisible: Boolean(
+              deckDisplayRef.current.showZoomMinimap && probe.minimapPlacement?.visible,
+            ),
+            minimapCorner: probe.minimapPlacement?.visible ? probe.minimapPlacement.corner : null,
+            minimapFrame: probe.minimapPlacement?.visible ? probe.minimapPlacement.frame : null,
+            viewportSnapshot: topCardRef.current?.getViewportSnapshot?.() ?? null,
+            topOverlayMinY,
+            statusBarCollision: topOverlayMinY !== null && topOverlayMinY < ctx.insets.top,
+          };
+        },
+      },
+    ]);
+  }, []);
+
   const handleOpenGestureGuideFromSheet = useCallback(() => {
     const openGuide = () => {
       setGuideModalState({
@@ -6941,6 +7240,54 @@ export default function PhotoCullScreen() {
               rightExclusionW: 0,
             };
 
+      const activeFaceForMinimap = faceInspectState.active
+        ? currentAssetFaces[faceInspectState.faceIndex]
+        : undefined;
+      const minimapFocusX =
+        activeFaceForMinimap?.center.x ??
+        (manualZoomAnchor && manualZoomAnchor.scale > 1.05 ? manualZoomAnchor.focusX : undefined) ??
+        currentAsset?.focusPoint?.x ??
+        0.5;
+      const minimapFocusY =
+        activeFaceForMinimap?.center.y ??
+        (manualZoomAnchor && manualZoomAnchor.scale > 1.05 ? manualZoomAnchor.focusY : undefined) ??
+        currentAsset?.focusPoint?.y ??
+        0.5;
+      const minimapEffectiveZoom =
+        isZoomedForMinimap || faceInspectState.active ? 2.5 : 1;
+      const floatingMinimapPlacement = computeZoomMinimapPlacement({
+        viewportW: vpW,
+        viewportH: vpH,
+        insets,
+        photoW: currentAsset?.width ?? 0,
+        photoH: currentAsset?.height ?? 0,
+        fitMode: floatingCurrentFit,
+        zoomScale: minimapEffectiveZoom,
+        focusX: minimapFocusX,
+        focusY: minimapFocusY,
+        hudVisible: hudVisible && !hudEvading,
+        dockPlacement: adaptiveLayout.dockPlacement,
+        filmstripMode: effectiveFilmstripMode,
+        metaMode: adaptiveLayout.metaMode,
+        hasFacePill: deckDisplay.showFacePill && Boolean(currentAsset),
+        hasResetZoomPill: isZoomedForMinimap || faceInspectState.active,
+        previousCorner: prevMinimapCornerRef.current,
+      });
+      if (floatingMinimapPlacement.visible) {
+        prevMinimapCornerRef.current = floatingMinimapPlacement.corner;
+      }
+      latestLayoutProbeRef.current = {
+        viewportW: vpW,
+        viewportH: vpH,
+        dockPlacement: adaptiveLayout.dockPlacement,
+        filmstripMode: effectiveFilmstripMode,
+        effectiveFit: floatingCurrentFit,
+        minimapPlacement: floatingMinimapPlacement,
+      };
+      const showFloatingMinimap =
+        deckDisplay.showZoomMinimap && floatingMinimapPlacement.visible && Boolean(currentAsset);
+      const mappedCurrentAssetForMinimap = currentAsset ? mapAssetUri(currentAsset) : null;
+
       const idxLabel =
         windowStartOffset > 0
           ? `#${progressDisplay.currentGlobalNumber}`
@@ -6969,7 +7316,7 @@ export default function PhotoCullScreen() {
         insets.bottom +
         6 +
         (showBottomIsland ? 64 : 0) +
-        (showBottomIsland && !isNasMode && albumDockOpen ? 46 : 0);
+        (showBottomIsland && !isNasMode && albumDockOpen ? 76 : 0);
 
       const facePillBottomShift = isRightRail
         ? insets.bottom + 8
@@ -7190,6 +7537,8 @@ export default function PhotoCullScreen() {
                   dragX={dragX}
                   dragY={dragY}
                   zoomSV={zoomSV}
+                  panXSV={panXSV}
+                  panYSV={panYSV}
                   edgeTapExclusions={activeExclusions}
                   onCenterTap={handleToggleHudVisible}
                   onSwipeDecision={handleCardSwipeDecision}
@@ -7330,6 +7679,9 @@ export default function PhotoCullScreen() {
             {/* 法则 2：顶部栏分体（左上合一胶囊 + 右上胶囊组，彻底敞开中央视野） */}
             <View
               pointerEvents="box-none"
+              onLayout={(e) => {
+                topOverlayMinYRef.current = e.nativeEvent.layout.y;
+              }}
               style={[
                 styles.floatingTopRow,
                 {
@@ -7981,16 +8333,19 @@ export default function PhotoCullScreen() {
               </View>
             )}
 
-            {/* bottom_island 模式：水平胶片条 / 元数据条 / 紧凑微胶囊行 */}
+            {/* bottom_island 模式：统一垂直堆叠列（彻底杜绝胶片条 / 元数据 / 相册栏 / 底岛重叠） */}
             {!isRightRail &&
               currentAsset &&
-              (showHorizontalFilmstrip || showFullMetaBar || showBottomCompactRow) && (
+              (showBottomIsland ||
+                showHorizontalFilmstrip ||
+                showFullMetaBar ||
+                showBottomCompactRow) && (
                 <View
                   pointerEvents="box-none"
                   style={[
-                    styles.floatingBottomStack,
+                    styles.floatingBottomDockOuter,
                     {
-                      bottom: bottomStackOffset,
+                      bottom: insets.bottom + 6,
                       left: insets.left + 12,
                       right: insets.right + 12,
                     },
@@ -7999,7 +8354,7 @@ export default function PhotoCullScreen() {
                   <View
                     pointerEvents="box-none"
                     style={[
-                      styles.floatingBottomStackInner,
+                      styles.floatingBottomDockInner,
                       { maxWidth: adaptiveLayout.dockWidth },
                     ]}
                   >
@@ -8103,52 +8458,30 @@ export default function PhotoCullScreen() {
                         />
                       </LiquidGlassSurface>
                     )}
-                  </View>
-                </View>
-              )}
 
-            {/* bottom_island 模式：底部居中主控岛（maxWidth ≤ 520pt 露左右下角） */}
-            {showBottomIsland && (
-              <View
-                pointerEvents="box-none"
-                style={[
-                  styles.floatingBottomDockOuter,
-                  {
-                    bottom: insets.bottom + 6,
-                    left: insets.left + 12,
-                    right: insets.right + 12,
-                  },
-                ]}
-              >
-                <View
-                  pointerEvents="box-none"
-                  style={[
-                    styles.floatingBottomDockInner,
-                    { maxWidth: adaptiveLayout.dockWidth },
-                  ]}
-                >
-                  {!isNasMode && albumDockOpen && (
-                    <LiquidGlassSurface
-                      overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
-                      borderRadius={16}
-                      animateStyle
-                      style={styles.floatingAlbumDockGlass}
-                    >
-                      <QuickTagDock
-                        capsules={activeCapsules}
-                        allowCreateAlbum={true}
-                        onPressCapsule={handleCapsulePress}
-                        onCreateAlbum={handleAddAlbumCapsule}
-                      />
-                    </LiquidGlassSurface>
-                  )}
+                    {showBottomIsland && !isNasMode && albumDockOpen && (
+                      <LiquidGlassSurface
+                        overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
+                        borderRadius={16}
+                        animateStyle
+                        style={[styles.floatingAlbumDockGlass, { paddingHorizontal: 4, paddingVertical: 2 }]}
+                      >
+                        <QuickTagDock
+                          capsules={activeCapsules}
+                          allowCreateAlbum={true}
+                          onPressCapsule={handleCapsulePress}
+                          onCreateAlbum={handleAddAlbumCapsule}
+                        />
+                      </LiquidGlassSurface>
+                    )}
 
-                  <LiquidGlassSurface
-                    overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
-                    borderRadius={28}
-                    animateStyle
-                    style={styles.floatingBottomIslandGlass}
-                  >
+                    {showBottomIsland && (
+                      <LiquidGlassSurface
+                        overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
+                        borderRadius={28}
+                        animateStyle
+                        style={styles.floatingBottomIslandGlass}
+                      >
                     <View
                       style={[
                         styles.phoomToolbar,
@@ -8422,6 +8755,7 @@ export default function PhotoCullScreen() {
                       </Pressable>
                     </View>
                   </LiquidGlassSurface>
+                    )}
                 </View>
               </View>
             )}
@@ -8456,6 +8790,48 @@ export default function PhotoCullScreen() {
               </LiquidGlassSurface>
             )}
           </Animated.View>
+
+          {/* 放大/铺满预览小地图（置于 floatingHudLayer 之外，确保 >1.05x 或 cover 态始终清晰可见） */}
+          {showFloatingMinimap && mappedCurrentAssetForMinimap && (
+            <View
+              pointerEvents="box-none"
+              style={[
+                styles.floatingMinimapWrap,
+                {
+                  left: floatingMinimapPlacement.frame.left,
+                  top: floatingMinimapPlacement.frame.top,
+                },
+              ]}
+            >
+              <ZoomMinimap
+                uri={
+                  mappedCurrentAssetForMinimap.thumbUri ??
+                  mappedCurrentAssetForMinimap.previewUri ??
+                  mappedCurrentAssetForMinimap.uri
+                }
+                imageW={mappedCurrentAssetForMinimap.width}
+                imageH={mappedCurrentAssetForMinimap.height}
+                viewportW={vpW}
+                viewportH={vpH}
+                fitMode={floatingCurrentFit}
+                width={floatingMinimapPlacement.width}
+                height={floatingMinimapPlacement.height}
+                zoomSV={zoomSV}
+                panXSV={panXSV}
+                panYSV={panYSV}
+                faces={currentAssetFaces}
+                activeFaceIndex={
+                  faceInspectState.active ? faceInspectState.faceIndex : undefined
+                }
+                visible={true}
+                overlapsPhoto={!floatingMinimapPlacement.inSlackArea}
+                onRequestPan={(tx, ty, sc) =>
+                  topCardRef.current?.setViewportTransform?.(sc, tx, ty, false)
+                }
+                onRequestResetZoom={() => topCardRef.current?.resetZoom?.()}
+              />
+            </View>
+          )}
 
           {deckModalsElement}
         </View>
@@ -8536,12 +8912,75 @@ export default function PhotoCullScreen() {
       </View>
     ) : null;
 
+    const activeDockedFaceForMinimap = faceInspectState.active
+      ? currentAssetFaces[faceInspectState.faceIndex]
+      : undefined;
+    const dockedMinimapFocusX =
+      activeDockedFaceForMinimap?.center.x ??
+      (manualZoomAnchor && manualZoomAnchor.scale > 1.05 ? manualZoomAnchor.focusX : undefined) ??
+      currentAsset?.focusPoint?.x ??
+      0.5;
+    const dockedMinimapFocusY =
+      activeDockedFaceForMinimap?.center.y ??
+      (manualZoomAnchor && manualZoomAnchor.scale > 1.05 ? manualZoomAnchor.focusY : undefined) ??
+      currentAsset?.focusPoint?.y ??
+      0.5;
+    const dockedMinimapEffectiveZoom =
+      isZoomedForMinimap || faceInspectState.active ? 2.5 : 1;
+    const dockedMinimapPlacement = computeZoomMinimapPlacement({
+      viewportW: stageLayout.width,
+      viewportH: stageLayout.height,
+      insets: {
+        top: topOverlayInset,
+        bottom: bottomOverlayInset,
+        left: 0,
+        right: 0,
+      },
+      photoW: currentAsset?.width ?? 0,
+      photoH: currentAsset?.height ?? 0,
+      fitMode: currentEffectiveFit,
+      zoomScale: dockedMinimapEffectiveZoom,
+      focusX: dockedMinimapFocusX,
+      focusY: dockedMinimapFocusY,
+      hudVisible: false,
+      dockPlacement: 'bottom_island',
+      filmstripMode: 'hidden',
+      metaMode: 'hidden',
+      hasFacePill: deckDisplay.showFacePill && Boolean(currentAsset),
+      hasResetZoomPill: isZoomedForMinimap || faceInspectState.active,
+      previousCorner: prevMinimapCornerRef.current,
+    });
+    if (dockedMinimapPlacement.visible) {
+      prevMinimapCornerRef.current = dockedMinimapPlacement.corner;
+    }
+    latestLayoutProbeRef.current = {
+      viewportW: stageLayout.width,
+      viewportH: stageLayout.height,
+      dockPlacement: 'bottom_island',
+      filmstripMode:
+        deckDisplay.filmstripMode === 'hidden'
+          ? 'hidden'
+          : deckDisplay.filmstripOrientation === 'vertical'
+            ? 'vertical_rail'
+            : 'horizontal_bar',
+      effectiveFit: currentEffectiveFit,
+      minimapPlacement: dockedMinimapPlacement,
+    };
+    const showDockedMinimap =
+      deckDisplay.showZoomMinimap && dockedMinimapPlacement.visible && Boolean(currentAsset);
+    const mappedCurrentAssetForDockedMinimap = currentAsset ? mapAssetUri(currentAsset) : null;
+
     return (
       <View style={[styles.rootDark, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <Stack.Screen options={{ headerShown: false, statusBarStyle: 'light' }} />
 
         {/* 超精简 Phoom 顶栏 */}
-        <View style={styles.deckTopBar}>
+        <View
+          style={styles.deckTopBar}
+          onLayout={(e) => {
+            topOverlayMinYRef.current = e.nativeEvent.layout.y;
+          }}
+        >
           <Pressable
             onPress={handleRequestExitDeck}
             accessibilityRole="button"
@@ -8785,6 +9224,9 @@ export default function PhotoCullScreen() {
                 lockedViewportRef={lockedViewportRef}
                 dragX={dragX}
                 dragY={dragY}
+                zoomSV={zoomSV}
+                panXSV={panXSV}
+                panYSV={panYSV}
                 onSwipeDecision={handleCardSwipeDecision}
                 onStepRelative={(delta) => {
                   if (delta < 0 && deckState.currentIndex === 0 && windowStartOffset > 0) {
@@ -8850,6 +9292,46 @@ export default function PhotoCullScreen() {
                     metadata={activePhotoMetadata}
                     loading={photoInfoLoading}
                     onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+                  />
+                </View>
+              )}
+              {showDockedMinimap && mappedCurrentAssetForDockedMinimap && (
+                <View
+                  pointerEvents="box-none"
+                  style={[
+                    styles.dockedMinimapWrap,
+                    {
+                      left: dockedMinimapPlacement.frame.left,
+                      top: dockedMinimapPlacement.frame.top,
+                    },
+                  ]}
+                >
+                  <ZoomMinimap
+                    uri={
+                      mappedCurrentAssetForDockedMinimap.thumbUri ??
+                      mappedCurrentAssetForDockedMinimap.previewUri ??
+                      mappedCurrentAssetForDockedMinimap.uri
+                    }
+                    imageW={mappedCurrentAssetForDockedMinimap.width}
+                    imageH={mappedCurrentAssetForDockedMinimap.height}
+                    viewportW={stageLayout.width}
+                    viewportH={stageLayout.height}
+                    fitMode={currentEffectiveFit}
+                    width={dockedMinimapPlacement.width}
+                    height={dockedMinimapPlacement.height}
+                    zoomSV={zoomSV}
+                    panXSV={panXSV}
+                    panYSV={panYSV}
+                    faces={currentAssetFaces}
+                    activeFaceIndex={
+                      faceInspectState.active ? faceInspectState.faceIndex : undefined
+                    }
+                    visible={true}
+                    overlapsPhoto={!dockedMinimapPlacement.inSlackArea}
+                    onRequestPan={(tx, ty, sc) =>
+                      topCardRef.current?.setViewportTransform?.(sc, tx, ty, false)
+                    }
+                    onRequestResetZoom={() => topCardRef.current?.resetZoom?.()}
                   />
                 </View>
               )}
@@ -12952,6 +13434,14 @@ const styles = StyleSheet.create({
   // === v3 自适应悬浮 HUD + Liquid Glass ===
   floatingHudLayer: {
     zIndex: 30,
+  },
+  floatingMinimapWrap: {
+    position: 'absolute',
+    zIndex: 35,
+  },
+  dockedMinimapWrap: {
+    position: 'absolute',
+    zIndex: 26,
   },
   floatingProgressTrack: {
     position: 'absolute',

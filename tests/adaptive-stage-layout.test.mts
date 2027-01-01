@@ -4,6 +4,7 @@ import {
   BOTTOM_DOCK_HEIGHT,
   BOTTOM_ISLAND_MAX_WIDTH,
   computeAdaptiveStageLayout,
+  computeZoomMinimapPlacement,
   DOCK_RIGHT_RAIL_MIN_WIDTH,
   DOCK_RIGHT_RAIL_RATIO,
   FILMSTRIP_BOTTOM_MIN_SLACK_Y,
@@ -13,6 +14,7 @@ import {
   resolveHudGlassStyle,
   RIGHT_RAIL_WIDTH,
   TOP_HEADER_HEIGHT,
+  ZOOM_MINIMAP_TRIGGER_SCALE,
 } from '../src/lib/photo-cull/adaptiveStageLayout.ts';
 import {
   evaluateEdgeTapNavigation,
@@ -770,4 +772,290 @@ test('filmstripLandscapePolicy, filmstripOrientation, docked orientation, and mi
   assert.equal(withTopChipsSamePhoto.overlapsPhoto.topHeader, true);
   assert.equal(noTopChipsNarrowPhoto.overlapsPhoto.topHeader, false);
   assert.ok(noTopChipsNarrowPhoto.exclusions.topExclusionH > 0);
+});
+
+test('computeZoomMinimapPlacement: visibility triggers, sizing, and invalid dimensions guard', () => {
+  assert.equal(ZOOM_MINIMAP_TRIGGER_SCALE, 1.08);
+
+  // 1x contain -> hidden
+  const contain1x = computeZoomMinimapPlacement({
+    viewportW: 390,
+    viewportH: 844,
+    insets: { top: 47, bottom: 34 },
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 1,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'horizontal_bar',
+  });
+  assert.equal(contain1x.visible, false);
+
+  // Just at threshold 1.08 contain -> hidden
+  const atThreshold = computeZoomMinimapPlacement({
+    viewportW: 390,
+    viewportH: 844,
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 1.08,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'horizontal_bar',
+  });
+  assert.equal(atThreshold.visible, false);
+
+  // 1x cover -> visible
+  const cover1x = computeZoomMinimapPlacement({
+    viewportW: 390,
+    viewportH: 844,
+    insets: { top: 47, bottom: 34 },
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'cover',
+    zoomScale: 1,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'collapsed_chip',
+  });
+  assert.equal(cover1x.visible, true);
+  assert.equal(cover1x.width, 84);
+  assert.equal(cover1x.height, 56);
+  assert.equal(cover1x.inSlackArea, false);
+
+  // zoom > 1.08 contain -> visible
+  const zoomed = computeZoomMinimapPlacement({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 1.5,
+    dockPlacement: 'right_rail',
+    filmstripMode: 'vertical_rail',
+  });
+  assert.equal(zoomed.visible, true);
+  assert.equal(zoomed.width, 104);
+  assert.equal(zoomed.height, 69);
+
+  // Extreme aspect ratio (1:3 long screenshot) enforces short edge >= 32pt
+  const longShot = computeZoomMinimapPlacement({
+    viewportW: 390,
+    viewportH: 844,
+    photoW: 1080,
+    photoH: 3240,
+    fitMode: 'contain',
+    zoomScale: 2,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  assert.equal(longShot.visible, true);
+  assert.ok(longShot.width >= 32);
+  assert.equal(longShot.height, 84);
+
+  // Custom maxEdgePt respected within viewport cap
+  const customSize = computeZoomMinimapPlacement({
+    viewportW: 1194,
+    viewportH: 834,
+    photoW: 4000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 2,
+    dockPlacement: 'right_rail',
+    filmstripMode: 'hidden',
+    maxEdgePt: 120,
+  });
+  assert.equal(customSize.width, 120);
+  assert.equal(customSize.height, 120);
+
+  // Invalid dimensions safely return visible: false
+  for (const bad of [
+    { viewportW: 0, viewportH: 844, photoW: 4000, photoH: 3000 },
+    { viewportW: 390, viewportH: -1, photoW: 4000, photoH: 3000 },
+    { viewportW: 390, viewportH: 844, photoW: 0, photoH: 3000 },
+    { viewportW: 390, viewportH: 844, photoW: 4000, photoH: Number.NaN },
+  ]) {
+    const res = computeZoomMinimapPlacement({
+      ...bad,
+      fitMode: 'cover',
+      zoomScale: 2,
+      dockPlacement: 'bottom_island',
+      filmstripMode: 'hidden',
+      previousCorner: 'bottom_left',
+    });
+    assert.equal(res.visible, false);
+    assert.equal(res.corner, 'bottom_left');
+    assert.equal(res.width, 0);
+    assert.equal(res.height, 0);
+  }
+});
+
+test('computeZoomMinimapPlacement: focus-opposite corner, slack bonus, hard HUD avoidance, and hysteresis', () => {
+  // 1) Focus-opposite corner selection on cover (no slack bias)
+  const focusTopLeft = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2,
+    focusX: 0.15,
+    focusY: 0.2,
+    hudVisible: false,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  assert.equal(focusTopLeft.corner, 'bottom_right');
+
+  const focusBottomRight = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2,
+    focusX: 0.85,
+    focusY: 0.85,
+    hudVisible: false,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  assert.equal(focusBottomRight.corner, 'top_left');
+
+  // 2) Natural slack bonus on contain: landscape 3:2 on portrait iPad leaves huge top/bottom black bars
+  const containSlack = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 2,
+    focusX: 0.2,
+    focusY: 0.5,
+    hudVisible: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'horizontal_bar',
+    metaMode: 'full',
+  });
+  assert.equal(containSlack.inSlackArea, true);
+  assert.equal(containSlack.overlapsHud, false);
+  assert.ok(containSlack.corner === 'top_right' || containSlack.corner === 'bottom_right');
+
+  // 3) Hard avoidance of right_rail and left vertical_rail
+  const iPadLand = computeZoomMinimapPlacement({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20, left: 0, right: 0 },
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 2,
+    focusX: 0.2,
+    focusY: 0.8,
+    hudVisible: true,
+    dockPlacement: 'right_rail',
+    filmstripMode: 'vertical_rail',
+    metaMode: 'left_card',
+  });
+  assert.equal(iPadLand.overlapsHud, false);
+  assert.ok(iPadLand.frame.right <= 1194 - (RIGHT_RAIL_WIDTH + 16));
+  assert.equal(iPadLand.corner, 'top_right');
+
+  const avoidVerticalRail = computeZoomMinimapPlacement({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20, left: 0, right: 0 },
+    photoW: 6000,
+    photoH: 4000,
+    fitMode: 'contain',
+    zoomScale: 2,
+    focusX: 0.85,
+    focusY: 0.85,
+    hudVisible: true,
+    dockPlacement: 'right_rail',
+    filmstripMode: 'vertical_rail',
+    metaMode: 'left_card',
+  });
+  assert.equal(avoidVerticalRail.corner, 'top_left');
+  assert.equal(avoidVerticalRail.overlapsHud, false);
+  assert.ok(avoidVerticalRail.frame.left >= 68 + 16);
+
+  // 4) hasFacePill avoids bottom_right even when focus is top_left
+  const withFacePill = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2,
+    focusX: 0.15,
+    focusY: 0.2,
+    hudVisible: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'collapsed_chip',
+    metaMode: 'compact_chip',
+    hasFacePill: true,
+  });
+  assert.notEqual(withFacePill.corner, 'bottom_right');
+  assert.equal(withFacePill.overlapsHud, false);
+
+  // 5) hasResetZoomPill reserves top clearance when hudVisible=false
+  const withResetPill = computeZoomMinimapPlacement({
+    viewportW: 390,
+    viewportH: 844,
+    insets: { top: 47, bottom: 34 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2,
+    focusX: 0.2,
+    focusY: 0.85,
+    hudVisible: false,
+    hasResetZoomPill: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  assert.equal(withResetPill.corner, 'top_right');
+  assert.ok(withResetPill.frame.top >= 47 + 52);
+
+  // 6) Hysteresis keeps previousCorner when score diff < 0.15 and no HUD collision
+  const keptByHysteresis = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2,
+    focusX: 0.51,
+    focusY: 0.51,
+    hudVisible: false,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+    previousCorner: 'bottom_right',
+  });
+  assert.equal(keptByHysteresis.corner, 'bottom_right');
+
+  // Hysteresis yields immediately when previousCorner hits a hard HUD collision (e.g. face pill appears)
+  const escapedCollision = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2,
+    focusX: 0.15,
+    focusY: 0.2,
+    hudVisible: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'collapsed_chip',
+    hasFacePill: true,
+    previousCorner: 'bottom_right',
+  });
+  assert.notEqual(escapedCollision.corner, 'bottom_right');
+  assert.equal(escapedCollision.overlapsHud, false);
 });

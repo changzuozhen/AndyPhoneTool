@@ -633,3 +633,33 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
 - **双向实时预览**：顶栏提供 `[ 竖屏 | 横屏 ]` 切换胶囊与 `已显 X/Y 项` 徽章，实时映射 `hudChromeMode`、`stageWidthMode`、`imageFit`、`topBarMode`、`filmstripOrientation`、`filmstripLandscapePolicy` 与 `hudAutoFadeOnInteract`。
 - **点按直控显隐**：12 个真实 HUD 模块（顶部进度线、左上范围/模式小签、右上计次胶囊、右上锁徽章、续审浮条、纵/横胶片表、画布角标、人脸闭眼浮标、EXIF 参数微条、文件信息条、撤回微签、主控坞）均映射为可点击轮廓，带 `Haptics.selectionAsync()` 触觉与底部即时状态回显（胶片表循环 `always → burst_only → hidden`，主控坞循环 `full → icons_only → hidden`）。
 - **统一入口**：`DeckDisplaySheet` 与 `src/app/settings.tsx`（「审片显示与布局」卡预设行下方，`compact` 模式，折叠态亦直接可见可点）均已嵌入同一预览台；两处细项统一按「画布与形态 / 胶片表与导航 / 信息与状态浮标 / 操作与交互坞」4 大分组呈现，且两处 EXIF 参数条开关保持实时双向同步。
+
+---
+
+## 14. v5：定位小地图 `ZoomMinimap`、专业全显悬浮化与 L3 验收钩子
+
+### 14.1 定位小地图 `ZoomMinimap` 与自动选角算法
+
+- **触发条件与异常保护**：`src/lib/photo-cull/adaptiveStageLayout.ts` 新增零依赖纯函数 `computeZoomMinimapPlacement`（标注 `'worklet';`）及常量 `ZOOM_MINIMAP_TRIGGER_SCALE = 1.08`。仅当 `cover || zoomScale > 1.08` 时显示（异常或零宽高输入安全返回 `visible: false`）；按原图比例缩放至短边 `>= 32pt` 且不越界。
+- **UI 线程视口矩形与交互**：小地图内叠加与主图缩放/平移实时联动的视口矩形，支持**拖拽瞬移**定位与**双击还原** `1x`。
+- **四步自动选角算法**：
+  1. **硬避让 HUD**：对四角候选位检测与活跃 HUD 包围盒（顶栏/重置胶囊、底岛/横向胶片/元数据/紧凑微胶囊、右轨、纵向胶片表、左下参数卡、右下人脸胶囊）的碰撞，碰撞给予重罚分（`-100`）；
+  2. **优先黑边留白**：`contain` 模式下优先停靠天然留白区（`+2.0`）；
+  3. **焦点反向**：远离当前视口关注点避免遮挡主体（`dist * 2.0`）；
+  4. **滞后防抖（hysteresis）**：无碰撞切换时分差 `< 0.15` 保持原角，抑制边缘微小平移引起的抖动。
+
+### 14.2 `showZoomMinimap` 开关与双端同步
+
+- `DeckDisplayConfig`（`src/lib/photo-cull/deckDisplayModel.ts`）新增向后兼容布尔字段 `showZoomMinimap`（默认 `true`，三套内置预设均为 `true`，旧存档/旧同步 JSON 缺省回退 `true`）。
+- `countVisibleHudComponents` 同步计入该项，更新后统计口径为**本地 15 项 / NAS 14 项**。
+- `src/lib/photo-cull/nasCullSync.ts` 已同步更新 `matchesPresetFields`、`sanitizeDeckDisplayConfig` 与 `sanitizeDeckDisplayForSync` 模板匹配逻辑。
+
+### 14.3 `professional`（「专业全显」）预设悬浮化
+
+- `DECK_LAYOUT_PRESETS.professional` 与 `DECK_PRESET_TEMPLATES.professional` 默认切换为 **`hudChromeMode: 'floating'`**、**`stageWidthMode: 'full'`**、**`floatOverlaysInStage: true`**，与其他预设共享统一悬浮舞台体验。
+- 仍完整保留 `'docked'`（「传统分栏」）选项，供用户在 `DeckDisplaySheet` 或设置页手动切回传统分栏布局。
+
+### 14.4 L1–L4 自闭环验收体系与 L3 验收钩子
+
+- 新增验收规范文档 [docs/ui-self-verify.md](ui-self-verify.md)，说明 L1–L4 分层 Mock 与自闭环验收体系、`demoProvider.ts` 标准画幅样本索引（`0..10`）、`appDebugRegistry` 调试动作及 `andyphonetool://debug-ctl?action=...&args=...` 深链用法。
+- 配套自动化截图脚本 `scripts/verify-ui-matrix.sh` 可在 iOS 模拟器上按序截取 `01-balanced-landscape.png` ~ `07-multi-face-inspect.png` 矩阵，并内置真机 UDID 拦截与输出目录安全门禁。

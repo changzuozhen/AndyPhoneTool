@@ -397,6 +397,7 @@ export function DeckHudBlueprintPreview({
       | 'showFacePill'
       | 'showExifHud'
       | 'showMetaFooter'
+      | 'showZoomMinimap'
       | 'showUndoChip',
     label: string,
   ) => {
@@ -633,7 +634,7 @@ export function DeckHudBlueprintPreview({
 
   const renderStageOverlays = () => (
     <View style={styles.stageOverlayBody}>
-      {/* Upper-left corner card badge */}
+      {/* Upper-left corner card badge & upper-right zoom minimap */}
       <View style={styles.stageUpperRow}>
         <BlueprintHitSlot
           active={config.showCardBadges}
@@ -653,6 +654,28 @@ export function DeckHudBlueprintPreview({
           >
             RAW
           </Text>
+        </BlueprintHitSlot>
+
+        <BlueprintHitSlot
+          active={config.showZoomMinimap}
+          tone="amber"
+          onPress={() => toggleBool('showZoomMinimap', '定位小地图')}
+          accessibilityLabel={`定位小地图，当前${config.showZoomMinimap ? '显示' : '隐藏'}`}
+          accessibilityState={{ checked: config.showZoomMinimap }}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          style={[
+            styles.zoomMinimapSlot,
+            config.showZoomMinimap ? styles.zoomMinimapSlotActive : styles.zoomMinimapSlotInactive,
+          ]}
+        >
+          <View
+            style={[
+              styles.zoomMinimapViewport,
+              config.showZoomMinimap
+                ? styles.zoomMinimapViewportActive
+                : styles.zoomMinimapViewportInactive,
+            ]}
+          />
         </BlueprintHitSlot>
       </View>
 
@@ -1655,12 +1678,50 @@ const styles = StyleSheet.create({
   stageUpperRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 4,
   },
   cardBadgeSlot: {
     height: 13,
     paddingHorizontal: 4,
     borderRadius: DesignTokens.radius.xs,
+  },
+  zoomMinimapSlot: {
+    width: 18,
+    height: 14,
+    borderRadius: 3,
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  zoomMinimapSlotActive: {
+    backgroundColor: Primitives.neutral[950],
+    borderColor: AppTheme.accentWarm,
+    borderWidth: 1,
+  },
+  zoomMinimapSlotInactive: {
+    backgroundColor: 'transparent',
+    borderColor: Primitives.neutral[500],
+    borderStyle: 'dashed',
+    borderWidth: 1,
+    opacity: 0.34,
+  },
+  zoomMinimapViewport: {
+    position: 'absolute',
+    top: 2,
+    left: 2,
+    width: 8,
+    height: 6,
+    borderRadius: 1,
+    borderWidth: 1,
+  },
+  zoomMinimapViewportActive: {
+    borderColor: AppTheme.accentWarm,
+    backgroundColor: Primitives.amber.softBg,
+  },
+  zoomMinimapViewportInactive: {
+    borderColor: Primitives.neutral[500],
+    borderStyle: 'dashed',
+    backgroundColor: 'transparent',
   },
   stageLowerBand: {
     gap: 3,

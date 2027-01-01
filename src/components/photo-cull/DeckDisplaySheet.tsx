@@ -73,7 +73,7 @@ interface PresetOption {
 const PRESET_OPTIONS: PresetOption[] = [
   { id: 'immersive', label: '沉浸看图', desc: '最大化画面', icon: 'expand-outline' },
   { id: 'balanced', label: '均衡审片', desc: '清爽默认', icon: 'grid-outline' },
-  { id: 'professional', label: '专业全显', desc: '参数与胶片', icon: 'layers-outline' },
+  { id: 'professional', label: '专业全显', desc: '悬浮全参', icon: 'layers-outline' },
 ];
 
 const HUD_CHROME_OPTIONS: { value: DeckHudChromeMode; label: string }[] = [
@@ -334,6 +334,7 @@ export function DeckDisplaySheet({
     config.showFacePill,
     config.showCardBadges,
     config.showZoomLockBadge,
+    config.showZoomMinimap,
     config.showResumeBanner,
     config.showCloudAutoJumpToast,
   ].filter(Boolean).length;
@@ -656,7 +657,7 @@ export function DeckDisplaySheet({
               <SectionHeader
                 icon="pricetag-outline"
                 title="信息与状态浮标"
-                meta={`${overlayVisibleCount}/7 开启`}
+                meta={`${overlayVisibleCount}/8 开启`}
                 tone="accent"
               />
               <View style={styles.switchCard}>
@@ -685,6 +686,14 @@ export function DeckDisplaySheet({
                   value={config.showZoomLockBadge}
                   onValueChange={(showZoomLockBadge) =>
                     onPatchConfig({ showZoomLockBadge })
+                  }
+                />
+                <SwitchRow
+                  label="定位小地图"
+                  hint="缩放/铺满/验脸时自动避让显示"
+                  value={config.showZoomMinimap}
+                  onValueChange={(showZoomMinimap) =>
+                    onPatchConfig({ showZoomMinimap })
                   }
                 />
                 <SwitchRow

@@ -46,6 +46,7 @@ import type {
 import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 import {
   CARD_PAN_MIN_DISTANCE_PT,
+  clampValue,
   clampZoomPan,
   computeDoubleTapTransform,
   computeFittedImageSize,
@@ -88,8 +89,26 @@ function isInExclusion(
   return false;
 }
 
+export interface ViewportSnapshot {
+  scale: number;
+  panX: number;
+  panY: number;
+  viewportW: number;
+  viewportH: number;
+  imageW: number;
+  imageH: number;
+}
+
 export interface SwipeDeckCardHandle {
   triggerSwipe: (decision: CullDecision) => void;
+  setViewportTransform?: (
+    scale: number,
+    panX: number,
+    panY: number,
+    animated?: boolean,
+  ) => void;
+  resetZoom?: () => void;
+  getViewportSnapshot?: () => ViewportSnapshot;
 }
 
 export interface LockedViewportSnapshot {
@@ -127,6 +146,8 @@ interface Props {
   dragX?: SharedValue<number>;
   dragY?: SharedValue<number>;
   zoomSV?: SharedValue<number>;
+  panXSV?: SharedValue<number>;
+  panYSV?: SharedValue<number>;
   edgeTapExclusions?: {
     topExclusionH?: number;
     bottomExclusionH?: number;
@@ -178,6 +199,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       dragX,
       dragY,
       zoomSV,
+      panXSV,
+      panYSV,
       edgeTapExclusions,
       onCenterTap,
       onSwipeDecision,
@@ -252,6 +275,26 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         }
       },
       [isTop, zoomSV],
+    );
+
+    useAnimatedReaction(
+      () => panX.value,
+      (nextPanX) => {
+        if (isTop && panXSV) {
+          panXSV.value = nextPanX;
+        }
+      },
+      [isTop, panXSV],
+    );
+
+    useAnimatedReaction(
+      () => panY.value,
+      (nextPanY) => {
+        if (isTop && panYSV) {
+          panYSV.value = nextPanY;
+        }
+      },
+      [isTop, panYSV],
     );
 
     useEffect(() => {
@@ -784,8 +827,6 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       [cancelFlyOut, completeDecision, dragX, dragY, effectiveCardWidth, isPhoomUp, isTop, screenHeight, translateX, translateY],
     );
 
-    useImperativeHandle(ref, () => ({ triggerSwipe: flyOut }), [flyOut]);
-
     const resetZoom = useCallback(() => {
       if (Platform.OS !== 'web') {
         void Haptics.selectionAsync();
@@ -803,6 +844,84 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         onExitFaceInspectRef.current?.();
       }
     }, [emitManualZoomSnapshot, faceInspectActive, lastReportedZoomSV, lockedViewportRef, panX, panY, scaleSV]);
+
+    const setViewportTransform = useCallback(
+      (nextScale: number, nextPanX: number, nextPanY: number, animated = false) => {
+        const clampedScale = clampValue(nextScale, MIN_ZOOM, MAX_ZOOM);
+        const clamped = clampZoomPan(
+          nextPanX,
+          nextPanY,
+          clampedScale,
+          viewportW.value,
+          viewportH.value,
+          imgW.value,
+          imgH.value,
+          effectiveFitRef.current,
+        );
+        if (animated) {
+          scaleSV.value = withTiming(clampedScale, { duration: 180 });
+          panX.value = withTiming(clamped.panX, { duration: 180 });
+          panY.value = withTiming(clamped.panY, { duration: 180 });
+        } else {
+          scaleSV.value = clampedScale;
+          panX.value = clamped.panX;
+          panY.value = clamped.panY;
+        }
+        const prevReported = lastReportedZoomSV.value;
+        lastReportedZoomSV.value = clampedScale;
+        if (
+          Math.abs(clampedScale - prevReported) >= 0.01 ||
+          (clampedScale <= 1.05 && prevReported > 1.05)
+        ) {
+          setDisplayZoom(Number(clampedScale.toFixed(2)));
+        }
+        if (clampedScale <= 1.05) {
+          if (lockedViewportRef) {
+            lockedViewportRef.current = null;
+          }
+          emitManualZoomSnapshot(MIN_ZOOM, 0, 0);
+        } else {
+          recordLockedViewport(clampedScale, clamped.panX, clamped.panY);
+        }
+      },
+      [
+        emitManualZoomSnapshot,
+        imgH,
+        imgW,
+        lastReportedZoomSV,
+        lockedViewportRef,
+        panX,
+        panY,
+        recordLockedViewport,
+        scaleSV,
+        viewportH,
+        viewportW,
+      ],
+    );
+
+    const getViewportSnapshot = useCallback(
+      (): ViewportSnapshot => ({
+        scale: scaleSV.value,
+        panX: panX.value,
+        panY: panY.value,
+        viewportW: viewportW.value,
+        viewportH: viewportH.value,
+        imageW: imgW.value,
+        imageH: imgH.value,
+      }),
+      [imgH, imgW, panX, panY, scaleSV, viewportH, viewportW],
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        triggerSwipe: flyOut,
+        setViewportTransform,
+        resetZoom,
+        getViewportSnapshot,
+      }),
+      [flyOut, getViewportSnapshot, resetZoom, setViewportTransform],
+    );
 
     const handleToggleLockPress = useCallback(() => {
       if (!onToggleManualZoomLockRef.current) return;

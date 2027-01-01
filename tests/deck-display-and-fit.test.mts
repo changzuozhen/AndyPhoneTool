@@ -75,6 +75,7 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     showTopProgressChip: true,
     showTopModeChip: true,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: true,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -101,6 +102,7 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     showTopProgressChip: true,
     showTopModeChip: false,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: false,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -113,10 +115,10 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
 
   assert.deepEqual(DECK_LAYOUT_PRESETS.professional, {
     presetId: 'professional',
-    hudChromeMode: 'docked',
+    hudChromeMode: 'floating',
     imageFit: 'contain',
-    stageWidthMode: 'framed',
-    floatOverlaysInStage: false,
+    stageWidthMode: 'full',
+    floatOverlaysInStage: true,
     topBarMode: 'full',
     showExifHud: true,
     showMetaFooter: true,
@@ -127,6 +129,7 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     showTopProgressChip: true,
     showTopModeChip: true,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: true,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -167,6 +170,7 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
     showTopProgressChip: 1,
     showTopModeChip: null,
     showZoomLockBadge: 'true',
+    showZoomMinimap: 'yes',
     showUndoChip: 0,
     hudAutoFadeOnInteract: 'no',
     showFacePill: null,
@@ -178,7 +182,7 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   });
   assert.deepEqual(partialInvalid, DEFAULT_DECK_DISPLAY_CONFIG);
 
-  // Legacy payloads missing hudChromeMode & 8 new fields fall back to defaults
+  // Legacy payloads missing hudChromeMode & new fields fall back to defaults
   const {
     hudChromeMode: _omitBalanced,
     filmstripOrientation: _omitOri,
@@ -187,6 +191,7 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
     showTopProgressChip: _omitTpc,
     showTopModeChip: _omitTmc,
     showZoomLockBadge: _omitZlb,
+    showZoomMinimap: _omitZmm,
     showUndoChip: _omitUc,
     hudAutoFadeOnInteract: _omitFade,
     ...legacyBalanced
@@ -199,14 +204,30 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   assert.equal(sanitizedLegacyBalanced.showTopProgressChip, true);
   assert.equal(sanitizedLegacyBalanced.showTopModeChip, true);
   assert.equal(sanitizedLegacyBalanced.showZoomLockBadge, true);
+  assert.equal(sanitizedLegacyBalanced.showZoomMinimap, true);
   assert.equal(sanitizedLegacyBalanced.showUndoChip, true);
   assert.equal(sanitizedLegacyBalanced.hudAutoFadeOnInteract, true);
   assert.equal(sanitizedLegacyBalanced.presetId, 'balanced');
 
-  const { hudChromeMode: _omitProf, ...legacyProfessional } = DECK_LAYOUT_PRESETS.professional;
+  const {
+    hudChromeMode: _omitProf,
+    showZoomMinimap: _omitProfMinimap,
+    ...legacyProfessional
+  } = DECK_LAYOUT_PRESETS.professional;
   const sanitizedLegacyProf = sanitizeDeckDisplayConfig(legacyProfessional);
   assert.equal(sanitizedLegacyProf.hudChromeMode, 'floating');
-  assert.equal(sanitizedLegacyProf.presetId, 'custom');
+  assert.equal(sanitizedLegacyProf.showZoomMinimap, true);
+  assert.equal(sanitizedLegacyProf.presetId, 'professional');
+
+  // Explicit legacy docked values remain supported as 'custom'
+  const explicitDockedProf = sanitizeDeckDisplayConfig({
+    ...DECK_LAYOUT_PRESETS.professional,
+    hudChromeMode: 'docked',
+    stageWidthMode: 'framed',
+    floatOverlaysInStage: false,
+  });
+  assert.equal(explicitDockedProf.hudChromeMode, 'docked');
+  assert.equal(explicitDockedProf.presetId, 'custom');
 
   // Explicit hudChromeMode values are preserved and influence preset detection
   const explicitDockedBalanced = patchDeckDisplayConfig(DECK_LAYOUT_PRESETS.balanced, {
@@ -215,7 +236,11 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   assert.equal(explicitDockedBalanced.hudChromeMode, 'docked');
   assert.equal(explicitDockedBalanced.presetId, 'custom');
   assert.equal(
-    patchDeckDisplayConfig(sanitizedLegacyProf, { hudChromeMode: 'docked' }).presetId,
+    patchDeckDisplayConfig(explicitDockedProf, {
+      hudChromeMode: 'floating',
+      stageWidthMode: 'full',
+      floatOverlaysInStage: true,
+    }).presetId,
     'professional',
   );
 
@@ -249,37 +274,37 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   );
   assert.equal(
     formatDeckDisplaySummary(DECK_LAYOUT_PRESETS.professional),
-    '专业全显 · 卡片留边 · 完整原图',
+    '专业全显 · 贴边全宽 · 完整原图',
   );
   assert.equal(
     formatDeckDisplaySummary(custom),
     '自定义 · 贴边全宽 · 完整原图',
   );
 
-  // countVisibleHudComponents tracks 14 items in local mode and 13 in NAS mode
+  // countVisibleHudComponents tracks 15 items in local mode and 14 in NAS mode
   assert.deepEqual(countVisibleHudComponents(DECK_LAYOUT_PRESETS.balanced), {
-    visible: 13,
-    total: 14,
+    visible: 14,
+    total: 15,
   });
   assert.deepEqual(
     countVisibleHudComponents(DECK_LAYOUT_PRESETS.balanced, { isNasMode: true }),
-    { visible: 12, total: 13 },
+    { visible: 13, total: 14 },
   );
   assert.deepEqual(countVisibleHudComponents(DECK_LAYOUT_PRESETS.immersive), {
-    visible: 7,
-    total: 14,
+    visible: 8,
+    total: 15,
   });
   assert.deepEqual(
     countVisibleHudComponents(DECK_LAYOUT_PRESETS.immersive, { isNasMode: true }),
-    { visible: 7, total: 13 },
+    { visible: 8, total: 14 },
   );
   assert.deepEqual(countVisibleHudComponents(DECK_LAYOUT_PRESETS.professional), {
-    visible: 14,
-    total: 14,
+    visible: 15,
+    total: 15,
   });
   assert.deepEqual(
     countVisibleHudComponents(DECK_LAYOUT_PRESETS.professional, { isNasMode: true }),
-    { visible: 13, total: 13 },
+    { visible: 14, total: 14 },
   );
   assert.deepEqual(
     countVisibleHudComponents(
@@ -290,7 +315,7 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
       }),
       { isNasMode: true },
     ),
-    { visible: 9, total: 13 },
+    { visible: 10, total: 14 },
   );
 });
 

@@ -63,24 +63,24 @@ export function buildGestureGuideContentModel(params: {
   if (tab === 'face_inspect') {
     const isSingleFace = faceCount === 1;
     const headline = isSingleFace
-      ? '单人脸验脸连拍：整边贴边直切上/下一张'
+      ? '单人脸验脸：上半区提示确认，下半区直切'
       : '多人脸验脸连拍：上半切脸，下半切图';
     const summary = isSingleFace
-      ? `当前仅 1 张人脸，左右 26% 全高贴边均 0ms 切上/下一张并保持追焦；多人脸时上半区切脸、下半区切图。开启追脸锁后切换也持续锁定同位置人物。`
-      : `左右 26% 贴边按 50% 分界：多人脸时上半区 0ms 切上/下一人脸，下半区 0ms 切上/下一张并保持追焦；单人脸时全高贴边均直接切图。`;
+      ? `当前仅 1 张人脸，上半区轻点左右 26% 会提示仅 1 张脸，双击或再点切上/下一张；下半区 0ms 直切照片并保持追焦。开启追脸锁后切换也持续锁定同位置人物。`
+      : `左右 26% 贴边按 50% 分界：多人脸时上半区 0ms 切上/下一人脸，下半区 0ms 切上/下一张并保持追焦；单人脸时上半区提示确认、下半区直接切图。`;
 
     const edgeZones: GuideEdgeZoneSpec[] = isSingleFace
       ? [
           {
             id: 'upper_left',
             title: '上一张',
-            subtitle: '单脸全高切图 · 保持追焦',
+            subtitle: '单击提示 · 双击切图',
             tone: 'photo',
           },
           {
             id: 'upper_right',
             title: '下一张',
-            subtitle: '单脸全高切图 · 保持追焦',
+            subtitle: '单击提示 · 双击切图',
             tone: 'photo',
           },
           {

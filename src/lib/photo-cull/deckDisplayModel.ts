@@ -32,6 +32,7 @@ export interface DeckDisplayConfig {
   showTopProgressChip: boolean;
   showTopModeChip: boolean;
   showZoomLockBadge: boolean;
+  showZoomMinimap: boolean;
   showUndoChip: boolean;
   hudAutoFadeOnInteract: boolean;
   showFacePill: boolean;
@@ -100,6 +101,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     showTopProgressChip: true,
     showTopModeChip: true,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: true,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -125,6 +127,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     showTopProgressChip: true,
     showTopModeChip: false,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: false,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -136,10 +139,10 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
   },
   professional: {
     presetId: 'professional',
-    hudChromeMode: 'docked',
+    hudChromeMode: 'floating',
     imageFit: 'contain',
-    stageWidthMode: 'framed',
-    floatOverlaysInStage: false,
+    stageWidthMode: 'full',
+    floatOverlaysInStage: true,
     topBarMode: 'full',
     showExifHud: true,
     showMetaFooter: true,
@@ -150,6 +153,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     showTopProgressChip: true,
     showTopModeChip: true,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: true,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -220,6 +224,7 @@ function matchesPresetFields(
     cfg.showTopProgressChip === preset.showTopProgressChip &&
     cfg.showTopModeChip === preset.showTopModeChip &&
     cfg.showZoomLockBadge === preset.showZoomLockBadge &&
+    cfg.showZoomMinimap === preset.showZoomMinimap &&
     cfg.showUndoChip === preset.showUndoChip &&
     cfg.hudAutoFadeOnInteract === preset.hudAutoFadeOnInteract &&
     cfg.showFacePill === preset.showFacePill &&
@@ -312,6 +317,10 @@ export function sanitizeDeckDisplayConfig(raw: unknown): DeckDisplayConfig {
       typeof obj.showZoomLockBadge === 'boolean'
         ? obj.showZoomLockBadge
         : defaults.showZoomLockBadge,
+    showZoomMinimap:
+      typeof obj.showZoomMinimap === 'boolean'
+        ? obj.showZoomMinimap
+        : defaults.showZoomMinimap,
     showUndoChip:
       typeof obj.showUndoChip === 'boolean' ? obj.showUndoChip : defaults.showUndoChip,
     hudAutoFadeOnInteract:
@@ -358,7 +367,7 @@ export function patchDeckDisplayConfig(
 }
 
 /**
- * 统计当前配置下处于可见状态的 HUD 组件数量（本地模式共 14 项，NAS 模式不含本地相册栏共 13 项）。
+ * 统计当前配置下处于可见状态的 HUD 组件数量（本地模式共 15 项，NAS 模式不含本地相册栏共 14 项）。
  */
 export function countVisibleHudComponents(
   cfg: DeckDisplayConfig,
@@ -370,6 +379,7 @@ export function countVisibleHudComponents(
     safe.showTopProgressChip,
     safe.showTopModeChip,
     safe.showZoomLockBadge,
+    safe.showZoomMinimap,
     safe.showUndoChip,
     safe.showExifHud,
     safe.showMetaFooter,

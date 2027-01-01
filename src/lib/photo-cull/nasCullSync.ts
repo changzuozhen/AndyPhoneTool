@@ -208,6 +208,7 @@ const DEFAULT_SYNC_DECK_DISPLAY: DeckDisplayConfig = {
   showTopProgressChip: true,
   showTopModeChip: true,
   showZoomLockBadge: true,
+  showZoomMinimap: true,
   showUndoChip: true,
   hudAutoFadeOnInteract: true,
   showFacePill: true,
@@ -236,6 +237,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     showTopProgressChip: true,
     showTopModeChip: true,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: true,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -260,6 +262,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     showTopProgressChip: true,
     showTopModeChip: false,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: false,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -270,10 +273,10 @@ const DECK_PRESET_TEMPLATES: Readonly<
     localAlbumDockDefaultOpen: false,
   },
   professional: {
-    hudChromeMode: 'docked',
+    hudChromeMode: 'floating',
     imageFit: 'contain',
-    stageWidthMode: 'framed',
-    floatOverlaysInStage: false,
+    stageWidthMode: 'full',
+    floatOverlaysInStage: true,
     topBarMode: 'full',
     showExifHud: true,
     showMetaFooter: true,
@@ -284,6 +287,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     showTopProgressChip: true,
     showTopModeChip: true,
     showZoomLockBadge: true,
+    showZoomMinimap: true,
     showUndoChip: true,
     hudAutoFadeOnInteract: true,
     showFacePill: true,
@@ -758,6 +762,10 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
       typeof obj.showZoomLockBadge === 'boolean'
         ? obj.showZoomLockBadge
         : defaults.showZoomLockBadge,
+    showZoomMinimap:
+      typeof obj.showZoomMinimap === 'boolean'
+        ? obj.showZoomMinimap
+        : defaults.showZoomMinimap,
     showUndoChip:
       typeof obj.showUndoChip === 'boolean' ? obj.showUndoChip : defaults.showUndoChip,
     hudAutoFadeOnInteract:
@@ -801,6 +809,7 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
       fields.showTopProgressChip === tpl.showTopProgressChip &&
       fields.showTopModeChip === tpl.showTopModeChip &&
       fields.showZoomLockBadge === tpl.showZoomLockBadge &&
+      fields.showZoomMinimap === tpl.showZoomMinimap &&
       fields.showUndoChip === tpl.showUndoChip &&
       fields.hudAutoFadeOnInteract === tpl.hudAutoFadeOnInteract &&
       fields.showFacePill === tpl.showFacePill &&

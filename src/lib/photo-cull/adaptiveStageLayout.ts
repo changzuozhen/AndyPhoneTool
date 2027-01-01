@@ -595,3 +595,411 @@ export function computeAdaptiveStageLayout(
     exclusions,
   };
 }
+
+export type ZoomMinimapCorner = 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right';
+
+export const ZOOM_MINIMAP_TRIGGER_SCALE = 1.08;
+const ZOOM_MINIMAP_EDGE_GAP = 12;
+const ZOOM_MINIMAP_HUD_GAP = 8;
+const ZOOM_MINIMAP_MIN_SHORT_EDGE = 32;
+const ZOOM_MINIMAP_HARD_COLLISION_PENALTY = -100;
+const ZOOM_MINIMAP_SLACK_BONUS = 2.0;
+const ZOOM_MINIMAP_FOCUS_DISTANCE_WEIGHT = 2.0;
+const ZOOM_MINIMAP_HYSTERESIS_MARGIN = 0.15;
+const ZOOM_MINIMAP_FACE_PILL_WIDTH = 116;
+const ZOOM_MINIMAP_FACE_PILL_HEIGHT = 34;
+
+const ZOOM_MINIMAP_CANDIDATE_CORNERS: readonly ZoomMinimapCorner[] = [
+  'top_left',
+  'top_right',
+  'bottom_left',
+  'bottom_right',
+];
+
+export interface ZoomMinimapPlacementInput {
+  viewportW: number;
+  viewportH: number;
+  insets?: Partial<AdaptiveInsets>;
+  photoW: number;
+  photoH: number;
+  fitMode: 'contain' | 'cover';
+  zoomScale: number;
+  focusX?: number;
+  focusY?: number;
+  hudVisible?: boolean;
+  dockPlacement: DockPlacement;
+  filmstripMode: FilmstripLayoutMode;
+  metaMode?: MetaFooterLayoutMode;
+  hasFacePill?: boolean;
+  hasResetZoomPill?: boolean;
+  previousCorner?: ZoomMinimapCorner | null;
+  maxEdgePt?: number;
+}
+
+export interface ZoomMinimapPlacement {
+  visible: boolean;
+  corner: ZoomMinimapCorner;
+  width: number;
+  height: number;
+  frame: StageRect;
+  overlapsHud: boolean;
+  inSlackArea: boolean;
+}
+
+function clampUnit(value: number | undefined, fallback: number): number {
+  'worklet';
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * 纯函数计算放大/铺满预览小地图（Minimap）的显隐、尺寸与自动避让角点。
+ *
+ * 评分顺序：
+ * 1. 构建安全边距与各角点候选框（避开顶栏/重置胶囊、底岛、右轨、纵向胶片表）。
+ * 2. 硬碰撞惩罚：与任一活跃 HUD 包围盒（含右下角人脸胶囊、左下参数卡等）相交记 -100。
+ * 3. 天然留白加分：候选框中心落在 `contain` 天然黑边内记 +2.0。
+ * 4. 焦点反向选角：叠加归一化中心到关注点 `(focusX, focusY)` 的欧氏距离 `dist * 2.0`。
+ * 5. 滞后防抖：`previousCorner` 无硬碰撞且分差 `< 0.15` 时保留原角点不跳变。
+ */
+export function computeZoomMinimapPlacement(
+  input: ZoomMinimapPlacementInput,
+): ZoomMinimapPlacement {
+  'worklet';
+  const safeVW = sanitizePositive(input.viewportW);
+  const safeVH = sanitizePositive(input.viewportH);
+  const safePhotoW = sanitizePositive(input.photoW);
+  const safePhotoH = sanitizePositive(input.photoH);
+  const fallbackCorner: ZoomMinimapCorner = input.previousCorner ?? 'top_right';
+
+  if (safeVW <= 0 || safeVH <= 0 || safePhotoW <= 0 || safePhotoH <= 0) {
+    return {
+      visible: false,
+      corner: fallbackCorner,
+      width: 0,
+      height: 0,
+      frame: { left: 0, top: 0, right: 0, bottom: 0 },
+      overlapsHud: false,
+      inSlackArea: false,
+    };
+  }
+
+  const safeZoom = Number.isFinite(input.zoomScale) ? input.zoomScale : 1;
+  const visible = input.fitMode === 'cover' || safeZoom > ZOOM_MINIMAP_TRIGGER_SCALE;
+  if (!visible) {
+    return {
+      visible: false,
+      corner: fallbackCorner,
+      width: 0,
+      height: 0,
+      frame: { left: 0, top: 0, right: 0, bottom: 0 },
+      overlapsHud: false,
+      inSlackArea: false,
+    };
+  }
+
+  const safeTop = sanitizeInset(input.insets?.top);
+  const safeBottom = sanitizeInset(input.insets?.bottom);
+  const safeLeft = sanitizeInset(input.insets?.left);
+  const safeRight = sanitizeInset(input.insets?.right);
+  const hudVisible = input.hudVisible !== false;
+  const metaMode: MetaFooterLayoutMode = input.metaMode ?? 'hidden';
+  const hasFacePill = Boolean(input.hasFacePill);
+  const hasResetZoomPill = Boolean(input.hasResetZoomPill);
+
+  // 等比缩放尺寸计算，保证短边 ≥ 32pt 且不越界
+  const requestedMaxEdge =
+    typeof input.maxEdgePt === 'number' && Number.isFinite(input.maxEdgePt) && input.maxEdgePt > 0
+      ? input.maxEdgePt
+      : safeVW >= 600
+        ? 104
+        : 84;
+  const maxEdge = Math.min(requestedMaxEdge, Math.max(48, Math.min(safeVW, safeVH) * 0.24));
+  const ratio = safePhotoW / safePhotoH;
+  let width: number;
+  let height: number;
+  if (ratio >= 1) {
+    width = maxEdge;
+    height = Math.max(ZOOM_MINIMAP_MIN_SHORT_EDGE, maxEdge / ratio);
+  } else {
+    height = maxEdge;
+    width = Math.max(ZOOM_MINIMAP_MIN_SHORT_EDGE, maxEdge * ratio);
+  }
+  const availW = Math.max(0, safeVW - safeLeft - safeRight - ZOOM_MINIMAP_EDGE_GAP * 2);
+  const availH = Math.max(0, safeVH - safeTop - safeBottom - ZOOM_MINIMAP_EDGE_GAP * 2);
+  width = Math.round(Math.min(width, Math.max(Math.min(safeVW, ZOOM_MINIMAP_MIN_SHORT_EDGE), availW)));
+  height = Math.round(Math.min(height, Math.max(Math.min(safeVH, ZOOM_MINIMAP_MIN_SHORT_EDGE), availH)));
+  if (width > safeVW) width = safeVW;
+  if (height > safeVH) height = safeVH;
+
+  // 当前 fit 模式下的 photoRect（用于天然留白判断）
+  const sx = safeVW / safePhotoW;
+  const sy = safeVH / safePhotoH;
+  const factor = input.fitMode === 'cover' ? Math.max(sx, sy) : Math.min(sx, sy);
+  const fitW = safePhotoW * factor;
+  const fitH = safePhotoH * factor;
+  const photoRect: StageRect = {
+    left: (safeVW - fitW) / 2,
+    top: (safeVH - fitH) / 2,
+    right: (safeVW + fitW) / 2,
+    bottom: (safeVH + fitH) / 2,
+  };
+
+  // 构建活跃 HUD 包围盒集合（用于硬碰撞惩罚）
+  const obstacles: StageRect[] = [];
+  const headerBottom = safeTop + TOP_HEADER_MARGIN_TOP + TOP_HEADER_HEIGHT;
+  if (hudVisible) {
+    obstacles.push({
+      left: safeLeft,
+      top: safeTop,
+      right: safeVW - safeRight,
+      bottom: headerBottom,
+    });
+  } else if (hasResetZoomPill) {
+    obstacles.push({
+      left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
+      top: safeTop + TOP_HEADER_MARGIN_TOP,
+      right: safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP,
+      bottom: safeTop + 44,
+    });
+  }
+
+  let bottomReservedH = safeBottom + ZOOM_MINIMAP_EDGE_GAP;
+  let bottomDockTop = safeVH - safeBottom - EDGE_MARGIN;
+  if (hudVisible) {
+    if (input.dockPlacement === 'bottom_island') {
+      let cursorBottom = safeVH - safeBottom - EDGE_MARGIN;
+      const dockTop = cursorBottom - BOTTOM_DOCK_HEIGHT;
+      obstacles.push({
+        left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
+        top: dockTop,
+        right: safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP,
+        bottom: cursorBottom,
+      });
+      cursorBottom = dockTop - STACK_GAP;
+
+      if (input.filmstripMode === 'horizontal_bar') {
+        const stripTop = cursorBottom - HORIZONTAL_FILMSTRIP_HEIGHT;
+        obstacles.push({
+          left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
+          top: stripTop,
+          right: safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP,
+          bottom: cursorBottom,
+        });
+        cursorBottom = stripTop - STACK_GAP;
+      }
+
+      if (metaMode === 'full') {
+        const metaTop = cursorBottom - META_FULL_HEIGHT;
+        obstacles.push({
+          left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
+          top: metaTop,
+          right: safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP,
+          bottom: cursorBottom,
+        });
+        cursorBottom = metaTop - STACK_GAP;
+      }
+
+      if (input.filmstripMode === 'collapsed_chip' || metaMode === 'compact_chip') {
+        const chipTop = cursorBottom - COMPACT_CHIP_HEIGHT;
+        obstacles.push({
+          left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
+          top: chipTop,
+          right: safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP,
+          bottom: cursorBottom,
+        });
+        cursorBottom = chipTop - STACK_GAP;
+      }
+
+      bottomDockTop = cursorBottom;
+      bottomReservedH = safeVH - cursorBottom + ZOOM_MINIMAP_HUD_GAP - STACK_GAP;
+    } else {
+      // right_rail
+      const railRight = safeVW - safeRight - EDGE_MARGIN - 2;
+      const railLeft = railRight - RIGHT_RAIL_WIDTH;
+      const railAvailableH = Math.max(0, safeVH - safeTop - safeBottom - 120);
+      const railH = Math.min(340, Math.max(220, railAvailableH));
+      const railTop = safeTop + Math.max(0, (safeVH - safeTop - safeBottom - railH) / 2);
+      obstacles.push({
+        left: railLeft,
+        top: railTop,
+        right: railRight,
+        bottom: railTop + railH,
+      });
+
+      const leftEdgeX = safeLeft + 10;
+      const leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+      let leftCursorBottom = leftBottomEdge;
+
+      if (input.filmstripMode === 'horizontal_bar') {
+        const stripTop = leftCursorBottom - HORIZONTAL_FILMSTRIP_HEIGHT;
+        obstacles.push({
+          left: leftEdgeX,
+          top: stripTop,
+          right: safeVW - safeRight - RIGHT_RAIL_WIDTH - 16,
+          bottom: leftCursorBottom,
+        });
+        bottomDockTop = stripTop - STACK_GAP;
+        bottomReservedH = safeVH - stripTop + ZOOM_MINIMAP_HUD_GAP;
+        leftCursorBottom = stripTop - STACK_GAP;
+      }
+
+      if (metaMode === 'left_card') {
+        const cardTop = Math.max(headerBottom + 8, leftBottomEdge - LEFT_META_CARD_HEIGHT);
+        obstacles.push({
+          left: leftEdgeX,
+          top: cardTop,
+          right: leftEdgeX + LEFT_META_CARD_WIDTH,
+          bottom: leftBottomEdge,
+        });
+      }
+
+      if (input.filmstripMode === 'collapsed_chip') {
+        const chipTop = leftCursorBottom - COMPACT_CHIP_HEIGHT;
+        obstacles.push({
+          left: leftEdgeX,
+          top: chipTop,
+          right: leftEdgeX + 128,
+          bottom: leftCursorBottom,
+        });
+        leftCursorBottom = chipTop - STACK_GAP;
+      }
+
+      if (metaMode === 'compact_chip') {
+        const chipTop = leftCursorBottom - COMPACT_CHIP_HEIGHT;
+        obstacles.push({
+          left: leftEdgeX,
+          top: chipTop,
+          right: leftEdgeX + 148,
+          bottom: leftCursorBottom,
+        });
+      }
+    }
+
+    if (input.filmstripMode === 'vertical_rail') {
+      const leftEdgeX = safeLeft + 10;
+      const leftAvailableTop = headerBottom + 8;
+      const leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+      const maxRailSpace = Math.max(
+        120,
+        leftBottomEdge - leftAvailableTop - (metaMode === 'left_card' ? LEFT_META_CARD_HEIGHT + 8 : 0),
+      );
+      const vRailH = Math.min(420, maxRailSpace);
+      const vRailTop = leftAvailableTop + Math.max(0, (maxRailSpace - vRailH) / 2);
+      obstacles.push({
+        left: leftEdgeX,
+        top: vRailTop,
+        right: leftEdgeX + VERTICAL_FILMSTRIP_WIDTH,
+        bottom: vRailTop + vRailH,
+      });
+    }
+  }
+
+  const rightAnchorLimit =
+    hudVisible && input.dockPlacement === 'right_rail'
+      ? safeVW - safeRight - RIGHT_RAIL_WIDTH - 16
+      : safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP;
+
+  if (hasFacePill) {
+    const pillBottom = hudVisible
+      ? Math.max(safeTop + ZOOM_MINIMAP_FACE_PILL_HEIGHT, bottomDockTop - ZOOM_MINIMAP_HUD_GAP)
+      : safeVH - safeBottom - ZOOM_MINIMAP_EDGE_GAP;
+    obstacles.push({
+      left: Math.max(safeLeft, rightAnchorLimit - ZOOM_MINIMAP_FACE_PILL_WIDTH),
+      top: pillBottom - ZOOM_MINIMAP_FACE_PILL_HEIGHT,
+      right: rightAnchorLimit,
+      bottom: pillBottom,
+    });
+  }
+
+  // 计算四个角点的候选放置框
+  const topY = safeTop + (hudVisible ? 56 : hasResetZoomPill ? 52 : ZOOM_MINIMAP_EDGE_GAP);
+  const bottomY = Math.max(topY, safeVH - bottomReservedH - height);
+  const leftX =
+    hudVisible && input.filmstripMode === 'vertical_rail'
+      ? safeLeft + VERTICAL_FILMSTRIP_WIDTH + 16
+      : safeLeft + ZOOM_MINIMAP_EDGE_GAP;
+  const rightX = Math.max(leftX, rightAnchorLimit - width);
+
+  const fx = clampUnit(input.focusX, 0.5);
+  const fy = clampUnit(input.focusY, 0.5);
+
+  interface MinimapCandidate {
+    corner: ZoomMinimapCorner;
+    frame: StageRect;
+    overlapsHud: boolean;
+    inSlackArea: boolean;
+    score: number;
+  }
+
+  const candidates: MinimapCandidate[] = [];
+  for (let i = 0; i < ZOOM_MINIMAP_CANDIDATE_CORNERS.length; i += 1) {
+    const corner = ZOOM_MINIMAP_CANDIDATE_CORNERS[i];
+    const isLeft = corner === 'top_left' || corner === 'bottom_left';
+    const isTop = corner === 'top_left' || corner === 'top_right';
+    const left = Math.round(isLeft ? leftX : rightX);
+    const top = Math.round(isTop ? topY : bottomY);
+    const frame: StageRect = {
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+    };
+
+    let overlapsHud = false;
+    for (let j = 0; j < obstacles.length; j += 1) {
+      if (rectsOverlap(frame, obstacles[j])) {
+        overlapsHud = true;
+        break;
+      }
+    }
+
+    const cx = (frame.left + frame.right) / 2;
+    const cy = (frame.top + frame.bottom) / 2;
+    const inSlackArea =
+      input.fitMode === 'contain' &&
+      (cx < photoRect.left || cx > photoRect.right || cy < photoRect.top || cy > photoRect.bottom);
+
+    const ncx = cx / safeVW;
+    const ncy = cy / safeVH;
+    const dist = Math.hypot(ncx - fx, ncy - fy);
+    const score =
+      (overlapsHud ? ZOOM_MINIMAP_HARD_COLLISION_PENALTY : 0) +
+      (inSlackArea ? ZOOM_MINIMAP_SLACK_BONUS : 0) +
+      dist * ZOOM_MINIMAP_FOCUS_DISTANCE_WEIGHT;
+
+    candidates.push({ corner, frame, overlapsHud, inSlackArea, score });
+  }
+
+  let best = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i].score > best.score) {
+      best = candidates[i];
+    }
+  }
+
+  let chosen = best;
+  if (input.previousCorner) {
+    for (let i = 0; i < candidates.length; i += 1) {
+      const prev = candidates[i];
+      if (
+        prev.corner === input.previousCorner &&
+        !prev.overlapsHud &&
+        best.score - prev.score < ZOOM_MINIMAP_HYSTERESIS_MARGIN
+      ) {
+        chosen = prev;
+        break;
+      }
+    }
+  }
+
+  return {
+    visible: true,
+    corner: chosen.corner,
+    width,
+    height,
+    frame: chosen.frame,
+    overlapsHud: chosen.overlapsHud,
+    inSlackArea: chosen.inSlackArea,
+  };
+}
