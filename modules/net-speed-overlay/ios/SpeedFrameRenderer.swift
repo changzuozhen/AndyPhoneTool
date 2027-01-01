@@ -6,11 +6,11 @@ final class SpeedFrameRenderer {
   static func frameSize(for style: String) -> CGSize {
     switch style {
     case "minimal":
-      return CGSize(width: 360, height: 108)
+      return CGSize(width: 280, height: 180)
     case "compact":
-      return CGSize(width: 480, height: 132)
+      return CGSize(width: 340, height: 192)
     default:
-      return CGSize(width: 540, height: 176)
+      return CGSize(width: 400, height: 200)
     }
   }
 
@@ -114,25 +114,18 @@ final class SpeedFrameRenderer {
       let cg = context.cgContext
       let rect = CGRect(origin: .zero, size: size)
 
-      // 深色底盘与描边
-      UIColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 1.0).setFill()
+      // 满幅深色底盘，交给系统 PiP 圆角边框作为外框
+      UIColor(red: 0.09, green: 0.11, blue: 0.15, alpha: 1.0).setFill()
       cg.fill(rect)
 
-      let innerRect = rect.insetBy(dx: 4, dy: 4)
-      let cardPath = UIBezierPath(roundedRect: innerRect, cornerRadius: 20)
-      UIColor(red: 0.11, green: 0.13, blue: 0.18, alpha: 1.0).setFill()
-      cardPath.fill()
-      UIColor(red: 0.20, green: 0.23, blue: 0.30, alpha: 0.9).setStroke()
-      cardPath.lineWidth = 2
-      cardPath.stroke()
-
       if config.style == "minimal" {
-        let dlAttr = NSAttributedString(
-          string: dlText,
-          attributes: [
-            .font: UIFont.monospacedSystemFont(ofSize: 34, weight: .bold),
-            .foregroundColor: dlColor,
-          ]
+        let dlAttr = fittedAttributedString(
+          text: dlText,
+          maxWidth: 248,
+          baseSize: 34,
+          minSize: 22,
+          weight: .bold,
+          color: dlColor
         )
         let dlSize = dlAttr.size()
         dlAttr.draw(at: CGPoint(x: (size.width - dlSize.width) / 2, y: (size.height - dlSize.height) / 2))
@@ -140,73 +133,150 @@ final class SpeedFrameRenderer {
       }
 
       if config.style == "compact" {
-        drawPill(text: linkLabel, color: badgeColor, origin: CGPoint(x: 20, y: 20), cg: cg)
-        let dlAttr = NSAttributedString(
-          string: dlText,
-          attributes: [
-            .font: UIFont.monospacedSystemFont(ofSize: 28, weight: .bold),
-            .foregroundColor: dlColor,
-          ]
+        drawPill(
+          text: linkLabel,
+          color: badgeColor,
+          origin: CGPoint(x: 18, y: 16),
+          fontSize: 17,
+          minWidth: 64,
+          height: 28,
+          horizontalPadding: 18,
+          cornerRadius: 7
         )
-        let ulAttr = NSAttributedString(
-          string: ulText,
-          attributes: [
-            .font: UIFont.monospacedSystemFont(ofSize: 24, weight: .semibold),
-            .foregroundColor: ulColor,
-          ]
+        let dlAttr = fittedAttributedString(
+          text: dlText,
+          maxWidth: 304,
+          baseSize: 32,
+          minSize: 22,
+          weight: .bold,
+          color: dlColor
         )
-        dlAttr.draw(at: CGPoint(x: 112, y: 24))
-        ulAttr.draw(at: CGPoint(x: 112, y: 68))
+        let ulAttr = fittedAttributedString(
+          text: ulText,
+          maxWidth: 304,
+          baseSize: 27,
+          minSize: 19,
+          weight: .semibold,
+          color: ulColor
+        )
+        let dlSize = dlAttr.size()
+        let ulSize = ulAttr.size()
+        let contentTop: CGFloat = 44
+        let lineGap: CGFloat = 14
+        let blockHeight = dlSize.height + lineGap + ulSize.height
+        let dlY = contentTop + (size.height - contentTop - blockHeight) / 2
+        dlAttr.draw(at: CGPoint(x: 18, y: dlY))
+        ulAttr.draw(at: CGPoint(x: 18, y: dlY + dlSize.height + lineGap))
         return
       }
 
-      // sparkline 完整宽幅卡片
-      drawPill(text: linkLabel, color: badgeColor, origin: CGPoint(x: 20, y: 22), cg: cg)
-
-      let dlAttr = NSAttributedString(
-        string: dlText,
-        attributes: [
-          .font: UIFont.monospacedSystemFont(ofSize: 30, weight: .bold),
-          .foregroundColor: dlColor,
-        ]
-      )
-      let ulAttr = NSAttributedString(
-        string: ulText,
-        attributes: [
-          .font: UIFont.monospacedSystemFont(ofSize: 24, weight: .semibold),
-          .foregroundColor: ulColor,
-        ]
-      )
-      let totalAttr = NSAttributedString(
-        string: totalText,
-        attributes: [
-          .font: UIFont.monospacedSystemFont(ofSize: 16, weight: .medium),
-          .foregroundColor: mutedColor,
-        ]
+      // sparkline 紧凑 2:1 看板
+      drawPill(
+        text: linkLabel,
+        color: badgeColor,
+        origin: CGPoint(x: 16, y: 14),
+        fontSize: 16,
+        minWidth: 58,
+        height: 26,
+        horizontalPadding: 16,
+        cornerRadius: 7
       )
 
-      dlAttr.draw(at: CGPoint(x: 22, y: 62))
-      ulAttr.draw(at: CGPoint(x: 22, y: 102))
-      totalAttr.draw(at: CGPoint(x: 22, y: 138))
+      let dlAttr = fittedAttributedString(
+        text: dlText,
+        maxWidth: 200,
+        baseSize: 27,
+        minSize: 20,
+        weight: .bold,
+        color: dlColor
+      )
+      let ulAttr = fittedAttributedString(
+        text: ulText,
+        maxWidth: 200,
+        baseSize: 23,
+        minSize: 17,
+        weight: .semibold,
+        color: ulColor
+      )
+      let totalAttr = fittedAttributedString(
+        text: totalText,
+        maxWidth: 368,
+        baseSize: 18,
+        minSize: 14,
+        weight: .medium,
+        color: mutedColor
+      )
 
-      let chartRect = CGRect(x: 312, y: 24, width: 204, height: 126)
+      dlAttr.draw(at: CGPoint(x: 16, y: 50))
+      ulAttr.draw(at: CGPoint(x: 16, y: 90))
+
+      let chartRect = CGRect(x: 224, y: 14, width: 160, height: 112)
       drawSparkline(in: chartRect, history: history, dlColor: dlColor, ulColor: ulColor, cg: cg)
+
+      let totalSize = totalAttr.size()
+      let totalY = chartRect.maxY + (size.height - chartRect.maxY - totalSize.height) / 2
+      totalAttr.draw(at: CGPoint(x: 16, y: totalY))
     }
 
     return pixelBuffer(from: image, width: Int(size.width), height: Int(size.height))
   }
 
-  private func drawPill(text: String, color: UIColor, origin: CGPoint, cg: CGContext) {
+  private func fittedAttributedString(
+    text: String,
+    maxWidth: CGFloat,
+    baseSize: CGFloat,
+    minSize: CGFloat,
+    weight: UIFont.Weight,
+    color: UIColor
+  ) -> NSAttributedString {
+    var fontSize = baseSize
+    while fontSize > minSize {
+      let attr = NSAttributedString(
+        string: text,
+        attributes: [
+          .font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: weight),
+          .foregroundColor: color,
+        ]
+      )
+      if attr.size().width <= maxWidth {
+        return attr
+      }
+      fontSize -= 1
+    }
+    return NSAttributedString(
+      string: text,
+      attributes: [
+        .font: UIFont.monospacedSystemFont(ofSize: minSize, weight: weight),
+        .foregroundColor: color,
+      ]
+    )
+  }
+
+  private func drawPill(
+    text: String,
+    color: UIColor,
+    origin: CGPoint,
+    fontSize: CGFloat,
+    minWidth: CGFloat,
+    height: CGFloat,
+    horizontalPadding: CGFloat,
+    cornerRadius: CGFloat
+  ) {
     let attr = NSAttributedString(
       string: text,
       attributes: [
-        .font: UIFont.monospacedSystemFont(ofSize: 16, weight: .bold),
+        .font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .bold),
         .foregroundColor: color,
       ]
     )
     let textSize = attr.size()
-    let pillRect = CGRect(x: origin.x, y: origin.y, width: max(68, textSize.width + 20), height: 30)
-    let path = UIBezierPath(roundedRect: pillRect, cornerRadius: 8)
+    let pillRect = CGRect(
+      x: origin.x,
+      y: origin.y,
+      width: max(minWidth, textSize.width + horizontalPadding),
+      height: height
+    )
+    let path = UIBezierPath(roundedRect: pillRect, cornerRadius: cornerRadius)
     UIColor(red: 0.16, green: 0.19, blue: 0.25, alpha: 1.0).setFill()
     path.fill()
     attr.draw(at: CGPoint(x: pillRect.midX - textSize.width / 2, y: pillRect.midY - textSize.height / 2))
@@ -219,8 +289,8 @@ final class SpeedFrameRenderer {
     ulColor: UIColor,
     cg: CGContext
   ) {
-    let bg = UIBezierPath(roundedRect: rect, cornerRadius: 12)
-    UIColor(red: 0.09, green: 0.11, blue: 0.15, alpha: 1.0).setFill()
+    let bg = UIBezierPath(roundedRect: rect, cornerRadius: 10)
+    UIColor(red: 0.11, green: 0.13, blue: 0.18, alpha: 1.0).setFill()
     bg.fill()
     UIColor(red: 0.20, green: 0.23, blue: 0.29, alpha: 0.6).setStroke()
     bg.lineWidth = 1
@@ -228,7 +298,7 @@ final class SpeedFrameRenderer {
 
     guard history.count >= 2 else { return }
 
-    let plotRect = rect.insetBy(dx: 8, dy: 10)
+    let plotRect = rect.insetBy(dx: 6, dy: 8)
     let minFloor: Int64 = 16 * 1024
     let peak = max(
       minFloor,
@@ -267,13 +337,13 @@ final class SpeedFrameRenderer {
     dlFill.fill()
 
     ulColor.setStroke()
-    ulPath.lineWidth = 2.2
+    ulPath.lineWidth = 2.0
     ulPath.lineCapStyle = .round
     ulPath.lineJoinStyle = .round
     ulPath.stroke()
 
     dlColor.setStroke()
-    dlPath.lineWidth = 2.8
+    dlPath.lineWidth = 2.6
     dlPath.lineCapStyle = .round
     dlPath.lineJoinStyle = .round
     dlPath.stroke()

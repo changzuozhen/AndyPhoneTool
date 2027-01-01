@@ -123,5 +123,5 @@ type NetSpeedOverlay = {
 - **多形态与波形看板（参考 `zhongyang219/TrafficMonitor` & `itsdrnoob/DataMonitor`）**：
   - 新增 `sparkline` / `compact` / `minimal` 三种形态、`B/s` 与 `bps` 切换、`0.5s / 1.0s / 2.0s` 周期、双击浮窗切换样式，以及 `setOnlyAlertOnce(true)` 静默刷新累计流量的通知看板。
 - **iOS 画中画渲染优化（参考 `uakihir0/UIPiPDemo` & `Haizs/Nspeed`）**：
-  - 将 16:9 方框升级为按样式自适应的宽幅胶囊画幅（`540×176` / `480×132` / `360×108`），CoreGraphics 绘制双色波形与链路标签；
+  - 将画中画画幅收敛为更紧凑的满幅比例（`400×200` / `340×192` / `280×180`，即 `2.00:1` / `1.77:1` / `1.56:1`），去除内缩双重边框以减少横向与总面积占用，CoreGraphics 绘制双色波形与链路标签并按宽度自适应字号；
   - `AVAudioSession` 默认开启 `.mixWithOthers` 避免打断后台音频。

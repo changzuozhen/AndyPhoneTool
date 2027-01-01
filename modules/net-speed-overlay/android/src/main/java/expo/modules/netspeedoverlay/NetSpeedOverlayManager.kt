@@ -31,6 +31,7 @@ class NetSpeedOverlayManager(
   private var container: LinearLayout? = null
   private var linkBadgeView: TextView? = null
   private var downloadView: TextView? = null
+  private var speedSpacerView: View? = null
   private var uploadView: TextView? = null
   private var totalView: TextView? = null
   private var sparklineView: SparklineView? = null
@@ -51,26 +52,30 @@ class NetSpeedOverlayManager(
     val badge = TextView(context).apply {
       text = "NET"
       setTextColor(Color.parseColor("#FFB347"))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
       typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-      setPadding(dp(6), dp(2), dp(6), dp(2))
+      setPadding(dp(5), dp(1), dp(5), dp(1))
       background = GradientDrawable().apply {
         setColor(Color.parseColor("#242833"))
-        cornerRadius = dp(6).toFloat()
+        cornerRadius = dp(5).toFloat()
       }
     }
 
-    val download = createSpeedText("↓ --", Color.parseColor("#4ADE80"), 12f)
-    val upload = createSpeedText("↑ --", Color.parseColor("#4DA3FF"), 12f)
-    val total = createSpeedText("Σ 0 B", Color.parseColor("#9CA3AF"), 10f)
+    val download = createSpeedText("↓ --", Color.parseColor("#4ADE80"), 11f)
+    val speedSpacer = View(context).apply {
+      layoutParams = LinearLayout.LayoutParams(dp(6), 1)
+    }
+    val upload = createSpeedText("↑ --", Color.parseColor("#4DA3FF"), 11f)
+    val total = createSpeedText("Σ 0 B", Color.parseColor("#9CA3AF"), 9f)
     val sparkline = SparklineView(context).apply {
-      layoutParams = LinearLayout.LayoutParams(dp(56), dp(24)).apply {
-        marginStart = dp(8)
+      layoutParams = LinearLayout.LayoutParams(dp(44), dp(20)).apply {
+        marginStart = dp(6)
       }
     }
 
     linkBadgeView = badge
     downloadView = download
+    speedSpacerView = speedSpacer
     uploadView = upload
     totalView = total
     sparklineView = sparkline
@@ -82,9 +87,7 @@ class NetSpeedOverlayManager(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         addView(download)
-        addView(View(context).apply {
-          layoutParams = LinearLayout.LayoutParams(dp(8), 1)
-        })
+        addView(speedSpacer)
         addView(upload)
       }
       addView(rowTop)
@@ -94,19 +97,19 @@ class NetSpeedOverlayManager(
     val overlay = LinearLayout(context).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      val paddingH = dp(10)
-      val paddingV = dp(7)
+      val paddingH = dp(7)
+      val paddingV = dp(5)
       setPadding(paddingH, paddingV, paddingH, paddingV)
       background = GradientDrawable().apply {
         setColor(Color.parseColor("#EB141822"))
-        cornerRadius = dp(12).toFloat()
+        cornerRadius = dp(10).toFloat()
         setStroke(dp(1), Color.parseColor("#2E3340"))
       }
       addView(badge, LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.WRAP_CONTENT,
         LinearLayout.LayoutParams.WRAP_CONTENT,
       ).apply {
-        marginEnd = dp(8)
+        marginEnd = dp(6)
       })
       addView(speedColumn)
       addView(sparkline)
@@ -124,8 +127,8 @@ class NetSpeedOverlayManager(
       PixelFormat.TRANSLUCENT,
     ).apply {
       gravity = Gravity.TOP or Gravity.START
-      x = savedX.coerceIn(dp(8), max(dp(8), screen.first - dp(120)))
-      y = savedY.coerceIn(dp(28), max(dp(28), screen.second - dp(72)))
+      x = savedX.coerceIn(dp(8), max(dp(8), screen.first - dp(104)))
+      y = savedY.coerceIn(dp(28), max(dp(28), screen.second - dp(56)))
     }
 
     overlay.setOnTouchListener(createTouchListener(params, overlay))
@@ -187,6 +190,7 @@ class NetSpeedOverlayManager(
       container = null
       linkBadgeView = null
       downloadView = null
+      speedSpacerView = null
       uploadView = null
       totalView = null
       sparklineView = null
@@ -197,19 +201,25 @@ class NetSpeedOverlayManager(
   private fun applyStyleVisibility(style: String) {
     when (style) {
       "minimal" -> {
+        container?.setPadding(dp(6), dp(4), dp(6), dp(4))
         linkBadgeView?.visibility = View.GONE
+        speedSpacerView?.visibility = View.GONE
         uploadView?.visibility = View.GONE
         totalView?.visibility = View.GONE
         sparklineView?.visibility = View.GONE
       }
       "compact" -> {
+        container?.setPadding(dp(7), dp(5), dp(7), dp(5))
         linkBadgeView?.visibility = View.VISIBLE
+        speedSpacerView?.visibility = View.VISIBLE
         uploadView?.visibility = View.VISIBLE
         totalView?.visibility = View.GONE
         sparklineView?.visibility = View.GONE
       }
       else -> {
+        container?.setPadding(dp(7), dp(5), dp(7), dp(5))
         linkBadgeView?.visibility = View.VISIBLE
+        speedSpacerView?.visibility = View.VISIBLE
         uploadView?.visibility = View.VISIBLE
         totalView?.visibility = View.VISIBLE
         sparklineView?.visibility = View.VISIBLE
@@ -262,8 +272,8 @@ class NetSpeedOverlayManager(
             moved = true
           }
           val (screenW, screenH) = screenBounds()
-          val viewW = overlay.width.takeIf { it > 0 } ?: dp(140)
-          val viewH = overlay.height.takeIf { it > 0 } ?: dp(44)
+          val viewW = overlay.width.takeIf { it > 0 } ?: dp(116)
+          val viewH = overlay.height.takeIf { it > 0 } ?: dp(36)
           val maxX = max(dp(8), screenW - viewW - dp(8))
           val maxY = max(dp(28), screenH - viewH - dp(28))
           params.x = (initialX + dx.toInt()).coerceIn(dp(8), maxX)
@@ -291,7 +301,7 @@ class NetSpeedOverlayManager(
             true
           } else {
             val (screenW, _) = screenBounds()
-            val viewW = overlay.width.takeIf { it > 0 } ?: dp(140)
+            val viewW = overlay.width.takeIf { it > 0 } ?: dp(116)
             if (currentConfig.edgeSnap) {
               val centerX = params.x + viewW / 2
               val leftEdge = dp(12)
@@ -359,10 +369,11 @@ class NetSpeedOverlayManager(
 
   private class SparklineView(context: Context) : View(context) {
     private var samples: List<Pair<Long, Long>> = emptyList()
+    private val density = resources.displayMetrics.density
 
     private val dlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.parseColor("#4ADE80")
-      strokeWidth = 3f
+      strokeWidth = 1.4f * density
       style = Paint.Style.STROKE
       strokeCap = Paint.Cap.ROUND
       strokeJoin = Paint.Join.ROUND
@@ -375,7 +386,7 @@ class NetSpeedOverlayManager(
 
     private val ulPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.parseColor("#4DA3FF")
-      strokeWidth = 2.5f
+      strokeWidth = 1.15f * density
       style = Paint.Style.STROKE
       strokeCap = Paint.Cap.ROUND
       strokeJoin = Paint.Join.ROUND
@@ -383,7 +394,7 @@ class NetSpeedOverlayManager(
 
     private val baseLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       color = Color.parseColor("#2E3340")
-      strokeWidth = 1.5f
+      strokeWidth = 0.8f * density
     }
 
     private val dlPath = Path()
