@@ -125,3 +125,7 @@ type NetSpeedOverlay = {
 - **iOS 画中画渲染优化（参考 `uakihir0/UIPiPDemo` & `Haizs/Nspeed`）**：
   - 将画中画画幅收敛为更紧凑的满幅比例（`400×200` / `340×192` / `280×180`，即 `2.00:1` / `1.77:1` / `1.56:1`），去除内缩双重边框以减少横向与总面积占用，CoreGraphics 绘制双色波形与链路标签并按宽度自适应字号；
   - `AVAudioSession` 默认开启 `.mixWithOthers` 避免打断后台音频。
+
+## 10. 与应用内 `PerfHudOverlay` 的分工
+
+系统级网速浮窗（`NetSpeedOverlay`：Android `SYSTEM_ALERT_WINDOW` / iOS PiP）用于跨 App 后台持续显示网速；应用内性能监视浮窗（`PerfHudOverlay`：iOS `PassThroughWindow` / Android `decorView` 原生透传层）聚焦 App 内部 FPS、掉帧、CPU、内存与异常发光波形诊断，默认关闭零开销。详见 [perf-hud-and-settings-map.md](./perf-hud-and-settings-map.md)。

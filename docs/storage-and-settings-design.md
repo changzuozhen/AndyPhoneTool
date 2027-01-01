@@ -179,6 +179,8 @@
 
 ## 2. 全局设置中心（`/settings`）与图片缓存五档限额
 
+> **架构演进说明**：`src/app/settings.tsx` 已从单文件（3540 行）重构为「脑图式中心辐射总览 + 搜索 + 6 大独立子路由页（`account` / `cull` / `storage` / `monitor` / `appearance` / `diagnostics`）」（539 行），并同步移除了 `modal` 展示模式以避免与 `/tools/net-speed` 相互 `router.push` 产生路由环路。详见 [perf-hud-and-settings-map.md](./perf-hud-and-settings-map.md)。
+
 ### 2.1 模块职责分工
 
 | 模块路径 | 运行约束 | 核心职责 |
