@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +17,7 @@ type DevicectlDevice = {
     marketingName?: string;
     productType?: string;
     deviceType?: string;
+    reality?: string;
   };
   connectionProperties?: { tunnelState?: string };
 };
@@ -48,6 +49,7 @@ export function listPhysicalIosDevices(): IosDevice[] {
       const name = dev.deviceProperties?.name?.trim();
       const udid = hw.udid?.trim();
       if (!name || !udid) continue;
+      if (hw.reality && hw.reality !== 'physical') continue;
       if (dev.connectionProperties?.tunnelState !== 'connected') continue;
 
       const model = hw.marketingName
@@ -64,6 +66,77 @@ export function listPhysicalIosDevices(): IosDevice[] {
   }
 }
 
+export type IosSimulator = {
+  name: string;
+  udid: string;
+  state: string;
+  runtime: string;
+  isIpad: boolean;
+};
+
+type SimctlDeviceEntry = {
+  udid?: string;
+  name?: string;
+  state?: string;
+  isAvailable?: boolean;
+  deviceTypeIdentifier?: string;
+};
+
+/**
+ * 通过 xcrun simctl 列出当前可用的 iOS/iPadOS 模拟器（已启动的排在前面）。
+ */
+export function listIosSimulators(): IosSimulator[] {
+  try {
+    const raw = execFileSync('xcrun', ['simctl', 'list', 'devices', 'available', '--json'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 8_000,
+    });
+    const parsed = JSON.parse(raw) as {
+      devices?: Record<string, SimctlDeviceEntry[]>;
+    };
+    const sims: IosSimulator[] = [];
+    for (const [runtime, entries] of Object.entries(parsed.devices ?? {})) {
+      if (!/SimRuntime\.iOS/i.test(runtime)) continue;
+      for (const dev of entries ?? []) {
+        const udid = dev.udid?.trim();
+        const name = dev.name?.trim();
+        if (!udid || !name || dev.isAvailable === false) continue;
+        sims.push({
+          name,
+          udid,
+          state: dev.state?.trim() ?? 'Unknown',
+          runtime,
+          isIpad: /ipad/i.test(name) || /ipad/i.test(dev.deviceTypeIdentifier ?? ''),
+        });
+      }
+    }
+    sims.sort((a, b) => {
+      const aBoot = a.state === 'Booted' ? 0 : 1;
+      const bBoot = b.state === 'Booted' ? 0 : 1;
+      if (aBoot !== bBoot) return aBoot - bBoot;
+      return a.name.localeCompare(b.name);
+    });
+    return sims;
+  } catch {
+    return [];
+  }
+}
+
+export function resolveIosSimulatorTarget(query?: string): IosSimulator | undefined {
+  const sims = listIosSimulators();
+  if (sims.length === 0) return undefined;
+  const q = query?.trim().toLowerCase();
+  if (!q) {
+    return sims.find((s) => s.state === 'Booted') ?? sims[0];
+  }
+  return (
+    sims.find((s) => s.udid.toLowerCase() === q) ??
+    sims.find((s) => s.name.toLowerCase() === q) ??
+    sims.find((s) => s.name.toLowerCase().includes(q))
+  );
+}
+
 export type IosTargetOptions = {
   simulator?: boolean;
   device?: string;
@@ -75,6 +148,8 @@ export type IosTargetResolution = {
   label: string;
   /** 是否安装到模拟器（影响 Metro 主机名） */
   isSimulator: boolean;
+  /** 解析到的模拟器 UDID（若已确定） */
+  simulatorUdid?: string;
 };
 
 function matchDevice(query: string, devices: IosDevice[]): IosDevice | undefined {
@@ -96,18 +171,46 @@ export function resolveIosRunTarget(
   options?: IosTargetOptions,
 ): IosTargetResolution {
   if (options?.simulator) {
-    return { expoArgs: baseArgs, label: '模拟器', isSimulator: true };
+    const sim = resolveIosSimulatorTarget(options.device);
+    if (options.device && sim) {
+      return {
+        expoArgs: [...baseArgs, '--device', sim.udid],
+        label: `${sim.name}（模拟器 · ${sim.udid}）`,
+        isSimulator: true,
+        simulatorUdid: sim.udid,
+      };
+    }
+    return {
+      expoArgs: baseArgs,
+      label: sim ? `模拟器（${sim.name}）` : '模拟器',
+      isSimulator: true,
+      ...(sim ? { simulatorUdid: sim.udid } : {}),
+    };
   }
 
   const devices = listPhysicalIosDevices();
 
   if (options?.device) {
     const matched = matchDevice(options.device, devices);
-    const udid = matched?.udid ?? options.device;
-    const label = matched ? `${matched.name}（${matched.model}）` : options.device;
+    if (matched) {
+      return {
+        expoArgs: [...baseArgs, '--device', matched.udid],
+        label: `${matched.name}（${matched.model}）`,
+        isSimulator: false,
+      };
+    }
+    const matchedSim = resolveIosSimulatorTarget(options.device);
+    if (matchedSim) {
+      return {
+        expoArgs: [...baseArgs, '--device', matchedSim.udid],
+        label: `${matchedSim.name}（模拟器 · ${matchedSim.udid}）`,
+        isSimulator: true,
+        simulatorUdid: matchedSim.udid,
+      };
+    }
     return {
-      expoArgs: [...baseArgs, '--device', udid],
-      label,
+      expoArgs: [...baseArgs, '--device', options.device],
+      label: options.device,
       isSimulator: false,
     };
   }
@@ -123,10 +226,12 @@ export function resolveIosRunTarget(
     };
   }
 
+  const sim = resolveIosSimulatorTarget();
   return {
     expoArgs: baseArgs,
-    label: '模拟器（未检测到真机）',
+    label: sim ? `模拟器（${sim.name} · 未检测到真机）` : '模拟器（未检测到真机）',
     isSimulator: true,
+    ...(sim ? { simulatorUdid: sim.udid } : {}),
   };
 }
 

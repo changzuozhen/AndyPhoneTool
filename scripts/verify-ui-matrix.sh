@@ -118,24 +118,75 @@ if ! xcrun simctl launch "${DEVICE_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1; then
 fi
 sleep 2
 
-# 兼容 URL 编码调用 andyphonetool://debug-ctl?action=<name>&args=<json>
+APP_DATA_CONTAINER=""
+for _ in $(seq 1 15); do
+  APP_DATA_CONTAINER="$(xcrun simctl get_app_container "${DEVICE_UDID}" "${BUNDLE_ID}" data 2>/dev/null || true)"
+  if [[ -n "${APP_DATA_CONTAINER}" && -d "${APP_DATA_CONTAINER}" ]]; then
+    break
+  fi
+  sleep 0.3
+done
+
+if [[ -z "${APP_DATA_CONTAINER}" || ! -d "${APP_DATA_CONTAINER}" ]]; then
+  echo "错误: 无法获取模拟器应用数据目录 (${BUNDLE_ID})" >&2
+  exit 1
+fi
+
+APP_LOGS_DIR="${APP_DATA_CONTAINER}/Library/Caches/app-logs"
+mkdir -p "${APP_LOGS_DIR}"
+
+CMD_SEQ=0
+# 通过模拟器沙盒 Library/Caches/app-logs/cmd-request.json 信箱投递控制指令（零 simctl openurl，避免 iPadOS 27 系统弹窗）
 open_debug_action() {
   local action="$1"
   local args_json="{}"
   if [[ $# -ge 2 && -n "${2}" ]]; then
     args_json="$2"
   fi
-  local url
-  url="$(python3 - "$action" "$args_json" <<'PY'
-import sys, urllib.parse
-action = sys.argv[1]
-args = sys.argv[2]
-print(f"andyphonetool://debug-ctl?action={urllib.parse.quote(action, safe='')}&args={urllib.parse.quote(args, safe='')}")
+  CMD_SEQ=$((CMD_SEQ + 1))
+  local req_id="matrix-$(date +%s)-${CMD_SEQ}"
+  local req_tmp="${APP_LOGS_DIR}/.cmd-request.json.tmp.$$"
+  local req_file="${APP_LOGS_DIR}/cmd-request.json"
+  local res_file="${APP_LOGS_DIR}/cmd-result.json"
+  echo "  -> mailbox: ${action} ${args_json}"
+  python3 - "$req_id" "$action" "$args_json" "$req_tmp" <<'PY'
+import json, sys, datetime
+req_id, action, raw_args, out_path = sys.argv[1:5]
+args = json.loads(raw_args) if raw_args else {}
+payload = {
+    "id": req_id,
+    "action": action,
+    "args": args,
+    "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
 PY
-)"
-  echo "  -> openurl: ${action} ${args_json}"
-  xcrun simctl openurl "${DEVICE_UDID}" "${url}" >/dev/null 2>&1 || \
-    echo "     警告: openurl 调用失败 (${action})，继续后续步骤。" >&2
+  mv -f "${req_tmp}" "${req_file}"
+
+  local matched=0
+  for _ in $(seq 1 50); do
+    if [[ -f "${res_file}" ]]; then
+      if python3 - "$res_file" "$req_id" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    sys.exit(0 if data.get("id") == sys.argv[2] else 1)
+except Exception:
+    sys.exit(1)
+PY
+      then
+        matched=1
+        break
+      fi
+    fi
+    sleep 0.1
+  done
+
+  if [[ "${matched}" -ne 1 ]]; then
+    echo "     警告: 等待 cmd-result.json 超时 (${action})，继续后续步骤。" >&2
+  fi
 }
 
 # 容错尝试旋转 Simulator 窗口方向（无辅助功能权限时仅提示，不中断）

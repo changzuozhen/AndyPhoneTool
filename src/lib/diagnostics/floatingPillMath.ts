@@ -69,6 +69,14 @@ export function snapPillToHorizontalEdge(
     edge === 'left'
       ? edgeMargin
       : Math.max(edgeMargin, bounds.width - edgeMargin - bounds.pillWidth);
+  // 在 NAS 同步验证页右侧避让「当前连接状态」与「打开设置」按钮区域
+  if (routePath && routePath.includes('nas-sync-probe') && edge === 'right') {
+    const blockedTop = minY + 140;
+    const blockedBottom = minY + 320;
+    if (clampedY >= blockedTop && clampedY <= blockedBottom) {
+      clampedY = Math.min(maxY, blockedBottom + 12);
+    }
+  }
   const span = Math.max(1, maxY - minY);
   const yRatio = Math.min(1, Math.max(0, (clampedY - minY) / span));
   return {

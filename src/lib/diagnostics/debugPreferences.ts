@@ -12,7 +12,7 @@ export interface FloatingDebugPreferences {
 const DEFAULT_PREFS: FloatingDebugPreferences = {
   enabled: true,
   edge: 'right',
-  yRatio: 0.22,
+  yRatio: 0.82,
 };
 
 let currentPrefs: FloatingDebugPreferences = { ...DEFAULT_PREFS };

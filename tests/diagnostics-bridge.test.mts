@@ -159,6 +159,24 @@ test('FloatingPillMath: 位置钳制、左右贴边吸附与光筛滑卡底部�
   assert.equal(restored.edge, 'right');
   assert.equal(restored.x, 390 - 10 - 78);
   assert.ok(restored.y >= 47 + 56);
+
+  // /tools/nas-sync-probe 右侧默认避让「打开设置」按钮所在带宽（minY + 140 .. minY + 320）
+  const ipadBounds = {
+    width: 834,
+    height: 1210,
+    topInset: 24,
+    bottomInset: 20,
+    pillWidth: 78,
+    pillHeight: 32,
+    edgeMargin: 10,
+  };
+  const nasRightLegacyRatio = resolvePillPointFromRatio('right', 0.22, ipadBounds, '/tools/nas-sync-probe');
+  assert.equal(nasRightLegacyRatio.edge, 'right');
+  assert.ok(nasRightLegacyRatio.y > 24 + 56 + 320);
+
+  const nasRightDefaultRatio = resolvePillPointFromRatio('right', 0.82, ipadBounds, '/tools/nas-sync-probe');
+  assert.equal(nasRightDefaultRatio.edge, 'right');
+  assert.ok(nasRightDefaultRatio.y > 24 + 56 + 320);
 });
 
 test('aptool diag parser: JSONL 去重合并、mark 锚点查找、通道异常汇总与快照差异分析', () => {

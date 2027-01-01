@@ -1,5 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { cancel, confirm, isCancel, select } from '@clack/prompts';
@@ -17,6 +26,7 @@ import {
   detectAppleSiliconMacDestination,
   listPhysicalIosDevices,
   resolveIosRunTarget,
+  resolveIosSimulatorTarget,
   printIosTargetHint,
   getMetroEnvForIosTarget,
   IOS_METRO_HINT,
@@ -522,6 +532,79 @@ export async function buildIos(
         targetMode: options?.primaryDebugIcon ? 'primary' : 'auto',
       },
       async () => {
+        // Release 模拟器包改走 build-only + simctl install/launch，避免 expo run:ios 调用 simctl openurl 带 __expo_url 触发 iPadOS 27 系统弹窗
+        if (variant === 'release' && target.isSimulator) {
+          const simUdid = target.simulatorUdid ?? resolveIosSimulatorTarget()?.udid;
+          if (!simUdid) {
+            throw new Error('未检测到可用的 iOS 模拟器，请先在 Xcode 中安装或创建 iOS Simulator');
+          }
+          const tempOutDir = mkdtempSync(join(tmpdir(), 'aptool-ios-sim-'));
+          try {
+            await runWithSteps({
+              cwd: root,
+              longTask: false,
+              taskTitle: `iOS ${configuration}`,
+              steps: [
+                {
+                  title: `构建模拟器离线包 → ${target.label}`,
+                  command: 'npx',
+                  args: [
+                    'expo',
+                    'run:ios',
+                    '--configuration',
+                    'Release',
+                    '--no-bundler',
+                    '--device',
+                    'generic',
+                    '--output',
+                    tempOutDir,
+                  ],
+                  env: {
+                    ...metroEnv,
+                    EXPO_PUBLIC_APTOOL_BUILD_INFO: JSON.stringify(metadata),
+                  },
+                },
+              ],
+            });
+
+            const preferredApp = join(tempOutDir, 'AndyPhoneTool.app');
+            const discoveredApp = existsSync(preferredApp)
+              ? preferredApp
+              : readdirSync(tempOutDir)
+                  .filter((entry) => entry.endsWith('.app'))
+                  .map((entry) => join(tempOutDir, entry))[0];
+            if (!discoveredApp || !existsSync(discoveredApp)) {
+              throw new Error(`未在构建输出目录找到 .app 产物: ${tempOutDir}`);
+            }
+
+            try {
+              execFileSync('xcrun', ['simctl', 'boot', simUdid], { stdio: 'ignore' });
+            } catch {
+              // 模拟器已启动时会返回非零，忽略继续等待 bootstatus
+            }
+            execFileSync('xcrun', ['simctl', 'bootstatus', simUdid, '-b'], { stdio: 'inherit' });
+            try {
+              execFileSync('open', ['-a', 'Simulator'], { stdio: 'ignore' });
+            } catch {
+              // 非阻塞打开 Simulator 窗口
+            }
+            try {
+              execFileSync('xcrun', ['simctl', 'terminate', simUdid, metadata.bundleId], {
+                stdio: 'ignore',
+              });
+            } catch {
+              // 应用尚未运行时忽略
+            }
+            execFileSync('xcrun', ['simctl', 'install', simUdid, discoveredApp], { stdio: 'inherit' });
+            execFileSync('xcrun', ['simctl', 'launch', simUdid, metadata.bundleId], {
+              stdio: 'inherit',
+            });
+          } finally {
+            rmSync(tempOutDir, { recursive: true, force: true });
+          }
+          return;
+        }
+
         await runWithSteps({
           cwd: root,
           longTask: false,

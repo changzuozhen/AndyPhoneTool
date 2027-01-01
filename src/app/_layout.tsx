@@ -33,6 +33,9 @@ import {
   handleIncomingDebugControlUrl,
   initDebugBridge,
   persistLatestDebugSnapshot,
+  pollMailboxCommandOnce,
+  startMailboxPollingIfEligible,
+  stopMailboxPolling,
   updateDebugAppContext,
 } from '@/lib/diagnostics/debugBridgeRuntime';
 import { isDebugControlUrl } from '@/lib/diagnostics/debugRegistryLogic';
@@ -65,11 +68,14 @@ function AppDiagnosticsObserver() {
 
   useEffect(() => {
     initDebugBridge();
+    void pollMailboxCommandOnce();
+    startMailboxPollingIfEligible();
     void loadStorageCachePolicy();
     void hydratePerfMonitorPreferences();
     const disposeAutoSync = initGlobalNasAutoSyncRuntime();
     void triggerGlobalNasAutoPullCheck('app_startup');
     return () => {
+      stopMailboxPolling();
       disposeAutoSync();
     };
   }, []);
@@ -107,6 +113,12 @@ function AppDiagnosticsObserver() {
       logLifecycleEvent('lifecycle.app_state', `应用状态变更：${prevState} -> ${nextState}`, {
         meta: { from: prevState, to: nextState, path: prevPathRef.current },
       });
+      if (nextState === 'active') {
+        startMailboxPollingIfEligible();
+        void pollMailboxCommandOnce();
+      } else {
+        stopMailboxPolling();
+      }
       if (prevState !== 'active' && nextState === 'active') {
         void triggerGlobalNasAutoPullCheck('app_foreground', { minIntervalMs: 6_000 });
       } else if (nextState === 'background') {

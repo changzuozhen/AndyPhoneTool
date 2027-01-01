@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -13,7 +14,12 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { collectDebugIconMetadata } from '../debug-icon/index.js';
-import { getMetroEnvForIosTarget, listPhysicalIosDevices } from '../ios-devices.js';
+import {
+  getMetroEnvForIosTarget,
+  listIosSimulators,
+  listPhysicalIosDevices,
+  resolveIosSimulatorTarget,
+} from '../ios-devices.js';
 import { findProjectRoot, loadEnvLocal } from '../project.js';
 import {
   type DiagCmdResult,
@@ -36,6 +42,7 @@ export interface ResolvedDiagTarget {
   deviceName: string;
   primaryAppId: string;
   fallbackAppIds: string[];
+  isSimulator?: boolean;
   adbPath?: string;
 }
 
@@ -156,13 +163,40 @@ export function resolveDiagDeviceTarget(options?: DiagTargetOptions): ResolvedDi
       };
     }
 
+    if (query) {
+      const matchedSim = resolveIosSimulatorTarget(options?.device);
+      if (matchedSim) {
+        return {
+          platform: 'ios',
+          deviceId: matchedSim.udid,
+          deviceName: matchedSim.name,
+          primaryAppId: iosPrimaryId,
+          fallbackAppIds: iosFallbacks,
+          isSimulator: true,
+        };
+      }
+    }
+
     if (forcePlatform === 'ios') {
+      const bootedSim = !query
+        ? listIosSimulators().find((s) => s.state === 'Booted')
+        : undefined;
+      if (bootedSim) {
+        return {
+          platform: 'ios',
+          deviceId: bootedSim.udid,
+          deviceName: bootedSim.name,
+          primaryAppId: iosPrimaryId,
+          fallbackAppIds: iosFallbacks,
+          isSimulator: true,
+        };
+      }
       if (query && iosDevices.length > 0) {
         throw new Error(
-          `未找到匹配的 iOS 真机 "${options?.device}"，已连接：${iosDevices.map((d) => `${d.name} (${d.udid})`).join(', ')}`
+          `未找到匹配的 iOS 设备 "${options?.device}"，已连接真机：${iosDevices.map((d) => `${d.name} (${d.udid})`).join(', ')}`
         );
       }
-      throw new Error('未检测到已连接的物理 iOS 设备（xcrun devicectl list devices 无在线真机）');
+      throw new Error('未检测到已连接的物理 iOS 设备或已启动的 iOS 模拟器');
     }
   }
 
@@ -188,7 +222,21 @@ export function resolveDiagDeviceTarget(options?: DiagTargetOptions): ResolvedDi
     };
   }
 
-  throw new Error('未检测到在线的物理 iOS 或 Android 设备（请确认 USB 已连接且已信任此电脑）');
+  if (forcePlatform !== 'android' && !query) {
+    const bootedSim = listIosSimulators().find((s) => s.state === 'Booted');
+    if (bootedSim) {
+      return {
+        platform: 'ios',
+        deviceId: bootedSim.udid,
+        deviceName: bootedSim.name,
+        primaryAppId: iosPrimaryId,
+        fallbackAppIds: iosFallbacks,
+        isSimulator: true,
+      };
+    }
+  }
+
+  throw new Error('未检测到在线的物理 iOS/Android 设备或已启动的 iOS 模拟器');
 }
 
 function findExtractedAppLogsRoot(baseDir: string): string {
@@ -217,6 +265,34 @@ function readJsonIfExists<T>(filePath: string): T | null {
   }
 }
 
+function resolveSimulatorAppLogsDir(options: {
+  udid: string;
+  appIds: string[];
+  create?: boolean;
+}): { resolvedAppId: string; logsDir: string } | null {
+  for (const appId of options.appIds) {
+    try {
+      const container = execFileSync(
+        'xcrun',
+        ['simctl', 'get_app_container', options.udid, appId, 'data'],
+        { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 8_000 }
+      ).trim();
+      if (!container) continue;
+      const logsDir = join(container, 'Library', 'Caches', 'app-logs');
+      if (options.create) {
+        mkdirSync(logsDir, { recursive: true });
+        return { resolvedAppId: appId, logsDir };
+      }
+      if (existsSync(logsDir)) {
+        return { resolvedAppId: appId, logsDir };
+      }
+    } catch {
+      // 尝试下一个备选 Bundle ID
+    }
+  }
+  return null;
+}
+
 export function pullAppLogsFromDevice(options: {
   target: ResolvedDiagTarget;
   destDir?: string;
@@ -228,9 +304,20 @@ export function pullAppLogsFromDevice(options: {
   let resolvedAppId = target.primaryAppId;
   let lastError: unknown = null;
   let pullSucceeded = false;
+  let directExtractedDir: string | null = null;
 
   try {
-    if (target.platform === 'ios') {
+    if (target.platform === 'ios' && target.isSimulator) {
+      const simLogs = resolveSimulatorAppLogsDir({
+        udid: target.deviceId,
+        appIds,
+      });
+      if (simLogs) {
+        resolvedAppId = simLogs.resolvedAppId;
+        directExtractedDir = simLogs.logsDir;
+        pullSucceeded = true;
+      }
+    } else if (target.platform === 'ios') {
       for (const appId of appIds) {
         try {
           execFileSync(
@@ -286,7 +373,7 @@ export function pullAppLogsFromDevice(options: {
       );
     }
 
-    const extractedDir = findExtractedAppLogsRoot(tempDir);
+    const extractedDir = directExtractedDir ?? findExtractedAppLogsRoot(tempDir);
     const copiedFiles: string[] = [];
     if (options.destDir) {
       mkdirSync(options.destDir, { recursive: true });
@@ -335,6 +422,16 @@ export function pushDebugControlWake(options: {
 }): { ok: boolean; error?: string } {
   const { target, appId, controlUrl } = options;
   try {
+    if (target.platform === 'ios' && target.isSimulator) {
+      // 模拟器禁止使用 simctl openurl（iPadOS 27 会触发系统确认弹窗），改用 simctl launch + cmd-request.json 信箱轮询
+      execFileSync('xcrun', ['simctl', 'launch', target.deviceId, appId], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      return { ok: true };
+    }
+
     if (target.platform === 'ios') {
       execFileSync(
         'xcrun',
@@ -378,6 +475,22 @@ function pushFileToAppLogs(options: {
   remoteFilename: string;
 }): void {
   const { target, appId, localFilePath, remoteFilename } = options;
+  if (target.platform === 'ios' && target.isSimulator) {
+    const resolved = resolveSimulatorAppLogsDir({
+      udid: target.deviceId,
+      appIds: [appId, target.primaryAppId, ...target.fallbackAppIds],
+      create: true,
+    });
+    if (!resolved) {
+      throw new Error(`未在模拟器 ${target.deviceName} 中找到已安装的 ${appId} 数据容器`);
+    }
+    const tmpDest = join(resolved.logsDir, `.${remoteFilename}.tmp-${process.pid}`);
+    const finalDest = join(resolved.logsDir, remoteFilename);
+    copyFileSync(localFilePath, tmpDest);
+    renameSync(tmpDest, finalDest);
+    return;
+  }
+
   if (target.platform === 'ios') {
     try {
       execFileSync(
@@ -517,8 +630,9 @@ export async function sendDiagCommandViaL1(options: {
     }
 
     const deadline = Date.now() + timeoutMs;
+    const pollIntervalMs = target.isSimulator ? 250 : 650;
     while (Date.now() < deadline) {
-      await sleepMs(650);
+      await sleepMs(pollIntervalMs);
       try {
         const pulled = pullAppLogsFromDevice({ target });
         resolvedAppId = pulled.resolvedAppId;
@@ -567,7 +681,7 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
   mode: 'l2-live' | 'l1-poll';
 }> {
   const token = Math.random().toString(36).slice(2, 10);
-  const lanIp = getMetroEnvForIosTarget(false).REACT_NATIVE_PACKAGER_HOSTNAME;
+  const lanIp = getMetroEnvForIosTarget(Boolean(options.target.isSimulator)).REACT_NATIVE_PACKAGER_HOSTNAME;
   let connected = false;
   let stopped = false;
 
@@ -677,6 +791,36 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
 
     const wakeUrl = `andyphonetool://debug-ctl?action=bridge.connect&server=${encodeURIComponent(serverUrl)}&token=${encodeURIComponent(token)}`;
     options.onStatus?.(`启动 L2 Live Server (${serverUrl})，正在唤醒设备连接...`);
+    if (options.target.isSimulator) {
+      const tempDir = mkdtempSync(join(tmpdir(), 'aptool-diag-live-'));
+      try {
+        const reqPath = join(tempDir, 'cmd-request.json');
+        writeFileSync(
+          reqPath,
+          JSON.stringify(
+            {
+              id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              action: 'bridge.connect',
+              args: { serverUrl, token },
+              createdAt: new Date().toISOString(),
+            },
+            null,
+            2
+          ),
+          'utf8'
+        );
+        pushFileToAppLogs({
+          target: options.target,
+          appId: options.target.primaryAppId,
+          localFilePath: reqPath,
+          remoteFilename: 'cmd-request.json',
+        });
+      } catch {
+        // 忽略前置写入异常
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
     const wake = pushDebugControlWake({
       target: options.target,
       appId: options.target.primaryAppId,

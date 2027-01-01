@@ -1,3 +1,4 @@
+import * as Device from 'expo-device';
 import { File } from 'expo-file-system';
 import { AppState, Platform } from 'react-native';
 
@@ -104,6 +105,9 @@ let nasSnapshotCache: NasSnapshotCache = {
 
 const handledControlIds = new Set<string>();
 let initialized = false;
+let mailboxPollTimer: ReturnType<typeof setInterval> | null = null;
+let mailboxInFlight = false;
+let lastCorruptMailboxRaw: string | null = null;
 
 export function updateDebugAppContext(patch: {
   pathname?: string;
@@ -582,6 +586,131 @@ function rememberControlId(id: string | undefined): boolean {
   return true;
 }
 
+async function consumeMailboxRequestFile(options?: {
+  fallbackId?: string;
+  fallbackAction?: string;
+  writeMissingError?: boolean;
+}): Promise<boolean> {
+  if (Platform.OS === 'web') return false;
+  const dir = getAppLogsDirectory();
+  const reqFile = new File(dir, 'cmd-request.json');
+  if (!reqFile.exists) {
+    lastCorruptMailboxRaw = null;
+    if (options?.writeMissingError) {
+      writeMailboxResult({
+        id: options.fallbackId ?? 'mailbox-missing',
+        action: options.fallbackAction ?? 'unknown',
+        ok: false,
+        error: 'cmd-request.json 不存在',
+      });
+    }
+    return false;
+  }
+
+  const rawReq = await reqFile.text();
+  let req: {
+    id?: string;
+    action?: string;
+    args?: DebugActionArgs;
+  };
+  try {
+    req = JSON.parse(rawReq) as {
+      id?: string;
+      action?: string;
+      args?: DebugActionArgs;
+    };
+    lastCorruptMailboxRaw = null;
+  } catch (err) {
+    // 若宿主机正在非原子写入，保留一次重试机会；连续两次读到相同损坏内容再清理
+    if (lastCorruptMailboxRaw !== rawReq) {
+      lastCorruptMailboxRaw = rawReq;
+      return false;
+    }
+    lastCorruptMailboxRaw = null;
+    try {
+      reqFile.delete();
+    } catch {
+      // 忽略删除异常
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (options?.fallbackId) {
+      writeMailboxResult({
+        id: options.fallbackId,
+        action: options.fallbackAction ?? 'unknown',
+        ok: false,
+        error: `cmd-request.json 解析失败: ${msg}`,
+      });
+    }
+    return true;
+  }
+
+  const reqId = req.id || options?.fallbackId || `cmd-${Date.now()}`;
+  const actionName = req.action || options?.fallbackAction || '';
+
+  // 先删除请求文件再执行，避免重入或误删并发写入的新指令
+  try {
+    reqFile.delete();
+  } catch {
+    // 忽略删除异常
+  }
+
+  if (req.id && req.id !== options?.fallbackId && !rememberControlId(req.id)) {
+    return true;
+  }
+
+  if (!actionName) {
+    writeMailboxResult({
+      id: reqId,
+      action: '',
+      ok: false,
+      error: 'cmd-request.json 缺少 action 字段',
+    });
+    return true;
+  }
+
+  const outcome = await executeRegisteredAndPersist(actionName, req.args);
+  writeMailboxResult({
+    id: reqId,
+    action: actionName,
+    ok: outcome.ok,
+    ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
+    elapsedMs: outcome.elapsedMs,
+  });
+  return true;
+}
+
+export async function pollMailboxCommandOnce(): Promise<boolean> {
+  if (Platform.OS === 'web' || mailboxInFlight) return false;
+  mailboxInFlight = true;
+  try {
+    initDebugBridge();
+    return await consumeMailboxRequestFile();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logErrorEvent('debug.ctl.failed', `轮询 cmd-request.json 失败: ${msg}`);
+    return false;
+  } finally {
+    mailboxInFlight = false;
+  }
+}
+
+export function startMailboxPollingIfEligible(): void {
+  if (Platform.OS === 'web') return;
+  // 仅模拟器/仿真器开启前景定时轮询，避免真机产生额外磁盘/电量开销
+  if (Device.isDevice !== false) return;
+  if (AppState.currentState !== 'active') return;
+  if (mailboxPollTimer) return;
+  mailboxPollTimer = setInterval(() => {
+    void pollMailboxCommandOnce();
+  }, 350);
+}
+
+export function stopMailboxPolling(): void {
+  if (!mailboxPollTimer) return;
+  clearInterval(mailboxPollTimer);
+  mailboxPollTimer = null;
+}
+
 export async function handleIncomingDebugControlUrl(rawUrl: string): Promise<boolean> {
   initDebugBridge();
   const parsed = parseDebugControlUrl(rawUrl);
@@ -592,43 +721,14 @@ export async function handleIncomingDebugControlUrl(rawUrl: string): Promise<boo
 
   try {
     if (parsed.mailbox && Platform.OS !== 'web') {
-      const dir = getAppLogsDirectory();
-      const reqFile = new File(dir, 'cmd-request.json');
-      if (!reqFile.exists) {
-        writeMailboxResult({
-          id: parsed.id ?? 'mailbox-missing',
-          action: parsed.action ?? 'unknown',
-          ok: false,
-          error: 'cmd-request.json 不存在',
-        });
-        return true;
-      }
-      const rawReq = await reqFile.text();
-      const req = JSON.parse(rawReq) as {
-        id?: string;
-        action?: string;
-        args?: DebugActionArgs;
-      };
-      const reqId = req.id || parsed.id || `cmd-${Date.now()}`;
-      const actionName = req.action || parsed.action || '';
-      if (!actionName) {
-        writeMailboxResult({
-          id: reqId,
-          action: '',
-          ok: false,
-          error: 'cmd-request.json 缺少 action 字段',
-        });
-        return true;
-      }
-      const outcome = await executeRegisteredAndPersist(actionName, req.args);
-      writeMailboxResult({
-        id: reqId,
-        action: actionName,
-        ok: outcome.ok,
-        ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
-        elapsedMs: outcome.elapsedMs,
+      const handled = await consumeMailboxRequestFile({
+        fallbackId: parsed.id,
+        fallbackAction: parsed.action,
+        writeMissingError: !parsed.action,
       });
-      return true;
+      if (handled || !parsed.action) {
+        return true;
+      }
     }
 
     if (parsed.action) {
