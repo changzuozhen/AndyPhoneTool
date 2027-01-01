@@ -439,3 +439,35 @@ export interface FaceDetectionResult {
 - **拉取/推送时机与内存 `mtime` 缓存**：`src/lib/photo-cull/nasCullSyncRuntime.ts` 维护按 `${serverKey}::${fileName}` 隔离的 `mtime` 缓存，仅下载变更分片。`src/app/tools/photo-cull.tsx` 在初始水合完成、回前台（≥8s 节流）及进入 NAS 滑卡台时静默拉取；在滑卡书签变更（6s 防抖）、退出 `deck -> home`、预设增删改置顶及退后台时异步推送（离线或 `105/402` 权限不足静默跳过不阻断手势）。
 - **自动跳转最新进度 + 一键撤回**：若远端同 `scopeKey` 分片的 `updatedAt` 新于本机对比基准且解析位置不同（`resolveAutoJumpDecision` 复用 `resolveResumeDeckIndex` 三级游标解析），自动跳转至 `targetIndex` 并在滑卡台顶部弹出 10s 可关闭浮条（`已自动同步至 <设备名> 最新进度（第 X / Y 张）` + **`撤回原位置`** 按钮）。
 - **跨端扫码接续入口**：整理台数据源切换条下方提供 `跨端扫码同步` 与 `扫码接续` 快捷入口，拉起 `<DeviceHandoffModal />` 完成局域网免密直传（L2 `AES-256-GCM`）或离线 6 位口令单码（L1 `PBKDF2`），接收端独立签发新 `_sid` 并即时刷新本机预设、范围与云端分片。
+
+---
+
+## 10. 画布显示与布局定制（`DeckDisplayConfig` / `DeckDisplaySheet`）
+
+为兼顾沉浸看图与专业审片，滑卡台支持通过纯模型 `src/lib/photo-cull/deckDisplayModel.ts` 与轻量抽屉 `src/components/photo-cull/DeckDisplaySheet.tsx` 实时定制画布填充、宽度、浮层与工具栏密度，配置持久化于 `AsyncStorage` 键 **`andyphonetool.photo_cull.deck_display_v1`**（并与 `andyphonetool.photo_cull.pin_exif_hud.v1` 保持 `showExifHud` 双向镜像同步）：
+
+- **三档图片填充模式（`imageFit`）**：
+  - `contain`（**完整原图**，默认）：保留全画幅比例不裁切；
+  - `cover`（**铺满裁切**）：铺满画布并居中裁切溢出边缘；
+  - `smart`（**同向自动**）：仅当图片与画布同向（横对横 / 竖对竖）且 `cover` 裁切损失 `≤ 18%` 时自动铺满，否则回退 `contain`。
+  - 进入「追脸验焦」巡检态时自动强制回退 `contain`，确保五官与眼部框定位准确。
+- **两档画布宽度（`stageWidthMode`）**：
+  - `full`（**贴边全宽**，默认）：移除宽屏 `maxWidth` 限制，`stageSideInset = 0` 且卡片无边框直角贴边，最大化可视面积；
+  - `framed`（**卡片留边**）：保持宽屏居中 `photoStageMaxWidth` 与 `10pt` 左右留边圆角画框。
+- **黑边半透明悬浮 HUD（`floatOverlaysInStage`，默认 `true`）**：
+  - 接续横幅（`showResumeBanner`）、跨端自动跳转提示（`showCloudAutoJumpToast`）与常驻 EXIF 参数条（`showExifHud`）改为半透明深色胶囊（`rgba(11, 13, 18, 0.74–0.78)`）绝对定位叠入 `deckStage` 上/下黑边，零额外纵向高度挤压；同步透传 `topOverlayInset` / `bottomOverlayInset` 给 `SwipeDeckCard` 并自动上移 `FaceInspectFloatingPill`（`bottom: 46`），确保与 EXIF 参数条互不遮挡。
+  - 关闭后回退为画布外上下堆叠布局（兼容传统视图）。
+- **精简顶栏与工具栏密度**：
+  - **顶栏（`topBarMode`）**：默认 `compact`，仅保留返回、标题、进度胶囊与新增 **`options-outline`「显示与布局」按钮**（原 `?` 手势说明已收纳至抽屉内）；`modeChip`、未锁定的 `zoomLockPill` 与健康 `cloudSyncPill` 下沉至抽屉，但**同步中/待重试/待上云**及**已锁定倍率/追脸锁**仍自动浮现于顶栏避免隐藏关键状态。
+  - **胶片条（`filmstripMode`）**：支持 `always`（始终，默认）/ `burst_only`（仅连拍）/ `hidden`（隐藏）。
+  - **底部操作栏（`actionDockMode`）**：支持 `full`（完整图文，默认）/ `icons_only`（紧凑图标，隐藏图标下文字保留无障碍标签）/ `hidden`（纯手势，右下角保留轻量 `已标 N` 浮标用于 1 键打开退出或同步抽屉）。
+  - **信息开关与兜底**：`showFacePill` 控制人脸闭眼胶囊，`showCardBadges` 控制画布角标，`showMetaFooter` 控制底部文件信息行（隐藏时若存在历史动作，左下角保留轻量 `撤回` 浮标确保撤销始终可达），`localAlbumDockDefaultOpen` 控制本机相册快捷坞默认展开态。
+- **三大内置预设**（修改任一细项自动重算为 `custom`）：
+
+| 预设 | `imageFit` | `stageWidthMode` | `floatOverlaysInStage` | `topBarMode` | `showExifHud` | `showMetaFooter` | `filmstripMode` | `actionDockMode` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **均衡审片（`balanced`，默认）** | `contain` | `full` | `true` | `compact` | `false` | `true` | `always` | `full` |
+| **沉浸看图（`immersive`）** | `smart` | `full` | `true` | `compact` | `false` | `false` | `burst_only` | `icons_only` |
+| **专业全显（`professional`）** | `contain` | `framed` | `false` | `full` | `true` | `true` | `always` | `full` |
+
+- **实时预览抽屉（`<DeckDisplaySheet />`）**：采用较轻半透明遮罩（`rgba(0,0,0,0.35)`），调整任一选项时背后画布即时响应；iPad 宽屏以底部居中浮动圆角卡片展示（`maxWidth: 520`）。从抽屉内打开手势说明时会先收起本抽屉再弹出 `CullGestureGuideOverlay`，避免 iOS 双 Modal 冲突。

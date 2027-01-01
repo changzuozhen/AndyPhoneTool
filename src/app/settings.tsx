@@ -54,6 +54,20 @@ import {
   usePerfMonitorPreferences,
 } from '@/lib/diagnostics/perfMonitorPrefs';
 import {
+  DECK_LAYOUT_PRESET_LABELS,
+  DEFAULT_DECK_DISPLAY_CONFIG,
+  applyDeckLayoutPreset,
+  formatDeckDisplaySummary,
+  patchDeckDisplayConfig,
+  type DeckActionDockMode,
+  type DeckDisplayConfig,
+  type DeckFilmstripMode,
+  type DeckImageFitMode,
+  type DeckStageWidthMode,
+  type DeckTopBarMode,
+  type NamedDeckLayoutPresetId,
+} from '@/lib/photo-cull/deckDisplayModel';
+import {
   enforceImageCacheQuotaAsync,
   getCachedQuickImageCacheUsage,
   measureQuickImageCacheUsageAsync,
@@ -69,10 +83,12 @@ import {
   parseCustomQuotaMbInput,
 } from '@/lib/settings/settingsModel';
 import {
+  loadDeckDisplayConfig,
   loadGlobalPhotoCullUiPrefs,
   patchGlobalPhotoCullPrefs,
   resetGlobalPhotoCullGestureGuide,
-  setGlobalPinnedExifHud,
+  saveDeckDisplayConfig,
+  subscribeDeckDisplayConfig,
   subscribeGlobalPhotoCullUiPrefs,
   type GlobalPhotoCullUiPrefs,
 } from '@/lib/settings/settingsSync';
@@ -157,6 +173,40 @@ const NAS_SPACE_OPTIONS: readonly { value: SynologyPhotosSpace; label: string }[
   { value: 'personal', label: '个人空间' },
 ];
 
+const DECK_PRESET_OPTIONS: readonly NamedDeckLayoutPresetId[] = [
+  'immersive',
+  'balanced',
+  'professional',
+];
+
+const DECK_IMAGE_FIT_OPTIONS: readonly { value: DeckImageFitMode; label: string }[] = [
+  { value: 'contain', label: '完整原图' },
+  { value: 'cover', label: '铺满裁切' },
+  { value: 'smart', label: '同向自动' },
+];
+
+const DECK_STAGE_WIDTH_OPTIONS: readonly { value: DeckStageWidthMode; label: string }[] = [
+  { value: 'full', label: '贴边全宽' },
+  { value: 'framed', label: '居中画框' },
+];
+
+const DECK_TOP_BAR_OPTIONS: readonly { value: DeckTopBarMode; label: string }[] = [
+  { value: 'compact', label: '精简' },
+  { value: 'full', label: '完整' },
+];
+
+const DECK_FILMSTRIP_OPTIONS: readonly { value: DeckFilmstripMode; label: string }[] = [
+  { value: 'always', label: '始终' },
+  { value: 'burst_only', label: '仅连拍' },
+  { value: 'hidden', label: '隐藏' },
+];
+
+const DECK_ACTION_DOCK_OPTIONS: readonly { value: DeckActionDockMode; label: string }[] = [
+  { value: 'full', label: '完整图文' },
+  { value: 'icons_only', label: '紧凑图标' },
+  { value: 'hidden', label: '纯手势' },
+];
+
 const OVERLAY_STYLE_OPTIONS: readonly { value: OverlayDisplayStyle; label: string }[] = [
   { value: 'sparkline', label: '波形灵动窗' },
   { value: 'compact', label: '紧凑双项' },
@@ -237,6 +287,11 @@ export default function GlobalSettingsScreen() {
     pinnedExifHud: false,
     faceGuideSeen: false,
   });
+  const [deckDisplay, setDeckDisplay] = useState<DeckDisplayConfig>(
+    DEFAULT_DECK_DISPLAY_CONFIG,
+  );
+  const deckDisplayRef = useRef<DeckDisplayConfig>(DEFAULT_DECK_DISPLAY_CONFIG);
+  const [deckDisplayExpanded, setDeckDisplayExpanded] = useState(false);
 
   // Section 4: Net speed overlay prefs
   const [overlayPrefs, setOverlayPrefs] = useState<OverlayConfig>(DEFAULT_OVERLAY_PREFS);
@@ -300,11 +355,17 @@ export default function GlobalSettingsScreen() {
     return next;
   }, []);
 
+  const applyDeckDisplayState = useCallback((next: DeckDisplayConfig) => {
+    deckDisplayRef.current = next;
+    setDeckDisplay(next);
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    const [policy, nas, cullUi, overlay, hub, usage] = await Promise.all([
+    const [policy, nas, cullUi, nextDeckDisplay, overlay, hub, usage] = await Promise.all([
       loadStorageCachePolicy().catch(() => null),
       inspectNasSharedCredentialStatus().catch(() => null),
       loadGlobalPhotoCullUiPrefs().catch(() => null),
+      loadDeckDisplayConfig().catch(() => null),
       loadOverlayPrefs().catch(() => null),
       loadToolHubPreferences().catch(() => null),
       measureQuickImageCacheUsageAsync({ maxAgeMs: 10_000 }).catch(() => null),
@@ -316,10 +377,11 @@ export default function GlobalSettingsScreen() {
     }
     if (nas) setNasStatus(nas);
     if (cullUi) setPhotoCullUi(cullUi);
+    if (nextDeckDisplay) applyDeckDisplayState(nextDeckDisplay);
     if (overlay) setOverlayPrefs(overlay);
     if (hub) setToolHubPrefs(hub);
     if (usage) setCacheUsage(usage);
-  }, []);
+  }, [applyDeckDisplayState]);
 
   // 订阅跨页面同源变更
   useEffect(() => {
@@ -334,6 +396,9 @@ export default function GlobalSettingsScreen() {
     const unsubCull = subscribeGlobalPhotoCullUiPrefs((next) => {
       if (isMountedRef.current) setPhotoCullUi(next);
     });
+    const unsubDeckDisplay = subscribeDeckDisplayConfig((next) => {
+      if (isMountedRef.current) applyDeckDisplayState(next);
+    });
     const unsubOverlay = subscribeOverlayPrefs((next) => {
       if (isMountedRef.current) setOverlayPrefs(next);
     });
@@ -345,10 +410,11 @@ export default function GlobalSettingsScreen() {
       unsubPolicy();
       unsubNas();
       unsubCull();
+      unsubDeckDisplay();
       unsubOverlay();
       unsubHub();
     };
-  }, [refreshNasStatus]);
+  }, [applyDeckDisplayState, refreshNasStatus]);
 
   useFocusEffect(
     useCallback(() => {
@@ -598,14 +664,56 @@ export default function GlobalSettingsScreen() {
     [haptic, showBanner],
   );
 
+  const handleSelectDeckPreset = useCallback(
+    async (presetId: NamedDeckLayoutPresetId) => {
+      haptic('selection');
+      const next = applyDeckLayoutPreset(presetId, deckDisplayRef.current);
+      applyDeckDisplayState(next);
+      setPhotoCullUi((prev) => ({ ...prev, pinnedExifHud: next.showExifHud }));
+      try {
+        const saved = await saveDeckDisplayConfig(next);
+        if (isMountedRef.current) {
+          applyDeckDisplayState(saved);
+          setPhotoCullUi((prev) => ({ ...prev, pinnedExifHud: saved.showExifHud }));
+        }
+        showBanner('success', `审片显示预设已切换为「${DECK_LAYOUT_PRESET_LABELS[presetId]}」`);
+      } catch {
+        showBanner('danger', '保存审片显示与布局失败');
+      }
+    },
+    [applyDeckDisplayState, haptic, showBanner],
+  );
+
+  const handlePatchDeckDisplay = useCallback(
+    async (patch: Partial<DeckDisplayConfig>, feedback?: string) => {
+      haptic('selection');
+      const next = patchDeckDisplayConfig(deckDisplayRef.current, patch);
+      applyDeckDisplayState(next);
+      if (patch.showExifHud !== undefined) {
+        setPhotoCullUi((prev) => ({ ...prev, pinnedExifHud: next.showExifHud }));
+      }
+      try {
+        const saved = await saveDeckDisplayConfig(next);
+        if (isMountedRef.current) {
+          applyDeckDisplayState(saved);
+          setPhotoCullUi((prev) => ({ ...prev, pinnedExifHud: saved.showExifHud }));
+        }
+        if (feedback) showBanner('success', feedback);
+      } catch {
+        showBanner('danger', '保存审片显示与布局失败');
+      }
+    },
+    [applyDeckDisplayState, haptic, showBanner],
+  );
+
   const handleTogglePinnedExif = useCallback(
     async (value: boolean) => {
-      haptic('selection');
-      setPhotoCullUi((prev) => ({ ...prev, pinnedExifHud: value }));
-      await setGlobalPinnedExifHud(value);
-      showBanner('success', value ? '已开启常驻顶部 EXIF 参数条' : '已关闭常驻顶部 EXIF 参数条');
+      await handlePatchDeckDisplay(
+        { showExifHud: value },
+        value ? '已开启常驻顶部 EXIF 参数条' : '已关闭常驻顶部 EXIF 参数条',
+      );
     },
-    [haptic, showBanner],
+    [handlePatchDeckDisplay],
   );
 
   const handleResetGestureGuide = useCallback(async () => {
@@ -1354,6 +1462,323 @@ export default function GlobalSettingsScreen() {
 
                 <View style={styles.divider} />
 
+                {/* 可折叠二级设置：审片显示与布局 */}
+                <View style={styles.deckSubCard}>
+                  <View style={styles.deckSubHeader}>
+                    <View style={styles.deckSubTitleCol}>
+                      <View style={styles.deckSubTitleRow}>
+                        <Text style={styles.deckSubTitle}>审片显示与布局</Text>
+                        {deckDisplay.presetId === 'custom' ? (
+                          <View style={styles.deckCustomBadge}>
+                            <Text style={styles.deckCustomBadgeText}>自定义</Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      <Text style={styles.deckSubSummary} numberOfLines={1}>
+                        {formatDeckDisplaySummary(deckDisplay)}
+                      </Text>
+                    </View>
+                    <Pressable
+                      style={({ pressed }) => [styles.deckExpandBtn, pressed && styles.pressed]}
+                      onPress={() => {
+                        haptic('selection');
+                        setDeckDisplayExpanded((prev) => !prev);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: deckDisplayExpanded }}
+                    >
+                      <Text style={styles.deckExpandBtnText}>
+                        {deckDisplayExpanded ? '收起细项' : '展开细项'}
+                      </Text>
+                      <Ionicons
+                        name={deckDisplayExpanded ? 'chevron-up' : 'chevron-down'}
+                        size={14}
+                        color={AppTheme.accent}
+                      />
+                    </Pressable>
+                  </View>
+
+                  <View style={styles.pillRow}>
+                    {DECK_PRESET_OPTIONS.map((presetId) => {
+                      const active = deckDisplay.presetId === presetId;
+                      return (
+                        <Pressable
+                          key={presetId}
+                          style={({ pressed }) => [
+                            styles.compactOptionPill,
+                            active && styles.optionPillActive,
+                            pressed && styles.pressed,
+                          ]}
+                          onPress={() => void handleSelectDeckPreset(presetId)}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                        >
+                          <Text
+                            style={[
+                              styles.optionPillText,
+                              active && styles.optionPillTextActive,
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {DECK_LAYOUT_PRESET_LABELS[presetId]}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {deckDisplayExpanded ? (
+                    <View style={styles.deckExpandedBody}>
+                      <View style={styles.divider} />
+
+                      <View style={styles.optionGroup}>
+                        <Text style={styles.subLabel}>图片填充</Text>
+                        <View style={styles.pillRow}>
+                          {DECK_IMAGE_FIT_OPTIONS.map((item) => {
+                            const active = deckDisplay.imageFit === item.value;
+                            return (
+                              <Pressable
+                                key={item.value}
+                                style={({ pressed }) => [
+                                  styles.compactOptionPill,
+                                  active && styles.optionPillActive,
+                                  pressed && styles.pressed,
+                                ]}
+                                onPress={() =>
+                                  void handlePatchDeckDisplay({ imageFit: item.value })
+                                }
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: active }}
+                              >
+                                <Text
+                                  style={[
+                                    styles.optionPillText,
+                                    active && styles.optionPillTextActive,
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {item.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                        {deckDisplay.imageFit === 'cover' ? (
+                          <Text style={styles.metaCaption}>
+                            边缘可能裁切；追脸验焦时自动回退完整原图。
+                          </Text>
+                        ) : deckDisplay.imageFit === 'smart' ? (
+                          <Text style={styles.metaCaption}>
+                            同向且裁切损失 ≤18% 时自动铺满，其余场景保留完整原图。
+                          </Text>
+                        ) : null}
+                      </View>
+
+                      <View style={styles.optionGroup}>
+                        <Text style={styles.subLabel}>画布宽度</Text>
+                        <View style={styles.pillRow}>
+                          {DECK_STAGE_WIDTH_OPTIONS.map((item) => {
+                            const active = deckDisplay.stageWidthMode === item.value;
+                            return (
+                              <Pressable
+                                key={item.value}
+                                style={({ pressed }) => [
+                                  styles.compactOptionPill,
+                                  active && styles.optionPillActive,
+                                  pressed && styles.pressed,
+                                ]}
+                                onPress={() =>
+                                  void handlePatchDeckDisplay({ stageWidthMode: item.value })
+                                }
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: active }}
+                              >
+                                <Text
+                                  style={[
+                                    styles.optionPillText,
+                                    active && styles.optionPillTextActive,
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {item.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View style={[styles.twoColOptions, layout.isCompact && styles.twoColStack]}>
+                        <View style={[styles.optionGroup, !layout.isCompact && styles.flexBtn]}>
+                          <Text style={styles.subLabel}>顶栏精简度</Text>
+                          <View style={styles.pillRow}>
+                            {DECK_TOP_BAR_OPTIONS.map((item) => {
+                              const active = deckDisplay.topBarMode === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({ topBarMode: item.value })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+
+                        <View style={[styles.optionGroup, !layout.isCompact && styles.flexBtn]}>
+                          <Text style={styles.subLabel}>邻近胶片条</Text>
+                          <View style={styles.pillRow}>
+                            {DECK_FILMSTRIP_OPTIONS.map((item) => {
+                              const active = deckDisplay.filmstripMode === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({ filmstripMode: item.value })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      </View>
+
+                      <View style={styles.optionGroup}>
+                        <Text style={styles.subLabel}>底部操作栏</Text>
+                        <View style={styles.pillRow}>
+                          {DECK_ACTION_DOCK_OPTIONS.map((item) => {
+                            const active = deckDisplay.actionDockMode === item.value;
+                            return (
+                              <Pressable
+                                key={item.value}
+                                style={({ pressed }) => [
+                                  styles.compactOptionPill,
+                                  active && styles.optionPillActive,
+                                  pressed && styles.pressed,
+                                ]}
+                                onPress={() =>
+                                  void handlePatchDeckDisplay({ actionDockMode: item.value })
+                                }
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: active }}
+                              >
+                                <Text
+                                  style={[
+                                    styles.optionPillText,
+                                    active && styles.optionPillTextActive,
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {item.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View style={styles.divider} />
+
+                      <SwitchRow
+                        title="浮标半透明叠入画布黑边"
+                        subtitle="留边看图时将操作浮标叠入上下/左右黑边区域"
+                        value={deckDisplay.floatOverlaysInStage}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ floatOverlaysInStage: v })
+                        }
+                      />
+                      <SwitchRow
+                        title="文件信息行"
+                        subtitle="在画面下方展示文件名、尺寸与拍摄时间"
+                        value={deckDisplay.showMetaFooter}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ showMetaFooter: v })
+                        }
+                      />
+                      <SwitchRow
+                        title="人脸闭眼浮标"
+                        subtitle="端侧验脸命中后提示闭眼与对焦状态"
+                        value={deckDisplay.showFacePill}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ showFacePill: v })
+                        }
+                      />
+                      <SwitchRow
+                        title="画布角标"
+                        subtitle="在卡片角落显示实况、RAW、视频与星标角标"
+                        value={deckDisplay.showCardBadges}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ showCardBadges: v })
+                        }
+                      />
+                      <SwitchRow
+                        title="接续横幅"
+                        subtitle="存在未完成批次时在顶部展示一键续审提示"
+                        value={deckDisplay.showResumeBanner}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ showResumeBanner: v })
+                        }
+                      />
+                      <SwitchRow
+                        title="跨端同步提示"
+                        subtitle="同步或状态变化时显示轻量反馈提示"
+                        value={deckDisplay.showCloudAutoJumpToast}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ showCloudAutoJumpToast: v })
+                        }
+                      />
+                      <SwitchRow
+                        title="默认展开相册快捷坞"
+                        subtitle="进入本机相册整理时默认展开底部相册切换栏"
+                        value={deckDisplay.localAlbumDockDefaultOpen}
+                        onValueChange={(v) =>
+                          void handlePatchDeckDisplay({ localAlbumDockDefaultOpen: v })
+                        }
+                      />
+                      <Text style={styles.metaCaption}>
+                        EXIF 参数条与下方「常驻顶部 EXIF 参数条」开关保持实时双向同步。
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                <View style={styles.divider} />
+
                 <SwitchRow
                   title="NAS 星标后台自动上云"
                   subtitle="滑卡打星后自动同步至群晖 Photos 服务端"
@@ -1369,7 +1794,7 @@ export default function GlobalSettingsScreen() {
                 <SwitchRow
                   title="常驻顶部 EXIF 参数条"
                   subtitle="看图时默认展示焦段、光圈、快门与 ISO"
-                  value={photoCullUi.pinnedExifHud}
+                  value={deckDisplay.showExifHud}
                   onValueChange={(v) => void handleTogglePinnedExif(v)}
                 />
 
@@ -2568,6 +2993,71 @@ const styles = StyleSheet.create({
   optionPillHint: {
     color: AppTheme.textSecondary,
     fontSize: 11,
+  },
+  deckSubCard: {
+    backgroundColor: AppTheme.background,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 12,
+    gap: 10,
+  },
+  deckSubHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  deckSubTitleCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  deckSubTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  deckSubTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  deckCustomBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    backgroundColor: 'rgba(77,163,255,0.14)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(77,163,255,0.45)',
+  },
+  deckCustomBadgeText: {
+    color: AppTheme.accent,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  deckSubSummary: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+  },
+  deckExpandBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(77,163,255,0.12)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(77,163,255,0.35)',
+  },
+  deckExpandBtnText: {
+    color: AppTheme.accent,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  deckExpandedBody: {
+    gap: 12,
   },
   statsPairRow: {
     flexDirection: 'row',

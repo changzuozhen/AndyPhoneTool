@@ -224,6 +224,28 @@ test('classifyAsyncStorageEntry handles all 16 known keys, redacts sensitive fie
   assert.equal(flagReport.parseHealthy, true);
   assert.equal(flagReport.canClearInL3, false);
 
+  const deckDisplayReport = classifyAsyncStorageEntry(
+    'andyphonetool.photo_cull.deck_display_v1',
+    JSON.stringify({
+      presetId: 'immersive',
+      stageWidthMode: 'full',
+      imageFit: 'smart',
+    }),
+  );
+  assert.equal(deckDisplayReport.moduleLabel, '相册整理');
+  assert.equal(deckDisplayReport.category, 'preferences_config');
+  assert.equal(deckDisplayReport.parseHealthy, true);
+  assert.equal(deckDisplayReport.canClearInL3, false);
+  assert.equal(deckDisplayReport.itemCount, 3);
+  assert.match(deckDisplayReport.summaryText, /沉浸看图.*贴边全宽.*智能铺满/);
+
+  const deckDisplayCorrupt = classifyAsyncStorageEntry(
+    'andyphonetool.photo_cull.deck_display_v1',
+    '{bad-json',
+  );
+  assert.equal(deckDisplayCorrupt.parseHealthy, false);
+  assert.equal(deckDisplayCorrupt.canClearInL3, false);
+
   const guideFlag = classifyAsyncStorageEntry(
     'andyphonetool.photo_cull.face_guide_seen.v1',
     '0',

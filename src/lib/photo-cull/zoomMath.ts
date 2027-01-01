@@ -192,6 +192,7 @@ export function computeFittedImageSize(
   viewportH: number,
   imageW: number,
   imageH: number,
+  fitMode: 'contain' | 'cover' = 'contain',
 ): { fitW: number; fitH: number } {
   'worklet';
   const safeVW = viewportW > 0 ? viewportW : 1;
@@ -199,12 +200,10 @@ export function computeFittedImageSize(
   if (imageW <= 0 || imageH <= 0) {
     return { fitW: safeVW, fitH: safeVH };
   }
-  const viewportRatio = safeVW / safeVH;
-  const imageRatio = imageW / imageH;
-  if (imageRatio > viewportRatio) {
-    return { fitW: safeVW, fitH: safeVW / imageRatio };
-  }
-  return { fitW: safeVH * imageRatio, fitH: safeVH };
+  const sx = safeVW / imageW;
+  const sy = safeVH / imageH;
+  const factor = fitMode === 'cover' ? Math.max(sx, sy) : Math.min(sx, sy);
+  return { fitW: imageW * factor, fitH: imageH * factor };
 }
 
 export function computeMaxPanBounds(
@@ -213,12 +212,17 @@ export function computeMaxPanBounds(
   viewportH: number,
   imageW: number,
   imageH: number,
+  fitMode: 'contain' | 'cover' = 'contain',
 ): { maxPanX: number; maxPanY: number } {
   'worklet';
-  if (scale <= 1.001) {
+  if (fitMode === 'cover') {
+    if (scale < 1) {
+      return { maxPanX: 0, maxPanY: 0 };
+    }
+  } else if (scale <= 1.001) {
     return { maxPanX: 0, maxPanY: 0 };
   }
-  const { fitW, fitH } = computeFittedImageSize(viewportW, viewportH, imageW, imageH);
+  const { fitW, fitH } = computeFittedImageSize(viewportW, viewportH, imageW, imageH, fitMode);
   return {
     maxPanX: Math.max(0, (fitW * scale - viewportW) / 2),
     maxPanY: Math.max(0, (fitH * scale - viewportH) / 2),
@@ -233,9 +237,17 @@ export function clampZoomPan(
   viewportH: number,
   imageW: number,
   imageH: number,
+  fitMode: 'contain' | 'cover' = 'contain',
 ): { panX: number; panY: number } {
   'worklet';
-  const { maxPanX, maxPanY } = computeMaxPanBounds(scale, viewportW, viewportH, imageW, imageH);
+  const { maxPanX, maxPanY } = computeMaxPanBounds(
+    scale,
+    viewportW,
+    viewportH,
+    imageW,
+    imageH,
+    fitMode,
+  );
   return {
     panX: clampValue(panX, -maxPanX, maxPanX),
     panY: clampValue(panY, -maxPanY, maxPanY),
@@ -257,14 +269,29 @@ export function computePinchTransform(params: {
   imageH: number;
   minRubberScale?: number;
   maxRubberScale?: number;
+  fitMode?: 'contain' | 'cover';
 }): { scale: number; panX: number; panY: number } {
   'worklet';
   const safeStartScale = Math.max(0.5, params.startScale);
   const minScale = params.minRubberScale ?? 0.85;
   const maxScale = params.maxRubberScale ?? 6.0;
+  const fitMode = params.fitMode ?? 'contain';
   const nextScale = clampValue(safeStartScale * Math.max(0.1, params.gestureScale), minScale, maxScale);
 
   if (nextScale <= 1) {
+    if (fitMode === 'cover' && nextScale === 1) {
+      const clamped = clampZoomPan(
+        params.startPanX,
+        params.startPanY,
+        nextScale,
+        params.viewportW,
+        params.viewportH,
+        params.imageW,
+        params.imageH,
+        fitMode,
+      );
+      return { scale: nextScale, panX: clamped.panX, panY: clamped.panY };
+    }
     return { scale: nextScale, panX: 0, panY: 0 };
   }
 
@@ -284,6 +311,7 @@ export function computePinchTransform(params: {
     params.viewportH,
     params.imageW,
     params.imageH,
+    fitMode,
   );
   return {
     scale: nextScale,
@@ -301,6 +329,7 @@ export function computeDoubleTapTransform(params: {
   viewportH: number;
   imageW: number;
   imageH: number;
+  fitMode?: 'contain' | 'cover';
 }): { scale: number; panX: number; panY: number } {
   'worklet';
   if (params.currentScale > 1.05) {
@@ -319,6 +348,7 @@ export function computeDoubleTapTransform(params: {
     params.viewportH,
     params.imageW,
     params.imageH,
+    params.fitMode ?? 'contain',
   );
   return {
     scale: nextScale,
@@ -335,10 +365,12 @@ export function computeFocusPointTransform(params: {
   viewportH: number;
   imageW: number;
   imageH: number;
+  fitMode?: 'contain' | 'cover';
 }): { scale: number; panX: number; panY: number } {
   'worklet';
+  const fitMode = params.fitMode ?? 'contain';
   const nextScale = clampValue(params.targetZoomScale, MIN_ZOOM, MAX_ZOOM);
-  if (nextScale <= 1.001) {
+  if (fitMode !== 'cover' && nextScale <= 1.001) {
     return { scale: MIN_ZOOM, panX: 0, panY: 0 };
   }
   const { fitW, fitH } = computeFittedImageSize(
@@ -346,6 +378,7 @@ export function computeFocusPointTransform(params: {
     params.viewportH,
     params.imageW,
     params.imageH,
+    fitMode,
   );
   const fx = params.focusX ?? 0.5;
   const fy = params.focusY ?? 0.5;
@@ -359,6 +392,7 @@ export function computeFocusPointTransform(params: {
     params.viewportH,
     params.imageW,
     params.imageH,
+    fitMode,
   );
   return {
     scale: nextScale,
@@ -378,9 +412,11 @@ export function extractNormalizedZoomAnchor(params: {
   viewportH: number;
   imageW: number;
   imageH: number;
+  fitMode?: 'contain' | 'cover';
 }): { scale: number; focusX: number; focusY: number } {
   'worklet';
-  if (params.scale <= 1.02) {
+  const fitMode = params.fitMode ?? 'contain';
+  if (fitMode !== 'cover' && params.scale <= 1.02) {
     return { scale: MIN_ZOOM, focusX: 0.5, focusY: 0.5 };
   }
   const { fitW, fitH } = computeFittedImageSize(
@@ -388,6 +424,7 @@ export function extractNormalizedZoomAnchor(params: {
     params.viewportH,
     params.imageW,
     params.imageH,
+    fitMode,
   );
   const focusX = clampValue(0.5 - params.panX / Math.max(1, params.scale * fitW), 0, 1);
   const focusY = clampValue(0.5 - params.panY / Math.max(1, params.scale * fitH), 0, 1);
@@ -405,6 +442,7 @@ export function resolveManualAnchorTransform(params: {
   imageW: number;
   imageH: number;
   overrideScale?: number;
+  fitMode?: 'contain' | 'cover';
 }): { scale: number; panX: number; panY: number } {
   'worklet';
   return computeFocusPointTransform({
@@ -415,6 +453,7 @@ export function resolveManualAnchorTransform(params: {
     viewportH: params.viewportH,
     imageW: params.imageW,
     imageH: params.imageH,
+    fitMode: params.fitMode,
   });
 }
 

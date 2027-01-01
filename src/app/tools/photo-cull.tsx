@@ -61,6 +61,7 @@ import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
 import { CullGestureGuideOverlay } from '@/components/photo-cull/CullGestureGuideOverlay';
+import { DeckDisplaySheet } from '@/components/photo-cull/DeckDisplaySheet';
 import { DeckExitConfirmSheet } from '@/components/photo-cull/DeckExitConfirmSheet';
 import {
   DeckProgressGridModal,
@@ -194,8 +195,19 @@ import {
 } from '@/lib/photo-cull/imageCacheManager';
 import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
 import {
+  DEFAULT_DECK_DISPLAY_CONFIG,
+  applyDeckLayoutPreset,
+  patchDeckDisplayConfig,
+  resolveEffectiveImageFit,
+  type DeckDisplayConfig,
+  type DeckLayoutPresetId,
+} from '@/lib/photo-cull/deckDisplayModel';
+import {
+  loadDeckDisplayConfig,
   loadGlobalPhotoCullUiPrefs,
+  saveDeckDisplayConfig,
   setGlobalPinnedExifHud,
+  subscribeDeckDisplayConfig,
   subscribeGlobalPhotoCullUiPrefs,
 } from '@/lib/settings/settingsSync';
 import {
@@ -314,8 +326,6 @@ const PHOTO_CULL_NAS_ACCESSORY_IDS = {
   otp: 'photo-cull-nas-otp-kb',
 } as const;
 
-const PIN_EXIF_HUD_V1_KEY = 'andyphonetool.photo_cull.pin_exif_hud.v1';
-
 const DEFAULT_LOCAL_CAPSULES: QuickCapsule[] = [
   {
     id: 'cap-fav',
@@ -432,7 +442,7 @@ function toComparableAssetMeta(asset: CullAsset): ComparableAssetMeta {
 export default function PhotoCullScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { width: screenWidth } = useWindowDimensions();
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const layout = useResponsiveLayout();
   const reviewColumns = layout.photoReviewColumns;
   const reviewContainerWidth = Math.min(screenWidth, layout.contentMaxWidth);
@@ -477,6 +487,15 @@ export default function PhotoCullScreen() {
   const gestureModeRef = useRef<CullGestureMode>(gestureMode);
   gestureModeRef.current = gestureMode;
   const [albumDockOpen, setAlbumDockOpen] = useState(true);
+  const [deckDisplay, setDeckDisplay] = useState<DeckDisplayConfig>(DEFAULT_DECK_DISPLAY_CONFIG);
+  const deckDisplayRef = useRef<DeckDisplayConfig>(deckDisplay);
+  deckDisplayRef.current = deckDisplay;
+  const [displaySheetOpen, setDisplaySheetOpen] = useState(false);
+  const [stageLayout, setStageLayout] = useState<{ width: number; height: number }>(() => ({
+    width: screenWidth,
+    height: Math.max(240, Math.round(screenHeight * 0.65)),
+  }));
+  const guideModalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   const [allAssets, setAllAssets] = useState<CullAsset[]>(() => loadDemoAssets());
@@ -727,11 +746,14 @@ export default function PhotoCullScreen() {
       }
     });
     let mounted = true;
-    void AsyncStorage.getItem(PIN_EXIF_HUD_V1_KEY)
-      .then((val) => {
-        if (mounted && val === '1') {
-          setPinnedExifHud(true);
-        }
+    void loadDeckDisplayConfig()
+      .then((cfg) => {
+        if (!mounted) return;
+        deckDisplayRef.current = cfg;
+        setDeckDisplay(cfg);
+        setAlbumDockOpen(cfg.localAlbumDockDefaultOpen);
+        pinnedExifHudRef.current = cfg.showExifHud;
+        setPinnedExifHud(cfg.showExifHud);
       })
       .catch(() => {});
     return () => {
@@ -742,6 +764,7 @@ export default function PhotoCullScreen() {
       if (boundaryTimerRef.current) clearTimeout(boundaryTimerRef.current);
       if (bookmarkSaveTimerRef.current) clearTimeout(bookmarkSaveTimerRef.current);
       if (infoResumeTimerRef.current) clearTimeout(infoResumeTimerRef.current);
+      if (guideModalTimerRef.current) clearTimeout(guideModalTimerRef.current);
       if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
       if (compactBackupTimerRef.current) clearTimeout(compactBackupTimerRef.current);
       prefetchControllerRef.current?.dispose();
@@ -780,6 +803,13 @@ export default function PhotoCullScreen() {
         pinnedExifHudRef.current = incoming.pinnedExifHud;
         setPinnedExifHud(incoming.pinnedExifHud);
       }
+      if (incoming.pinnedExifHud !== deckDisplayRef.current.showExifHud) {
+        const nextCfg = patchDeckDisplayConfig(deckDisplayRef.current, {
+          showExifHud: incoming.pinnedExifHud,
+        });
+        deckDisplayRef.current = nextCfg;
+        setDeckDisplay(nextCfg);
+      }
     },
     [],
   );
@@ -787,6 +817,14 @@ export default function PhotoCullScreen() {
   useEffect(() => {
     const unsubUiPrefs = subscribeGlobalPhotoCullUiPrefs((incoming) => {
       applyGlobalUiPrefsIfChanged(incoming);
+    });
+    const unsubDeckDisplay = subscribeDeckDisplayConfig((incoming) => {
+      deckDisplayRef.current = incoming;
+      setDeckDisplay(incoming);
+      if (incoming.showExifHud !== pinnedExifHudRef.current) {
+        pinnedExifHudRef.current = incoming.showExifHud;
+        setPinnedExifHud(incoming.showExifHud);
+      }
     });
     const unsubNasAuth = subscribeNasAuthChanges(() => {
       void getStoredSid('Foto')
@@ -817,6 +855,7 @@ export default function PhotoCullScreen() {
     });
     return () => {
       unsubUiPrefs();
+      unsubDeckDisplay();
       unsubNasAuth();
     };
   }, [applyGlobalUiPrefsIfChanged]);
@@ -829,6 +868,16 @@ export default function PhotoCullScreen() {
         void loadGlobalPhotoCullUiPrefs()
           .then((incoming) => {
             applyGlobalUiPrefsIfChanged(incoming);
+          })
+          .catch(() => {});
+        void loadDeckDisplayConfig()
+          .then((cfg) => {
+            deckDisplayRef.current = cfg;
+            setDeckDisplay(cfg);
+            if (cfg.showExifHud !== pinnedExifHudRef.current) {
+              pinnedExifHudRef.current = cfg.showExifHud;
+              setPinnedExifHud(cfg.showExifHud);
+            }
           })
           .catch(() => {});
       }
@@ -4843,13 +4892,66 @@ export default function PhotoCullScreen() {
   );
 
   const handleTogglePinnedExifHud = useCallback(() => {
-    setPinnedExifHud((prev) => {
-      const next = !prev;
-      pinnedExifHudRef.current = next;
-      void setGlobalPinnedExifHud(next).catch(() => {});
-      return next;
-    });
+    const next = !pinnedExifHudRef.current;
+    pinnedExifHudRef.current = next;
+    setPinnedExifHud(next);
+    const nextCfg = patchDeckDisplayConfig(deckDisplayRef.current, { showExifHud: next });
+    deckDisplayRef.current = nextCfg;
+    setDeckDisplay(nextCfg);
+    void setGlobalPinnedExifHud(next).catch(() => {});
   }, []);
+
+  const handlePatchDeckDisplay = useCallback((patch: Partial<DeckDisplayConfig>) => {
+    const next = patchDeckDisplayConfig(deckDisplayRef.current, patch);
+    deckDisplayRef.current = next;
+    setDeckDisplay(next);
+    if (patch.showExifHud !== undefined && next.showExifHud !== pinnedExifHudRef.current) {
+      pinnedExifHudRef.current = next.showExifHud;
+      setPinnedExifHud(next.showExifHud);
+    }
+    if (patch.localAlbumDockDefaultOpen !== undefined) {
+      setAlbumDockOpen(next.localAlbumDockDefaultOpen);
+    }
+    void saveDeckDisplayConfig(next).catch(() => {});
+  }, []);
+
+  const handleSelectDeckPreset = useCallback((presetId: Exclude<DeckLayoutPresetId, 'custom'>) => {
+    const next = applyDeckLayoutPreset(presetId, deckDisplayRef.current);
+    deckDisplayRef.current = next;
+    setDeckDisplay(next);
+    if (next.showExifHud !== pinnedExifHudRef.current) {
+      pinnedExifHudRef.current = next.showExifHud;
+      setPinnedExifHud(next.showExifHud);
+    }
+    setAlbumDockOpen(next.localAlbumDockDefaultOpen);
+    void saveDeckDisplayConfig(next).catch(() => {});
+  }, []);
+
+  const handleOpenGestureGuideFromSheet = useCallback(() => {
+    const openGuide = () => {
+      setGuideModalState({
+        open: true,
+        tab: resolveInitialGuideTab(
+          faceInspectState.active,
+          Boolean(manualZoomAnchor && manualZoomAnchor.scale > 1.05),
+        ),
+        autoTriggered: false,
+      });
+    };
+    setDisplaySheetOpen(false);
+    if (guideModalTimerRef.current) {
+      clearTimeout(guideModalTimerRef.current);
+      guideModalTimerRef.current = null;
+    }
+    if (Platform.OS === 'ios') {
+      guideModalTimerRef.current = setTimeout(() => {
+        guideModalTimerRef.current = null;
+        openGuide();
+      }, 160);
+    } else {
+      openGuide();
+    }
+  }, [faceInspectState.active, manualZoomAnchor]);
 
   const handleOpenPhotoInfoFromDeck = useCallback((asset: CullAsset) => {
     if (infoResumeTimerRef.current) {
@@ -6010,6 +6112,169 @@ export default function PhotoCullScreen() {
         })
       : null;
 
+    const isFullStageWidth = deckDisplay.stageWidthMode === 'full';
+    const stageSideInset = isFullStageWidth ? 0 : 10;
+    const stageBorderless = isFullStageWidth;
+    const currentEffectiveFit = resolveEffectiveImageFit(
+      deckDisplay.imageFit,
+      currentAsset?.width ?? 0,
+      currentAsset?.height ?? 0,
+      stageLayout.width,
+      stageLayout.height,
+    );
+    const prevEffectiveFit = prevAsset
+      ? resolveEffectiveImageFit(
+          deckDisplay.imageFit,
+          prevAsset.width ?? 0,
+          prevAsset.height ?? 0,
+          stageLayout.width,
+          stageLayout.height,
+        )
+      : 'contain';
+    const nextEffectiveFit = nextAsset
+      ? resolveEffectiveImageFit(
+          deckDisplay.imageFit,
+          nextAsset.width ?? 0,
+          nextAsset.height ?? 0,
+          stageLayout.width,
+          stageLayout.height,
+        )
+      : 'contain';
+
+    const currentAnnotatedCount = Math.max(
+      annotationBreakdown.loadedAnnotatedCount,
+      annotationBreakdown.deckAnnotatedCount,
+    );
+    const gestureModeLabel = isPhoomUp ? (isNasMode ? '上滑 1★' : '上滑删') : '四向';
+    const zoomLockLabel =
+      zoomLockMode === 'face_track'
+        ? '追脸锁已开'
+        : deckState.zoomLocked
+          ? `倍率锁 ${deckState.zoomScale.toFixed(1)}x`
+          : '锁定倍率 / 追脸';
+    const cloudSyncLabel = cloudSyncBusy
+      ? '☁️ 同步中'
+      : cloudSyncFailedCount > 0
+        ? '☁️ 待重试'
+        : nasPendingCount > 0
+          ? `☁️ 待上云${nasPendingCount}`
+          : '☁️ 已上云';
+    const cloudSyncTone: 'ok' | 'busy' | 'pending' | 'error' = cloudSyncBusy
+      ? 'busy'
+      : cloudSyncFailedCount > 0
+        ? 'error'
+        : nasPendingCount > 0
+          ? 'pending'
+          : 'ok';
+    const hasPendingOrErrorCloudSync =
+      isNasMode && (cloudSyncBusy || cloudSyncFailedCount > 0 || nasPendingCount > 0);
+    const showTopBarModeChip = deckDisplay.topBarMode === 'full';
+    const showTopBarCloudSyncPill =
+      isNasMode && (deckDisplay.topBarMode === 'full' || hasPendingOrErrorCloudSync);
+    const showTopBarZoomLockPill =
+      deckDisplay.topBarMode === 'full' || deckState.zoomLocked;
+
+    const showResumeBanner = Boolean(resumedBannerText) && deckDisplay.showResumeBanner;
+    const showCloudAutoJumpBanner =
+      Boolean(cloudAutoJumpBanner) && deckDisplay.showCloudAutoJumpToast;
+    const floatOverlays = deckDisplay.floatOverlaysInStage;
+    const showFloatingExifHud =
+      Boolean(currentAsset) && deckDisplay.showExifHud && floatOverlays;
+    const showExternalExifHud =
+      Boolean(currentAsset) && deckDisplay.showExifHud && !floatOverlays;
+    const topOverlayInset = floatOverlays
+      ? (showResumeBanner ? 42 : 0) + (showCloudAutoJumpBanner ? 46 : 0)
+      : 0;
+    const bottomOverlayInset = showFloatingExifHud ? 38 : 0;
+    const showFloatingUndoPill =
+      Boolean(currentAsset) && !deckDisplay.showMetaFooter && Boolean(lastHistoryEntry);
+    const showDockHiddenPill =
+      Boolean(currentAsset) && deckDisplay.actionDockMode === 'hidden';
+    const floatingCornerBottom = showFloatingExifHud ? 46 : 12;
+    const isIconsOnlyDock = deckDisplay.actionDockMode === 'icons_only';
+
+    const handleCloudSyncPress = () => {
+      if (cloudSyncFailedCount > 0 || nasPendingCount > 0) {
+        void flushNasPendingCloudSync('manual');
+      } else {
+        setProgressGridOpen(true);
+      }
+    };
+
+    const resumeBannerElement = showResumeBanner ? (
+      <View
+        style={[
+          styles.resumedBanner,
+          floatOverlays && styles.resumedBannerFloating,
+        ]}
+      >
+        <Ionicons name="bookmark" size={13} color={AppTheme.accentWarm} />
+        <Text style={styles.resumedBannerText} numberOfLines={1}>
+          {resumedBannerText}
+        </Text>
+        <Pressable
+          onPress={() => {
+            if (Platform.OS !== 'web') void Haptics.selectionAsync();
+            setProgressGridOpen(true);
+          }}
+          hitSlop={6}
+          style={styles.resumedResetBtn}
+        >
+          <Text style={styles.resumedResetText}>缩略图定位</Text>
+        </Pressable>
+        <Pressable
+          onPress={handleResetToFirstPhoto}
+          hitSlop={6}
+          style={styles.resumedResetBtn}
+        >
+          <Text style={styles.resumedResetText}>回首张</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setResumedBannerText(null)}
+          hitSlop={8}
+          accessibilityLabel="关闭续审提示"
+        >
+          <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+        </Pressable>
+      </View>
+    ) : null;
+
+    const cloudAutoJumpBannerElement = showCloudAutoJumpBanner && cloudAutoJumpBanner ? (
+      <View
+        style={[
+          styles.cloudAutoJumpBanner,
+          floatOverlays && styles.cloudAutoJumpBannerFloating,
+        ]}
+      >
+        <Ionicons name="sync-circle" size={15} color={AppTheme.accent} />
+        <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+          {`已自动同步至 ${cloudAutoJumpBanner.deviceLabel} 最新进度（第 ${cloudAutoJumpBanner.targetIndex + 1} / ${cloudAutoJumpBanner.totalCount} 张）`}
+        </Text>
+        <Pressable
+          onPress={handleUndoCloudAutoJump}
+          hitSlop={6}
+          accessibilityRole="button"
+          accessibilityLabel="撤回原位置"
+          style={styles.cloudAutoJumpUndoBtn}
+        >
+          <Text style={styles.cloudAutoJumpUndoText}>撤回原位置</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            if (cloudAutoJumpTimerRef.current) {
+              clearTimeout(cloudAutoJumpTimerRef.current);
+              cloudAutoJumpTimerRef.current = null;
+            }
+            setCloudAutoJumpBanner(null);
+          }}
+          hitSlop={8}
+          accessibilityLabel="关闭自动同步提示"
+        >
+          <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+        </Pressable>
+      </View>
+    ) : null;
+
     return (
       <View style={[styles.rootDark, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <Stack.Screen options={{ headerShown: false }} />
@@ -6029,50 +6294,28 @@ export default function PhotoCullScreen() {
             <Text style={styles.deckTitle} numberOfLines={1}>
               {activeScopeTitle}
             </Text>
-            <Pressable
-              onPress={() => {
-                if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
-              }}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="切换手势模式"
-              style={[styles.modeChip, isPhoomUp && styles.modeChipPhoom]}
-            >
-              <Text style={[styles.modeChipText, isPhoomUp && { color: AppTheme.accentWarm }]}>
-                {isPhoomUp ? (isNasMode ? '上滑 1★' : '上滑删') : '四向'}
-              </Text>
-            </Pressable>
+            {showTopBarModeChip && (
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                  setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
+                }}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="切换手势模式"
+                style={[styles.modeChip, isPhoomUp && styles.modeChipPhoom]}
+              >
+                <Text style={[styles.modeChipText, isPhoomUp && { color: AppTheme.accentWarm }]}>
+                  {gestureModeLabel}
+                </Text>
+              </Pressable>
+            )}
           </View>
 
           <View style={styles.deckTopRight}>
-            <Pressable
-              onPress={() => {
-                if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                setGuideModalState({
-                  open: true,
-                  tab: resolveInitialGuideTab(
-                    faceInspectState.active,
-                    Boolean(manualZoomAnchor && manualZoomAnchor.scale > 1.05),
-                  ),
-                  autoTriggered: false,
-                });
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="查看手势与验脸交互说明"
-              style={styles.slimIconBtn}
-            >
-              <Ionicons name="help-circle-outline" size={18} color={AppTheme.textPrimary} />
-            </Pressable>
-            {isNasMode && (
+            {showTopBarCloudSyncPill && (
               <Pressable
-                onPress={() => {
-                  if (cloudSyncFailedCount > 0 || nasPendingCount > 0) {
-                    void flushNasPendingCloudSync('manual');
-                  } else {
-                    setProgressGridOpen(true);
-                  }
-                }}
+                onPress={handleCloudSyncPress}
                 accessibilityRole="button"
                 accessibilityLabel="云同步状态与快捷触发"
                 style={[
@@ -6087,13 +6330,7 @@ export default function PhotoCullScreen() {
                     cloudSyncFailedCount > 0 && { color: AppTheme.danger },
                   ]}
                 >
-                  {cloudSyncBusy
-                    ? '☁️ 同步中'
-                    : cloudSyncFailedCount > 0
-                      ? '☁️ 待重试'
-                      : nasPendingCount > 0
-                        ? `☁️ 待上云${nasPendingCount}`
-                        : '☁️ 已上云'}
+                  {cloudSyncLabel}
                 </Text>
               </Pressable>
             )}
@@ -6103,7 +6340,7 @@ export default function PhotoCullScreen() {
                 setProgressGridOpen(true);
               }}
               accessibilityRole="button"
-              accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${Math.max(annotationBreakdown.loadedAnnotatedCount, annotationBreakdown.deckAnnotatedCount)} 张`}
+              accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
               style={styles.deckProgressChip}
             >
               <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
@@ -6112,33 +6349,53 @@ export default function PhotoCullScreen() {
               </Text>
               <View style={styles.deckProgressChipSep} />
               <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
-                已标 {Math.max(annotationBreakdown.loadedAnnotatedCount, annotationBreakdown.deckAnnotatedCount)}
+                已标 {currentAnnotatedCount}
               </Text>
             </Pressable>
+            {showTopBarZoomLockPill && (
+              <Pressable
+                onPress={handleCycleZoomLock}
+                accessibilityRole="button"
+                accessibilityLabel="切换追脸锁或固定倍率锁定"
+                style={[styles.zoomLockPill, deckState.zoomLocked && styles.zoomLockPillActive]}
+              >
+                <Ionicons
+                  name={
+                    zoomLockMode === 'face_track'
+                      ? 'happy-outline'
+                      : deckState.zoomLocked
+                        ? 'lock-closed'
+                        : 'scan'
+                  }
+                  size={13}
+                  color={deckState.zoomLocked ? '#090D14' : AppTheme.textPrimary}
+                />
+                {zoomLockMode === 'face_track' ? (
+                  <Text style={styles.zoomLockText}>追脸锁</Text>
+                ) : (
+                  deckState.zoomLocked && (
+                    <Text style={styles.zoomLockText}>{deckState.zoomScale.toFixed(1)}x</Text>
+                  )
+                )}
+              </Pressable>
+            )}
             <Pressable
-              onPress={handleCycleZoomLock}
+              onPress={() => {
+                if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                setDisplaySheetOpen(true);
+              }}
               accessibilityRole="button"
-              accessibilityLabel="切换追脸锁或固定倍率锁定"
-              style={[styles.zoomLockPill, deckState.zoomLocked && styles.zoomLockPillActive]}
+              accessibilityLabel="显示与布局"
+              style={[
+                styles.slimIconBtn,
+                displaySheetOpen && styles.displayOptionsBtnActive,
+              ]}
             >
               <Ionicons
-                name={
-                  zoomLockMode === 'face_track'
-                    ? 'happy-outline'
-                    : deckState.zoomLocked
-                      ? 'lock-closed'
-                      : 'scan'
-                }
-                size={13}
-                color={deckState.zoomLocked ? '#090D14' : AppTheme.textPrimary}
+                name="options-outline"
+                size={18}
+                color={displaySheetOpen ? AppTheme.accentWarm : AppTheme.textPrimary}
               />
-              {zoomLockMode === 'face_track' ? (
-                <Text style={styles.zoomLockText}>追脸锁</Text>
-              ) : (
-                deckState.zoomLocked && (
-                  <Text style={styles.zoomLockText}>{deckState.zoomScale.toFixed(1)}x</Text>
-                )
-              )}
             </Pressable>
           </View>
         </View>
@@ -6152,79 +6409,30 @@ export default function PhotoCullScreen() {
           />
         </View>
 
-        {resumedBannerText && (
-          <View style={styles.resumedBanner}>
-            <Ionicons name="bookmark" size={13} color={AppTheme.accentWarm} />
-            <Text style={styles.resumedBannerText} numberOfLines={1}>
-              {resumedBannerText}
-            </Text>
-            <Pressable
-              onPress={() => {
-                if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                setProgressGridOpen(true);
-              }}
-              hitSlop={6}
-              style={styles.resumedResetBtn}
-            >
-              <Text style={styles.resumedResetText}>缩略图定位</Text>
-            </Pressable>
-            <Pressable
-              onPress={handleResetToFirstPhoto}
-              hitSlop={6}
-              style={styles.resumedResetBtn}
-            >
-              <Text style={styles.resumedResetText}>回首张</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setResumedBannerText(null)}
-              hitSlop={8}
-              accessibilityLabel="关闭续审提示"
-            >
-              <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
-            </Pressable>
-          </View>
-        )}
-
-        {cloudAutoJumpBanner && (
-          <View style={styles.cloudAutoJumpBanner}>
-            <Ionicons name="sync-circle" size={15} color={AppTheme.accent} />
-            <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
-              {`已自动同步至 ${cloudAutoJumpBanner.deviceLabel} 最新进度（第 ${cloudAutoJumpBanner.targetIndex + 1} / ${cloudAutoJumpBanner.totalCount} 张）`}
-            </Text>
-            <Pressable
-              onPress={handleUndoCloudAutoJump}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="撤回原位置"
-              style={styles.cloudAutoJumpUndoBtn}
-            >
-              <Text style={styles.cloudAutoJumpUndoText}>撤回原位置</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                if (cloudAutoJumpTimerRef.current) {
-                  clearTimeout(cloudAutoJumpTimerRef.current);
-                  cloudAutoJumpTimerRef.current = null;
-                }
-                setCloudAutoJumpBanner(null);
-              }}
-              hitSlop={8}
-              accessibilityLabel="关闭自动同步提示"
-            >
-              <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
-            </Pressable>
-          </View>
-        )}
+        {!floatOverlays && resumeBannerElement}
+        {!floatOverlays && cloudAutoJumpBannerElement}
 
         {/* 最大化暗房摄影画布 */}
         <View
+          onLayout={(e) => {
+            const { width, height } = e.nativeEvent.layout;
+            if (width > 0 && height > 0) {
+              setStageLayout((prev) =>
+                Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
+                  ? prev
+                  : { width, height },
+              );
+            }
+          }}
           style={[
             styles.deckStage,
-            layout.isWide && {
-              maxWidth: layout.photoStageMaxWidth,
-              width: '100%',
-              alignSelf: 'center',
-            },
+            isFullStageWidth && styles.deckStageFull,
+            !isFullStageWidth &&
+              layout.isWide && {
+                maxWidth: layout.photoStageMaxWidth,
+                width: '100%',
+                alignSelf: 'center',
+              },
           ]}
         >
           {currentAsset ? (
@@ -6235,6 +6443,12 @@ export default function PhotoCullScreen() {
                   asset={mapAssetUri(prevAsset)}
                   isTop={false}
                   deckRole="prev"
+                  contentFit={prevEffectiveFit}
+                  stageSideInset={stageSideInset}
+                  stageBorderless={stageBorderless}
+                  showCardBadges={deckDisplay.showCardBadges}
+                  topOverlayInset={topOverlayInset}
+                  bottomOverlayInset={bottomOverlayInset}
                   zoomLocked={false}
                   zoomScale={1}
                   gestureMode={gestureMode}
@@ -6247,6 +6461,12 @@ export default function PhotoCullScreen() {
                   asset={mapAssetUri(nextAsset)}
                   isTop={false}
                   deckRole="next"
+                  contentFit={nextEffectiveFit}
+                  stageSideInset={stageSideInset}
+                  stageBorderless={stageBorderless}
+                  showCardBadges={deckDisplay.showCardBadges}
+                  topOverlayInset={topOverlayInset}
+                  bottomOverlayInset={bottomOverlayInset}
                   zoomLocked={false}
                   zoomScale={1}
                   gestureMode={gestureMode}
@@ -6262,6 +6482,12 @@ export default function PhotoCullScreen() {
                 isTop={true}
                 deckRole="current"
                 reviewBadge={currentReviewBadge}
+                contentFit={currentEffectiveFit}
+                stageSideInset={stageSideInset}
+                stageBorderless={stageBorderless}
+                showCardBadges={deckDisplay.showCardBadges}
+                topOverlayInset={topOverlayInset}
+                bottomOverlayInset={bottomOverlayInset}
                 zoomLocked={deckState.zoomLocked}
                 zoomScale={deckState.zoomScale}
                 zoomLockMode={zoomLockMode}
@@ -6294,24 +6520,87 @@ export default function PhotoCullScreen() {
                 onManualZoomChange={handleManualZoomChange}
                 onToggleManualZoomLock={handleToggleManualZoomLock}
               />
-              <FaceInspectFloatingPill
-                faces={currentAssetFaces}
-                inspectActive={faceInspectState.active}
-                activeFaceIndex={faceInspectState.faceIndex}
-                faceTrackLocked={zoomLockMode === 'face_track'}
-                detecting={showDetectingPill}
-                pendingLatch={pendingFaceLatchId === currentDeckAssetId}
-                coarseOnly={currentFaceResult?.precision === 'coarse'}
-                dragX={dragX}
-                dragY={dragY}
-                onPressMain={handleFloatingFacePillMainPress}
-                onPressClose={handleExitFaceInspect}
-                onToggleFaceTrackLock={
-                  source === 'demo' || VisionFaceDetector.isSupported()
-                    ? handleToggleFaceTrackFromPill
-                    : undefined
-                }
-              />
+              {deckDisplay.showFacePill && (
+                <View
+                  pointerEvents="box-none"
+                  style={[
+                    styles.facePillOverlayWrap,
+                    showFloatingExifHud && showDockHiddenPill
+                      ? styles.facePillShiftBoth
+                      : showFloatingExifHud
+                        ? styles.facePillShiftExif
+                        : showDockHiddenPill
+                          ? styles.facePillShiftDockHidden
+                          : null,
+                  ]}
+                >
+                  <FaceInspectFloatingPill
+                    faces={currentAssetFaces}
+                    inspectActive={faceInspectState.active}
+                    activeFaceIndex={faceInspectState.faceIndex}
+                    faceTrackLocked={zoomLockMode === 'face_track'}
+                    detecting={showDetectingPill}
+                    pendingLatch={pendingFaceLatchId === currentDeckAssetId}
+                    coarseOnly={currentFaceResult?.precision === 'coarse'}
+                    dragX={dragX}
+                    dragY={dragY}
+                    onPressMain={handleFloatingFacePillMainPress}
+                    onPressClose={handleExitFaceInspect}
+                    onToggleFaceTrackLock={
+                      source === 'demo' || VisionFaceDetector.isSupported()
+                        ? handleToggleFaceTrackFromPill
+                        : undefined
+                    }
+                  />
+                </View>
+              )}
+              {floatOverlays && (showResumeBanner || showCloudAutoJumpBanner) && (
+                <View pointerEvents="box-none" style={styles.floatingTopBannerStack}>
+                  {resumeBannerElement}
+                  {cloudAutoJumpBannerElement}
+                </View>
+              )}
+              {showFloatingExifHud && (
+                <View style={styles.floatingExifHudWrap}>
+                  <PinnedExifHudStrip
+                    metadata={activePhotoMetadata}
+                    loading={photoInfoLoading}
+                    onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+                  />
+                </View>
+              )}
+              {showFloatingUndoPill && (
+                <Pressable
+                  onPress={handleUndo}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`点此撤销：${lastActionSummary}`}
+                  style={({ pressed }) => [
+                    styles.floatingUndoCornerPill,
+                    { bottom: floatingCornerBottom },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Ionicons name="return-up-back" size={14} color={AppTheme.accentWarm} />
+                  <Text style={styles.floatingUndoCornerText}>撤回</Text>
+                </Pressable>
+              )}
+              {showDockHiddenPill && (
+                <Pressable
+                  onPress={handleRequestExitDeck}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`已标 ${currentAnnotatedCount} 张，点击打开退出或同步菜单`}
+                  style={({ pressed }) => [
+                    styles.floatingDockHiddenPill,
+                    { bottom: floatingCornerBottom },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Ionicons name="chevron-down" size={13} color={AppTheme.textSecondary} />
+                  <Text style={styles.floatingDockHiddenText}>已标 {currentAnnotatedCount}</Text>
+                </Pressable>
+              )}
               {/* 左右边缘轻点 ~220ms 高对比微闪方向浮标（区分切脸 vs 切图） */}
               {(['left', 'right'] as const).map((side) => {
                 const animStyle = side === 'left' ? leftEdgeFlashAnim : rightEdgeFlashAnim;
@@ -6359,7 +6648,13 @@ export default function PhotoCullScreen() {
                 );
               })}
               {boundaryNotice && (
-                <View pointerEvents="none" style={styles.boundaryNoticePill}>
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.boundaryNoticePill,
+                    topOverlayInset > 0 && { top: 52 + topOverlayInset },
+                  ]}
+                >
                   <Text style={styles.boundaryNoticeText}>{boundaryNotice}</Text>
                 </View>
               )}
@@ -6430,7 +6725,7 @@ export default function PhotoCullScreen() {
           )}
         </View>
 
-        {currentAsset && pinnedExifHud && (
+        {showExternalExifHud && currentAsset && (
           <View style={styles.pinnedHudWrap}>
             <PinnedExifHudStrip
               metadata={activePhotoMetadata}
@@ -6441,7 +6736,7 @@ export default function PhotoCullScreen() {
         )}
 
         {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 右侧 >=46pt 防误触撤回胶囊 */}
-        {currentAsset && (
+        {currentAsset && deckDisplay.showMetaFooter && (
           <View style={styles.stageFooterBar}>
             <Pressable
               onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
@@ -6497,7 +6792,7 @@ export default function PhotoCullScreen() {
         )}
 
         {/* Phoom 底部进度缩略图胶片条（连拍优选 / 邻近时间线，直观显示每张标注进度） */}
-        {currentAsset && (
+        {currentAsset && deckDisplay.filmstripMode !== 'hidden' && (
           <BurstFilmstrip
             currentAsset={mapAssetUri(currentAsset)}
             allAssets={allAssets.map(mapAssetUri)}
@@ -6506,14 +6801,14 @@ export default function PhotoCullScreen() {
             reviewedIds={deckState.reviewedIds}
             pendingMutations={deckState.pendingMutations}
             sessionSkippedIds={deckState.sessionSkippedIds}
-            showNearbyFallback={true}
+            showNearbyFallback={deckDisplay.filmstripMode === 'always'}
             onSelectAsset={handleFilmstripSelect}
           />
         )}
 
         {/* 单层高可达拇指主控舱（NAS 去重并突出 4★ 优选 + 左下「暂离」；本机保留可折叠自定义相册） */}
-        {currentAsset && (
-          <View style={styles.bottomDeckBar}>
+        {currentAsset && deckDisplay.actionDockMode !== 'hidden' && (
+          <View style={[styles.bottomDeckBar, isIconsOnlyDock && styles.bottomDeckBarCompact]}>
             {!isNasMode && albumDockOpen && (
               <QuickTagDock
                 capsules={activeCapsules}
@@ -6523,17 +6818,17 @@ export default function PhotoCullScreen() {
               />
             )}
 
-            <View style={styles.phoomToolbar}>
+            <View style={[styles.phoomToolbar, isIconsOnlyDock && styles.phoomToolbarCompact]}>
               <View style={styles.toolbarLeft}>
                 <Pressable
                   onPress={handleRequestExitDeck}
                   hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                   accessibilityRole="button"
                   accessibilityLabel="暂离并返回"
-                  style={styles.toolItem}
+                  style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                 >
                   <Ionicons name="chevron-down-circle-outline" size={21} color={AppTheme.textSecondary} />
-                  <Text style={styles.toolLabel}>暂离</Text>
+                  {!isIconsOnlyDock && <Text style={styles.toolLabel}>暂离</Text>}
                 </Pressable>
 
                 {!isNasMode && (
@@ -6545,21 +6840,23 @@ export default function PhotoCullScreen() {
                     hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                     accessibilityRole="button"
                     accessibilityLabel="展开或收起相册栏"
-                    style={styles.toolItem}
+                    style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                   >
                     <Ionicons
                       name={albumDockOpen ? 'albums' : 'albums-outline'}
                       size={21}
                       color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
                     />
-                    <Text
-                      style={[
-                        styles.toolLabel,
-                        albumDockOpen && { color: AppTheme.accentWarm },
-                      ]}
-                    >
-                      相册
-                    </Text>
+                    {!isIconsOnlyDock && (
+                      <Text
+                        style={[
+                          styles.toolLabel,
+                          albumDockOpen && { color: AppTheme.accentWarm },
+                        ]}
+                      >
+                        相册
+                      </Text>
+                    )}
                   </Pressable>
                 )}
 
@@ -6571,16 +6868,18 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
-                        style={styles.toolItem}
+                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                       >
                         <Ionicons
                           name={isNasMode ? 'close-circle-outline' : 'trash-outline'}
                           size={21}
                           color={AppTheme.danger}
                         />
-                        <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
-                          {isNasMode ? '1★淘汰' : '删除'}
-                        </Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                            {isNasMode ? '1★淘汰' : '删除'}
+                          </Text>
+                        )}
                       </Pressable>
                     </Animated.View>
 
@@ -6590,10 +6889,16 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel="4★ 优选"
-                        style={[styles.toolItem, styles.fourStarToolItem]}
+                        style={[
+                          styles.toolItem,
+                          styles.fourStarToolItem,
+                          isIconsOnlyDock && styles.toolItemCompact,
+                        ]}
                       >
                         <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                        )}
                       </Pressable>
                     )}
 
@@ -6603,16 +6908,18 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
-                        style={styles.toolItem}
+                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                       >
                         <Ionicons
                           name={isNasMode ? 'star-outline' : 'heart-outline'}
                           size={21}
                           color={AppTheme.accentWarm}
                         />
-                        <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
-                          {isNasMode ? '5★精选' : '精选'}
-                        </Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                            {isNasMode ? '5★精选' : '精选'}
+                          </Text>
+                        )}
                       </Pressable>
                     </Animated.View>
                   </>
@@ -6624,12 +6931,14 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
-                        style={styles.toolItem}
+                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                       >
                         <Ionicons name="close-circle-outline" size={21} color={AppTheme.danger} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
-                          {isNasMode ? '1★淘汰' : '待删'}
-                        </Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                            {isNasMode ? '1★淘汰' : '待删'}
+                          </Text>
+                        )}
                       </Pressable>
                     </Animated.View>
 
@@ -6639,10 +6948,10 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel="仅本轮跳过"
-                        style={styles.toolItem}
+                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                       >
                         <Ionicons name="arrow-down-circle-outline" size={20} color={AppTheme.textSecondary} />
-                        <Text style={styles.toolLabel}>跳过</Text>
+                        {!isIconsOnlyDock && <Text style={styles.toolLabel}>跳过</Text>}
                       </Pressable>
                     </Animated.View>
 
@@ -6652,12 +6961,14 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
-                        style={styles.toolItem}
+                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                       >
                         <Ionicons name="checkmark-circle-outline" size={21} color={AppTheme.success} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
-                          {isNasMode ? '3★入库' : '保留'}
-                        </Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
+                            {isNasMode ? '3★入库' : '保留'}
+                          </Text>
+                        )}
                       </Pressable>
                     </Animated.View>
 
@@ -6667,10 +6978,16 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel="4★ 优选"
-                        style={[styles.toolItem, styles.fourStarToolItem]}
+                        style={[
+                          styles.toolItem,
+                          styles.fourStarToolItem,
+                          isIconsOnlyDock && styles.toolItemCompact,
+                        ]}
                       >
                         <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                        )}
                       </Pressable>
                     )}
 
@@ -6680,12 +6997,14 @@ export default function PhotoCullScreen() {
                         hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
                         accessibilityRole="button"
                         accessibilityLabel={isNasMode ? '5★ 精选' : '精选'}
-                        style={styles.toolItem}
+                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
                       >
                         <Ionicons name="star-outline" size={21} color={AppTheme.accentWarm} />
-                        <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
-                          {isNasMode ? '5★精选' : '精选'}
-                        </Text>
+                        {!isIconsOnlyDock && (
+                          <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                            {isNasMode ? '5★精选' : '精选'}
+                          </Text>
+                        )}
                       </Pressable>
                     </Animated.View>
                   </>
@@ -6714,6 +7033,7 @@ export default function PhotoCullScreen() {
                 }
                 style={({ pressed }) => [
                   styles.liveTrashPill,
+                  isIconsOnlyDock && styles.liveTrashPillCompact,
                   pendingItems.length > 0 && styles.liveTrashPillActive,
                   pressed && { opacity: 0.78 },
                 ]}
@@ -6722,11 +7042,13 @@ export default function PhotoCullScreen() {
                   <Text style={styles.liveTrashCount} numberOfLines={1}>
                     {annotationBreakdown.labels.deckCornerPrimaryText}
                   </Text>
-                  <Text style={styles.liveTrashBytes} numberOfLines={1}>
-                    {!isNasMode && trashBytes > 0
-                      ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
-                      : annotationBreakdown.labels.deckCornerSubText}
-                  </Text>
+                  {!isIconsOnlyDock && (
+                    <Text style={styles.liveTrashBytes} numberOfLines={1}>
+                      {!isNasMode && trashBytes > 0
+                        ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
+                        : annotationBreakdown.labels.deckCornerSubText}
+                    </Text>
+                  )}
                 </View>
                 <Ionicons
                   name={isNasMode ? 'star-outline' : 'trash-outline'}
@@ -6743,6 +7065,32 @@ export default function PhotoCullScreen() {
             )}
           </View>
         )}
+
+        <DeckDisplaySheet
+          visible={displaySheetOpen}
+          onClose={() => setDisplaySheetOpen(false)}
+          config={deckDisplay}
+          onPatchConfig={handlePatchDeckDisplay}
+          onSelectPreset={handleSelectDeckPreset}
+          gestureModeLabel={gestureModeLabel}
+          onToggleGestureMode={() =>
+            setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'))
+          }
+          zoomLockLabel={zoomLockLabel}
+          onCycleZoomLock={handleCycleZoomLock}
+          cloudSyncLabel={isNasMode ? cloudSyncLabel : undefined}
+          cloudSyncTone={cloudSyncTone}
+          onPressCloudSync={
+            isNasMode
+              ? () => {
+                  setDisplaySheetOpen(false);
+                  handleCloudSyncPress();
+                }
+              : undefined
+          }
+          onOpenGestureGuide={handleOpenGestureGuideFromSheet}
+          isNasMode={isNasMode}
+        />
 
         <AssetPreviewModal
           visible={previewState?.mode === 'asset'}
@@ -9651,9 +9999,100 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
+  displayOptionsBtnActive: {
+    borderColor: 'rgba(255,179,71,0.55)',
+    backgroundColor: 'rgba(255,179,71,0.16)',
+  },
   slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
   slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
   deckStage: { flex: 1, marginHorizontal: 0, marginTop: 6, marginBottom: 0 },
+  deckStageFull: { marginTop: 0 },
+  floatingTopBannerStack: {
+    position: 'absolute',
+    top: 8,
+    left: 10,
+    right: 10,
+    zIndex: 25,
+    alignItems: 'center',
+    gap: 6,
+  },
+  resumedBannerFloating: {
+    width: '100%',
+    maxWidth: 680,
+    marginHorizontal: 0,
+    marginTop: 0,
+    backgroundColor: 'rgba(11, 13, 18, 0.78)',
+    borderColor: 'rgba(255,179,71,0.48)',
+  },
+  cloudAutoJumpBannerFloating: {
+    width: '100%',
+    maxWidth: 680,
+    marginHorizontal: 0,
+    marginTop: 0,
+    backgroundColor: 'rgba(11, 13, 18, 0.78)',
+    borderColor: 'rgba(77,163,255,0.48)',
+  },
+  floatingExifHudWrap: {
+    position: 'absolute',
+    left: 10,
+    right: 10,
+    bottom: 8,
+    zIndex: 24,
+    borderRadius: 999,
+    backgroundColor: 'rgba(11, 13, 18, 0.74)',
+  },
+  facePillOverlayWrap: {
+    ...StyleSheet.absoluteFill,
+    zIndex: 23,
+  },
+  facePillShiftExif: {
+    transform: [{ translateY: -34 }],
+  },
+  facePillShiftDockHidden: {
+    transform: [{ translateY: -40 }],
+  },
+  facePillShiftBoth: {
+    transform: [{ translateY: -74 }],
+  },
+  floatingUndoCornerPill: {
+    position: 'absolute',
+    left: 12,
+    height: 32,
+    paddingHorizontal: 11,
+    borderRadius: 16,
+    zIndex: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(11, 13, 18, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.58)',
+  },
+  floatingUndoCornerText: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  floatingDockHiddenPill: {
+    position: 'absolute',
+    right: 12,
+    height: 32,
+    paddingHorizontal: 11,
+    borderRadius: 16,
+    zIndex: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(11, 13, 18, 0.78)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.22)',
+  },
+  floatingDockHiddenText: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
   edgeFlashPill: {
     position: 'absolute',
     top: '44%',
@@ -9886,6 +10325,10 @@ const styles = StyleSheet.create({
     borderTopColor: 'rgba(255,255,255,0.08)',
     backgroundColor: '#0B0D12',
   },
+  bottomDeckBarCompact: {
+    paddingTop: 3,
+    paddingBottom: 2,
+  },
 
   phoomToolbar: {
     flexDirection: 'row',
@@ -9895,6 +10338,10 @@ const styles = StyleSheet.create({
     paddingTop: 4,
     paddingBottom: 4,
     gap: 8,
+  },
+  phoomToolbarCompact: {
+    paddingTop: 2,
+    paddingBottom: 2,
   },
   toolbarLeft: {
     flex: 1,
@@ -9911,6 +10358,15 @@ const styles = StyleSheet.create({
     minWidth: 42,
     minHeight: 44,
     flexShrink: 1,
+  },
+  toolItemCompact: {
+    minWidth: 40,
+    minHeight: 42,
+    gap: 0,
+  },
+  liveTrashPillCompact: {
+    paddingVertical: 6,
+    paddingHorizontal: 9,
   },
   fourStarToolItem: {
     borderRadius: 10,

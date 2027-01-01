@@ -639,6 +639,49 @@ export function classifyAsyncStorageEntry(
       };
     }
 
+    case 'andyphonetool.photo_cull.deck_display_v1': {
+      const parsed = parseJsonSafe(rawValue);
+      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+      const presetLabel =
+        obj?.presetId === 'immersive'
+          ? '沉浸看图'
+          : obj?.presetId === 'professional'
+            ? '专业全显'
+            : obj?.presetId === 'custom'
+              ? '自定义'
+              : obj?.presetId === 'balanced'
+                ? '均衡审片'
+                : '默认';
+      const widthLabel =
+        obj?.stageWidthMode === 'framed'
+          ? '卡片留边'
+          : obj?.stageWidthMode === 'full'
+            ? '贴边全宽'
+            : '默认';
+      const fitLabel =
+        obj?.imageFit === 'cover'
+          ? '铺满裁切'
+          : obj?.imageFit === 'smart'
+            ? '智能铺满'
+            : obj?.imageFit === 'contain'
+              ? '完整原图'
+              : '默认';
+      return {
+        key,
+        title: '审片画布与显示布局偏好',
+        moduleLabel: '相册整理',
+        category: 'preferences_config',
+        bytes,
+        itemCount: obj ? Object.keys(obj).length : null,
+        summaryText: parsed.ok
+          ? `预设: ${presetLabel} · ${widthLabel} · ${fitLabel}`
+          : 'JSON 解析异常',
+        parseHealthy: parsed.ok,
+        canClearInL3: false,
+        protectedReason: '用户自定义的审片画布显示与布局偏好',
+      };
+    }
+
     case 'andyphonetool.photo_cull.face_guide_seen.v1': {
       const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
       return {

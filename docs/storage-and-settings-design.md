@@ -49,9 +49,9 @@
 
 ---
 
-### 1.3 17 项受审计 `AsyncStorage` 键与 8 个 `Keychain` 槽位
+### 1.3 18 项受审计 `AsyncStorage` 键与 8 个 `Keychain` 槽位
 
-#### 受审计 `AsyncStorage` 键清单（17 项）
+#### 受审计 `AsyncStorage` 键清单（18 项）
 
 `classifyAsyncStorageEntry(key, rawValue)` 对所有键执行 UTF-8 字节统计、JSON 结构健康检查与脱敏摘要生成（绝不在 `summaryText` 中输出主机名、IP、QuickConnect ID、账号、相册名、路径或原始值）：
 
@@ -74,8 +74,9 @@
 | 15 | `andy_net_speed_overlay_prefs_v1` | 首页与网速 | `preferences_config` | 否 | 网速悬浮窗显示配置项数量 |
 | 16 | `andy_tool_storage_cache_policy_v1` | 本地存储 | `preferences_config` | 否 | 图片缓存上限（MB）与后台自动裁剪开关（L1–L3 强制保护） |
 | 17 | `andy_sync_device_identity_v1` | 相册整理 | `preferences_config` | 否 | 跨设备同步本机标识（随机 `deviceId` 与型号标签，不含敏感凭据） |
+| 18 | `andyphonetool.photo_cull.deck_display_v1` | 相册整理 | `preferences_config` | 否 | 本机审片显示与布局配置（预设、图片填充、画布宽度、黑边浮标叠入与工具栏显隐项，L1–L3 强制保护） |
 
-> 未命中上述 17 项清单的其余键归入 `unknown_residue`（未归类键值残留），仅展示字节数与 JSON 健康状态，支持在 `L3` 中按需勾选清理。
+> 未命中上述 18 项清单的其余键归入 `unknown_residue`（未归类键值残留），仅展示字节数与 JSON 健康状态，支持在 `L3` 中按需勾选清理。
 
 #### `Keychain` 槽位审计（8 项）
 
@@ -145,7 +146,7 @@
 | 模块路径 | 运行约束 | 核心职责 |
 | --- | --- | --- |
 | `src/lib/settings/settingsModel.ts` | 纯 TS，零 RN / `expo-*` 依赖（仅 `import type`） | 定义五档预设 `STORAGE_QUOTA_PRESET_OPTIONS`、自定义输入校验 `parseCustomQuotaMbInput`、使用率状态档位 `computeQuotaUsageTone`、NAS 强脱敏摘要 `buildMaskedNasStatusSummary`、相册偏好安全合并 `mergePhotoCullPrefsPatch` 与首页快捷搜索匹配 `matchesSettingsQuickJumpQuery` |
-| `src/lib/settings/settingsSync.ts` | RN / Expo 运行时 | 维护全局设置中心与相册整理页的偏好同步总线（`loadGlobalPhotoCullUiPrefs`、`patchGlobalPhotoCullPrefs`、`setGlobalPinnedExifHud`、`resetGlobalPhotoCullGestureGuide`、`subscribeGlobalPhotoCullUiPrefs`），修改偏好时同步更新 `COMPACT_CULL_CONTEXT_BACKUP_V1_KEY`（严格保留书签、最近范围、相机预设与 `lastSession`） |
+| `src/lib/settings/settingsSync.ts` | RN / Expo 运行时 | 维护全局设置中心与相册整理页的偏好同步总线（`loadGlobalPhotoCullUiPrefs`、`patchGlobalPhotoCullPrefs`、`loadDeckDisplayConfig`、`saveDeckDisplayConfig`、`subscribeDeckDisplayConfig`、`setGlobalPinnedExifHud`、`resetGlobalPhotoCullGestureGuide`、`subscribeGlobalPhotoCullUiPrefs`），修改偏好时同步更新 `COMPACT_CULL_CONTEXT_BACKUP_V1_KEY`（严格保留书签、最近范围、相机预设与 `lastSession`），并保证 `showExifHud` 与 `pin_exif_hud` 双向同源同步 |
 | `src/app/settings.tsx` | Modal 页面路由 | 顶部横向分类筛选胶囊（全部 / 存储限额 / 群晖 NAS / 相册整理 / 网速浮窗 / 调试诊断 / 工作台）与 6 大设置分区；订阅 5 条跨页面状态总线并处理 Web/Native 双态确认弹窗 |
 
 ---
@@ -195,7 +196,7 @@
 | --- | --- | --- |
 | 定位 | 高频开关与五档图片缓存配额入口（秒开轻量测量 `measureQuickImageCacheUsage`） | 全量审计、异常诊断与深度清理工作台（全盘沙盒/键值/钥匙串扫描 `inspectLocalStorageSnapshot`） |
 | 缓存配额 | 支持五档预设、自定义 `32–2048 MB`、后台自动裁剪开关、下调即时裁剪与「立即按限额裁剪缓存」 | 共享同一策略源与即时裁剪逻辑，并支持在设备空间告急时一键应用 `64 MB` 紧凑配额（`apply_compact_64mb`） |
-| 审计与清理 | 不展开 8 分桶 / 17 键 / 8 槽位明细，不提供 L2/L3 破坏性清理，底部直跳 `/tools/storage-center` | 提供 8 分桶、17 键、8 槽位透明视图、11 项健康发现、双写镜像对齐与 L1–L3 分级清理 |
+| 审计与清理 | 不展开 8 分桶 / 18 键 / 8 槽位明细，不提供 L2/L3 破坏性清理，底部直跳 `/tools/storage-center` | 提供 8 分桶、18 键、8 槽位透明视图、11 项健康发现、双写镜像对齐与 L1–L3 分级清理 |
 
 ---
 
@@ -207,10 +208,21 @@
 | --- | --- | --- | --- | --- |
 | **1. 存储配额** | `andy_tool_storage_cache_policy_v1` | `subscribeStorageCachePolicy`（`src/lib/storage/storageInspector.ts`） | `/settings`、`/tools/storage-center`、`device-info`、`photo-cull`、`src/app/_layout.tsx` | 变更即更新内存配额与 iOS `Image.configureCache` 磁盘上限（`configureCullImageCaches`） |
 | **2. 群晖 NAS 共享凭据与双会话** | `andy_nas_server_config_v1` + 5 个凭据/镜像 Keychain 槽位 | `subscribeNasAuthChanges`（`src/lib/synology/nasKeychain.ts`） | `/settings`、`nas-download`、`photo-cull` | `logoutAllSynologySessions` 顺序注销 `Foto` 与 `DownloadStation` 会话令牌并清理图片缓存（可选 `clearDeviceTrust` 清除免 2FA 设备信任，保留服务器配置与已保存密码）；`clearAllPinnedCertFingerprints` 清除已固定的 HTTPS 证书指纹 |
-| **3. 相册整理默认偏好** | `andy_tool_photo_cull_prefs_v1`、`andyphonetool.photo_cull.pin_exif_hud.v1`、`andyphonetool.photo_cull.face_guide_seen.v1` + `andy_photo_cull_context_backup_v1` | `subscribeGlobalPhotoCullUiPrefs`（`src/lib/settings/settingsSync.ts`） | `/settings`、`photo-cull` | 通过 `mergePhotoCullPrefsPatch` 安全合并 `gestureMode` / `sortOrder` / `autoSyncNasRatings` / `nasSpace`，**严格保留 `existing.lastSession` 与 `existing.activePresetId`**；同步刷新 Keychain 紧凑备份；支持重置追脸手势引导 |
+| **3. 相册整理默认偏好与审片布局** | `andy_tool_photo_cull_prefs_v1`、`andyphonetool.photo_cull.deck_display_v1`、`andyphonetool.photo_cull.pin_exif_hud.v1`、`andyphonetool.photo_cull.face_guide_seen.v1` + `andy_photo_cull_context_backup_v1` | `subscribeGlobalPhotoCullUiPrefs` / `subscribeDeckDisplayConfig`（`src/lib/settings/settingsSync.ts`） | `/settings`、`photo-cull` | 通过 `mergePhotoCullPrefsPatch` 安全合并 `gestureMode` / `sortOrder` / `autoSyncNasRatings` / `nasSpace`，**严格保留 `existing.lastSession` 与 `existing.activePresetId`**；同步刷新 Keychain 紧凑备份；`deck_display_v1` 为本机显示布局配置（默认折叠二级菜单），`saveDeckDisplayConfig` 与 `setGlobalPinnedExifHud` 双向同步 `showExifHud` / `pin_exif_hud`；支持重置追脸手势引导 |
 | **4. 网速悬浮窗** | `andy_net_speed_overlay_prefs_v1` | `subscribeOverlayPrefs`（`src/lib/netSpeedOverlay.ts`） | `/settings`、`net-speed` | `updateOverlayPrefs` 在悬浮窗运行中实时调用 `NetSpeedOverlay.updateConfig(patch)` 热更新形态（`sparkline`/`compact`/`minimal`）、单位（`byte`/`bit`）、采样周期（`500`/`1000`/`2000 ms`）等 |
 | **5. 调试悬浮球与脱敏日志** | `andyphonetool:debug-pill:v1` | `useFloatingDebugPreferences` / `updateFloatingDebugPreferences` / `requestOpenFloatingDebugDrawer`（`src/lib/diagnostics/debugPreferences.ts`） | `/settings`、`FloatingDebugOverlay` | 控制悬浮球显示与贴边侧（`left`/`right`）、一键唤醒调试抽屉、复制脱敏诊断报告（`copyDiagnosticReportToClipboard`）或导出运行日志（`exportDiagnosticLogFile`） |
 | **6. 工具工作台与构建溯源** | `andyphonetool:tool-hub-prefs:v1` + 只读构建信息 | `subscribeToolHubPreferences`（`src/lib/tools/toolPreferences.ts`） | `/settings`、`src/app/(tabs)/index.tsx` | 支持清空最近使用（`clearRecentToolIds`）、重置置顶（`clearPinnedToolIds`）并即时回映首页；展示 `getRuntimeBuildProvenance()` 的 `variant`、`commitShort`、`builtAt`、`branchLabel` 与版本/构建号 |
+
+#### `相册整理` 可折叠二级菜单：`审片显示与布局`
+
+为了在不拉长全局设置页主视图的前提下提供完整的审片画布定制能力，`/settings` 的 `相册整理` 分区内嵌入了默认折叠的 `审片显示与布局` 子卡片（`deck_display_v1`，经 `settingsSync.ts` 的 `loadDeckDisplayConfig` / `saveDeckDisplayConfig` / `subscribeDeckDisplayConfig` 与审片台 `DeckDisplaySheet` 实时双向同步）：
+
+- **收起态（默认）**：仅显示精简摘要（`formatDeckDisplaySummary`）、`展开细项` / `收起细项` 切换按钮与三枚预设胶囊（`沉浸看图` / `均衡审片` / `专业全显`；偏离内置预设时显示 `自定义` 角标）。
+- **展开态细项**：
+  - **三档图片填充（`imageFit`）**：`完整原图`（`contain`）、`铺满裁切`（`cover`）、`同向自动`（`smart`，仅在同向且按 `cover` 裁切损失 `<= 18%` 时自动铺满，追脸验焦等场景强制回退 `contain`）。
+  - **画布宽度（`stageWidthMode`）**：`贴边全宽`（`full`）或 `居中画框`（`framed`）。
+  - **黑边浮标叠入（`floatOverlaysInStage`）**：控制留边看图时是否将操作浮标半透明叠入画布黑边区域，以释放更大画面空间。
+  - **工具栏与信息层开关**：顶栏精简度（`精简` / `完整`）、邻近胶片条（`始终` / `仅连拍` / `隐藏`）、底部操作栏（`完整图文` / `紧凑图标` / `纯手势`），以及文件信息行、人脸闭眼浮标、画布角标、接续横幅、跨端同步提示与默认展开相册快捷坞开关；`showExifHud` 直接复用分区内既有「常驻顶部 EXIF 参数条」开关，避免重复控件。
 
 ---
 

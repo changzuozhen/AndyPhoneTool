@@ -84,6 +84,12 @@ interface Props {
   isTop: boolean;
   deckRole?: 'prev' | 'current' | 'next';
   reviewBadge?: AssetReviewBadge | null;
+  contentFit?: 'contain' | 'cover';
+  stageSideInset?: number;
+  stageBorderless?: boolean;
+  showCardBadges?: boolean;
+  topOverlayInset?: number;
+  bottomOverlayInset?: number;
   zoomLocked: boolean;
   zoomScale: number;
   zoomLockMode?: ZoomLockMode;
@@ -118,6 +124,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       isTop,
       deckRole,
       reviewBadge = null,
+      contentFit = 'contain',
+      stageSideInset = CARD_STAGE_SIDE_INSET,
+      stageBorderless = false,
+      showCardBadges = true,
+      topOverlayInset = 0,
+      bottomOverlayInset = 0,
       zoomLocked,
       zoomScale,
       zoomLockMode = 'off',
@@ -145,10 +157,14 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
   ) => {
     const { height: screenHeight } = useWindowDimensions();
     const layout = useResponsiveLayout();
-    const effectiveCardWidth = layout.photoStageMaxWidth;
+    const isBorderless = stageBorderless || stageSideInset === 0;
+    const effectiveCardWidth = isBorderless ? layout.width : layout.photoStageMaxWidth;
     const horizontalThreshold = Math.min(168, Math.max(76, effectiveCardWidth * 0.24));
     const isPhoomUp = gestureMode === 'phoom_up';
     const isPrevRole = deckRole === 'prev';
+    const effectiveFit: 'contain' | 'cover' = faceInspectActive
+      ? 'contain'
+      : (contentFit ?? 'contain');
 
     const translateX = useSharedValue(0);
     const translateY = useSharedValue(0);
@@ -159,10 +175,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const stageW = useSharedValue(Math.max(1, effectiveCardWidth));
     const stageH = useSharedValue(Math.max(1, screenHeight * 0.6));
-    const viewportW = useSharedValue(Math.max(1, effectiveCardWidth - CARD_STAGE_SIDE_INSET * 2));
+    const viewportW = useSharedValue(Math.max(1, effectiveCardWidth - stageSideInset * 2));
     const viewportH = useSharedValue(Math.max(1, screenHeight * 0.56));
     const imgW = useSharedValue(asset.width || 1200);
     const imgH = useSharedValue(asset.height || 1600);
+    const fitModeSV = useSharedValue<'contain' | 'cover'>(effectiveFit);
 
     const isPinching = useSharedValue(false);
     const pinchStartScale = useSharedValue(MIN_ZOOM);
@@ -194,6 +211,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     useEffect(() => {
       faceInspectActiveSV.value = faceInspectActive;
     }, [faceInspectActive, faceInspectActiveSV]);
+    useEffect(() => {
+      fitModeSV.value = effectiveFit;
+    }, [effectiveFit, fitModeSV]);
 
     const [displayZoom, setDisplayZoom] = useState(MIN_ZOOM);
     const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -223,6 +243,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     onToggleManualZoomLockRef.current = onToggleManualZoomLock;
     const faceInspectActiveRef = useRef(faceInspectActive);
     faceInspectActiveRef.current = faceInspectActive;
+    const effectiveFitRef = useRef<'contain' | 'cover'>(effectiveFit);
+    effectiveFitRef.current = effectiveFit;
 
     const emitManualZoomSnapshot = useCallback(
       (scale: number, nextPanX: number, nextPanY: number) => {
@@ -239,6 +261,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           viewportH: viewportH.value,
           imageW: imgW.value,
           imageH: imgH.value,
+          fitMode: effectiveFitRef.current,
         });
         onManualZoomChangeRef.current?.(anchor);
       },
@@ -332,16 +355,19 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const prevFaceInspectRef = useRef<boolean>(false);
     const prevFaceIndexRef = useRef<number>(activeFaceIndex);
+    const prevEffectiveFitRef = useRef<'contain' | 'cover'>(effectiveFit);
     const wasHoldingFaceAnchorRef = useRef<boolean>(false);
 
     useEffect(() => {
       const assetChanged = prevAssetIdRef.current !== asset.id;
       const becameTop = isTop && !prevIsTopRef.current;
       const inspectToggledOff = prevFaceInspectRef.current && !faceInspectActive;
+      const fitChanged = prevEffectiveFitRef.current !== effectiveFit;
       prevAssetIdRef.current = asset.id;
       prevIsTopRef.current = isTop;
       prevFaceInspectRef.current = faceInspectActive;
       prevFaceIndexRef.current = activeFaceIndex;
+      prevEffectiveFitRef.current = effectiveFit;
 
       if (assetChanged || becameTop) {
         wasHoldingFaceAnchorRef.current = false;
@@ -385,6 +411,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           viewportH: viewportH.value,
           imageW: asset.width || imgW.value,
           imageH: asset.height || imgH.value,
+          fitMode: effectiveFit,
         });
         if (assetChanged || becameTop) {
           scaleSV.value = target.scale;
@@ -420,6 +447,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           viewportH: viewportH.value,
           imageW: asset.width || imgW.value,
           imageH: asset.height || imgH.value,
+          fitMode: effectiveFit,
         });
         if (assetChanged || becameTop) {
           scaleSV.value = target.scale;
@@ -435,6 +463,45 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         return;
       }
 
+      if (fitChanged && !assetChanged && !becameTop && !faceInspectActive && !inspectToggledOff) {
+        wasHoldingFaceAnchorRef.current = false;
+        if (lockedViewportRef) {
+          lockedViewportRef.current = null;
+        }
+        if (zoomLocked && zoomLockMode !== 'face_track') {
+          const primaryFace = detectedFaces[0];
+          const fallbackFocusX =
+            asset.focusPoint?.x ?? primaryFace?.eyeCenter?.x ?? primaryFace?.center.x;
+          const fallbackFocusY =
+            asset.focusPoint?.y ?? primaryFace?.eyeCenter?.y ?? primaryFace?.center.y;
+          const target = computeFocusPointTransform({
+            targetZoomScale: zoomScale,
+            focusX: fallbackFocusX,
+            focusY: fallbackFocusY,
+            viewportW: viewportW.value,
+            viewportH: viewportH.value,
+            imageW: asset.width || imgW.value,
+            imageH: asset.height || imgH.value,
+            fitMode: effectiveFit,
+          });
+          scaleSV.value = withTiming(target.scale, { duration: 180 });
+          panX.value = withTiming(target.panX, { duration: 180 });
+          panY.value = withTiming(target.panY, { duration: 180 });
+          lastReportedZoomSV.value = target.scale;
+          setDisplayZoom(target.scale);
+          return;
+        }
+        scaleSV.value = withTiming(MIN_ZOOM, { duration: 180 });
+        panX.value = withTiming(0, { duration: 180 });
+        panY.value = withTiming(0, { duration: 180 });
+        lastReportedZoomSV.value = MIN_ZOOM;
+        setDisplayZoom(MIN_ZOOM);
+        if (manualZoomAnchor) {
+          emitManualZoomSnapshot(MIN_ZOOM, 0, 0);
+        }
+        return;
+      }
+
       if (!faceInspectActive && manualZoomAnchor && manualZoomAnchor.scale > 1.05) {
         wasHoldingFaceAnchorRef.current = false;
         const target = resolveManualAnchorTransform({
@@ -444,6 +511,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           imageW: asset.width || imgW.value,
           imageH: asset.height || imgH.value,
           overrideScale: zoomLocked && zoomLockMode !== 'face_track' ? zoomScale : undefined,
+          fitMode: effectiveFit,
         });
         if (assetChanged || becameTop) {
           scaleSV.value = target.scale;
@@ -488,6 +556,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                   viewportH.value,
                   asset.width || imgW.value,
                   asset.height || imgH.value,
+                  effectiveFit,
                 );
                 return { scale: zoomScale, panX: clamped.panX, panY: clamped.panY };
               })()
@@ -499,6 +568,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 viewportH: viewportH.value,
                 imageW: asset.width || imgW.value,
                 imageH: asset.height || imgH.value,
+                fitMode: effectiveFit,
               });
         if (assetChanged || becameTop) {
           scaleSV.value = target.scale;
@@ -534,6 +604,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       detectedFaces,
       dragX,
       dragY,
+      effectiveFit,
+      emitManualZoomSnapshot,
       faceInspectActive,
       hadActiveDragOrPinchSV,
       heldFaceAnchor,
@@ -624,6 +696,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         viewportH: viewportH.value,
         imageW: imgW.value,
         imageH: imgH.value,
+        fitMode: effectiveFitRef.current,
       });
       onToggleManualZoomLockRef.current(displayZoom, anchor);
     }, [displayZoom, imgH, imgW, panX, panY, scaleSV, viewportH, viewportW]);
@@ -664,6 +737,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               viewportH: viewportH.value,
               imageW: imgW.value,
               imageH: imgH.value,
+              fitMode: fitModeSV.value,
             });
             scaleSV.value = next.scale;
             panX.value = next.panX;
@@ -697,6 +771,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               viewportH.value,
               imgW.value,
               imgH.value,
+              fitModeSV.value,
             );
             if (scaleSV.value > MAX_ZOOM) {
               scaleSV.value = withTiming(clampedScale, { duration: 180 });
@@ -713,6 +788,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         dragY,
         emitManualZoomSnapshot,
         faceInspectActiveSV,
+        fitModeSV,
         hadActiveDragOrPinchSV,
         imgH,
         imgW,
@@ -779,6 +855,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 viewportH.value,
                 imgW.value,
                 imgH.value,
+                fitModeSV.value,
               );
               panX.value = clamped.panX;
               panY.value = clamped.panY;
@@ -873,6 +950,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         dragX,
         dragY,
         emitManualZoomSnapshot,
+        fitModeSV,
         hadActiveDragOrPinchSV,
         horizontalThreshold,
         imgH,
@@ -925,7 +1003,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           .onEnd((e) => {
             const innerTapX = Math.max(
               0,
-              Math.min(viewportW.value, e.x - CARD_STAGE_SIDE_INSET),
+              Math.min(viewportW.value, e.x - stageSideInset),
             );
             if (scaleSV.value <= 1.05 && facesSV.value.length > 0) {
               const matched = findMagneticFaceAtTap({
@@ -936,6 +1014,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 viewportH: viewportH.value,
                 imageW: imgW.value,
                 imageH: imgH.value,
+                fitMode: fitModeSV.value,
               });
               if (matched) {
                 const faceTarget = computeFaceFocusTransform({
@@ -944,6 +1023,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                   viewportH: viewportH.value,
                   imageW: imgW.value,
                   imageH: imgH.value,
+                  fitMode: fitModeSV.value,
                 });
                 scaleSV.value = withTiming(faceTarget.scale, { duration: 220 });
                 panX.value = withTiming(faceTarget.panX, { duration: 220 });
@@ -964,6 +1044,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               viewportH: viewportH.value,
               imageW: imgW.value,
               imageH: imgH.value,
+              fitMode: fitModeSV.value,
             });
             scaleSV.value = withTiming(target.scale, { duration: 220 });
             panX.value = withTiming(target.panX, { duration: 220 });
@@ -980,6 +1061,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         faceCountSV,
         faceInspectActiveSV,
         facesSV,
+        fitModeSV,
         imgH,
         imgW,
         isPinching,
@@ -991,6 +1073,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         panX,
         panY,
         scaleSV,
+        stageSideInset,
         stageW,
         viewportH,
         viewportW,
@@ -1141,7 +1224,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       if (!asset.focusPoint || viewportSize.w <= 0 || viewportSize.h <= 0) return null;
       const srcW = loadedSize.w > 0 ? loadedSize.w : asset.width || 1200;
       const srcH = loadedSize.h > 0 ? loadedSize.h : asset.height || 1600;
-      const { fitW, fitH } = computeFittedImageSize(viewportSize.w, viewportSize.h, srcW, srcH);
+      const { fitW, fitH } = computeFittedImageSize(
+        viewportSize.w,
+        viewportSize.h,
+        srcW,
+        srcH,
+        effectiveFit,
+      );
       const offsetX = (viewportSize.w - fitW) / 2;
       const offsetY = (viewportSize.h - fitH) / 2;
       const boxSize = Math.max(34, Math.min(54, Math.min(fitW, fitH) * 0.14));
@@ -1154,7 +1243,16 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         Math.min(offsetY + fitH - boxSize - 4, offsetY + asset.focusPoint.y * fitH - boxSize / 2),
       );
       return { left, top, width: boxSize, height: boxSize };
-    }, [asset.focusPoint, asset.height, asset.width, loadedSize.h, loadedSize.w, viewportSize.h, viewportSize.w]);
+    }, [
+      asset.focusPoint,
+      asset.height,
+      asset.width,
+      effectiveFit,
+      loadedSize.h,
+      loadedSize.w,
+      viewportSize.h,
+      viewportSize.w,
+    ]);
 
     const faceHintBoxes = useMemo(() => {
       if (!isTop || detectedFaces.length === 0 || viewportSize.w <= 0 || viewportSize.h <= 0) {
@@ -1162,7 +1260,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       }
       const srcW = loadedSize.w > 0 ? loadedSize.w : asset.width || 1200;
       const srcH = loadedSize.h > 0 ? loadedSize.h : asset.height || 1600;
-      const { fitW, fitH } = computeFittedImageSize(viewportSize.w, viewportSize.h, srcW, srcH);
+      const { fitW, fitH } = computeFittedImageSize(
+        viewportSize.w,
+        viewportSize.h,
+        srcW,
+        srcH,
+        effectiveFit,
+      );
       const offsetX = (viewportSize.w - fitW) / 2;
       const offsetY = (viewportSize.h - fitH) / 2;
       return detectedFaces.map((f) => ({
@@ -1177,6 +1281,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       asset.height,
       asset.width,
       detectedFaces,
+      effectiveFit,
       isTop,
       loadedSize.h,
       loadedSize.w,
@@ -1229,7 +1334,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               stageH.value = height;
             }
           }}
-          style={[styles.cardStageWrap, cardAnimStyle]}
+          style={[
+            styles.cardStageWrap,
+            { paddingHorizontal: stageSideInset },
+            cardAnimStyle,
+          ]}
         >
           <View
             onLayout={(e) => {
@@ -1246,6 +1355,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                     height,
                     imgW.value,
                     imgH.value,
+                    fitModeSV.value,
                   );
                   panX.value = clamped.panX;
                   panY.value = clamped.panY;
@@ -1257,13 +1367,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 );
               }
             }}
-            style={styles.card}
+            style={[styles.card, isBorderless && styles.cardBorderless]}
           >
             <Animated.View style={[styles.viewport, viewportAnimStyle]}>
               <Image
                 source={{ uri: asset.uri }}
                 style={styles.image}
-                contentFit="contain"
+                contentFit={effectiveFit}
                 cachePolicy={resolveImageViewCachePolicy(asset.uri)}
                 transition={110}
                 onLoad={(e) => {
@@ -1282,6 +1392,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                         viewportH.value,
                         w,
                         h,
+                        fitModeSV.value,
                       );
                       panX.value = clamped.panX;
                       panY.value = clamped.panY;
@@ -1348,47 +1459,57 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             </Animated.View>
 
             {/* 极简角标：不遮挡摄影主体（Phoom 沉浸暗房原则） */}
-            <View style={styles.topOverlay} pointerEvents="box-none">
+            <View
+              style={[
+                styles.topOverlay,
+                topOverlayInset > 0 && { top: 10 + topOverlayInset },
+              ]}
+              pointerEvents="box-none"
+            >
               <View style={styles.badgeRow} pointerEvents="none">
-                {reviewBadge && reviewBadgeColors && (
-                  <View
-                    style={[
-                      styles.reviewStatusBadge,
-                      {
-                        backgroundColor: reviewBadgeColors.bg,
-                        borderColor: reviewBadgeColors.border,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.reviewStatusBadgeText, { color: reviewBadgeColors.text }]}>
-                      {reviewBadge.label}
-                    </Text>
-                  </View>
-                )}
-                {asset.mediaType === 'video' && (
-                  <View style={styles.badgeDark}>
-                    <Ionicons name="videocam" size={11} color={AppTheme.accentWarm} />
-                    <Text style={styles.badgeDarkText}>
-                      {videoDurationText || '视频'}
-                    </Text>
-                  </View>
-                )}
-                {asset.isScreenshot && (
-                  <View style={styles.badgeDark}>
-                    <Ionicons name="crop" size={11} color={AppTheme.accentWarm} />
-                    <Text style={styles.badgeDarkText}>截图</Text>
-                  </View>
-                )}
-                {asset.sidecarBadges?.map((b) => (
-                  <View key={b} style={styles.badgeGoldOutline}>
-                    <Text style={styles.badgeGoldText}>{b}</Text>
-                  </View>
-                ))}
-                {!reviewBadge && typeof asset.rating === 'number' && asset.rating > 0 && (
-                  <View style={styles.badgeDark}>
-                    <Ionicons name="star" size={10} color={AppTheme.accentWarm} />
-                    <Text style={styles.badgeDarkText}>{asset.rating}</Text>
-                  </View>
+                {showCardBadges && (
+                  <>
+                    {reviewBadge && reviewBadgeColors && (
+                      <View
+                        style={[
+                          styles.reviewStatusBadge,
+                          {
+                            backgroundColor: reviewBadgeColors.bg,
+                            borderColor: reviewBadgeColors.border,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.reviewStatusBadgeText, { color: reviewBadgeColors.text }]}>
+                          {reviewBadge.label}
+                        </Text>
+                      </View>
+                    )}
+                    {asset.mediaType === 'video' && (
+                      <View style={styles.badgeDark}>
+                        <Ionicons name="videocam" size={11} color={AppTheme.accentWarm} />
+                        <Text style={styles.badgeDarkText}>
+                          {videoDurationText || '视频'}
+                        </Text>
+                      </View>
+                    )}
+                    {asset.isScreenshot && (
+                      <View style={styles.badgeDark}>
+                        <Ionicons name="crop" size={11} color={AppTheme.accentWarm} />
+                        <Text style={styles.badgeDarkText}>截图</Text>
+                      </View>
+                    )}
+                    {asset.sidecarBadges?.map((b) => (
+                      <View key={b} style={styles.badgeGoldOutline}>
+                        <Text style={styles.badgeGoldText}>{b}</Text>
+                      </View>
+                    ))}
+                    {!reviewBadge && typeof asset.rating === 'number' && asset.rating > 0 && (
+                      <View style={styles.badgeDark}>
+                        <Ionicons name="star" size={10} color={AppTheme.accentWarm} />
+                        <Text style={styles.badgeDarkText}>{asset.rating}</Text>
+                      </View>
+                    )}
+                  </>
                 )}
               </View>
 
@@ -1471,7 +1592,15 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             </View>
 
             {/* 拖拽实时浮标（Phoom 风格黑底高对比胶囊；NAS 模式严格遵循方案 A 星标语义，禁止误导性删除字样） */}
-            <Animated.View style={[styles.stampPill, styles.stampKeep, keepStampStyle]} pointerEvents="none">
+            <Animated.View
+              style={[
+                styles.stampPill,
+                styles.stampKeep,
+                topOverlayInset > 0 && { top: 48 + topOverlayInset },
+                keepStampStyle,
+              ]}
+              pointerEvents="none"
+            >
               <Ionicons
                 name={asset.source === 'synology' ? 'star' : 'checkmark-circle'}
                 size={18}
@@ -1486,6 +1615,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               style={[
                 styles.stampPill,
                 isPhoomUp ? styles.stampPhoomTrash : styles.stampTrash,
+                topOverlayInset > 0 && {
+                  top: (isPhoomUp ? 16 : 48) + topOverlayInset,
+                },
                 trashStampStyle,
               ]}
               pointerEvents="none"
@@ -1505,14 +1637,30 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               </Text>
             </Animated.View>
 
-            <Animated.View style={[styles.stampPill, styles.stampFav, favStampStyle]} pointerEvents="none">
+            <Animated.View
+              style={[
+                styles.stampPill,
+                styles.stampFav,
+                bottomOverlayInset > 0 && { bottom: 24 + bottomOverlayInset },
+                favStampStyle,
+              ]}
+              pointerEvents="none"
+            >
               <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
               <Text style={[styles.stampText, { color: AppTheme.accentWarm }]}>
                 {asset.source === 'synology' ? '5★ 精选' : '精选'}
               </Text>
             </Animated.View>
 
-            <Animated.View style={[styles.stampPill, styles.stampSkip, skipStampStyle]} pointerEvents="none">
+            <Animated.View
+              style={[
+                styles.stampPill,
+                styles.stampSkip,
+                topOverlayInset > 0 && { top: 48 + topOverlayInset },
+                skipStampStyle,
+              ]}
+              pointerEvents="none"
+            >
               <Ionicons name="arrow-down-circle" size={18} color={AppTheme.accent} />
               <Text style={[styles.stampText, { color: AppTheme.accent }]}>本轮跳过</Text>
             </Animated.View>
@@ -1538,7 +1686,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
     width: '100%',
     height: '100%',
-    paddingHorizontal: CARD_STAGE_SIDE_INSET,
   },
   card: {
     flex: 1,
@@ -1547,6 +1694,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#050608',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.12)',
+  },
+  cardBorderless: {
+    borderRadius: 0,
+    borderWidth: 0,
+    borderColor: 'transparent',
   },
   reviewStatusBadge: {
     backgroundColor: 'rgba(10,12,16,0.82)',
