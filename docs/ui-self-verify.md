@@ -31,9 +31,9 @@
 
 代码内同步导出 `DEMO_ASSET_INDEX` 常量，方便测试或调试逻辑按语义引用索引。
 
-## `appDebugRegistry` 审片台调试动作与深链示例
+## `appDebugRegistry` 审片台调试动作与信箱调用示例
 
-深链协议定义见 `src/lib/diagnostics/debugRegistryLogic.ts`（`andyphonetool://debug-ctl?action=<name>&args=<URL-encoded JSON>`）。矩阵脚本使用以下 4 个动作：
+深链协议定义见 `src/lib/diagnostics/debugRegistryLogic.ts`（`andyphonetool://debug-ctl?action=<name>&args=<URL-encoded JSON>`）。**在 iOS 模拟器上推荐通过 `aptool diag exec` 或 `Library/Caches/app-logs/cmd-request.json` 信箱投递**，避免 `xcrun simctl openurl` 在 iPadOS 27 下触发系统确认弹窗。矩阵脚本使用以下 4 个动作：
 
 1. `nav.goto` — 跳转到指定 Expo Router 路径（如 `/tools/photo-cull`）。
 2. `photo_cull.enter_demo` — 进入离线演示沙盒并直跳指定样本 `assetIndex`。
@@ -41,24 +41,24 @@
 4. `photo_cull.set_inspect` — 通过 `mode: 'reset' | 'face' | 'zoom'` 控制退出缩放、定位人脸 `faceIndex` 或指定倍率焦点。
 5. `photo_cull.get_layout_probe` — 返回当前 `viewportW/H`、`insets`、`dockPlacement`、`filmstripMode`、`minimapCorner`、`topOverlayMinY`、`statusBarCollision` 等真实布局探针 JSON。
 
-调用示例（`args` 需做 URL 编码）：
+调用示例（零 `simctl openurl`，零弹窗）：
 
 ```bash
 # 跳转到审片台
-xcrun simctl openurl <SIMULATOR_UDID> \
-  'andyphonetool://debug-ctl?action=nav.goto&args=%7B%22path%22%3A%22%2Ftools%2Fphoto-cull%22%7D'
+npm run tool -- diag exec nav.goto --device <SIMULATOR_UDID> \
+  --args '{"path":"/tools/photo-cull"}'
 
 # 进入演示沙盒并跳到 2:3 单人脸竖图 (assetIndex=8)
-xcrun simctl openurl <SIMULATOR_UDID> \
-  'andyphonetool://debug-ctl?action=photo_cull.enter_demo&args=%7B%22assetIndex%22%3A8%7D'
+npm run tool -- diag exec photo_cull.enter_demo --device <SIMULATOR_UDID> \
+  --args '{"assetIndex":8}'
 
 # 切换为专业全显（自适应悬浮 + Liquid Glass）
-xcrun simctl openurl <SIMULATOR_UDID> \
-  'andyphonetool://debug-ctl?action=photo_cull.set_display&args=%7B%22presetId%22%3A%22professional%22%7D'
+npm run tool -- diag exec photo_cull.set_display --device <SIMULATOR_UDID> \
+  --args '{"presetId":"professional"}'
 
 # 开启验脸巡检并定位第 1 张脸
-xcrun simctl openurl <SIMULATOR_UDID> \
-  'andyphonetool://debug-ctl?action=photo_cull.set_inspect&args=%7B%22mode%22%3A%22face%22%2C%22faceIndex%22%3A0%7D'
+npm run tool -- diag exec photo_cull.set_inspect --device <SIMULATOR_UDID> \
+  --args '{"mode":"face","faceIndex":0}'
 ```
 
 ## `scripts/verify-ui-matrix.sh` 用法

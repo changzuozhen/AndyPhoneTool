@@ -54,6 +54,7 @@
       "./plugins/withBuildProvenance.js",
       "./plugins/withNetSpeedOverlay.js",
       "./plugins/withAppIconThemes.js",
+      "./plugins/withLowercaseUrlSchemes.js",
       [
         "expo-media-library",
         {

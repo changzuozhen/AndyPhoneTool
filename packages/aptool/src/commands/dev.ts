@@ -63,6 +63,34 @@ function printIosSigningHint(error: unknown): void {
 `);
 }
 
+function approveSimulatorUrlSchemes(simUdid: string, bundleId: string): void {
+  // 通过 simulator 内 defaults write 同步更新 cfprefsd，兼容大小写混合与小写 scheme
+  const schemes = Array.from(
+    new Set(['andyphonetool', 'magnet', bundleId, bundleId.toLowerCase()].filter(Boolean)),
+  );
+  for (const scheme of schemes) {
+    try {
+      execFileSync(
+        'xcrun',
+        [
+          'simctl',
+          'spawn',
+          simUdid,
+          'defaults',
+          'write',
+          'com.apple.launchservices.schemeapproval',
+          `com.apple.CoreSimulator.CoreSimulatorBridge-->${scheme}`,
+          '-string',
+          bundleId,
+        ],
+        { stdio: 'ignore', timeout: 8_000 },
+      );
+    } catch {
+      // 模拟器未启动或暂不可达时静默跳过
+    }
+  }
+}
+
 function extractDeviceUdidFromExpoArgs(expoArgs: readonly string[]): string | null {
   const idx = expoArgs.indexOf('--device');
   if (idx >= 0 && expoArgs[idx + 1]?.trim()) {
@@ -354,6 +382,10 @@ export async function devRunIos(
         targetMode: options?.primaryDebugIcon ? 'primary' : 'auto',
       },
       async () => {
+        if (target.isSimulator) {
+          const simUdid = target.simulatorUdid ?? resolveIosSimulatorTarget()?.udid;
+          if (simUdid) approveSimulatorUrlSchemes(simUdid, metadata.bundleId);
+        }
         await runWithSteps({
           cwd: root,
           longTask: false,
@@ -583,6 +615,7 @@ export async function buildIos(
               // 模拟器已启动时会返回非零，忽略继续等待 bootstatus
             }
             execFileSync('xcrun', ['simctl', 'bootstatus', simUdid, '-b'], { stdio: 'inherit' });
+            approveSimulatorUrlSchemes(simUdid, metadata.bundleId);
             try {
               execFileSync('open', ['-a', 'Simulator'], { stdio: 'ignore' });
             } catch {
@@ -605,6 +638,10 @@ export async function buildIos(
           return;
         }
 
+        if (target.isSimulator) {
+          const simUdid = target.simulatorUdid ?? resolveIosSimulatorTarget()?.udid;
+          if (simUdid) approveSimulatorUrlSchemes(simUdid, metadata.bundleId);
+        }
         await runWithSteps({
           cwd: root,
           longTask: false,

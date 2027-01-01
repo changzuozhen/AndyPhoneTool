@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
+
+const require = createRequire(import.meta.url);
+const { normalizeLowercaseUrlTypes } = require('../plugins/withLowercaseUrlSchemes.js') as {
+  normalizeLowercaseUrlTypes: (urlTypes: unknown) => unknown;
+};
 
 import {
   consumeSynologyFaultBeforeRequest,
@@ -213,4 +219,29 @@ test('aptool diag parser: JSONL 去重合并、mark 锚点查找、通道异常�
   assert.equal(diff.warnings.length, 1);
   assert.equal(diff.netFailures.length, 1);
   assert.deepEqual(diff.changedSnapshotKeys, ['photoCull']);
+});
+
+test('withLowercaseUrlSchemes: 将 CFBundleURLSchemes 统一归一化为小写并去重', () => {
+  const input = [
+    {
+      CFBundleURLSchemes: [
+        'andyphonetool',
+        'magnet',
+        'com.changzuozhen.AndyPhoneTool.dev',
+        'com.changzuozhen.andyphonetool.dev',
+        '  AndyPhoneTool  ',
+      ],
+    },
+    { CFBundleURLRole: 'Viewer' },
+  ];
+  assert.deepEqual(normalizeLowercaseUrlTypes(input), [
+    {
+      CFBundleURLSchemes: [
+        'andyphonetool',
+        'magnet',
+        'com.changzuozhen.andyphonetool.dev',
+      ],
+    },
+    { CFBundleURLRole: 'Viewer' },
+  ]);
 });
