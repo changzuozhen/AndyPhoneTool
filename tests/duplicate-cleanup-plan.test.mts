@@ -227,3 +227,56 @@ test('keep-role protection blocks auto cleanup and toggleGroupMemberCleanup keep
   assert.deepEqual(override.keepMemberIds, [20]);
   assert.deepEqual(override.trashMemberIds, [10]);
 });
+
+test('1-star clean side vs 0-star unrated keep side stays in autoMatched without conflict', () => {
+  const members: DupScanMember[] = [
+    makeMember({ id: 10, folderId: '3789', folderPath: '/MobileBackup/iPhone/2024/09', rating: 0 }),
+    makeMember({ id: 20, folderId: '3793', folderPath: '/MobileBackup/iPad/2024/09', rating: 1 }),
+  ];
+
+  const analysis = buildDuplicateScanAnalysis(members);
+  assert.equal(analysis.groups.length, 1);
+  assert.equal(analysis.groups[0].hasRatingConflict, false, '0★ vs 1★ must not be flagged as rating conflict');
+  assert.equal(analysis.totalRatingConflictGroups, 0);
+  assert.ok(analysis.groups[0].diffSummaryTags.includes('含已标 1★ 副本'));
+  assert.ok(!analysis.groups[0].diffSummaryTags.some((t) => t.includes('星级不一致')));
+
+  const prefs = applyPreferredRoleCleanup(
+    buildEmptyDuplicatePreferences(),
+    analysis.folderPairSuggestions,
+    'mobile_ipad',
+  );
+  const plan = buildDuplicateCleanupPlan(analysis, prefs);
+
+  assert.equal(plan.autoMatched.length, 1, '1★ trash vs 0★ unrated keep must remain autoMatched');
+  assert.equal(plan.needsManual.length, 0);
+  assert.equal(plan.autoMatched[0].trashMembers[0].id, 20);
+  const totals = computeDuplicatePlanTotals(plan);
+  assert.equal(totals.alreadyOneStarCount, 1);
+});
+
+test('1-star keep side vs 0-star unrated clean side forces manual protection and manual default prefers 0-star over 1-star', () => {
+  const pairMembers: DupScanMember[] = [
+    makeMember({ id: 10, folderId: '3789', folderPath: '/MobileBackup/iPhone/2024/09', rating: 1 }),
+    makeMember({ id: 20, folderId: '3793', folderPath: '/MobileBackup/iPad/2024/09', rating: 0 }),
+  ];
+  const pairAnalysis = buildDuplicateScanAnalysis(pairMembers);
+  const prefs = applyPreferredRoleCleanup(
+    buildEmptyDuplicatePreferences(),
+    pairAnalysis.folderPairSuggestions,
+    'mobile_ipad',
+  );
+  const pairPlan = buildDuplicateCleanupPlan(pairAnalysis, prefs);
+  assert.equal(pairPlan.autoMatched.length, 0, 'must NOT keep 1★ rejected copy while cleaning 0★ unrated copy');
+  assert.equal(pairPlan.needsManual.length, 1);
+  assert.match(pairPlan.needsManual[0].reason, /保留侧已标 1★/);
+
+  const diffMembers: DupScanMember[] = [
+    makeMember({ id: 100, folderId: '3789', folderPath: '/MobileBackup/iPhone/2024/09', filesize: 9_000_000, rating: 1 }),
+    makeMember({ id: 200, folderId: '3793', folderPath: '/MobileBackup/iPad/2024/09', filesize: 5_000_000, rating: 0 }),
+  ];
+  const diffAnalysis = buildDuplicateScanAnalysis(diffMembers);
+  const diffPlan = buildDuplicateCleanupPlan(diffAnalysis, buildEmptyDuplicatePreferences());
+  assert.equal(diffPlan.needsManual.length, 1);
+  assert.deepEqual(diffPlan.needsManual[0].suggestedKeepIds, [200], 'default keeper must prefer 0★ unrated over 1★ rejected');
+});

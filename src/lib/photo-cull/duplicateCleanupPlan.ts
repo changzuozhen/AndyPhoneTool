@@ -275,6 +275,28 @@ function computeMedian(values: readonly number[]): number | null {
   return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
+/**
+ * 语义星级优先级（区分「未标注 0★」与「明确淘汰 1★」）：
+ * - 1★（淘汰 / 待清理） -> -1
+ * - 0★（未标注过星级） -> 0
+ * - 2★..5★（保留 / 好评） -> 原星级（2..5）
+ */
+export function getEffectiveRatingRank(rating: number): number {
+  const normalized = Number.isFinite(rating) ? Math.max(0, Math.floor(rating)) : 0;
+  if (normalized === 1) return -1;
+  return normalized;
+}
+
+export function hasMeaningfulRatingConflict(ratings: readonly number[]): boolean {
+  const unique = new Set(
+    ratings.map((r) => (Number.isFinite(r) ? Math.max(0, Math.floor(r)) : 0)),
+  );
+  if (unique.size <= 1) return false;
+  // 0★（未标注）与 1★（待清理淘汰）属于标注前后的正常状态，不视为星级冲突
+  if (unique.size === 2 && unique.has(0) && unique.has(1)) return false;
+  return true;
+}
+
 function buildGroupDiffTags(category: DupGroupCategory, members: readonly DupScanMember[]): string[] {
   const tags: string[] = [];
   const folderSet = new Set(members.map((m) => m.folderId));
@@ -320,7 +342,11 @@ function buildGroupDiffTags(category: DupGroupCategory, members: readonly DupSca
 
   const ratings = [...new Set(members.map((m) => m.rating))].sort((a, b) => b - a);
   if (ratings.length > 1) {
-    tags.push(`星级不一致 (${ratings.map((r) => `${r}★`).join(' vs ')})`);
+    if (!hasMeaningfulRatingConflict(ratings)) {
+      tags.push('含已标 1★ 副本');
+    } else {
+      tags.push(`星级不一致 (${ratings.map((r) => `${r}★`).join(' vs ')})`);
+    }
   }
 
   return tags;
@@ -432,7 +458,7 @@ export function buildDuplicateScanAnalysis(
       label: list[0]?.filename ?? groupKey,
       members: list,
       wastedBytes,
-      hasRatingConflict: maxRating !== minRating,
+      hasRatingConflict: hasMeaningfulRatingConflict(ratings),
       maxRating,
       minRating,
       diffSummaryTags: buildGroupDiffTags(category, list),
@@ -820,8 +846,9 @@ export function toggleGroupMemberCleanup(
 
 function pickDefaultKeepIdForManualGroup(group: DupGroup): number {
   const sorted = [...group.members].sort((a, b) => {
-    // 1) 优先保留星级更高的副本
-    if (a.rating !== b.rating) return b.rating - a.rating;
+    // 1) 优先保留语义星级更高的副本（2★..5★ > 0★未标注 > 1★淘汰）
+    const rankDiff = getEffectiveRatingRank(b.rating) - getEffectiveRatingRank(a.rating);
+    if (rankDiff !== 0) return rankDiff;
     // 2) 其次保留体积/分辨率更大的副本
     if (a.filesize !== b.filesize) return b.filesize - a.filesize;
     // 3) 其次保留不带副本后缀的
@@ -906,13 +933,25 @@ export function buildDuplicateCleanupPlan(
         const keepMembers = group.members.filter((m) => m.folderId === choice.keepFolderId);
         const trashMembers = group.members.filter((m) => m.folderId === choice.cleanFolderId);
         if (keepMembers.length > 0 && trashMembers.length > 0) {
-          const maxKeepRating = Math.max(...keepMembers.map((m) => m.rating));
-          const maxTrashRating = Math.max(...trashMembers.map((m) => m.rating));
-          // 高危护栏：若被清理副本星级高于保留副本（如 clean=5★, keep=0★），绝不自动标 1★！
-          if (maxTrashRating > maxKeepRating) {
+          const bestKeep = keepMembers.reduce((best, cur) =>
+            getEffectiveRatingRank(cur.rating) > getEffectiveRatingRank(best.rating) ? cur : best,
+          );
+          const bestTrash = trashMembers.reduce((best, cur) =>
+            getEffectiveRatingRank(cur.rating) > getEffectiveRatingRank(best.rating) ? cur : best,
+          );
+          const maxKeepRank = getEffectiveRatingRank(bestKeep.rating);
+          const maxTrashRank = getEffectiveRatingRank(bestTrash.rating);
+          // 高危护栏（按语义星级比较：2★..5★ > 0★未标注 > 1★淘汰）：
+          // - 清理侧 1★ vs 保留侧 0★：属已按建议标 1★ 的正常状态，留在自动匹配组；
+          // - 保留侧 1★ vs 清理侧 0★ 或 清理侧 >=2★ 高于保留侧：强制转人工保护。
+          if (maxTrashRank > maxKeepRank) {
+            const reason =
+              maxKeepRank === -1
+                ? `保留侧已标 1★ 淘汰，待清理侧为 ${bestTrash.rating}★，已转人工保护`
+                : `待清理侧星级更高（${bestTrash.rating}★ vs ${bestKeep.rating}★），已转人工保护`;
             needsManual.push({
               group,
-              reason: `待清理侧星级更高（${maxTrashRating}★ vs ${maxKeepRating}★），已转人工保护`,
+              reason,
               reasonTone: 'danger',
               suggestedKeepIds: defaultKeepIds,
               suggestedTrashIds: [],

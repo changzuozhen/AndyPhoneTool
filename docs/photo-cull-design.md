@@ -700,7 +700,7 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
   - **严格排除 RAW+JPG**（不同扩展名且不同字节的同拍配对绝不进入重复清理池）。
 - **目录角色启发式与目录对建议**：`classifyFolderRole` 识别 `camera`（相机目录）、`mobile_iphone`（如 `/MobileBackup/iPhone/...`）、`mobile_ipad`（如 `/MobileBackup/iPad/...`）、`mobile_other`（通用 `/MobileBackup`）与 `regular`（常规目录），并按目录对生成 `FolderPairSuggestion` 与一键偏好策略（`applyAllPairSuggestions`、`applyPreferredRoleCleanup`、`applyKeepRoleProtection`）。
 - **三条安全护栏**：
-  1. **星级冲突保护**：待清理侧星级高于保留侧（`maxTrashRating > maxKeepRating`）时强制转入 `needsManual` 人工核对，防止误标高星照片；
+  1. **星级冲突保护（语义排序 `2★–5★ > 0★ 未标注 > 1★ 淘汰`）**：通过 `getEffectiveRatingRank` 比较保留侧与待清理侧——批量将待清理侧标为 `1★` 后对比保留侧 `0★` 属正常状态，**不会**误触发冲突或掉入 `needsManual`；仅当待清理侧语义优先级高于保留侧（如清理侧 `2★–5★` 高于保留侧，或保留侧已标 `1★` 而清理侧仍为 `0★`）时才强制转人工保护；
   2. **差异副本强制人工确认**：`diff_size_same_ext` 始终进入 `needsManual`，通过 `buildGroupDiffTags` 展示不同目录、扩展名大小写、副本后缀、大小差、分辨率差异、写入时间差与星级差异标签；
   3. **最少保留 1 份 + 目录保护**：单组人工覆盖强制至少保留 1 份副本，支持 `protectedFolderIds` 保护目录跳过及相机预设 `starOnlyGuard`（`isStarOnlyGuard`）护栏。
 - **两阶段安全流程与无嵌套 Modal 交接**：工作台在单一原生 `Modal` 内按 `main` / `confirm_mark` / `done` / `preview` 状态切换，执行阶段**仅将多余副本标为 `1★ 淘汰`**（不直接删除原文件）；跳转时先 `onClose()` 关闭自身，再调用 `onProceedToStageTwoCleanup` 交接至 `NasOneStarCleanupModal`（或经 `onOpenGlobalOneStarCenter` 进入全局清理中心）二次确认删除，避免 iOS 嵌套 Modal 叠放异常。
