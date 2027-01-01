@@ -11,10 +11,12 @@ export type DeckStageWidthMode = 'full' | 'framed';
 export type DeckTopBarMode = 'compact' | 'full';
 export type DeckFilmstripMode = 'always' | 'burst_only' | 'hidden';
 export type DeckActionDockMode = 'full' | 'icons_only' | 'hidden';
+export type DeckHudChromeMode = 'floating' | 'docked';
 export type DeckLayoutPresetId = 'immersive' | 'balanced' | 'professional' | 'custom';
 
 export interface DeckDisplayConfig {
   presetId: DeckLayoutPresetId;
+  hudChromeMode: DeckHudChromeMode;
   imageFit: DeckImageFitMode;
   stageWidthMode: DeckStageWidthMode;
   floatOverlaysInStage: boolean;
@@ -50,9 +52,15 @@ export const DECK_STAGE_WIDTH_LABELS: Readonly<Record<DeckStageWidthMode, string
   framed: '卡片留边',
 };
 
+export const DECK_HUD_CHROME_LABELS: Readonly<Record<DeckHudChromeMode, string>> = {
+  floating: '自适应悬浮',
+  docked: '传统分栏',
+};
+
 export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckDisplayConfig>> = {
   balanced: {
     presetId: 'balanced',
+    hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
     floatOverlaysInStage: true,
@@ -69,6 +77,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
   },
   immersive: {
     presetId: 'immersive',
+    hudChromeMode: 'floating',
     imageFit: 'smart',
     stageWidthMode: 'full',
     floatOverlaysInStage: true,
@@ -85,6 +94,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
   },
   professional: {
     presetId: 'professional',
+    hudChromeMode: 'docked',
     imageFit: 'contain',
     stageWidthMode: 'framed',
     floatOverlaysInStage: false,
@@ -129,11 +139,16 @@ function isValidActionDockMode(value: unknown): value is DeckActionDockMode {
   return value === 'full' || value === 'icons_only' || value === 'hidden';
 }
 
+function isValidHudChromeMode(value: unknown): value is DeckHudChromeMode {
+  return value === 'floating' || value === 'docked';
+}
+
 function matchesPresetFields(
   cfg: Omit<DeckDisplayConfig, 'presetId'>,
   preset: DeckDisplayConfig,
 ): boolean {
   return (
+    cfg.hudChromeMode === preset.hudChromeMode &&
     cfg.imageFit === preset.imageFit &&
     cfg.stageWidthMode === preset.stageWidthMode &&
     cfg.floatOverlaysInStage === preset.floatOverlaysInStage &&
@@ -190,6 +205,9 @@ export function sanitizeDeckDisplayConfig(raw: unknown): DeckDisplayConfig {
   }
   const obj = raw as Record<string, unknown>;
   const fields: Omit<DeckDisplayConfig, 'presetId'> = {
+    hudChromeMode: isValidHudChromeMode(obj.hudChromeMode)
+      ? obj.hudChromeMode
+      : defaults.hudChromeMode,
     imageFit: isValidImageFit(obj.imageFit) ? obj.imageFit : defaults.imageFit,
     stageWidthMode: isValidStageWidthMode(obj.stageWidthMode)
       ? obj.stageWidthMode

@@ -8,6 +8,7 @@ import type {
   DeckActionDockMode,
   DeckDisplayConfig,
   DeckFilmstripMode,
+  DeckHudChromeMode,
   DeckImageFitMode,
   DeckLayoutPresetId,
   DeckStageWidthMode,
@@ -191,6 +192,7 @@ const VALID_DECISIONS = new Set<CullDecision>(['keep', 'trash', 'favorite', 'ski
 
 const DEFAULT_SYNC_DECK_DISPLAY: DeckDisplayConfig = {
   presetId: 'balanced',
+  hudChromeMode: 'floating',
   imageFit: 'contain',
   stageWidthMode: 'full',
   floatOverlaysInStage: true,
@@ -210,6 +212,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
   Record<Exclude<DeckLayoutPresetId, 'custom'>, Omit<DeckDisplayConfig, 'presetId'>>
 > = {
   balanced: {
+    hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
     floatOverlaysInStage: true,
@@ -225,6 +228,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     localAlbumDockDefaultOpen: true,
   },
   immersive: {
+    hudChromeMode: 'floating',
     imageFit: 'smart',
     stageWidthMode: 'full',
     floatOverlaysInStage: true,
@@ -240,6 +244,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     localAlbumDockDefaultOpen: false,
   },
   professional: {
+    hudChromeMode: 'docked',
     imageFit: 'contain',
     stageWidthMode: 'framed',
     floatOverlaysInStage: false,
@@ -670,7 +675,13 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
       ? obj.actionDockMode
       : defaults.actionDockMode;
 
+  const hudChromeMode: DeckHudChromeMode =
+    obj.hudChromeMode === 'floating' || obj.hudChromeMode === 'docked'
+      ? obj.hudChromeMode
+      : defaults.hudChromeMode;
+
   const fields: Omit<DeckDisplayConfig, 'presetId'> = {
+    hudChromeMode,
     imageFit,
     stageWidthMode,
     floatOverlaysInStage:
@@ -706,6 +717,7 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
   for (const key of ['balanced', 'immersive', 'professional'] as const) {
     const tpl = DECK_PRESET_TEMPLATES[key];
     if (
+      fields.hudChromeMode === tpl.hudChromeMode &&
       fields.imageFit === tpl.imageFit &&
       fields.stageWidthMode === tpl.stageWidthMode &&
       fields.floatOverlaysInStage === tpl.floatOverlaysInStage &&

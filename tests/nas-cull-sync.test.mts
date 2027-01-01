@@ -914,4 +914,42 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
     secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.presetId,
     'immersive',
   );
+  assert.equal(
+    secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.hudChromeMode,
+    'floating',
+  );
+
+  // 3) Legacy payload missing hudChromeMode defaults to 'floating', while explicit 'docked' preserves 'professional'
+  const { hudChromeMode: _omitProfHud, ...legacyProf } = DECK_LAYOUT_PRESETS.professional;
+  const legacyParsed = parseNasDeviceSyncShard({
+    schemaVersion: 1,
+    deviceId: 'legacy-ipad',
+    deviceLabel: 'Legacy iPad',
+    serverKey: SERVER_A,
+    updatedAt: 9500,
+    bookmarks: [],
+    cameraPresets: [],
+    recentNasScopes: [],
+    lastNasSession: null,
+    preferences: {
+      deckDisplayByFormFactor: {
+        tablet: {
+          value: legacyProf,
+          updatedAt: 9500,
+        },
+      },
+    },
+  });
+  assert.equal(
+    legacyParsed?.preferences?.deckDisplayByFormFactor?.tablet?.value.hudChromeMode,
+    'floating',
+  );
+  assert.equal(
+    legacyParsed?.preferences?.deckDisplayByFormFactor?.tablet?.value.presetId,
+    'custom',
+  );
+  assert.equal(
+    ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.hudChromeMode,
+    'docked',
+  );
 });

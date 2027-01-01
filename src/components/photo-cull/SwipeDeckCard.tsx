@@ -22,6 +22,7 @@ import Animated, {
   Extrapolation,
   interpolate,
   runOnJS,
+  useAnimatedReaction,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
@@ -52,6 +53,7 @@ import {
   computePinchTransform,
   DEFAULT_DOUBLE_TAP_ZOOM,
   DOUBLE_TAP_MAX_DELAY_MS,
+  EDGE_TAP_ZONE_RATIO,
   evaluateEdgeTapNavigation,
   extractNormalizedZoomAnchor,
   MAX_ZOOM,
@@ -67,6 +69,24 @@ const FLING_VELOCITY = 740;
 const VERTICAL_THRESHOLD = 88;
 const CARD_STAGE_SIDE_INSET = 10;
 const EMPTY_FACES: DetectedFace[] = [];
+
+function isInExclusion(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  top: number,
+  bottom: number,
+  left: number,
+  right: number,
+): boolean {
+  'worklet';
+  if (top > 0 && y < top) return true;
+  if (bottom > 0 && h > 0 && y > h - bottom) return true;
+  if (left > 0 && x < left) return true;
+  if (right > 0 && w > 0 && x > w - right) return true;
+  return false;
+}
 
 export interface SwipeDeckCardHandle {
   triggerSwipe: (decision: CullDecision) => void;
@@ -104,6 +124,14 @@ interface Props {
   lockedViewportRef?: React.MutableRefObject<LockedViewportSnapshot | null>;
   dragX?: SharedValue<number>;
   dragY?: SharedValue<number>;
+  zoomSV?: SharedValue<number>;
+  edgeTapExclusions?: {
+    topExclusionH?: number;
+    bottomExclusionH?: number;
+    leftExclusionW?: number;
+    rightExclusionW?: number;
+  };
+  onCenterTap?: () => void;
   onSwipeDecision: (decision: CullDecision) => void;
   onStepRelative?: (delta: -1 | 1) => void;
   onEdgeTapFeedback?: (side: 'left' | 'right', kind: 'step' | 'boundary', intent?: 'photo' | 'face') => void;
@@ -144,6 +172,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       lockedViewportRef,
       dragX,
       dragY,
+      zoomSV,
+      edgeTapExclusions,
+      onCenterTap,
       onSwipeDecision,
       onStepRelative,
       onEdgeTapFeedback,
@@ -200,6 +231,40 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const faceInspectActiveSV = useSharedValue(faceInspectActive);
     const faceCountSV = useSharedValue(detectedFaces.length);
     const faceHintOpacity = useSharedValue(0);
+    const topExclSV = useSharedValue(edgeTapExclusions?.topExclusionH ?? 0);
+    const bottomExclSV = useSharedValue(edgeTapExclusions?.bottomExclusionH ?? 0);
+    const leftExclSV = useSharedValue(edgeTapExclusions?.leftExclusionW ?? 0);
+    const rightExclSV = useSharedValue(edgeTapExclusions?.rightExclusionW ?? 0);
+    const hasCenterTapSV = useSharedValue(Boolean(onCenterTap));
+
+    useAnimatedReaction(
+      () => scaleSV.value,
+      (nextScale) => {
+        if (isTop && zoomSV) {
+          zoomSV.value = nextScale;
+        }
+      },
+      [isTop, zoomSV],
+    );
+
+    useEffect(() => {
+      topExclSV.value = edgeTapExclusions?.topExclusionH ?? 0;
+      bottomExclSV.value = edgeTapExclusions?.bottomExclusionH ?? 0;
+      leftExclSV.value = edgeTapExclusions?.leftExclusionW ?? 0;
+      rightExclSV.value = edgeTapExclusions?.rightExclusionW ?? 0;
+    }, [
+      bottomExclSV,
+      edgeTapExclusions?.bottomExclusionH,
+      edgeTapExclusions?.leftExclusionW,
+      edgeTapExclusions?.rightExclusionW,
+      edgeTapExclusions?.topExclusionH,
+      leftExclSV,
+      rightExclSV,
+      topExclSV,
+    ]);
+    useEffect(() => {
+      hasCenterTapSV.value = Boolean(onCenterTap);
+    }, [hasCenterTapSV, onCenterTap]);
     useEffect(() => {
       canStepPrevSV.value = canStepPrev;
       canStepNextSV.value = canStepNext;
@@ -237,6 +302,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     onStepFaceRef.current = onStepFace;
     const onExitFaceInspectRef = useRef(onExitFaceInspect);
     onExitFaceInspectRef.current = onExitFaceInspect;
+    const onCenterTapRef = useRef(onCenterTap);
+    onCenterTapRef.current = onCenterTap;
     const onManualZoomChangeRef = useRef(onManualZoomChange);
     onManualZoomChangeRef.current = onManualZoomChange;
     const onToggleManualZoomLockRef = useRef(onToggleManualZoomLock);
@@ -339,6 +406,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const notifyExitFaceInspect = useCallback(() => {
       onExitFaceInspectRef.current?.();
+    }, []);
+
+    const notifyCenterTap = useCallback(() => {
+      onCenterTapRef.current?.();
     }, []);
 
     // 顶卡首次检出人脸时在对应位置闪现 ~400ms 极细四角微标后自动淡出，绝不常驻遮挡五官
@@ -986,6 +1057,21 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             const touch = e.changedTouches[0] ?? e.allTouches[0];
             if (!touch) return;
             if (
+              isInExclusion(
+                touch.x,
+                touch.y,
+                stageW.value,
+                stageH.value,
+                topExclSV.value,
+                bottomExclSV.value,
+                leftExclSV.value,
+                rightExclSV.value,
+              )
+            ) {
+              stateManager.fail();
+              return;
+            }
+            if (
               shouldFailDoubleTapOnTouchDown({
                 isTop,
                 tapX: touch.x,
@@ -1057,6 +1143,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             }
           }),
       [
+        bottomExclSV,
         emitManualZoomSnapshot,
         faceCountSV,
         faceInspectActiveSV,
@@ -1067,14 +1154,18 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         isPinching,
         isTop,
         lastReportedZoomSV,
+        leftExclSV,
         notifyEnterFaceInspect,
         notifyExitFaceInspect,
         panMode,
         panX,
         panY,
+        rightExclSV,
         scaleSV,
+        stageH,
         stageSideInset,
         stageW,
+        topExclSV,
         viewportH,
         viewportW,
         zoomLocked,
@@ -1097,6 +1188,20 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             }
           })
           .onEnd((e) => {
+            if (
+              isInExclusion(
+                e.x,
+                e.y,
+                stageW.value,
+                stageH.value,
+                topExclSV.value,
+                bottomExclSV.value,
+                leftExclSV.value,
+                rightExclSV.value,
+              )
+            ) {
+              return;
+            }
             const verdict = evaluateEdgeTapNavigation({
               isTop,
               tapX: e.x,
@@ -1120,9 +1225,22 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             } else if (verdict.action === 'boundary') {
               const intent = faceInspectActiveSV.value || scaleSV.value > 1.05 ? 'photo' : undefined;
               runOnJS(completeBoundaryTap)(verdict.side, intent);
+            } else if (
+              hasCenterTapSV.value &&
+              isTop &&
+              stageW.value > 0 &&
+              scaleSV.value <= 1.05 &&
+              !isPinching.value &&
+              panMode.value === 0 &&
+              !hadActiveDragOrPinchSV.value &&
+              e.x >= stageW.value * EDGE_TAP_ZONE_RATIO &&
+              e.x <= stageW.value * (1 - EDGE_TAP_ZONE_RATIO)
+            ) {
+              runOnJS(notifyCenterTap)();
             }
           }),
       [
+        bottomExclSV,
         canStepNextSV,
         canStepPrevSV,
         completeBoundaryTap,
@@ -1130,13 +1248,18 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         faceCountSV,
         faceInspectActiveSV,
         hadActiveDragOrPinchSV,
+        hasCenterTapSV,
         isPinching,
         isTop,
+        leftExclSV,
+        notifyCenterTap,
         notifyStepFace,
         panMode,
+        rightExclSV,
         scaleSV,
         stageH,
         stageW,
+        topExclSV,
       ],
     );
 

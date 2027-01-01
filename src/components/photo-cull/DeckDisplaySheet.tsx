@@ -21,10 +21,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
 import {
+  DECK_HUD_CHROME_LABELS,
   formatDeckDisplaySummary,
   type DeckActionDockMode,
   type DeckDisplayConfig,
   type DeckFilmstripMode,
+  type DeckHudChromeMode,
   type DeckImageFitMode,
   type DeckLayoutPresetId,
   type DeckStageWidthMode,
@@ -61,6 +63,11 @@ const PRESET_OPTIONS: PresetOption[] = [
   { id: 'immersive', label: '沉浸看图', desc: '最大化画面', icon: 'expand-outline' },
   { id: 'balanced', label: '均衡审片', desc: '清爽默认', icon: 'grid-outline' },
   { id: 'professional', label: '专业全显', desc: '参数与胶片', icon: 'layers-outline' },
+];
+
+const HUD_CHROME_OPTIONS: { value: DeckHudChromeMode; label: string }[] = [
+  { value: 'floating', label: DECK_HUD_CHROME_LABELS.floating },
+  { value: 'docked', label: DECK_HUD_CHROME_LABELS.docked },
 ];
 
 const IMAGE_FIT_OPTIONS: { value: DeckImageFitMode; label: string }[] = [
@@ -451,6 +458,13 @@ export function DeckDisplaySheet({
             {/* 3. 画布显示 */}
             <View style={styles.section}>
               <Text style={styles.sectionTitle}>画布显示</Text>
+              <SegmentedRow
+                label="界面形态"
+                value={config.hudChromeMode}
+                options={HUD_CHROME_OPTIONS}
+                onSelect={(hudChromeMode) => onPatchConfig({ hudChromeMode })}
+                hint="自适应悬浮启用全屏几何预算与原生 Liquid Glass；传统分栏保持独立上下留边布局。"
+              />
               <SegmentedRow
                 label="图片填充"
                 value={config.imageFit}

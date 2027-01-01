@@ -516,3 +516,76 @@ export interface FaceDetectionResult {
 | `src/app/tools/photo-cull.tsx`（复查页） | 「`逐张核对`」按钮 / 网格点选 | 展示当前筛选列表总数并在任意非多选态下直接拉起 `CullAuditStageModal`（`setAuditStageState({ open: true, initialAssetId })`） |
 | `src/components/photo-cull/NasOneStarCleanupModal.tsx` | `onPreviewAsset?: (asset: CullAsset) => void` | 点击候选卡片缩略图触发 `onPreviewAsset?.(cand)`，拉起 `CullAuditStageModal` 大图核对 |
 | `src/components/photo-cull/NasOneStarCleanupModal.tsx` | `onRescueThreeStar?: (asset: CullAsset) => void` | 仅在 `!starOnlyGuard` 且传入回调时显示「`救回3★`」按钮；点击调用 `handleRetagAsset` 改标为 `3★ 入库` 并立即将该组移出待清理池 |
+
+---
+
+## 12. 统一几何预算驱动的自适应空间规则引擎（v3）
+
+v3 将主审片台（`src/app/tools/photo-cull.tsx`）与连续核对舞台（`src/components/photo-cull/CullAuditStageModal.tsx`）统一收口至零 React / RN / Expo 依赖的纯函数空间规则引擎 `src/lib/photo-cull/adaptiveStageLayout.ts`（核心函数均标注 `'worklet';`）与跨平台原生玻璃封装 `src/components/ui/LiquidGlassSurface.tsx`（详见 `docs/design-system-and-tokens.md` 第 7 节）。
+
+### 12.1 三条正交法则
+
+1. **法则 1 · 肌肉记忆锚点法则**：主控坞位置（`dockPlacement`）**仅依据视口宽高与比例决定，绝不随单张照片横竖跳变**。满足 `viewportW > viewportH * 1.08 && viewportW >= 560` 时固定为右侧垂直拇指轨 `'right_rail'`（宽度 `56pt`）；其余竖屏、方屏或窄分屏固定为底部居中悬浮岛 `'bottom_island'`（限宽 `520pt`，`Math.max(240, Math.min(520, viewportW - safeLeft - safeRight - 24))`）。
+2. **法则 2 · 天然留白预算法则**：基于 `contain` / `cover` 实算照片包围盒 `photoRect` 与四边留白 `slackX` / `slackY`（异常/0 宽高稳妥退回视口大小且 `slack = 0`），按留白预算决定次级组件形态：
+   - **胶片条 `filmstripMode`**：`'hidden' | 'horizontal_bar' | 'vertical_rail' | 'collapsed_chip'`；留白不足且非连拍、未手动展开时折叠为 `28pt` 微胶囊；连拍（`isBurst`）或手动展开时浮现紧凑条并支持收起。
+   - **元数据 `metaMode`**：`'hidden' | 'full' | 'compact_chip' | 'left_card'`；`bottom_island` 态按 `slackY >= 164` 展开完整行或折叠短微签，`right_rail` 态按 `slackX >= 140` 展开左侧参数卡或折叠微签。
+   - **EXIF 参数联动**：`showExifInLeftRail`（`right_rail` 且 `slackX >= 140`）与 `showExifInBottom`（`bottom_island` 且 `slackY >= 164`）。
+3. **法则 3 · 光学交叠与动态热区排除法则**：基于 `photoRect` 与各悬浮组件实际包围盒（含安全区 `insets`）逐项计算 `overlapsPhoto`（`topHeader` / `bottomDock` / `rightRail` / `filmstrip` / `metaFooter`），经 `resolveHudGlassStyle(overlapsPhoto)` 自动切档 `'regular'`（无交叠黑边档）或 `'clear'`（叠图高透档）；同时输出 `exclusions`（`topExclusionH` / `bottomExclusionH` / `leftExclusionW` / `rightExclusionW`），当 `hudVisible === false` 时排除框全置 `0` 而几何 `overlapsPhoto` 保持稳定，避免切档闪烁。
+
+### 12.2 `adaptiveStageLayout.ts` 阈值与常量表
+
+| 常量 | 数值 | 作用 |
+| --- | ---: | --- |
+| `DOCK_RIGHT_RAIL_RATIO` | `1.08` | 触发右侧竖轨 `'right_rail'` 的视口宽高比下限 |
+| `DOCK_RIGHT_RAIL_MIN_WIDTH` | `560` | 触发右侧竖轨的最小视口宽度（pt） |
+| `BOTTOM_ISLAND_MAX_WIDTH` | `520` | 底部悬浮操作岛最大宽度（pt） |
+| `RIGHT_RAIL_WIDTH` | `56` | 右侧垂直操作轨固定宽度（pt） |
+| `TOP_HEADER_HEIGHT` | `44` | 分体玻璃顶栏胶囊计算高度（pt） |
+| `BOTTOM_DOCK_HEIGHT` | `60` | 底部操作岛计算高度（pt） |
+| `FILMSTRIP_BOTTOM_MIN_SLACK_Y` | `132` | 底岛态自动展开横向胶片条的最小纵向留白（pt） |
+| `FILMSTRIP_LEFT_MIN_SLACK_X` | `96` | 右轨态自动展开垂直胶片列的最小横向留白（pt） |
+| `META_BOTTOM_FULL_MIN_SLACK_Y` | `164` | 底岛态展开完整元数据行 / EXIF 的最小纵向留白（pt） |
+| `META_LEFT_FULL_MIN_SLACK_X` | `140` | 右轨态展开左侧参数卡 / EXIF 的最小横向留白（pt） |
+
+### 12.3 双轴 `BurstFilmstrip`
+
+`src/components/photo-cull/BurstFilmstrip.tsx` 在保持既有 props 100% 向后兼容的前提下新增双轴与嵌入能力：
+
+- `orientation?: 'horizontal' | 'vertical'`（默认 `'horizontal'`）：竖轨宽屏态切换为左侧垂直 `ScrollView` 缩略图列（`gap: 6`，邻近 `40×40` / 连拍 `44×44`），配合 `maxHeight` 限制高度；
+- `collapsed?: boolean`：渲染 `28pt` 微胶囊（`胶片 X/Y ▾`，连拍态琥珀高亮 `连拍 X/Y ▾`），点击触发 `onToggleExpand?.()`；
+- `showCollapseAction?: boolean`：空间紧张但用户手动展开时保留轻量 `收起 ▴` 按钮；
+- `glass?: boolean`：透明无黑底模式，自然嵌入外部 `<LiquidGlassSurface />`；
+- `hideHeader?: boolean`：可选隐藏顶部标题行（`showCollapseAction && onToggleExpand` 仍保留收起入口）。
+
+### 12.4 热区动态排除、缩放退避与纯净看图
+
+- **`src/lib/photo-cull/zoomMath.ts`**（向后兼容扩展）：
+  - 新增 `isTapInCenterSafeZone(tapX, viewportW)`（判定中间 `[26%, 74%]` 安全区）；
+  - 新增 `isTapInExclusionZone({ tapX, tapY?, viewportW, viewportH?, topExclusionH?, bottomExclusionH?, leftExclusionW?, rightExclusionW? })`；
+  - `shouldFailDoubleTapOnTouchDown` 与 `evaluateEdgeTapNavigation` 新增可选排除框参数：触点命中悬浮 HUD 排除框时分别返回 `false` / `{ action: 'ignore' }`，杜绝误翻图与误放大。
+- **`src/components/photo-cull/SwipeDeckCard.tsx`**（新增可选 props）：
+  - `zoomSV?: SharedValue<number>`：通过 `useAnimatedReaction` 在 UI 线程镜像主卡 `scaleSV.value`（仅 `isTop` 写入）；
+  - `edgeTapExclusions`：同步至 4 个共享值并在 `doubleTap.onTouchesDown` / `singleEdgeTap.onEnd` 内执行排除判定；
+  - `onCenterTap?: () => void`：`1x` 非拖拽/非捏合态单击中间 `[26%, 74%]` 安全区时切换纯净看图显隐。
+- **120ms 自动淡出退避**：当 `zoomSV > 1.05` 或发生拖拽/捏合时，通过 UI 线程 `useAnimatedReaction` + `withTiming(..., { duration: 120 })` 淡出**外层** `Animated.View` 容器并置 `pointerEvents="none"`，避免遮挡细节且规避 `GlassView.swift` 初始挂载 `opacity: 0` 陷阱。
+
+### 12.5 续审胶囊自动退场
+
+- 悬浮态下的「已接续第 N 张」提示改为居中紧凑玻璃胶囊；
+- 游标相对触发位置**移动 1 张**或显示满 **`4.5s`（`4500ms`）**后自动退场（同时支持手动点击提前关闭），减少常驻遮挡。
+
+### 12.6 `hudChromeMode` 切换与配置同步
+
+- `DeckDisplayConfig`（`src/lib/photo-cull/deckDisplayModel.ts`）新增 `hudChromeMode: 'floating' | 'docked'`，展示文案常量 `DECK_HUD_CHROME_LABELS`：`{ floating: '自适应悬浮', docked: '传统分栏' }`。
+- 内置预设：`balanced`、`immersive` → `'floating'`；`professional` → `'docked'`；旧版持久化数据缺失该字段时统一回退 `'floating'`。
+- `src/lib/photo-cull/nasCullSync.ts` 的 `DEFAULT_SYNC_DECK_DISPLAY`、预设模板与 `sanitizeDeckDisplayForSync` 已同步该字段。
+- 用户可在 `DeckDisplaySheet`（「画布显示」→「界面形态」）与 `src/app/settings.tsx`（「显示与布局」展开细项 →「界面形态」）中实时切换。
+
+### 12.7 `CullAuditStageModal` 同构全屏设计
+
+`src/components/photo-cull/CullAuditStageModal.tsx` 与主审片台保持同构架构（现有必填与可选 props 签名 100% 不变）：
+
+- **全屏暗房画布**：移除顶/底留边内边距，手势舞台铺满整个视口；
+- **分体玻璃顶栏**：左上胶囊承载关闭与范围标题，右上胶囊组（`LiquidGlassContainer`）承载进度计次与「自动下一张 / 留本张」开关；
+- **法则 1 锚点改标坞**：横宽屏（`right_rail`）在右侧渲染 `56pt` 垂直玻璃操作轨（上下翻页 + 一键改标）并在左下角放置紧凑信息/撤销/主舞台胶囊；竖/方屏（`bottom_island`）在底部居中渲染限宽 `520pt` 玻璃操作岛；各表面均按 `stageLayout.overlapsPhoto` 自动切换 `'regular' | 'clear'`；
+- **同构手势与退避**：使用 `isTapInExclusionZone` / `isTapInEdgeZone` / `isTapInCenterSafeZone` 处理边缘 `0ms` 翻图与中央单击切换 HUD，缩放/拖拽期间外层 HUD 容器按 `120ms` 自动淡出退避。

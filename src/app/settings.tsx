@@ -55,6 +55,7 @@ import {
   usePerfMonitorPreferences,
 } from '@/lib/diagnostics/perfMonitorPrefs';
 import {
+  DECK_HUD_CHROME_LABELS,
   DECK_LAYOUT_PRESET_LABELS,
   DEFAULT_DECK_DISPLAY_CONFIG,
   applyDeckLayoutPreset,
@@ -63,6 +64,7 @@ import {
   type DeckActionDockMode,
   type DeckDisplayConfig,
   type DeckFilmstripMode,
+  type DeckHudChromeMode,
   type DeckImageFitMode,
   type DeckStageWidthMode,
   type DeckTopBarMode,
@@ -179,6 +181,11 @@ const DECK_PRESET_OPTIONS: readonly NamedDeckLayoutPresetId[] = [
   'immersive',
   'balanced',
   'professional',
+];
+
+const DECK_HUD_CHROME_OPTIONS: readonly { value: DeckHudChromeMode; label: string }[] = [
+  { value: 'floating', label: DECK_HUD_CHROME_LABELS.floating },
+  { value: 'docked', label: DECK_HUD_CHROME_LABELS.docked },
 ];
 
 const DECK_IMAGE_FIT_OPTIONS: readonly { value: DeckImageFitMode; label: string }[] = [
@@ -1540,6 +1547,43 @@ export default function GlobalSettingsScreen() {
                   {deckDisplayExpanded ? (
                     <View style={styles.deckExpandedBody}>
                       <View style={styles.divider} />
+
+                      <View style={styles.optionGroup}>
+                        <Text style={styles.subLabel}>界面形态</Text>
+                        <View style={styles.pillRow}>
+                          {DECK_HUD_CHROME_OPTIONS.map((item) => {
+                            const active = deckDisplay.hudChromeMode === item.value;
+                            return (
+                              <Pressable
+                                key={item.value}
+                                style={({ pressed }) => [
+                                  styles.compactOptionPill,
+                                  active && styles.optionPillActive,
+                                  pressed && styles.pressed,
+                                ]}
+                                onPress={() =>
+                                  void handlePatchDeckDisplay({ hudChromeMode: item.value })
+                                }
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: active }}
+                              >
+                                <Text
+                                  style={[
+                                    styles.optionPillText,
+                                    active && styles.optionPillTextActive,
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {item.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                        <Text style={styles.metaCaption}>
+                          自适应悬浮启用全屏几何预算与原生 Liquid Glass；传统分栏保持独立上下留边布局。
+                        </Text>
+                      </View>
 
                       <View style={styles.optionGroup}>
                         <Text style={styles.subLabel}>图片填充</Text>

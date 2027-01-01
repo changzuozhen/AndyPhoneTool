@@ -162,3 +162,39 @@
 3. **预览页常驻入口（可选）**：如后续需要更显眼的日常访问路径，可在 `src/constants/tools.ts` 中将 `/tools/design-system` 注册并提至首页「兴趣实验室」常驻卡片位。
 4. **清理模板遗留文件（可选）**：`src/constants/Colors.ts` 与 `src/components/Themed.tsx` 为早期 Expo 模板遗留文件，确认无业务引用后可评估清理。
 5. **实心 `danger` 按钮对比度优化（可选）**：当前 `#FFFFFF` on `#FF6B6B` 实算对比度为 `2.78:1`，如需满足严格 WCAG AA（`>= 4.5:1`），可在保留浅底红框变体（`destructiveSoft`）的同时评估加深 `destructiveBg` 或改用深墨色前景并纳入 `tests/design-tokens.test.mts`。
+
+---
+
+## 7. 原生 Liquid Glass 与跨平台降级规范
+
+为支撑全屏沉浸画布（如 `/tools/photo-cull` 主审片台与 `CullAuditStageModal` 核对舞台）上的低遮挡悬浮 HUD，项目引入 `expo-glass-effect`（`~58.0.6`），并在 `src/components/ui/LiquidGlassSurface.tsx` 中统一封装跨平台原语（通过 `@/components/ui` 导出 `LiquidGlassSurface`、`LiquidGlassContainer`、`isNativeLiquidGlassSupported`、`LiquidGlassSurfaceProps` 与 `LiquidGlassContainerProps`）。
+
+### 7.1 `regular` vs `clear` 光学切档
+
+悬浮层是否与照片画面交叠由纯函数几何预算引擎 `computeAdaptiveStageLayout` 判定，并通过 `resolveHudGlassStyle(overlapsPhoto)` 映射为两档玻璃光学材质：
+
+| 档位 | 触发条件（`overlapsPhoto`） | `glassEffectStyle` | 默认 `tintColor` | 降级背景色 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **黑边档** | `false`（纯暗房留白内） | `'regular'` | `rgba(12, 15, 22, 0.36)` | `rgba(14, 17, 24, 0.86)` | 悬浮层完全位于黑边区域，呈现沉稳暗房质感 |
+| **叠图高透档** | `true`（与 `photoRect` 交叠） | `'clear'` | `rgba(10, 12, 18, 0.24)` | `rgba(12, 15, 22, 0.66)` | 悬浮层浮在照片像素上方，提升背景透出与折射感 |
+
+关键参数约定：
+
+- **`animateStyle`**：开启后向 `GlassView` 传入 `{ style, animate: true, animationDuration: 0.18 }`，令切档过渡柔和无跳变。
+- **`borderRadius`**（默认 `18`）：必须直接施加在原生 `GlassView` / 降级 `View` 节点上，确保 iOS `cornerConfiguration` 正确裁剪折射边缘。
+- **`colorScheme`**（默认 `'dark'`）：与全站暗色主题保持一致；原生层统一保留 `StyleSheet.hairlineWidth` 的 `rgba(255, 255, 255, 0.14)` 描边。
+- **`LiquidGlassContainer`**：传入 `spacing` 将相邻玻璃胶囊编组为可融合的液态玻璃组；降级态自动退回普通 `View`。
+
+### 7.2 `GlassView.swift` 初始挂载陷阱（务必遵守）
+
+> **`expo-glass-effect` 的原生 `GlassView.swift` 要求组件初始挂载时有效 `opacity > 0.02` 才会安装 `UIGlassEffect`。**
+
+- **严禁**以 `opacity: 0` 初始挂载 `<LiquidGlassSurface />` 或 `<LiquidGlassContainer />`（否则后续把透明度动画到 `1` 时也无法出现原生玻璃折射层）。
+- 所有淡入/淡出、缩放/拖拽 `120ms` 退避及纯净看图显隐动画，**必须施加在已挂载完成的外层 Reanimated `Animated.View` 容器上**，且初始 `opacity` 保持为 `1`；隐藏态配合 `pointerEvents="none"` 避免拦截底层手势。
+
+### 7.3 无障碍「减少透明度」与跨平台降级策略
+
+1. **运行时能力检测**：`isNativeLiquidGlassSupported()` 仅在 `Platform.OS === 'ios'` 下通过 `try / catch` 安全调用 `isGlassEffectAPIAvailable() && isLiquidGlassAvailable()`，兼容旧原生包、Android、Web 与 `node --test`。
+2. **iOS 无障碍联动**：组件内部监听 `AccessibilityInfo.isReduceTransparencyEnabled()` 与 `reduceTransparencyChanged` 事件（仅 iOS 订阅，卸载时自动 `remove()`）；开启「减少透明度」后立即切换至不透明高对比暗色降级层，`LiquidGlassContainer` 同步退回普通 `View`。
+3. **跨平台视觉兜底**：Android、Web 及低版本 iOS 统一渲染高通透暗色玻璃层（`backgroundColor` 按上表两档取值 + `1px` `rgba(255, 255, 255, 0.14)` 描边），保持与原生 iOS 26+ 一致的空间层级与文本对比度。
+4. **预览验收入口**：`/tools/design-system` 已新增 **`Liquid Glass`** 分区，实时展示运行时原生支持状态徽章、挂载陷阱提醒、`regular` 黑边档、`clear` 叠图高透档与降级视觉对照。

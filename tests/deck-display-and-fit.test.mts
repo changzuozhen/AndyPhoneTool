@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   applyDeckLayoutPreset,
   DECK_DISPLAY_CONFIG_KEY,
+  DECK_HUD_CHROME_LABELS,
   DECK_LAYOUT_PRESETS,
   DEFAULT_DECK_DISPLAY_CONFIG,
   detectDeckLayoutPreset,
@@ -38,8 +39,14 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
   assert.equal(DECK_DISPLAY_CONFIG_KEY, 'andyphonetool.photo_cull.deck_display_v1');
   assert.deepEqual(DEFAULT_DECK_DISPLAY_CONFIG, DECK_LAYOUT_PRESETS.balanced);
 
+  assert.deepEqual(DECK_HUD_CHROME_LABELS, {
+    floating: '自适应悬浮',
+    docked: '传统分栏',
+  });
+
   assert.deepEqual(DECK_LAYOUT_PRESETS.balanced, {
     presetId: 'balanced',
+    hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
     floatOverlaysInStage: true,
@@ -57,6 +64,7 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
 
   assert.deepEqual(DECK_LAYOUT_PRESETS.immersive, {
     presetId: 'immersive',
+    hudChromeMode: 'floating',
     imageFit: 'smart',
     stageWidthMode: 'full',
     floatOverlaysInStage: true,
@@ -74,6 +82,7 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
 
   assert.deepEqual(DECK_LAYOUT_PRESETS.professional, {
     presetId: 'professional',
+    hudChromeMode: 'docked',
     imageFit: 'contain',
     stageWidthMode: 'framed',
     floatOverlaysInStage: false,
@@ -105,6 +114,7 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   // Invalid fields fall back safely and detect matching preset
   const partialInvalid = sanitizeDeckDisplayConfig({
     presetId: 'professional',
+    hudChromeMode: 'overlay',
     imageFit: 'stretch',
     stageWidthMode: 'wide',
     floatOverlaysInStage: 'yes',
@@ -120,6 +130,28 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
     localAlbumDockDefaultOpen: 'false',
   });
   assert.deepEqual(partialInvalid, DEFAULT_DECK_DISPLAY_CONFIG);
+
+  // Legacy payloads missing hudChromeMode fall back to default 'floating'
+  const { hudChromeMode: _omitBalanced, ...legacyBalanced } = DECK_LAYOUT_PRESETS.balanced;
+  const sanitizedLegacyBalanced = sanitizeDeckDisplayConfig(legacyBalanced);
+  assert.equal(sanitizedLegacyBalanced.hudChromeMode, 'floating');
+  assert.equal(sanitizedLegacyBalanced.presetId, 'balanced');
+
+  const { hudChromeMode: _omitProf, ...legacyProfessional } = DECK_LAYOUT_PRESETS.professional;
+  const sanitizedLegacyProf = sanitizeDeckDisplayConfig(legacyProfessional);
+  assert.equal(sanitizedLegacyProf.hudChromeMode, 'floating');
+  assert.equal(sanitizedLegacyProf.presetId, 'custom');
+
+  // Explicit hudChromeMode values are preserved and influence preset detection
+  const explicitDockedBalanced = patchDeckDisplayConfig(DECK_LAYOUT_PRESETS.balanced, {
+    hudChromeMode: 'docked',
+  });
+  assert.equal(explicitDockedBalanced.hudChromeMode, 'docked');
+  assert.equal(explicitDockedBalanced.presetId, 'custom');
+  assert.equal(
+    patchDeckDisplayConfig(sanitizedLegacyProf, { hudChromeMode: 'docked' }).presetId,
+    'professional',
+  );
 
   // Patching a preset transitions to custom; reverting transitions back
   const custom = patchDeckDisplayConfig(DECK_LAYOUT_PRESETS.balanced, {

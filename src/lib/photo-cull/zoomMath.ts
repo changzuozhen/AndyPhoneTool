@@ -33,6 +33,69 @@ export function isTapInEdgeZone(tapX: number, viewportW: number): boolean {
 }
 
 /**
+ * 判断触点 X 是否位于屏幕中间 [26%, 74%] 安全区（用于双击放大/退出或单击纯净看图切换）。
+ */
+export function isTapInCenterSafeZone(tapX: number, viewportW: number): boolean {
+  'worklet';
+  if (!Number.isFinite(tapX) || !Number.isFinite(viewportW) || viewportW <= 0) {
+    return false;
+  }
+  const leftBoundary = viewportW * EDGE_TAP_ZONE_RATIO;
+  const rightBoundary = viewportW * (1 - EDGE_TAP_ZONE_RATIO);
+  return tapX >= leftBoundary && tapX <= rightBoundary;
+}
+
+/**
+ * 判断触点是否落在动态悬浮 HUD 排除框内（命中则边缘翻页与双击拦截均让位给 HUD 控件）。
+ */
+export function isTapInExclusionZone(params: {
+  tapX: number;
+  tapY?: number;
+  viewportW: number;
+  viewportH?: number;
+  topExclusionH?: number;
+  bottomExclusionH?: number;
+  leftExclusionW?: number;
+  rightExclusionW?: number;
+}): boolean {
+  'worklet';
+  const topExclusionH = params.topExclusionH ?? 0;
+  const bottomExclusionH = params.bottomExclusionH ?? 0;
+  const leftExclusionW = params.leftExclusionW ?? 0;
+  const rightExclusionW = params.rightExclusionW ?? 0;
+
+  if (
+    Number.isFinite(params.viewportW) &&
+    params.viewportW > 0 &&
+    Number.isFinite(params.tapX)
+  ) {
+    if (leftExclusionW > 0 && params.tapX < leftExclusionW) {
+      return true;
+    }
+    if (rightExclusionW > 0 && params.tapX > params.viewportW - rightExclusionW) {
+      return true;
+    }
+  }
+
+  if (
+    typeof params.tapY === 'number' &&
+    typeof params.viewportH === 'number' &&
+    Number.isFinite(params.tapY) &&
+    Number.isFinite(params.viewportH) &&
+    params.viewportH > 0
+  ) {
+    if (topExclusionH > 0 && params.tapY < topExclusionH) {
+      return true;
+    }
+    if (bottomExclusionH > 0 && params.tapY > params.viewportH - bottomExclusionH) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * 判断验脸放大态贴边触点位于上半区（切脸）还是下半区（连拍切图）。
  * 缺省或无效坐标时默认返回 `'upper'` 以保持向后兼容。
  */
@@ -90,12 +153,18 @@ export type ZoomCarryOverReason =
 export function shouldFailDoubleTapOnTouchDown(params: {
   isTop: boolean;
   tapX: number;
+  tapY?: number;
   viewportW: number;
+  viewportH?: number;
   currentScale: number;
   isPinching: boolean;
   panMode: number;
   faceInspectActive?: boolean;
   faceCount?: number;
+  topExclusionH?: number;
+  bottomExclusionH?: number;
+  leftExclusionW?: number;
+  rightExclusionW?: number;
 }): boolean {
   'worklet';
   if (
@@ -104,6 +173,9 @@ export function shouldFailDoubleTapOnTouchDown(params: {
     params.isPinching ||
     params.panMode !== 0
   ) {
+    return false;
+  }
+  if (isTapInExclusionZone(params)) {
     return false;
   }
   return isTapInEdgeZone(params.tapX, params.viewportW);
@@ -118,7 +190,8 @@ export function shouldFailDoubleTapOnTouchDown(params: {
  *   上半区（< 50%）返回 step_face，下半区（>= 50%）返回 step / boundary；
  * - 其余全部场景（1x、验脸单脸/无脸、以及手动放大态 currentScale > 1.02）：
  *   全高左右 26% 贴边均直接切上/下一张照片（step / boundary）；
- * - 多指捏合、拖拽中或底层卡自动禁用。
+ * - 多指捏合、拖拽中或底层卡自动禁用；
+ * - 触点落在动态 HUD 排除框内时返回 ignore。
  */
 export function evaluateEdgeTapNavigation(params: {
   isTop: boolean;
@@ -134,6 +207,10 @@ export function evaluateEdgeTapNavigation(params: {
   canStepNext: boolean;
   faceInspectActive?: boolean;
   faceCount?: number;
+  topExclusionH?: number;
+  bottomExclusionH?: number;
+  leftExclusionW?: number;
+  rightExclusionW?: number;
 }): EdgeTapResolution {
   'worklet';
   if (
@@ -146,6 +223,9 @@ export function evaluateEdgeTapNavigation(params: {
     return { action: 'ignore' };
   }
   if (params.tapX < 0 || params.tapX > params.viewportW) {
+    return { action: 'ignore' };
+  }
+  if (isTapInExclusionZone(params)) {
     return { action: 'ignore' };
   }
   const leftBoundary = params.viewportW * EDGE_TAP_ZONE_RATIO;

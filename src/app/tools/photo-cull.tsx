@@ -36,6 +36,8 @@ import {
 import Animated, {
   Extrapolation,
   interpolate,
+  runOnJS,
+  useAnimatedReaction,
   useAnimatedStyle,
   useSharedValue,
   withSequence,
@@ -57,7 +59,11 @@ import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
-import { SegmentedControl } from '@/components/ui';
+import {
+  LiquidGlassContainer,
+  LiquidGlassSurface,
+  SegmentedControl,
+} from '@/components/ui';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
 import { CameraPresetModal } from '@/components/photo-cull/CameraPresetModal';
@@ -205,6 +211,12 @@ import {
   type SlidingWindowPrefetchController,
 } from '@/lib/photo-cull/imageCacheManager';
 import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
+import {
+  computeAdaptiveStageLayout,
+  FILMSTRIP_BOTTOM_MIN_SLACK_Y,
+  FILMSTRIP_LEFT_MIN_SLACK_X,
+  RIGHT_RAIL_WIDTH,
+} from '@/lib/photo-cull/adaptiveStageLayout';
 import {
   DEFAULT_DECK_DISPLAY_CONFIG,
   applyDeckLayoutPreset,
@@ -514,6 +526,15 @@ export default function PhotoCullScreen() {
     width: screenWidth,
     height: Math.max(240, Math.round(screenHeight * 0.65)),
   }));
+  const [floatingViewport, setFloatingViewport] = useState<{ width: number; height: number }>(
+    () => ({
+      width: screenWidth,
+      height: screenHeight,
+    }),
+  );
+  const [hudVisible, setHudVisible] = useState(true);
+  const [hudEvading, setHudEvading] = useState(false);
+  const [filmstripManuallyExpanded, setFilmstripManuallyExpanded] = useState(false);
   const guideModalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
@@ -729,15 +750,94 @@ export default function PhotoCullScreen() {
   const otpInputRef = useRef<TextInputInstance>(null);
   const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
 
-  // 拖拽进度共享值、左右边缘轻点 ~220ms 微闪浮标共享值、边界提示与撤回胶囊微动（UI 线程）
+  // 拖拽进度共享值、HUD 动态零遮挡退避、左右边缘轻点 ~220ms 微闪浮标共享值、边界提示与撤回胶囊微动（UI 线程）
   const dragX = useSharedValue(0);
   const dragY = useSharedValue(0);
+  const zoomSV = useSharedValue(1);
+  const hudVisibleSV = useSharedValue(1);
+  const hudEvadingSV = useSharedValue(0);
+  const hudOpacitySV = useSharedValue(1);
   const leftEdgeFlashOpacity = useSharedValue(0);
   const rightEdgeFlashOpacity = useSharedValue(0);
   const undoPillScale = useSharedValue(1);
   const [boundaryNotice, setBoundaryNotice] = useState<string | null>(null);
   const [edgeFlashIntent, setEdgeFlashIntent] = useState<'photo' | 'face' | null>(null);
   const boundaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resumeBannerAnchorIndexRef = useRef<number | null>(null);
+  const currentDeckIndexRef = useRef<number>(0);
+
+  const handleToggleHudVisible = useCallback(() => {
+    setHudVisible((v) => !v);
+  }, []);
+
+  const handleFloatingViewportLayout = useCallback(
+    (e: { nativeEvent: { layout: { width: number; height: number } } }) => {
+      const { width, height } = e.nativeEvent.layout;
+      if (width > 0 && height > 0) {
+        setFloatingViewport((prev) =>
+          Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
+            ? prev
+            : { width, height },
+        );
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    hudVisibleSV.value = hudVisible ? 1 : 0;
+  }, [hudVisible, hudVisibleSV]);
+
+  useAnimatedReaction(
+    () => zoomSV.value > 1.05 || Math.abs(dragX.value) > 18 || Math.abs(dragY.value) > 18,
+    (evading, prev) => {
+      const nextNum = evading ? 1 : 0;
+      if (hudEvadingSV.value !== nextNum) {
+        hudEvadingSV.value = nextNum;
+        if (evading !== prev) {
+          runOnJS(setHudEvading)(evading);
+        }
+      }
+    },
+    [dragX, dragY, hudEvadingSV, zoomSV],
+  );
+
+  useAnimatedReaction(
+    () => (hudVisibleSV.value === 1 && hudEvadingSV.value === 0 ? 1 : 0),
+    (targetOpacity, prev) => {
+      if (prev === null) {
+        hudOpacitySV.value = targetOpacity;
+        return;
+      }
+      if (targetOpacity !== prev) {
+        hudOpacitySV.value = withTiming(targetOpacity, { duration: 120 });
+      }
+    },
+    [hudEvadingSV, hudOpacitySV, hudVisibleSV],
+  );
+
+  const hudAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: hudOpacitySV.value,
+  }));
+
+  useEffect(() => {
+    if (viewMode !== 'deck' || deckDisplay.hudChromeMode === 'docked') {
+      setHudVisible(true);
+      setHudEvading(false);
+      setFilmstripManuallyExpanded(false);
+      zoomSV.value = 1;
+      hudVisibleSV.value = 1;
+      hudEvadingSV.value = 0;
+      hudOpacitySV.value = 1;
+    }
+  }, [
+    deckDisplay.hudChromeMode,
+    hudEvadingSV,
+    hudOpacitySV,
+    hudVisibleSV,
+    viewMode,
+    zoomSV,
+  ]);
 
   useEffect(() => {
     configureCullImageCachesOnce();
@@ -1110,6 +1210,34 @@ export default function PhotoCullScreen() {
     deck: createInitialDeckState(loadDemoAssets()),
   }));
   const deckState = ownedDeck.deck;
+  currentDeckIndexRef.current = deckState.currentIndex;
+
+  useEffect(() => {
+    if (!resumedBannerText) {
+      resumeBannerAnchorIndexRef.current = null;
+      return;
+    }
+    resumeBannerAnchorIndexRef.current = currentDeckIndexRef.current;
+    if (deckDisplay.hudChromeMode === 'docked') {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setResumedBannerText(null);
+    }, 4500);
+    return () => clearTimeout(timer);
+  }, [deckDisplay.hudChromeMode, resumedBannerText]);
+
+  useEffect(() => {
+    if (
+      resumedBannerText &&
+      deckDisplay.hudChromeMode !== 'docked' &&
+      resumeBannerAnchorIndexRef.current !== null &&
+      deckState.currentIndex !== resumeBannerAnchorIndexRef.current
+    ) {
+      setResumedBannerText(null);
+    }
+  }, [deckDisplay.hudChromeMode, deckState.currentIndex, resumedBannerText]);
+
   const ownedDeckRef = useRef(ownedDeck);
   ownedDeckRef.current = ownedDeck;
   const fotoSidRef = useRef(fotoSid);
@@ -6530,6 +6658,1661 @@ export default function PhotoCullScreen() {
       }
     };
 
+    const deckModalsElement = (
+      <>
+        <DeckDisplaySheet
+          visible={displaySheetOpen}
+          onClose={() => setDisplaySheetOpen(false)}
+          config={deckDisplay}
+          onPatchConfig={handlePatchDeckDisplay}
+          onSelectPreset={handleSelectDeckPreset}
+          gestureModeLabel={gestureModeLabel}
+          onToggleGestureMode={() => {
+            setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
+            emitLocalSyncDomainEdited('photoCullPrefs');
+          }}
+          zoomLockLabel={zoomLockLabel}
+          onCycleZoomLock={handleCycleZoomLock}
+          cloudSyncLabel={isNasMode ? cloudSyncLabel : undefined}
+          cloudSyncTone={cloudSyncTone}
+          onPressCloudSync={
+            isNasMode
+              ? () => {
+                  setDisplaySheetOpen(false);
+                  handleCloudSyncPress();
+                }
+              : undefined
+          }
+          onOpenGestureGuide={handleOpenGestureGuideFromSheet}
+          isNasMode={isNasMode}
+        />
+
+        <AssetPreviewModal
+          visible={previewState?.mode === 'asset'}
+          asset={previewState?.mode === 'asset' ? mapAssetUri(previewState.asset) : null}
+          reviewedDecision={
+            previewState?.mode === 'asset' ? reviewedIds[previewState.asset.id] : undefined
+          }
+          onOpenInfo={handleOpenPhotoInfoFromPreview}
+          onClose={() => setPreviewState(null)}
+        />
+        <CullAuditStageModal
+          visible={auditStageState.open}
+          source={source}
+          filterLabel={
+            activeReviewTabs.find((t) => t.id === reviewTab)?.label ?? '已标注'
+          }
+          entries={activeReviewDisplayEntries}
+          initialAssetId={auditStageState.initialAssetId}
+          undoCount={undoCount}
+          mapAssetUri={mapAssetUri}
+          onRetag={handleRetagAsset}
+          onUndo={handleUndo}
+          onOpenInfo={handleOpenPhotoInfoFromPreview}
+          onJumpToDeck={(assetId) => {
+            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
+            setViewMode('deck');
+          }}
+          onClose={() => setAuditStageState({ open: false, initialAssetId: null })}
+        />
+        {photoInfoOverlayElement}
+        <DeckExitConfirmSheet
+          visible={exitSheetOpen}
+          isNasMode={isNasMode}
+          pendingCount={pendingItems.length}
+          annotatedCount={annotationBreakdown.loadedAnnotatedCount}
+          trashBytes={trashBytes}
+          scopeTitle={activeScopeTitle}
+          progressLabel={
+            total > 0
+              ? `第 ${Math.min(deckState.currentIndex + 1, total)}/${total} 张`
+              : '已完成本页'
+          }
+          hasRemainingCards={deckState.currentIndex < total}
+          submitting={submitting}
+          onSyncAndExit={handleSyncAndExitDeck}
+          onSyncAndContinueDeck={handleSyncAndContinueDeck}
+          onSaveDraftAndExit={handleSaveDraftAndExitDeck}
+          onCancel={() => {
+            if (!submitting) setExitSheetOpen(false);
+          }}
+        />
+        <CullGestureGuideOverlay
+          visible={guideModalState.open}
+          initialTab={guideModalState.tab}
+          gestureMode={gestureMode}
+          isNasMode={isNasMode}
+          faceCount={currentAssetFaces.length}
+          autoTriggered={guideModalState.autoTriggered}
+          onClose={() => setGuideModalState((prev) => ({ ...prev, open: false }))}
+        />
+        {progressGridModalElement}
+      </>
+    );
+
+    const edgeFlashElements = (['left', 'right'] as const).map((side) => {
+      const animStyle = side === 'left' ? leftEdgeFlashAnim : rightEdgeFlashAnim;
+      const posStyle = side === 'left' ? styles.edgeFlashLeft : styles.edgeFlashRight;
+      const chevronName = side === 'left' ? 'chevron-back' : 'chevron-forward';
+      const intentColor =
+        edgeFlashIntent === 'face'
+          ? AppTheme.accent
+          : edgeFlashIntent === 'photo'
+            ? AppTheme.accentWarm
+            : AppTheme.textPrimary;
+      const intentTop =
+        edgeFlashIntent === 'face'
+          ? '26%'
+          : edgeFlashIntent === 'photo'
+            ? faceInspectState.active
+              ? '68%'
+              : '44%'
+            : '44%';
+      return (
+        <Animated.View
+          key={side}
+          pointerEvents="none"
+          style={[
+            styles.edgeFlashPill,
+            posStyle,
+            { top: intentTop },
+            edgeFlashIntent === 'face' && styles.edgeFlashFace,
+            edgeFlashIntent === 'photo' && styles.edgeFlashPhoto,
+            animStyle,
+          ]}
+        >
+          {edgeFlashIntent === 'face' && (
+            <Ionicons name="person" size={14} color={AppTheme.accent} />
+          )}
+          {edgeFlashIntent === 'photo' && (
+            <Ionicons name="images-outline" size={14} color={AppTheme.accentWarm} />
+          )}
+          <Ionicons name={chevronName} size={edgeFlashIntent ? 16 : 20} color={intentColor} />
+        </Animated.View>
+      );
+    });
+
+    // === v3 自适应悬浮空间规则引擎 + 原生 Liquid Glass 分支（hudChromeMode !== 'docked'） ===
+    if (deckDisplay.hudChromeMode !== 'docked') {
+      const vpW = floatingViewport.width > 0 ? floatingViewport.width : screenWidth;
+      const vpH = floatingViewport.height > 0 ? floatingViewport.height : screenHeight;
+      const floatingCurrentFit = resolveEffectiveImageFit(
+        deckDisplay.imageFit,
+        currentAsset?.width ?? 0,
+        currentAsset?.height ?? 0,
+        vpW,
+        vpH,
+      );
+      const floatingPrevFit = prevAsset
+        ? resolveEffectiveImageFit(
+            deckDisplay.imageFit,
+            prevAsset.width ?? 0,
+            prevAsset.height ?? 0,
+            vpW,
+            vpH,
+          )
+        : 'contain';
+      const floatingNextFit = nextAsset
+        ? resolveEffectiveImageFit(
+            deckDisplay.imageFit,
+            nextAsset.width ?? 0,
+            nextAsset.height ?? 0,
+            vpW,
+            vpH,
+          )
+        : 'contain';
+      const currentBurstCount = currentAsset?.burstGroupId
+        ? allAssets.reduce(
+            (acc, item) => (item.burstGroupId === currentAsset.burstGroupId ? acc + 1 : acc),
+            0,
+          )
+        : 0;
+      const hasFilmstripItems =
+        Boolean(currentAsset) &&
+        (currentBurstCount >= 2 ||
+          (deckDisplay.filmstripMode === 'always' && deckState.assets.length >= 2));
+
+      const adaptiveLayout = computeAdaptiveStageLayout({
+        viewportW: vpW,
+        viewportH: vpH,
+        insets,
+        photoW: currentAsset?.width ?? 0,
+        photoH: currentAsset?.height ?? 0,
+        isBurst: currentBurstCount >= 2,
+        filmstripManuallyExpanded,
+        hudVisible,
+        filmstripMode: deckDisplay.filmstripMode,
+        actionDockMode: deckDisplay.actionDockMode,
+        showMetaFooter: deckDisplay.showMetaFooter,
+        showExifHud: deckDisplay.showExifHud,
+        fitMode: floatingCurrentFit,
+        hudChromeMode: deckDisplay.hudChromeMode,
+      });
+
+      const activeExclusions =
+        hudVisible && !hudEvading
+          ? adaptiveLayout.exclusions
+          : {
+              topExclusionH: 0,
+              bottomExclusionH: 0,
+              leftExclusionW: 0,
+              rightExclusionW: 0,
+            };
+
+      const isRightRail = adaptiveLayout.dockPlacement === 'right_rail';
+      const showBottomIsland =
+        Boolean(currentAsset) && !isRightRail && deckDisplay.actionDockMode !== 'hidden';
+      const showRightRailDock =
+        Boolean(currentAsset) && isRightRail && deckDisplay.actionDockMode !== 'hidden';
+      const showHorizontalFilmstrip =
+        Boolean(currentAsset) &&
+        hasFilmstripItems &&
+        adaptiveLayout.filmstripMode === 'horizontal_bar';
+      const showVerticalFilmstrip =
+        Boolean(currentAsset) &&
+        hasFilmstripItems &&
+        adaptiveLayout.filmstripMode === 'vertical_rail';
+      const showCollapsedFilmstripChip =
+        Boolean(currentAsset) &&
+        hasFilmstripItems &&
+        adaptiveLayout.filmstripMode === 'collapsed_chip';
+      const showFullMetaBar =
+        Boolean(currentAsset) && adaptiveLayout.metaMode === 'full';
+      const showLeftMetaCard =
+        Boolean(currentAsset) && adaptiveLayout.metaMode === 'left_card';
+      const showCompactMetaChip =
+        Boolean(currentAsset) && adaptiveLayout.metaMode === 'compact_chip';
+
+      const idxLabel =
+        windowStartOffset > 0
+          ? `#${progressDisplay.currentGlobalNumber}`
+          : `${deckState.currentIndex + 1}/${total}`;
+      const metaBriefText = currentAsset
+        ? currentAsset.groupStem
+          ? `${currentAsset.groupStem} · ${formatAssetMetaLine(currentAsset)}`
+          : formatAssetMetaLine(currentAsset)
+        : '';
+
+      const compactRowShowsUndo = Boolean(lastHistoryEntry) && !showFullMetaBar && !showLeftMetaCard;
+      const showBottomCompactRow =
+        !isRightRail &&
+        Boolean(currentAsset) &&
+        (showCollapsedFilmstripChip || showCompactMetaChip || compactRowShowsUndo);
+      const showRightRailCompactRow =
+        isRightRail &&
+        Boolean(currentAsset) &&
+        (showCollapsedFilmstripChip || showCompactMetaChip || compactRowShowsUndo);
+
+      const bottomStackOffset =
+        insets.bottom +
+        6 +
+        (showBottomIsland ? 64 : 0) +
+        (showBottomIsland && !isNasMode && albumDockOpen ? 46 : 0);
+
+      const facePillBottomShift = isRightRail
+        ? insets.bottom + 8
+        : bottomStackOffset +
+          (showHorizontalFilmstrip ? 72 : 0) +
+          (showFullMetaBar ? (adaptiveLayout.showExifInBottom ? 58 : 34) : 0) +
+          (showBottomCompactRow ? 34 : 0) +
+          6;
+
+      const floatingExifSummary = activePhotoMetadata
+        ? [
+            activePhotoMetadata.exposure.apertureDisplay,
+            activePhotoMetadata.exposure.shutterDisplay,
+            activePhotoMetadata.exposure.isoDisplay,
+          ]
+            .filter(Boolean)
+            .join(' · ') || activePhotoMetadata.compactHudLine
+        : '';
+
+      const renderCompactMetaChip = () =>
+        currentAsset ? (
+          <LiquidGlassSurface
+            overlapsPhoto={adaptiveLayout.overlapsPhoto.metaFooter}
+            borderRadius={999}
+            animateStyle
+            style={styles.floatingCompactChipGlass}
+          >
+            <Pressable
+              onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+              hitSlop={4}
+              accessibilityRole="button"
+              accessibilityLabel="查看照片拍摄参数与位置信息"
+              style={({ pressed }) => [
+                styles.floatingCompactChipBtn,
+                pressed && { opacity: 0.72 },
+              ]}
+            >
+              <Text style={styles.metaIndex}>{idxLabel}</Text>
+              <Text style={styles.metaDot}>·</Text>
+              <Text
+                style={styles.floatingCompactMetaText}
+                numberOfLines={1}
+                ellipsizeMode="middle"
+              >
+                {metaBriefText}
+              </Text>
+              <Ionicons name="information-circle-outline" size={14} color={AppTheme.accent} />
+            </Pressable>
+          </LiquidGlassSurface>
+        ) : null;
+
+      const renderCompactUndoChip = () =>
+        lastHistoryEntry ? (
+          <LiquidGlassSurface
+            overlapsPhoto={adaptiveLayout.overlapsPhoto.metaFooter}
+            borderRadius={999}
+            animateStyle
+            style={styles.floatingCompactUndoGlass}
+          >
+            <Pressable
+              onPress={handleUndo}
+              hitSlop={5}
+              accessibilityRole="button"
+              accessibilityLabel={`点此撤销：${lastActionSummary}`}
+              style={({ pressed }) => [
+                styles.floatingCompactUndoBtn,
+                pressed && { opacity: 0.72 },
+              ]}
+            >
+              <Ionicons name="return-up-back" size={13} color={AppTheme.accentWarm} />
+              <Text style={styles.floatingUndoCornerText}>撤回</Text>
+            </Pressable>
+          </LiquidGlassSurface>
+        ) : null;
+
+      const renderCollapsedFilmstripPill = () =>
+        currentAsset ? (
+          <LiquidGlassSurface
+            overlapsPhoto={adaptiveLayout.overlapsPhoto.filmstrip}
+            borderRadius={999}
+            animateStyle
+            style={styles.floatingFilmstripChipGlass}
+          >
+            <BurstFilmstrip
+              currentAsset={mapAssetUri(currentAsset)}
+              allAssets={allAssets.map(mapAssetUri)}
+              deckAssets={deckState.assets.map(mapAssetUri)}
+              currentIndex={deckState.currentIndex}
+              reviewedIds={deckState.reviewedIds}
+              pendingMutations={deckState.pendingMutations}
+              sessionSkippedIds={deckState.sessionSkippedIds}
+              showNearbyFallback={deckDisplay.filmstripMode === 'always'}
+              onSelectAsset={handleFilmstripSelect}
+              collapsed
+              glass
+              onToggleExpand={() => setFilmstripManuallyExpanded((v) => !v)}
+            />
+          </LiquidGlassSurface>
+        ) : null;
+
+      const renderRailToolBtn = (
+        key: string,
+        onPress: () => void,
+        icon: React.ComponentProps<typeof Ionicons>['name'],
+        color: string,
+        label: string,
+        extraStyle?: object,
+        animStyle?: object,
+      ) => {
+        const isCompactRail = vpH < 520;
+        const inner = (
+          <Pressable
+            onPress={onPress}
+            hitSlop={{ top: 2, bottom: 2, left: 4, right: 4 }}
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            style={({ pressed }) => [
+              styles.floatingRailBtn,
+              isCompactRail && styles.floatingRailBtnCompact,
+              extraStyle,
+              pressed && { opacity: 0.7 },
+            ]}
+          >
+            <Ionicons name={icon} size={isCompactRail ? 18 : 21} color={color} />
+          </Pressable>
+        );
+        return animStyle ? (
+          <Animated.View key={key} style={animStyle}>
+            {inner}
+          </Animated.View>
+        ) : (
+          <View key={key}>{inner}</View>
+        );
+      };
+
+      return (
+        <View style={styles.rootDark} onLayout={handleFloatingViewportLayout}>
+          <Stack.Screen options={{ headerShown: false }} />
+
+          {/* 全屏物理画布（StyleSheet.absoluteFill） */}
+          <View style={StyleSheet.absoluteFill}>
+            {currentAsset ? (
+              <>
+                {prevAsset && (
+                  <SwipeDeckCard
+                    key={prevAsset.id}
+                    asset={mapAssetUri(prevAsset)}
+                    isTop={false}
+                    deckRole="prev"
+                    contentFit={floatingPrevFit}
+                    stageSideInset={0}
+                    stageBorderless={true}
+                    showCardBadges={deckDisplay.showCardBadges}
+                    topOverlayInset={0}
+                    bottomOverlayInset={0}
+                    zoomLocked={false}
+                    zoomScale={1}
+                    gestureMode={gestureMode}
+                    onSwipeDecision={() => {}}
+                  />
+                )}
+                {nextAsset && (
+                  <SwipeDeckCard
+                    key={nextAsset.id}
+                    asset={mapAssetUri(nextAsset)}
+                    isTop={false}
+                    deckRole="next"
+                    contentFit={floatingNextFit}
+                    stageSideInset={0}
+                    stageBorderless={true}
+                    showCardBadges={deckDisplay.showCardBadges}
+                    topOverlayInset={0}
+                    bottomOverlayInset={0}
+                    zoomLocked={false}
+                    zoomScale={1}
+                    gestureMode={gestureMode}
+                    dragX={dragX}
+                    dragY={dragY}
+                    onSwipeDecision={() => {}}
+                  />
+                )}
+                <SwipeDeckCard
+                  key={currentAsset.id}
+                  ref={topCardRef}
+                  asset={mapAssetUri(currentAsset)}
+                  isTop={true}
+                  deckRole="current"
+                  reviewBadge={currentReviewBadge}
+                  contentFit={floatingCurrentFit}
+                  stageSideInset={0}
+                  stageBorderless={true}
+                  showCardBadges={deckDisplay.showCardBadges}
+                  topOverlayInset={0}
+                  bottomOverlayInset={0}
+                  zoomLocked={deckState.zoomLocked}
+                  zoomScale={deckState.zoomScale}
+                  zoomLockMode={zoomLockMode}
+                  detectedFaces={currentAssetFaces}
+                  faceInspectActive={faceInspectState.active}
+                  activeFaceIndex={faceInspectState.faceIndex}
+                  heldFaceAnchor={faceInspectState.active ? trackedFaceAnchorRef.current : null}
+                  manualZoomAnchor={!faceInspectState.active ? manualZoomAnchor : null}
+                  gestureMode={gestureMode}
+                  canStepPrev={canStepPrev}
+                  canStepNext={canStepNext}
+                  lockedViewportRef={lockedViewportRef}
+                  dragX={dragX}
+                  dragY={dragY}
+                  zoomSV={zoomSV}
+                  edgeTapExclusions={activeExclusions}
+                  onCenterTap={handleToggleHudVisible}
+                  onSwipeDecision={handleCardSwipeDecision}
+                  onStepRelative={(delta) => {
+                    if (delta < 0 && deckState.currentIndex === 0 && windowStartOffset > 0) {
+                      void handleLoadEarlierAssets({ stepBackAfterPrepend: true });
+                      return;
+                    }
+                    if (faceInspectState.active) {
+                      preserveFaceInspectAcrossStepRef.current = true;
+                    }
+                    dispatchDeck({ type: 'STEP_RELATIVE', delta });
+                  }}
+                  onEdgeTapFeedback={triggerEdgeTapFeedback}
+                  onEnterFaceInspect={handleEnterFaceInspect}
+                  onStepFace={handleStepFace}
+                  onExitFaceInspect={handleExitFaceInspect}
+                  onManualZoomChange={handleManualZoomChange}
+                  onToggleManualZoomLock={handleToggleManualZoomLock}
+                />
+                {edgeFlashElements}
+                {boundaryNotice && (
+                  <View
+                    pointerEvents="none"
+                    style={[styles.boundaryNoticePill, { top: insets.top + 60 }]}
+                  >
+                    <Text style={styles.boundaryNoticeText}>{boundaryNotice}</Text>
+                  </View>
+                )}
+              </>
+            ) : loading || loadingEarlier ? (
+              <View
+                style={[
+                  styles.emptyCard,
+                  {
+                    marginTop: insets.top + 64,
+                    marginBottom: insets.bottom + 24,
+                  },
+                ]}
+              >
+                <ActivityIndicator size="large" color={AppTheme.accentWarm} />
+                <Text style={styles.emptyTitle}>正在加载目标分段</Text>
+                <Text style={styles.emptyDesc}>正在从相册读取对应位置与缩略图…</Text>
+              </View>
+            ) : (
+              <View
+                style={[
+                  styles.emptyCard,
+                  {
+                    marginTop: insets.top + 64,
+                    marginBottom: insets.bottom + 24,
+                  },
+                ]}
+              >
+                <Ionicons name="checkmark-done-circle" size={54} color={AppTheme.accentWarm} />
+                <Text style={styles.emptyTitle}>本切片已整理完毕</Text>
+                <Text style={styles.emptyDesc}>
+                  {isNasMode
+                    ? `待同步星标 ${pendingItems.length} 张 · 仅标星不删除原文件`
+                    : `待结算 ${pendingItems.length} 张 · 预计释放 ${formatBytes(trashBytes)}`}
+                </Text>
+                {lastHistoryEntry && (
+                  <Text style={styles.emptyLastAction} numberOfLines={1}>
+                    最近：{lastActionSummary}
+                  </Text>
+                )}
+                <PrimaryButton
+                  label={
+                    isNasMode
+                      ? `前往待同步星标 (${pendingItems.length})`
+                      : `前往待结算队列 (${pendingItems.length})`
+                  }
+                  onPress={() => {
+                    setReviewReturnView('deck');
+                    setViewMode('review');
+                  }}
+                />
+                {hasMoreAssets && (
+                  <Pressable
+                    onPress={() => void handleLoadMoreAssets()}
+                    disabled={loadingMore}
+                    style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
+                  >
+                    {loadingMore ? (
+                      <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                    ) : (
+                      <Ionicons
+                        name="cloud-download-outline"
+                        size={17}
+                        color={AppTheme.accentWarm}
+                      />
+                    )}
+                    <Text style={styles.emptyUndoBtnText}>
+                      {loadingMore
+                        ? '正在加载下一页...'
+                        : `继续加载下一批（已载入 ${allAssets.length} 张）`}
+                    </Text>
+                  </Pressable>
+                )}
+                {undoCount > 0 && (
+                  <Pressable
+                    onPress={handleUndo}
+                    accessibilityRole="button"
+                    accessibilityLabel={`撤销上一步：${lastActionSummary}`}
+                    style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
+                  >
+                    <Ionicons name="arrow-undo" size={17} color={AppTheme.accentWarm} />
+                    <Text style={styles.emptyUndoBtnText}>
+                      {undoCount > 1 ? `撤销上一步 (共 ${undoCount} 步)` : '撤销上一步'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+          </View>
+
+          {/* 动态零遮挡退避外层 HUD（120ms UI 线程；初始 opacity = 1 避免 LiquidGlass 挂载陷阱） */}
+          <Animated.View
+            pointerEvents={hudVisible && !hudEvading ? 'box-none' : 'none'}
+            style={[StyleSheet.absoluteFill, styles.floatingHudLayer, hudAnimatedStyle]}
+          >
+            {/* 顶部极细进度线 */}
+            <View
+              pointerEvents="none"
+              style={[styles.floatingProgressTrack, { top: insets.top }]}
+            >
+              <View
+                style={[
+                  styles.slimProgressFill,
+                  { width: `${Math.min(100, progressDisplay.progressRatio * 100)}%` },
+                ]}
+              />
+            </View>
+
+            {/* 法则 2：顶部栏分体（左上合一胶囊 + 右上胶囊组，彻底敞开中央视野） */}
+            <View
+              pointerEvents="box-none"
+              style={[
+                styles.floatingTopRow,
+                {
+                  top: insets.top + 8,
+                  left: insets.left + 12,
+                  right: insets.right + 12,
+                },
+              ]}
+            >
+              <LiquidGlassSurface
+                overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                borderRadius={999}
+                animateStyle
+                style={styles.floatingTopLeftGlass}
+              >
+                <Pressable
+                  onPress={handleRequestExitDeck}
+                  accessibilityRole="button"
+                  accessibilityLabel="暂离并返回整理台"
+                  style={({ pressed }) => [
+                    styles.floatingTopLeftBtn,
+                    pressed && { opacity: 0.72 },
+                  ]}
+                >
+                  <Ionicons name="chevron-down" size={18} color={AppTheme.textPrimary} />
+                  <Text style={styles.floatingTopTitle} numberOfLines={1}>
+                    {activeScopeTitle}
+                  </Text>
+                </Pressable>
+                {showTopBarModeChip && (
+                  <Pressable
+                    onPress={() => {
+                      if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                      setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
+                      emitLocalSyncDomainEdited('photoCullPrefs');
+                    }}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="切换手势模式"
+                    style={[styles.modeChip, isPhoomUp && styles.modeChipPhoom]}
+                  >
+                    <Text
+                      style={[
+                        styles.modeChipText,
+                        isPhoomUp && { color: AppTheme.accentWarm },
+                      ]}
+                    >
+                      {gestureModeLabel}
+                    </Text>
+                  </Pressable>
+                )}
+              </LiquidGlassSurface>
+
+              <LiquidGlassContainer spacing={8} style={styles.floatingTopRightGroup}>
+                {showTopBarCloudSyncPill && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={999}
+                    animateStyle
+                    style={styles.floatingTopPillGlass}
+                  >
+                    <Pressable
+                      onPress={handleCloudSyncPress}
+                      accessibilityRole="button"
+                      accessibilityLabel="云同步状态与快捷触发"
+                      style={styles.floatingTopCloudBtn}
+                    >
+                      <Text
+                        style={[
+                          styles.cloudSyncPillText,
+                          cloudSyncFailedCount > 0 && { color: AppTheme.danger },
+                        ]}
+                      >
+                        {cloudSyncLabel}
+                      </Text>
+                    </Pressable>
+                  </LiquidGlassSurface>
+                )}
+                {showTopBarZoomLockPill && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={999}
+                    animateStyle
+                    style={[
+                      styles.floatingTopPillGlass,
+                      deckState.zoomLocked && styles.zoomLockPillActive,
+                    ]}
+                  >
+                    <Pressable
+                      onPress={handleCycleZoomLock}
+                      accessibilityRole="button"
+                      accessibilityLabel="切换追脸锁或固定倍率锁定"
+                      style={styles.floatingTopZoomBtn}
+                    >
+                      <Ionicons
+                        name={
+                          zoomLockMode === 'face_track'
+                            ? 'happy-outline'
+                            : deckState.zoomLocked
+                              ? 'lock-closed'
+                              : 'scan'
+                        }
+                        size={13}
+                        color={deckState.zoomLocked ? '#090D14' : AppTheme.textPrimary}
+                      />
+                      {zoomLockMode === 'face_track' ? (
+                        <Text style={styles.zoomLockText}>追脸锁</Text>
+                      ) : (
+                        deckState.zoomLocked && (
+                          <Text style={styles.zoomLockText}>
+                            {deckState.zoomScale.toFixed(1)}x
+                          </Text>
+                        )
+                      )}
+                    </Pressable>
+                  </LiquidGlassSurface>
+                )}
+                <LiquidGlassSurface
+                  overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                  borderRadius={999}
+                  animateStyle
+                  style={styles.floatingTopPillGlass}
+                >
+                  <Pressable
+                    onPress={() => {
+                      if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                      setProgressGridOpen(true);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
+                    style={({ pressed }) => [
+                      styles.floatingProgressBtn,
+                      pressed && { opacity: 0.72 },
+                    ]}
+                  >
+                    <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
+                    <Text style={styles.deckProgressChipText} numberOfLines={1}>
+                      {progressDisplay.chipLabel}
+                    </Text>
+                    <View style={styles.deckProgressChipSep} />
+                    <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
+                      已标 {currentAnnotatedCount}
+                    </Text>
+                  </Pressable>
+                </LiquidGlassSurface>
+                <LiquidGlassSurface
+                  overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                  borderRadius={999}
+                  animateStyle
+                  style={[
+                    styles.floatingTopPillGlass,
+                    displaySheetOpen && styles.displayOptionsBtnActive,
+                  ]}
+                >
+                  <Pressable
+                    onPress={() => {
+                      if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                      setDisplaySheetOpen(true);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="显示与布局"
+                    style={({ pressed }) => [
+                      styles.floatingSettingsBtn,
+                      pressed && { opacity: 0.72 },
+                    ]}
+                  >
+                    <Ionicons
+                      name="options-outline"
+                      size={18}
+                      color={displaySheetOpen ? AppTheme.accentWarm : AppTheme.textPrimary}
+                    />
+                  </Pressable>
+                </LiquidGlassSurface>
+              </LiquidGlassContainer>
+            </View>
+
+            {/* 居中续审提示胶囊（4.5s 或游标移动 1 张自动退场）与云同步自动跳转提示 */}
+            {(showResumeBanner || showCloudAutoJumpBanner) && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingBannerStack,
+                  {
+                    top: insets.top + 56,
+                    left: insets.left + 12,
+                    right: insets.right + 12,
+                  },
+                ]}
+              >
+                {showResumeBanner && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={999}
+                    animateStyle
+                    style={styles.floatingResumeGlass}
+                  >
+                    <View style={styles.floatingResumeInner}>
+                      <Ionicons name="bookmark" size={13} color={AppTheme.accentWarm} />
+                      <Text style={styles.floatingResumeText} numberOfLines={1}>
+                        {resumedBannerText}
+                      </Text>
+                      <Pressable
+                        onPress={() => {
+                          if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                          setProgressGridOpen(true);
+                        }}
+                        hitSlop={6}
+                        style={styles.resumedResetBtn}
+                      >
+                        <Text style={styles.resumedResetText}>定位</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={handleResetToFirstPhoto}
+                        hitSlop={6}
+                        style={styles.resumedResetBtn}
+                      >
+                        <Text style={styles.resumedResetText}>首张</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => setResumedBannerText(null)}
+                        hitSlop={8}
+                        accessibilityLabel="关闭续审提示"
+                      >
+                        <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+                      </Pressable>
+                    </View>
+                  </LiquidGlassSurface>
+                )}
+                {showCloudAutoJumpBanner && cloudAutoJumpBanner && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={16}
+                    animateStyle
+                    style={styles.floatingAutoJumpGlass}
+                  >
+                    <View style={styles.floatingAutoJumpInner}>
+                      <Ionicons name="sync-circle" size={15} color={AppTheme.accent} />
+                      <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
+                        {`已同步至 ${cloudAutoJumpBanner.deviceLabel} 最新进度（${cloudAutoJumpBanner.targetIndex + 1}/${cloudAutoJumpBanner.totalCount}）`}
+                      </Text>
+                      <Pressable
+                        onPress={handleUndoCloudAutoJump}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="撤回原位置"
+                        style={styles.cloudAutoJumpUndoBtn}
+                      >
+                        <Text style={styles.cloudAutoJumpUndoText}>撤回</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          if (cloudAutoJumpTimerRef.current) {
+                            clearTimeout(cloudAutoJumpTimerRef.current);
+                            cloudAutoJumpTimerRef.current = null;
+                          }
+                          setCloudAutoJumpBanner(null);
+                        }}
+                        hitSlop={8}
+                        accessibilityLabel="关闭自动同步提示"
+                      >
+                        <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
+                      </Pressable>
+                    </View>
+                  </LiquidGlassSurface>
+                )}
+              </View>
+            )}
+
+            {/* 验脸悬浮胶囊 */}
+            {currentAsset && deckDisplay.showFacePill && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  StyleSheet.absoluteFill,
+                  {
+                    bottom: facePillBottomShift,
+                    right: isRightRail ? insets.right + RIGHT_RAIL_WIDTH + 10 : insets.right,
+                  },
+                ]}
+              >
+                <FaceInspectFloatingPill
+                  faces={currentAssetFaces}
+                  inspectActive={faceInspectState.active}
+                  activeFaceIndex={faceInspectState.faceIndex}
+                  faceTrackLocked={zoomLockMode === 'face_track'}
+                  detecting={showDetectingPill}
+                  pendingLatch={pendingFaceLatchId === currentDeckAssetId}
+                  coarseOnly={currentFaceResult?.precision === 'coarse'}
+                  dragX={dragX}
+                  dragY={dragY}
+                  onPressMain={handleFloatingFacePillMainPress}
+                  onPressClose={handleExitFaceInspect}
+                  onToggleFaceTrackLock={
+                    source === 'demo' || VisionFaceDetector.isSupported()
+                      ? handleToggleFaceTrackFromPill
+                      : undefined
+                  }
+                />
+              </View>
+            )}
+
+            {/* right_rail 模式：左侧垂直胶片列 */}
+            {showVerticalFilmstrip && currentAsset && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingLeftRailWrap,
+                  {
+                    left: insets.left + 10,
+                    top: insets.top + 60,
+                    bottom: insets.bottom + (showLeftMetaCard ? 124 : 16),
+                  },
+                ]}
+              >
+                <LiquidGlassSurface
+                  overlapsPhoto={adaptiveLayout.overlapsPhoto.filmstrip}
+                  borderRadius={18}
+                  animateStyle
+                  style={styles.floatingVerticalFilmstripGlass}
+                >
+                  <BurstFilmstrip
+                    currentAsset={mapAssetUri(currentAsset)}
+                    allAssets={allAssets.map(mapAssetUri)}
+                    deckAssets={deckState.assets.map(mapAssetUri)}
+                    currentIndex={deckState.currentIndex}
+                    reviewedIds={deckState.reviewedIds}
+                    pendingMutations={deckState.pendingMutations}
+                    sessionSkippedIds={deckState.sessionSkippedIds}
+                    showNearbyFallback={deckDisplay.filmstripMode === 'always'}
+                    onSelectAsset={handleFilmstripSelect}
+                    orientation="vertical"
+                    glass
+                    maxHeight={Math.max(180, vpH - insets.top - insets.bottom - 140)}
+                    showCollapseAction={
+                      filmstripManuallyExpanded &&
+                      adaptiveLayout.slackX < FILMSTRIP_LEFT_MIN_SLACK_X
+                    }
+                    onToggleExpand={() => setFilmstripManuallyExpanded((v) => !v)}
+                  />
+                </LiquidGlassSurface>
+              </View>
+            )}
+
+            {/* right_rail 模式：左侧黑边参数微卡 */}
+            {showLeftMetaCard && currentAsset && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingLeftMetaCardWrap,
+                  {
+                    left: insets.left + 10,
+                    bottom: insets.bottom + 8,
+                  },
+                ]}
+              >
+                <LiquidGlassSurface
+                  overlapsPhoto={adaptiveLayout.overlapsPhoto.metaFooter}
+                  borderRadius={18}
+                  animateStyle
+                  style={styles.floatingLeftMetaCardGlass}
+                >
+                  <Pressable
+                    onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+                    accessibilityRole="button"
+                    accessibilityLabel="查看照片拍摄参数与位置信息"
+                    style={styles.floatingLeftMetaCardHeader}
+                  >
+                    <Text style={styles.metaIndex}>{idxLabel}</Text>
+                    <Ionicons
+                      name="information-circle-outline"
+                      size={14}
+                      color={AppTheme.accent}
+                    />
+                  </Pressable>
+                  <Text
+                    style={styles.floatingLeftMetaText}
+                    numberOfLines={2}
+                    ellipsizeMode="middle"
+                  >
+                    {metaBriefText}
+                  </Text>
+                  {adaptiveLayout.showExifInLeftRail && (
+                    <Text style={styles.floatingLeftExifText} numberOfLines={2}>
+                      {photoInfoLoading && !activePhotoMetadata
+                        ? 'EXIF 读取中…'
+                        : floatingExifSummary || '暂无 EXIF'}
+                    </Text>
+                  )}
+                  {lastHistoryEntry && (
+                    <Pressable
+                      onPress={handleUndo}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityLabel={`点此撤销：${lastActionSummary}`}
+                      style={styles.floatingLeftUndoBtn}
+                    >
+                      <Ionicons name="return-up-back" size={12} color={AppTheme.accentWarm} />
+                      <Text style={styles.floatingLeftUndoText} numberOfLines={1}>
+                        撤回
+                      </Text>
+                    </Pressable>
+                  )}
+                </LiquidGlassSurface>
+              </View>
+            )}
+
+            {/* right_rail 模式：左下角紧凑微胶囊行 */}
+            {showRightRailCompactRow && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingBottomLeftCompactRow,
+                  {
+                    left: insets.left + 10,
+                    bottom: insets.bottom + 8,
+                    maxWidth: Math.max(200, vpW - insets.left - insets.right - RIGHT_RAIL_WIDTH - 36),
+                  },
+                ]}
+              >
+                {showCollapsedFilmstripChip && renderCollapsedFilmstripPill()}
+                {showCompactMetaChip && renderCompactMetaChip()}
+                {compactRowShowsUndo && renderCompactUndoChip()}
+              </View>
+            )}
+
+            {/* right_rail 模式：右侧边缘垂直居中拇指轨 */}
+            {showRightRailDock && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingRightRailWrap,
+                  {
+                    right: insets.right + 10,
+                    width: RIGHT_RAIL_WIDTH,
+                    top: insets.top + 60,
+                    bottom: insets.bottom + 16,
+                  },
+                ]}
+              >
+                <LiquidGlassSurface
+                  overlapsPhoto={adaptiveLayout.overlapsPhoto.rightRail}
+                  borderRadius={28}
+                  animateStyle
+                  style={styles.floatingRightRailGlass}
+                >
+                  {renderRailToolBtn(
+                    'exit',
+                    handleRequestExitDeck,
+                    'chevron-down-circle-outline',
+                    AppTheme.textSecondary,
+                    '暂离并返回',
+                  )}
+                  {!isNasMode &&
+                    renderRailToolBtn(
+                      'albums',
+                      () => {
+                        if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                        setAlbumDockOpen((v) => !v);
+                      },
+                      albumDockOpen ? 'albums' : 'albums-outline',
+                      albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary,
+                      '展开或收起相册栏',
+                    )}
+                  {renderRailToolBtn(
+                    'trash',
+                    () => topCardRef.current?.triggerSwipe('trash'),
+                    isPhoomUp && !isNasMode ? 'trash-outline' : 'close-circle-outline',
+                    AppTheme.danger,
+                    isNasMode ? '1★ 淘汰' : '待删',
+                    undefined,
+                    trashBtnAnim,
+                  )}
+                  {!isPhoomUp &&
+                    renderRailToolBtn(
+                      'skip',
+                      () => topCardRef.current?.triggerSwipe('skip'),
+                      'arrow-down-circle-outline',
+                      AppTheme.textSecondary,
+                      '仅本轮跳过',
+                      undefined,
+                      skipBtnAnim,
+                    )}
+                  {!isPhoomUp &&
+                    renderRailToolBtn(
+                      'keep',
+                      () => topCardRef.current?.triggerSwipe('keep'),
+                      'checkmark-circle-outline',
+                      AppTheme.success,
+                      isNasMode ? '3★ 入库' : '保留',
+                      undefined,
+                      keepBtnAnim,
+                    )}
+                  {isNasMode &&
+                    renderRailToolBtn(
+                      'fourstar',
+                      () => handleCapsulePress(nasFourStarCapsule),
+                      'sparkles-outline',
+                      AppTheme.accent,
+                      '4★ 优选',
+                      styles.floatingRailFourStar,
+                    )}
+                  {renderRailToolBtn(
+                    'favorite',
+                    () => topCardRef.current?.triggerSwipe('favorite'),
+                    isPhoomUp && !isNasMode ? 'heart-outline' : 'star-outline',
+                    AppTheme.accentWarm,
+                    isNasMode ? '5★ 精选' : '精选',
+                    undefined,
+                    favBtnAnim,
+                  )}
+                  <Pressable
+                    onPress={() => {
+                      setReviewReturnView('deck');
+                      setViewMode('review');
+                    }}
+                    onLongPress={() => {
+                      if (pendingItems.length > 0) {
+                        if (Platform.OS !== 'web') {
+                          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                        }
+                        setExitSheetOpen(true);
+                      }
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      isNasMode
+                        ? `打开待同步星标队列，${annotationBreakdown.labels.deckCornerPrimaryText}`
+                        : `打开待结算队列，${annotationBreakdown.labels.deckCornerPrimaryText}`
+                    }
+                    style={({ pressed }) => [
+                      styles.floatingRailPendingBtn,
+                      pendingItems.length > 0 && styles.liveTrashPillActive,
+                      pressed && { opacity: 0.72 },
+                    ]}
+                  >
+                    <Ionicons
+                      name={isNasMode ? 'star-outline' : 'trash-outline'}
+                      size={14}
+                      color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                    />
+                    <Text style={styles.floatingRailPendingCount} numberOfLines={1}>
+                      {pendingItems.length}
+                    </Text>
+                  </Pressable>
+                </LiquidGlassSurface>
+              </View>
+            )}
+
+            {/* right_rail 模式：本地相册快捷坞 */}
+            {isRightRail && !isNasMode && albumDockOpen && currentAsset && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingRightRailAlbumDockWrap,
+                  {
+                    bottom: insets.bottom + 8,
+                    left: insets.left + 150,
+                    right: insets.right + RIGHT_RAIL_WIDTH + 22,
+                  },
+                ]}
+              >
+                <LiquidGlassSurface
+                  overlapsPhoto={adaptiveLayout.overlapsPhoto.metaFooter}
+                  borderRadius={16}
+                  animateStyle
+                >
+                  <QuickTagDock
+                    capsules={activeCapsules}
+                    allowCreateAlbum={true}
+                    onPressCapsule={handleCapsulePress}
+                    onCreateAlbum={handleAddAlbumCapsule}
+                  />
+                </LiquidGlassSurface>
+              </View>
+            )}
+
+            {/* bottom_island 模式：水平胶片条 / 元数据条 / 紧凑微胶囊行 */}
+            {!isRightRail &&
+              currentAsset &&
+              (showHorizontalFilmstrip || showFullMetaBar || showBottomCompactRow) && (
+                <View
+                  pointerEvents="box-none"
+                  style={[
+                    styles.floatingBottomStack,
+                    {
+                      bottom: bottomStackOffset,
+                      left: insets.left + 12,
+                      right: insets.right + 12,
+                    },
+                  ]}
+                >
+                  <View
+                    pointerEvents="box-none"
+                    style={[
+                      styles.floatingBottomStackInner,
+                      { maxWidth: adaptiveLayout.dockWidth },
+                    ]}
+                  >
+                    {showBottomCompactRow && (
+                      <View pointerEvents="box-none" style={styles.floatingCompactRow}>
+                        {showCollapsedFilmstripChip && renderCollapsedFilmstripPill()}
+                        {showCompactMetaChip && renderCompactMetaChip()}
+                        {compactRowShowsUndo && renderCompactUndoChip()}
+                      </View>
+                    )}
+
+                    {showFullMetaBar && (
+                      <LiquidGlassSurface
+                        overlapsPhoto={adaptiveLayout.overlapsPhoto.metaFooter}
+                        borderRadius={16}
+                        animateStyle
+                        style={styles.floatingMetaFullGlass}
+                      >
+                        <View style={styles.floatingMetaFullRow}>
+                          <Pressable
+                            onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+                            hitSlop={4}
+                            accessibilityRole="button"
+                            accessibilityLabel="查看照片拍摄参数与位置信息"
+                            style={({ pressed }) => [
+                              styles.stageMetaCol,
+                              pressed && { opacity: 0.72 },
+                            ]}
+                          >
+                            <Text style={styles.metaIndex}>{idxLabel}</Text>
+                            <Text style={styles.metaDot}>·</Text>
+                            <Text
+                              style={styles.metaDetail}
+                              numberOfLines={1}
+                              ellipsizeMode="middle"
+                            >
+                              {metaBriefText}
+                            </Text>
+                            <View style={styles.stageInfoBadge}>
+                              <Ionicons
+                                name="information-circle-outline"
+                                size={14}
+                                color={AppTheme.accent}
+                              />
+                            </View>
+                          </Pressable>
+                          {lastHistoryEntry && (
+                            <Animated.View style={undoPillAnimStyle}>
+                              <Pressable
+                                onPress={handleUndo}
+                                hitSlop={{ top: 4, bottom: 4, left: 6, right: 6 }}
+                                accessibilityRole="button"
+                                accessibilityLabel={`点此撤销：${lastActionSummary}`}
+                                style={({ pressed }) => [
+                                  styles.floatingMetaUndoPill,
+                                  pressed && { opacity: 0.75 },
+                                ]}
+                              >
+                                <Ionicons
+                                  name="return-up-back"
+                                  size={13}
+                                  color={AppTheme.accentWarm}
+                                />
+                                <Text style={styles.undoPromptCta}>撤回</Text>
+                              </Pressable>
+                            </Animated.View>
+                          )}
+                        </View>
+                        {adaptiveLayout.showExifInBottom && (
+                          <PinnedExifHudStrip
+                            metadata={activePhotoMetadata}
+                            loading={photoInfoLoading}
+                            onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
+                          />
+                        )}
+                      </LiquidGlassSurface>
+                    )}
+
+                    {showHorizontalFilmstrip && (
+                      <LiquidGlassSurface
+                        overlapsPhoto={adaptiveLayout.overlapsPhoto.filmstrip}
+                        borderRadius={18}
+                        animateStyle
+                        style={styles.floatingFilmstripGlass}
+                      >
+                        <BurstFilmstrip
+                          currentAsset={mapAssetUri(currentAsset)}
+                          allAssets={allAssets.map(mapAssetUri)}
+                          deckAssets={deckState.assets.map(mapAssetUri)}
+                          currentIndex={deckState.currentIndex}
+                          reviewedIds={deckState.reviewedIds}
+                          pendingMutations={deckState.pendingMutations}
+                          sessionSkippedIds={deckState.sessionSkippedIds}
+                          showNearbyFallback={deckDisplay.filmstripMode === 'always'}
+                          onSelectAsset={handleFilmstripSelect}
+                          orientation="horizontal"
+                          glass
+                          showCollapseAction={
+                            filmstripManuallyExpanded &&
+                            adaptiveLayout.slackY < FILMSTRIP_BOTTOM_MIN_SLACK_Y
+                          }
+                          onToggleExpand={() => setFilmstripManuallyExpanded((v) => !v)}
+                        />
+                      </LiquidGlassSurface>
+                    )}
+                  </View>
+                </View>
+              )}
+
+            {/* bottom_island 模式：底部居中主控岛（maxWidth ≤ 520pt 露左右下角） */}
+            {showBottomIsland && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingBottomDockOuter,
+                  {
+                    bottom: insets.bottom + 6,
+                    left: insets.left + 12,
+                    right: insets.right + 12,
+                  },
+                ]}
+              >
+                <View
+                  pointerEvents="box-none"
+                  style={[
+                    styles.floatingBottomDockInner,
+                    { maxWidth: adaptiveLayout.dockWidth },
+                  ]}
+                >
+                  {!isNasMode && albumDockOpen && (
+                    <LiquidGlassSurface
+                      overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
+                      borderRadius={16}
+                      animateStyle
+                      style={styles.floatingAlbumDockGlass}
+                    >
+                      <QuickTagDock
+                        capsules={activeCapsules}
+                        allowCreateAlbum={true}
+                        onPressCapsule={handleCapsulePress}
+                        onCreateAlbum={handleAddAlbumCapsule}
+                      />
+                    </LiquidGlassSurface>
+                  )}
+
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
+                    borderRadius={28}
+                    animateStyle
+                    style={styles.floatingBottomIslandGlass}
+                  >
+                    <View
+                      style={[
+                        styles.phoomToolbar,
+                        styles.floatingIslandToolbar,
+                        isIconsOnlyDock && styles.phoomToolbarCompact,
+                      ]}
+                    >
+                      <View style={styles.toolbarLeft}>
+                        <Pressable
+                          onPress={handleRequestExitDeck}
+                          hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                          accessibilityRole="button"
+                          accessibilityLabel="暂离并返回"
+                          style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        >
+                          <Ionicons
+                            name="chevron-down-circle-outline"
+                            size={21}
+                            color={AppTheme.textSecondary}
+                          />
+                          {!isIconsOnlyDock && <Text style={styles.toolLabel}>暂离</Text>}
+                        </Pressable>
+
+                        {!isNasMode && (
+                          <Pressable
+                            onPress={() => {
+                              if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                              setAlbumDockOpen((v) => !v);
+                            }}
+                            hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                            accessibilityRole="button"
+                            accessibilityLabel="展开或收起相册栏"
+                            style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                          >
+                            <Ionicons
+                              name={albumDockOpen ? 'albums' : 'albums-outline'}
+                              size={21}
+                              color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
+                            />
+                            {!isIconsOnlyDock && (
+                              <Text
+                                style={[
+                                  styles.toolLabel,
+                                  albumDockOpen && { color: AppTheme.accentWarm },
+                                ]}
+                              >
+                                相册
+                              </Text>
+                            )}
+                          </Pressable>
+                        )}
+
+                        {isPhoomUp ? (
+                          <>
+                            <Animated.View style={trashBtnAnim}>
+                              <Pressable
+                                onPress={() => topCardRef.current?.triggerSwipe('trash')}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
+                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                              >
+                                <Ionicons
+                                  name={isNasMode ? 'close-circle-outline' : 'trash-outline'}
+                                  size={21}
+                                  color={AppTheme.danger}
+                                />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                                    {isNasMode ? '1★淘汰' : '删除'}
+                                  </Text>
+                                )}
+                              </Pressable>
+                            </Animated.View>
+
+                            {isNasMode && (
+                              <Pressable
+                                onPress={() => handleCapsulePress(nasFourStarCapsule)}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel="4★ 优选"
+                                style={[
+                                  styles.toolItem,
+                                  styles.fourStarToolItem,
+                                  isIconsOnlyDock && styles.toolItemCompact,
+                                ]}
+                              >
+                                <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>
+                                    4★优选
+                                  </Text>
+                                )}
+                              </Pressable>
+                            )}
+
+                            <Animated.View style={favBtnAnim}>
+                              <Pressable
+                                onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
+                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                              >
+                                <Ionicons
+                                  name={isNasMode ? 'star-outline' : 'heart-outline'}
+                                  size={21}
+                                  color={AppTheme.accentWarm}
+                                />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                                    {isNasMode ? '5★精选' : '精选'}
+                                  </Text>
+                                )}
+                              </Pressable>
+                            </Animated.View>
+                          </>
+                        ) : (
+                          <>
+                            <Animated.View style={trashBtnAnim}>
+                              <Pressable
+                                onPress={() => topCardRef.current?.triggerSwipe('trash')}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
+                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                              >
+                                <Ionicons
+                                  name="close-circle-outline"
+                                  size={21}
+                                  color={AppTheme.danger}
+                                />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                                    {isNasMode ? '1★淘汰' : '待删'}
+                                  </Text>
+                                )}
+                              </Pressable>
+                            </Animated.View>
+
+                            <Animated.View style={skipBtnAnim}>
+                              <Pressable
+                                onPress={() => topCardRef.current?.triggerSwipe('skip')}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel="仅本轮跳过"
+                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                              >
+                                <Ionicons
+                                  name="arrow-down-circle-outline"
+                                  size={20}
+                                  color={AppTheme.textSecondary}
+                                />
+                                {!isIconsOnlyDock && <Text style={styles.toolLabel}>跳过</Text>}
+                              </Pressable>
+                            </Animated.View>
+
+                            <Animated.View style={keepBtnAnim}>
+                              <Pressable
+                                onPress={() => topCardRef.current?.triggerSwipe('keep')}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
+                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                              >
+                                <Ionicons
+                                  name="checkmark-circle-outline"
+                                  size={21}
+                                  color={AppTheme.success}
+                                />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
+                                    {isNasMode ? '3★入库' : '保留'}
+                                  </Text>
+                                )}
+                              </Pressable>
+                            </Animated.View>
+
+                            {isNasMode && (
+                              <Pressable
+                                onPress={() => handleCapsulePress(nasFourStarCapsule)}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel="4★ 优选"
+                                style={[
+                                  styles.toolItem,
+                                  styles.fourStarToolItem,
+                                  isIconsOnlyDock && styles.toolItemCompact,
+                                ]}
+                              >
+                                <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>
+                                    4★优选
+                                  </Text>
+                                )}
+                              </Pressable>
+                            )}
+
+                            <Animated.View style={favBtnAnim}>
+                              <Pressable
+                                onPress={() => topCardRef.current?.triggerSwipe('favorite')}
+                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                accessibilityRole="button"
+                                accessibilityLabel={isNasMode ? '5★ 精选' : '精选'}
+                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                              >
+                                <Ionicons
+                                  name="star-outline"
+                                  size={21}
+                                  color={AppTheme.accentWarm}
+                                />
+                                {!isIconsOnlyDock && (
+                                  <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                                    {isNasMode ? '5★精选' : '精选'}
+                                  </Text>
+                                )}
+                              </Pressable>
+                            </Animated.View>
+                          </>
+                        )}
+                      </View>
+
+                      <Pressable
+                        onPress={() => {
+                          setReviewReturnView('deck');
+                          setViewMode('review');
+                        }}
+                        onLongPress={() => {
+                          if (pendingItems.length > 0) {
+                            if (Platform.OS !== 'web') {
+                              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                            }
+                            setExitSheetOpen(true);
+                          }
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isNasMode
+                            ? `打开待同步星标队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}，长按可立即同步`
+                            : `打开待结算队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}${trashBytes > 0 ? `，预计释放 ${formatCompactSize(trashBytes)}` : ''}`
+                        }
+                        style={({ pressed }) => [
+                          styles.liveTrashPill,
+                          styles.floatingLiveTrashPill,
+                          isIconsOnlyDock && styles.liveTrashPillCompact,
+                          pendingItems.length > 0 && styles.liveTrashPillActive,
+                          pressed && { opacity: 0.78 },
+                        ]}
+                      >
+                        <View style={styles.liveTrashTextCol}>
+                          <Text style={styles.liveTrashCount} numberOfLines={1}>
+                            {annotationBreakdown.labels.deckCornerPrimaryText}
+                          </Text>
+                          {!isIconsOnlyDock && (
+                            <Text style={styles.liveTrashBytes} numberOfLines={1}>
+                              {!isNasMode && trashBytes > 0
+                                ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
+                                : annotationBreakdown.labels.deckCornerSubText}
+                            </Text>
+                          )}
+                        </View>
+                        <Ionicons
+                          name={isNasMode ? 'star-outline' : 'trash-outline'}
+                          size={16}
+                          color={
+                            pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary
+                          }
+                        />
+                        <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
+                      </Pressable>
+                    </View>
+                  </LiquidGlassSurface>
+                </View>
+              </View>
+            )}
+
+            {/* 主控坞隐藏时的右下快捷角标 */}
+            {showDockHiddenPill && (
+              <LiquidGlassSurface
+                overlapsPhoto={adaptiveLayout.overlapsPhoto.metaFooter}
+                borderRadius={999}
+                animateStyle
+                style={[
+                  styles.floatingDockHiddenGlass,
+                  {
+                    right: insets.right + 12,
+                    bottom: insets.bottom + 8,
+                  },
+                ]}
+              >
+                <Pressable
+                  onPress={handleRequestExitDeck}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={`已标 ${currentAnnotatedCount} 张，点击打开退出或同步菜单`}
+                  style={({ pressed }) => [
+                    styles.floatingDockHiddenGlassBtn,
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Ionicons name="chevron-down" size={13} color={AppTheme.textSecondary} />
+                  <Text style={styles.floatingDockHiddenText}>已标 {currentAnnotatedCount}</Text>
+                </Pressable>
+              </LiquidGlassSurface>
+            )}
+          </Animated.View>
+
+          {deckModalsElement}
+        </View>
+      );
+    }
+
     const resumeBannerElement = showResumeBanner ? (
       <View
         style={[
@@ -10972,6 +12755,338 @@ const styles = StyleSheet.create({
     paddingTop: 4,
     paddingBottom: 2,
     opacity: 0.78,
+  },
+
+  // === v3 自适应悬浮 HUD + Liquid Glass ===
+  floatingHudLayer: {
+    zIndex: 30,
+  },
+  floatingProgressTrack: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    height: 2,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  floatingTopRow: {
+    position: 'absolute',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  floatingTopLeftGlass: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingLeft: 8,
+    paddingRight: 10,
+    height: 40,
+    flexShrink: 1,
+    maxWidth: '48%',
+  },
+  floatingTopLeftBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    height: 40,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  floatingTopTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 14,
+    fontWeight: '800',
+    flexShrink: 1,
+  },
+  floatingTopRightGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  floatingTopPillGlass: {
+    height: 40,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  floatingTopCloudBtn: {
+    height: 40,
+    paddingHorizontal: 10,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  floatingTopZoomBtn: {
+    height: 40,
+    minWidth: 38,
+    paddingHorizontal: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  floatingProgressBtn: {
+    height: 40,
+    paddingHorizontal: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  floatingSettingsBtn: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  floatingBannerStack: {
+    position: 'absolute',
+    alignItems: 'center',
+    gap: 6,
+  },
+  floatingResumeGlass: {
+    maxWidth: 420,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  floatingResumeInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  floatingResumeText: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  floatingAutoJumpGlass: {
+    width: '100%',
+    maxWidth: 520,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  floatingAutoJumpInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  floatingBottomStack: {
+    position: 'absolute',
+    alignItems: 'center',
+  },
+  floatingBottomStackInner: {
+    width: '100%',
+    gap: 6,
+  },
+  floatingCompactRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  floatingBottomLeftCompactRow: {
+    position: 'absolute',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  floatingCompactChipGlass: {
+    height: 28,
+    maxWidth: 230,
+    justifyContent: 'center',
+    flexShrink: 1,
+  },
+  floatingCompactChipBtn: {
+    height: 28,
+    paddingHorizontal: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  floatingCompactMetaText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  floatingCompactUndoGlass: {
+    height: 28,
+    justifyContent: 'center',
+  },
+  floatingCompactUndoBtn: {
+    height: 28,
+    paddingHorizontal: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  floatingFilmstripChipGlass: {
+    height: 28,
+    justifyContent: 'center',
+  },
+  floatingMetaFullGlass: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    gap: 4,
+  },
+  floatingMetaFullRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  floatingMetaUndoPill: {
+    height: 26,
+    borderRadius: 13,
+    paddingHorizontal: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: 'rgba(255,179,71,0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.55)',
+  },
+  floatingFilmstripGlass: {
+    overflow: 'hidden',
+  },
+  floatingBottomDockOuter: {
+    position: 'absolute',
+    alignItems: 'center',
+  },
+  floatingBottomDockInner: {
+    width: '100%',
+    gap: 6,
+  },
+  floatingAlbumDockGlass: {
+    overflow: 'hidden',
+  },
+  floatingBottomIslandGlass: {
+    overflow: 'hidden',
+  },
+  floatingIslandToolbar: {
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 6,
+  },
+  floatingLiveTrashPill: {
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderRadius: 18,
+  },
+  floatingRightRailWrap: {
+    position: 'absolute',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  floatingRightRailGlass: {
+    width: RIGHT_RAIL_WIDTH,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    gap: 4,
+  },
+  floatingRailBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  floatingRailBtnCompact: {
+    width: 44,
+    height: 33,
+    borderRadius: 17,
+  },
+  floatingRailFourStar: {
+    backgroundColor: 'rgba(77, 163, 255, 0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(77, 163, 255, 0.45)',
+  },
+  floatingRailPendingBtn: {
+    marginTop: 2,
+    minWidth: 44,
+    height: 36,
+    borderRadius: 18,
+    paddingHorizontal: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
+  },
+  floatingRailPendingCount: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  floatingRightRailAlbumDockWrap: {
+    position: 'absolute',
+  },
+  floatingLeftRailWrap: {
+    position: 'absolute',
+    justifyContent: 'center',
+  },
+  floatingVerticalFilmstripGlass: {
+    overflow: 'hidden',
+  },
+  floatingLeftMetaCardWrap: {
+    position: 'absolute',
+    width: 132,
+  },
+  floatingLeftMetaCardGlass: {
+    padding: 9,
+    gap: 4,
+  },
+  floatingLeftMetaCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  floatingLeftMetaText: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '600',
+    lineHeight: 14,
+    fontVariant: ['tabular-nums'],
+  },
+  floatingLeftExifText: {
+    color: AppTheme.accent,
+    fontSize: 9,
+    fontWeight: '700',
+    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  floatingLeftUndoBtn: {
+    marginTop: 2,
+    height: 24,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    backgroundColor: 'rgba(255,179,71,0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.5)',
+  },
+  floatingLeftUndoText: {
+    color: AppTheme.accentWarm,
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  floatingDockHiddenGlass: {
+    position: 'absolute',
+    height: 32,
+    justifyContent: 'center',
+  },
+  floatingDockHiddenGlassBtn: {
+    height: 32,
+    paddingHorizontal: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   reviewCell: {
     borderRadius: 4,

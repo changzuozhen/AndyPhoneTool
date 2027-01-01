@@ -23,9 +23,12 @@ import {
   FilterPill,
   InfoBadge,
   InteractiveRow,
+  LiquidGlassContainer,
+  LiquidGlassSurface,
   NoticeBanner,
   SegmentedControl,
   TelemetryTile,
+  isNativeLiquidGlassSupported,
 } from '@/components/ui';
 import {
   AFFORDANCE_SPEC_RULES,
@@ -44,6 +47,7 @@ type SectionKey =
   | 'colors'
   | 'scales'
   | 'interactive'
+  | 'glass'
   | 'readonly';
 
 type PlaygroundStateMode = 'normal' | 'loading' | 'disabled';
@@ -54,6 +58,7 @@ const SECTION_TABS: readonly { key: SectionKey; label: string }[] = [
   { key: 'colors', label: '色彩与表面阶梯' },
   { key: 'scales', label: '圆角与排版标尺' },
   { key: 'interactive', label: '交互控件沙盒' },
+  { key: 'glass', label: 'Liquid Glass' },
   { key: 'readonly', label: '只读徽章与星标' },
 ];
 
@@ -651,10 +656,84 @@ export default function DesignSystemScreen(): React.JSX.Element {
             </View>
           ) : null}
 
-          {/* 分区 5：只读信息与相册星标专项 Token */}
+          {/* 分区 5：Liquid Glass 材质预览 */}
+          {showBlock('glass') ? (
+            <View style={styles.section}>
+              <SectionHeader title="5. Liquid Glass 悬浮玻璃材质预览（iOS 26+ 原生与降级）" />
+              <View style={styles.card}>
+                <View style={styles.glassStatusRow}>
+                  <InfoBadge
+                    label={
+                      isNativeLiquidGlassSupported()
+                        ? '原生 Liquid Glass 可用'
+                        : '当前环境使用高通透降级层'
+                    }
+                    tone={isNativeLiquidGlassSupported() ? 'success' : 'warm'}
+                    dot
+                  />
+                  <Text style={styles.glassHintText}>
+                    挂载陷阱：禁止初始 opacity: 0 挂载，淡入动画请放外层容器。
+                  </Text>
+                </View>
+
+                <View style={styles.glassStageBackdrop}>
+                  <View style={styles.glassBlobBlue} />
+                  <View style={styles.glassBlobAmber} />
+                  <View style={styles.glassBlobGreen} />
+
+                  <LiquidGlassContainer spacing={12} style={styles.glassDemoGrid}>
+                    <LiquidGlassSurface
+                      overlapsPhoto={false}
+                      borderRadius={18}
+                      style={styles.glassSampleTile}
+                    >
+                      <InfoBadge label="regular 黑边档" tone="accent" size="xs" />
+                      <Text style={styles.glassSampleTitle}>overlapsPhoto=false</Text>
+                      <Text style={styles.glassSampleDesc}>
+                        停留在照片外黑边区域，tint rgba(12,15,22,0.36)，对比度更稳。
+                      </Text>
+                    </LiquidGlassSurface>
+
+                    <LiquidGlassSurface
+                      overlapsPhoto
+                      borderRadius={18}
+                      isInteractive
+                      style={styles.glassSampleTile}
+                    >
+                      <InfoBadge label="clear 叠图高透档" tone="success" size="xs" />
+                      <Text style={styles.glassSampleTitle}>overlapsPhoto=true</Text>
+                      <Text style={styles.glassSampleDesc}>
+                        与照片几何交叠时自动切换 clear 高透，tint rgba(10,12,18,0.24)。
+                      </Text>
+                    </LiquidGlassSurface>
+                  </LiquidGlassContainer>
+
+                  <View style={styles.glassFallbackRow}>
+                    <View style={[styles.glassSampleTile, styles.glassFallbackRegularBox]}>
+                      <InfoBadge label="降级 · 黑边" tone="neutral" size="xs" />
+                      <Text style={styles.glassSampleTitle}>rgba(14,17,24,0.86)</Text>
+                      <Text style={styles.glassSampleDesc}>
+                        Android / 旧版 iOS / 开启「减少透明度」时平滑回退。
+                      </Text>
+                    </View>
+
+                    <View style={[styles.glassSampleTile, styles.glassFallbackPhotoBox]}>
+                      <InfoBadge label="降级 · 叠图" tone="warm" size="xs" />
+                      <Text style={styles.glassSampleTitle}>rgba(12,15,22,0.66)</Text>
+                      <Text style={styles.glassSampleDesc}>
+                        1px rgba(255,255,255,0.14) 描边保留清晰悬浮边界。
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              </View>
+            </View>
+          ) : null}
+
+          {/* 分区 6：只读信息与相册星标专项 Token */}
           {showBlock('readonly') ? (
             <View style={styles.section}>
-              <SectionHeader title="5. 只读徽章与相册星标领域规范（Read-only & Cull Badges）" />
+              <SectionHeader title="6. 只读徽章与相册星标领域规范（Read-only & Cull Badges）" />
               <View style={styles.card}>
                 <Text style={styles.subHeading}>InfoBadge 五色语义状态标（radius: 6pt）</Text>
                 <View style={styles.demoRowWrap}>
@@ -963,5 +1042,90 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+  },
+  glassStatusRow: {
+    gap: 6,
+  },
+  glassHintText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  glassStageBackdrop: {
+    position: 'relative',
+    overflow: 'hidden',
+    borderRadius: DesignTokens.radius.xl,
+    backgroundColor: '#0A0D14',
+    padding: 14,
+    gap: 12,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  glassBlobBlue: {
+    position: 'absolute',
+    width: 180,
+    height: 180,
+    borderRadius: 90,
+    backgroundColor: 'rgba(56, 189, 248, 0.34)',
+    top: -40,
+    left: -30,
+  },
+  glassBlobAmber: {
+    position: 'absolute',
+    width: 160,
+    height: 160,
+    borderRadius: 80,
+    backgroundColor: 'rgba(255, 179, 71, 0.32)',
+    bottom: -36,
+    right: -24,
+  },
+  glassBlobGreen: {
+    position: 'absolute',
+    width: 140,
+    height: 140,
+    borderRadius: 70,
+    backgroundColor: 'rgba(52, 211, 153, 0.24)',
+    top: 40,
+    right: '28%',
+  },
+  glassDemoGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+  },
+  glassFallbackRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+  },
+  glassSampleTile: {
+    flexGrow: 1,
+    flexBasis: '44%',
+    minWidth: 180,
+    padding: 12,
+    gap: 6,
+  },
+  glassSampleTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+  },
+  glassSampleDesc: {
+    color: 'rgba(235, 240, 248, 0.78)',
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  glassFallbackRegularBox: {
+    borderRadius: 18,
+    backgroundColor: 'rgba(14, 17, 24, 0.86)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  glassFallbackPhotoBox: {
+    borderRadius: 18,
+    backgroundColor: 'rgba(12, 15, 22, 0.66)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
   },
 });

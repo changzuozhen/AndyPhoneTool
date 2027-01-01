@@ -12,6 +12,13 @@ export {
   type InteractiveRowProps,
   type InteractiveTrailingKind,
 } from './InteractiveRow';
+export {
+  LiquidGlassContainer,
+  LiquidGlassSurface,
+  isNativeLiquidGlassSupported,
+  type LiquidGlassContainerProps,
+  type LiquidGlassSurfaceProps,
+} from './LiquidGlassSurface';
 export { NoticeBanner, type NoticeBannerProps } from './NoticeBanner';
 export {
   SegmentedControl,
