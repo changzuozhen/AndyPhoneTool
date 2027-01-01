@@ -1746,6 +1746,7 @@ export default function PhotoCullScreen() {
   }, []);
   const trackedFaceAnchorRef = useRef<{ x: number; y: number; boxWidth?: number } | null>(null);
   const preserveFaceInspectAcrossStepRef = useRef(false);
+  const prevFaceInspectAssetIdRef = useRef<string | null>(null);
   const [guideHasSeen, setGuideHasSeen] = useState(false);
   const [guideHydrated, setGuideHydrated] = useState(false);
   const [guideModalState, setGuideModalState] = useState<{
@@ -2035,9 +2036,10 @@ export default function PhotoCullScreen() {
     pendingFaceLatchId,
   ]);
 
-  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 与连拍连续验脸自动追焦同行主角；识别期间保持人脸锚点 0ms 不回弹 1x
+  // 切卡或检出新主卡人脸时协同 `🙂 追脸锁` 与连拍连续验脸自动追焦同行主角；同卡刷新人脸结果不打断用户已手动开启的验脸模式
   useEffect(() => {
     if (viewMode !== 'deck' || !currentDeckAssetId) {
+      prevFaceInspectAssetIdRef.current = null;
       preserveFaceInspectAcrossStepRef.current = false;
       setFaceInspectState((prev) => (prev.active ? { active: false, faceIndex: 0 } : prev));
       if (viewMode !== 'deck') {
@@ -2045,6 +2047,8 @@ export default function PhotoCullScreen() {
       }
       return;
     }
+    const cardChanged = prevFaceInspectAssetIdRef.current !== currentDeckAssetId;
+    prevFaceInspectAssetIdRef.current = currentDeckAssetId;
     if (zoomLockMode === 'face_track' || preserveFaceInspectAcrossStepRef.current) {
       if (currentAssetFaces.length > 0) {
         const matched = matchFaceAcrossFrames(trackedFaceAnchorRef.current, currentAssetFaces);
@@ -2066,7 +2070,19 @@ export default function PhotoCullScreen() {
       }
       return;
     }
-    setFaceInspectState({ active: false, faceIndex: 0 });
+    if (cardChanged) {
+      setFaceInspectState((prev) => (prev.active ? { active: false, faceIndex: 0 } : prev));
+      return;
+    }
+    setFaceInspectState((prev) => {
+      if (!prev.active) return prev;
+      if (currentAssetFaces.length > 0) {
+        const clampedIdx = Math.min(prev.faceIndex, currentAssetFaces.length - 1);
+        return clampedIdx === prev.faceIndex ? prev : { active: true, faceIndex: clampedIdx };
+      }
+      if (isCurrentDetecting) return prev;
+      return { active: false, faceIndex: 0 };
+    });
   }, [currentAssetFaces, currentDeckAssetId, isCurrentDetecting, viewMode, zoomLockMode]);
 
   // 手动放大态跨图切卡智能同位延续（连拍/相似构图自动保持局部位置；差异较大时自动还原 1x 并轻提示）
@@ -4802,8 +4818,16 @@ export default function PhotoCullScreen() {
         };
       }
       setFaceInspectState({ active: true, faceIndex: safeIdx });
+      logActionEvent('cull.face.inspect', `进入验脸 (${safeIdx + 1}/${totalFaces})`, {
+        meta: {
+          faceIndex: safeIdx,
+          faceCount: totalFaces,
+          precision: currentFaceResult?.precision ?? 'full',
+          source,
+        },
+      });
     },
-    [currentAssetFaces],
+    [currentAssetFaces, currentFaceResult?.precision, source],
   );
 
   const handleSingleFaceUpperTap = useCallback(
@@ -4839,11 +4863,14 @@ export default function PhotoCullScreen() {
     setPendingFaceLatchId(null);
     preserveFaceInspectAcrossStepRef.current = false;
     setFaceInspectState({ active: false, faceIndex: 0 });
+    logActionEvent('cull.face.exit', '退出验脸巡检', {
+      meta: { hadFaceTrack: zoomLockMode === 'face_track', source },
+    });
     if (zoomLockMode === 'face_track') {
       setZoomLockMode('off');
       dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
     }
-  }, [dispatchDeck, zoomLockMode]);
+  }, [dispatchDeck, source, zoomLockMode]);
 
   useEffect(() => {
     if (!pendingFaceLatchId) return;
@@ -7845,6 +7872,9 @@ export default function PhotoCullScreen() {
     if (zoomLockMode === 'face_track') {
       setZoomLockMode('off');
       dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: false, scale: 1 });
+      logActionEvent('cull.face.track_toggle', '解除追脸锁', {
+        meta: { nextMode: 'off', source },
+      });
       return;
     }
     const faceTrackAvailable = source === 'demo' || VisionFaceDetector.isSupported();
@@ -7859,6 +7889,14 @@ export default function PhotoCullScreen() {
     }
     setZoomLockMode('face_track');
     dispatchDeck({ type: 'SET_ZOOM_LOCK', locked: true, scale: 2.5 });
+    logActionEvent('cull.face.track_toggle', '开启追脸锁', {
+      meta: {
+        nextMode: 'face_track',
+        faceIndex: faceInspectState.faceIndex,
+        faceCount: currentAssetFaces.length,
+        source,
+      },
+    });
   }, [clearManualZoomAnchor, currentAssetFaces, dispatchDeck, faceInspectState.faceIndex, source, zoomLockMode]);
 
   const handleRequestExitDeck = useCallback(() => {
@@ -9513,39 +9551,6 @@ export default function PhotoCullScreen() {
               </View>
             )}
 
-            {/* 验脸悬浮胶囊 */}
-            {currentAsset && deckDisplay.showFacePill && (
-              <View
-                pointerEvents="box-none"
-                style={[
-                  StyleSheet.absoluteFill,
-                  {
-                    bottom: facePillBottomShift,
-                    right: isRightRail ? insets.right + RIGHT_RAIL_WIDTH + 10 : insets.right,
-                  },
-                ]}
-              >
-                <FaceInspectFloatingPill
-                  faces={currentAssetFaces}
-                  inspectActive={faceInspectState.active}
-                  activeFaceIndex={faceInspectState.faceIndex}
-                  faceTrackLocked={zoomLockMode === 'face_track'}
-                  detecting={showDetectingPill}
-                  pendingLatch={pendingFaceLatchId === currentDeckAssetId}
-                  coarseOnly={currentFaceResult?.precision === 'coarse'}
-                  dragX={dragX}
-                  dragY={dragY}
-                  onPressMain={handleFloatingFacePillMainPress}
-                  onPressClose={handleExitFaceInspect}
-                  onToggleFaceTrackLock={
-                    source === 'demo' || VisionFaceDetector.isSupported()
-                      ? handleToggleFaceTrackFromPill
-                      : undefined
-                  }
-                />
-              </View>
-            )}
-
             {/* 竖屏悬浮快筛胶囊（顶部左侧独立一行，避开右上进度与底部主控坞） */}
             {!isRightRail && currentAsset && (
               <View
@@ -10594,6 +10599,42 @@ export default function PhotoCullScreen() {
               </LiquidGlassSurface>
             )}
           </Animated.View>
+
+          {/* 验脸悬浮胶囊（置于 floatingHudLayer 之外，避免验脸放大触发 HUD 自动退避时「追脸 / 切脸 / ×」随顶底栏一起淡出禁用） */}
+          {currentAsset &&
+            deckDisplay.showFacePill &&
+            (faceInspectState.active || hudVisible || hudEvading) && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  StyleSheet.absoluteFill,
+                  styles.floatingFacePillLayer,
+                  {
+                    bottom: facePillBottomShift,
+                    right: isRightRail ? insets.right + RIGHT_RAIL_WIDTH + 10 : insets.right,
+                  },
+                ]}
+              >
+                <FaceInspectFloatingPill
+                  faces={currentAssetFaces}
+                  inspectActive={faceInspectState.active}
+                  activeFaceIndex={faceInspectState.faceIndex}
+                  faceTrackLocked={zoomLockMode === 'face_track'}
+                  detecting={showDetectingPill}
+                  pendingLatch={pendingFaceLatchId === currentDeckAssetId}
+                  coarseOnly={currentFaceResult?.precision === 'coarse'}
+                  dragX={dragX}
+                  dragY={dragY}
+                  onPressMain={handleFloatingFacePillMainPress}
+                  onPressClose={handleExitFaceInspect}
+                  onToggleFaceTrackLock={
+                    source === 'demo' || VisionFaceDetector.isSupported()
+                      ? handleToggleFaceTrackFromPill
+                      : undefined
+                  }
+                />
+              </View>
+            )}
 
           {/* 放大/铺满预览小地图（置于 floatingHudLayer 之外，确保 >1.05x 或 cover 态始终清晰可见） */}
           {showFloatingMinimap && mappedCurrentAssetForMinimap && (
@@ -15967,6 +16008,9 @@ const styles = StyleSheet.create({
   // === v3 自适应悬浮 HUD + Liquid Glass ===
   floatingHudLayer: {
     zIndex: 30,
+  },
+  floatingFacePillLayer: {
+    zIndex: 34,
   },
   floatingMinimapWrap: {
     position: 'absolute',

@@ -570,3 +570,36 @@ test('single-face inspect with confirmSingleFaceUpper hints on upper edge tap an
     { action: 'step_face', delta: 1, side: 'right' },
   );
 });
+
+test('floating FaceInspectFloatingPill stays outside floatingHudLayer and guards same-card refresh', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../src/app/tools/photo-cull.tsx', import.meta.url), 'utf8');
+
+  const hudOpenIdx = source.indexOf('styles.floatingHudLayer, hudAnimatedStyle');
+  const hudCloseIdx = source.indexOf('          </Animated.View>\n\n          {/* 验脸悬浮胶囊', hudOpenIdx);
+  assert.ok(hudOpenIdx > 0, 'floatingHudLayer block should exist');
+  assert.ok(hudCloseIdx > hudOpenIdx, 'floatingHudLayer should close before floating FaceInspectFloatingPill');
+
+  const hudInner = source.slice(hudOpenIdx, hudCloseIdx);
+  assert.equal(
+    hudInner.includes('<FaceInspectFloatingPill'),
+    false,
+    'floating FaceInspectFloatingPill must not be nested inside floatingHudLayer (would fade out on zoom > 1.05x)',
+  );
+
+  const minimapIdx = source.indexOf('styles.floatingMinimapWrap', hudCloseIdx);
+  assert.ok(minimapIdx > hudCloseIdx, 'floatingMinimapWrap should follow after HUD layer');
+  const betweenHudAndMinimap = source.slice(hudCloseIdx, minimapIdx);
+  assert.ok(
+    betweenHudAndMinimap.includes('<FaceInspectFloatingPill'),
+    'floating FaceInspectFloatingPill should be mounted as a sibling outside floatingHudLayer',
+  );
+  assert.ok(
+    betweenHudAndMinimap.includes('faceInspectState.active || hudVisible || hudEvading'),
+    'floating FaceInspectFloatingPill must stay visible while inspecting or zooming',
+  );
+  assert.ok(
+    source.includes('prevFaceInspectAssetIdRef.current !== currentDeckAssetId'),
+    'face inspect reset effect should distinguish card changes from same-card detection refreshes',
+  );
+});
