@@ -275,6 +275,19 @@ export interface CameraReviewPreset {
   - `TimeAnchorBadge.tsx` 强化高亮照片背景下的暗房对比度底板与边框（常规态 `rgba(18, 15, 10, 0.88)` / `#FFCB70`、出生前 `rgba(14, 18, 26, 0.90)` / `#8FC4FF`、里程碑 `rgba(34, 24, 10, 0.92)`）；
   - 修复 `src/app/tools/photo-cull.tsx` 底部操作坞 Flex 塌陷问题：`toolItemSlot` / `toolItem` 改为 `flexGrow: 0, flexShrink: 1, minWidth: 34`，移除 `toolbarLeft` 的 `overflow: 'hidden'`，将 `fourStarToolItem` `paddingHorizontal` 增至 `4`，并为 `floatingBottomIslandGlass` / `floatingIslandToolbar` 补齐 `width: '100%'`。
 
+#### 4.4.9 拖拽标记提示强化与放弃回弹提速（`c6ca66f`）
+
+- **拖拽方向反馈与高对比浮标强化（`src/components/photo-cull/SwipeDeckCard.tsx`）**：
+  - 新增 UI 线程 `dragFeedbackOverlay`（`borderWidth: 3` + 方向半透明染色，绿/红/琥珀/蓝，兼容 `isBorderless` 圆角归零；`phoom_up` 左右浏览不染色）；
+  - 四方向浮标升级为高对比实心语义胶囊（`paddingHorizontal: 18`、`paddingVertical: 10`、`borderWidth: 2`、`borderColor: rgba(255,255,255,0.48)`、阴影 / `elevation: 10`、图标 `23`、字号 `19 / 900`）：`keep` / `fav` / `skip` 采用语义底色 + `#090D14` 深字，四向 `trash` 采用 `#DC2626` + `#FFFFFF` 白字，`phoomTrash` 保持 `accentWarm` 暖色；左右浏览浮标同步加厚阴影并将图标增至 `20`；
+  - 提前显影起点至 `STAMP_REVEAL_START_PX = 12`（`opacity` 插值 `[12, 0.4 * T, 0.85 * T] -> [0, 0.82, 1]`），增加阈值锁定 `scale` 弹出（`0.84 -> 1.0 -> 1.08`），并按 `absX >= absY` / `absY > absX` 做主轴互斥显示（与 `onEnd` 判定一致）；旋转角度移入动画 `transform` 数组以避免 Reanimated 样式冲突；静态 `reviewBadge` / `showStampEffect` / `showDimEffects` 不受影响。
+- **放弃标记回弹提速（`src/components/photo-cull/SwipeDeckCard.tsx`）**：
+  - 抽离共享常量 `DRAG_REBOUND_SPRING_CONFIG = { damping: 38, stiffness: 520, mass: 1 }`，覆盖全部 5 处回弹位置（共 20 处 `withSpring`，涵盖 `pinchGesture.onStart`、`panGesture.onUpdate` 多指中止、`panGesture.onEnd` 非单指/缩放保护、`isPhoomUp` 左右浏览回弹及未达阈值取消回弹），保证 `translateX` / `translateY` 与 `dragX` / `dragY`（及底栏按钮联动动画）严格同步；
+  - 物理特性：ζ≈0.833、过冲 `<1%`、2% 收敛时间约 `211ms`（旧参数 `damping: 18, stiffness: 220` ≈ `444ms`，`phoom_up` 浏览 `20/240` ≈ `400ms`），回弹更干脆利落。
+- **验证与真机交付**：
+  - `npm run verify` 通过（TypeScript 校验 + `261 pass / 0 fail`）；
+  - 已推送 `c6ca66f` 至 `origin/main` 并完成离线 Release 包构建与在线真机覆盖安装：iPhone 13 Pro Max（`100%` 安装完成，锁屏跳过自动启动）与 iPad Pro 11-inch（复用同源码签名通用 `.app` 安装成功）；模拟器与离线设备未触碰，无活跃图标 journal。
+
 ---
 
 ## 5. 数据模型、分组契约与分源持久化（Layer 4）
