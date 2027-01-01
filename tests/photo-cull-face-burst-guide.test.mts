@@ -487,3 +487,86 @@ test('gestureGuideModel persistence and auto-show transitions', async () => {
     false,
   );
 });
+
+test('single-face inspect with confirmSingleFaceUpper hints on upper edge tap and steps on lower edge', () => {
+  const W = 400;
+  const H = 800;
+
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      tapY: 200,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.2,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 1,
+      confirmSingleFaceUpper: true,
+    }),
+    { action: 'single_face_hint', delta: -1, side: 'left' },
+  );
+
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 180,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.2,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 1,
+      confirmSingleFaceUpper: true,
+    }),
+    { action: 'single_face_hint', delta: 1, side: 'right' },
+  );
+
+  // Lower band still steps photo immediately even when confirmSingleFaceUpper is enabled
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 600,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.2,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 1,
+      confirmSingleFaceUpper: true,
+    }),
+    { action: 'step', delta: 1, side: 'right' },
+  );
+
+  // Multi-face inspect upper band still steps faces normally
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 360,
+      tapY: 200,
+      viewportW: W,
+      viewportH: H,
+      currentScale: 3.2,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      faceInspectActive: true,
+      faceCount: 2,
+      confirmSingleFaceUpper: true,
+    }),
+    { action: 'step_face', delta: 1, side: 'right' },
+  );
+});

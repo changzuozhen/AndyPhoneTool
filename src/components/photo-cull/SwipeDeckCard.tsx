@@ -109,6 +109,8 @@ interface Props {
   stageBorderless?: boolean;
   showCardBadges?: boolean;
   topOverlayInset?: number;
+  topOverlayLeftInset?: number;
+  topOverlayRightInset?: number;
   bottomOverlayInset?: number;
   zoomLocked: boolean;
   zoomScale: number;
@@ -137,6 +139,7 @@ interface Props {
   onEdgeTapFeedback?: (side: 'left' | 'right', kind: 'step' | 'boundary', intent?: 'photo' | 'face') => void;
   onEnterFaceInspect?: (zeroBasedIdx: number) => void;
   onStepFace?: (delta: -1 | 1, side: 'left' | 'right') => void;
+  onSingleFaceUpperTap?: (delta: -1 | 1, side: 'left' | 'right') => void;
   onExitFaceInspect?: () => void;
   onManualZoomChange?: (anchor: { scale: number; focusX: number; focusY: number } | null) => void;
   onToggleManualZoomLock?: (
@@ -157,6 +160,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       stageBorderless = false,
       showCardBadges = true,
       topOverlayInset = 0,
+      topOverlayLeftInset = 0,
+      topOverlayRightInset = 0,
       bottomOverlayInset = 0,
       zoomLocked,
       zoomScale,
@@ -180,6 +185,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onEdgeTapFeedback,
       onEnterFaceInspect,
       onStepFace,
+      onSingleFaceUpperTap,
       onExitFaceInspect,
       onManualZoomChange,
       onToggleManualZoomLock,
@@ -236,6 +242,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const leftExclSV = useSharedValue(edgeTapExclusions?.leftExclusionW ?? 0);
     const rightExclSV = useSharedValue(edgeTapExclusions?.rightExclusionW ?? 0);
     const hasCenterTapSV = useSharedValue(Boolean(onCenterTap));
+    const hasSingleFaceUpperConfirmSV = useSharedValue(Boolean(onSingleFaceUpperTap));
 
     useAnimatedReaction(
       () => scaleSV.value,
@@ -265,6 +272,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     useEffect(() => {
       hasCenterTapSV.value = Boolean(onCenterTap);
     }, [hasCenterTapSV, onCenterTap]);
+    useEffect(() => {
+      hasSingleFaceUpperConfirmSV.value = Boolean(onSingleFaceUpperTap);
+    }, [hasSingleFaceUpperConfirmSV, onSingleFaceUpperTap]);
     useEffect(() => {
       canStepPrevSV.value = canStepPrev;
       canStepNextSV.value = canStepNext;
@@ -300,6 +310,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     onEnterFaceInspectRef.current = onEnterFaceInspect;
     const onStepFaceRef = useRef(onStepFace);
     onStepFaceRef.current = onStepFace;
+    const onSingleFaceUpperTapRef = useRef(onSingleFaceUpperTap);
+    onSingleFaceUpperTapRef.current = onSingleFaceUpperTap;
+    const lastSingleFaceEdgeTapRef = useRef<{
+      side: 'left' | 'right';
+      at: number;
+      assetId: string;
+    } | null>(null);
     const onExitFaceInspectRef = useRef(onExitFaceInspect);
     onExitFaceInspectRef.current = onExitFaceInspect;
     const onCenterTapRef = useRef(onCenterTap);
@@ -403,6 +420,39 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       onEdgeTapFeedbackRef.current?.(side, 'step', 'face');
       onStepFaceRef.current?.(delta, side);
     }, []);
+
+    const notifySingleFaceUpperTap = useCallback(
+      (delta: -1 | 1, side: 'left' | 'right') => {
+        const now = Date.now();
+        const prev = lastSingleFaceEdgeTapRef.current;
+        if (
+          prev &&
+          prev.side === side &&
+          prev.assetId === asset.id &&
+          now - prev.at <= 1600
+        ) {
+          lastSingleFaceEdgeTapRef.current = null;
+          const canMove = delta === -1 ? canStepPrevSV.value : canStepNextSV.value;
+          if (canMove) {
+            completeStep(delta, side, 'photo');
+          } else {
+            completeBoundaryTap(side, 'photo');
+          }
+          return;
+        }
+        lastSingleFaceEdgeTapRef.current = { side, at: now, assetId: asset.id };
+        if (Platform.OS !== 'web') {
+          void Haptics.selectionAsync();
+        }
+        onEdgeTapFeedbackRef.current?.(side, 'boundary', 'face');
+        onSingleFaceUpperTapRef.current?.(delta, side);
+      },
+      [asset.id, canStepNextSV, canStepPrevSV, completeBoundaryTap, completeStep],
+    );
+
+    useEffect(() => {
+      lastSingleFaceEdgeTapRef.current = null;
+    }, [asset.id, faceInspectActive]);
 
     const notifyExitFaceInspect = useCallback(() => {
       onExitFaceInspectRef.current?.();
@@ -1216,9 +1266,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               canStepNext: canStepNextSV.value,
               faceInspectActive: faceInspectActiveSV.value,
               faceCount: faceCountSV.value,
+              confirmSingleFaceUpper: hasSingleFaceUpperConfirmSV.value,
             });
             if (verdict.action === 'step_face') {
               runOnJS(notifyStepFace)(verdict.delta, verdict.side);
+            } else if (verdict.action === 'single_face_hint') {
+              runOnJS(notifySingleFaceUpperTap)(verdict.delta, verdict.side);
             } else if (verdict.action === 'step') {
               const intent = faceInspectActiveSV.value || scaleSV.value > 1.05 ? 'photo' : undefined;
               runOnJS(completeStep)(verdict.delta, verdict.side, intent);
@@ -1249,10 +1302,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         faceInspectActiveSV,
         hadActiveDragOrPinchSV,
         hasCenterTapSV,
+        hasSingleFaceUpperConfirmSV,
         isPinching,
         isTop,
         leftExclSV,
         notifyCenterTap,
+        notifySingleFaceUpperTap,
         notifyStepFace,
         panMode,
         rightExclSV,
@@ -1586,6 +1641,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               style={[
                 styles.topOverlay,
                 topOverlayInset > 0 && { top: 10 + topOverlayInset },
+                topOverlayLeftInset > 0 && { left: 10 + topOverlayLeftInset },
+                topOverlayRightInset > 0 && { right: 10 + topOverlayRightInset },
               ]}
               pointerEvents="box-none"
             >

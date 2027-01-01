@@ -229,17 +229,17 @@ export default function RootLayout() {
       <ThemeProvider value={navigationTheme}>
         <StatusBar style="light" />
         <AppDiagnosticsObserver />
-        <Stack>
+        <Stack screenOptions={{ statusBarStyle: 'light' }}>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           <Stack.Screen
             name="tools/camera-flash"
-            options={{ headerShown: false, presentation: 'fullScreenModal' }}
+            options={{ headerShown: false, presentation: 'fullScreenModal', statusBarStyle: 'light' }}
           />
           <Stack.Screen name="tools/device-info" options={{ headerShown: false }} />
           <Stack.Screen name="tools/net-speed" options={{ headerShown: false }} />
           <Stack.Screen
             name="tools/photo-cull"
-            options={{ headerShown: false, presentation: 'fullScreenModal' }}
+            options={{ headerShown: false, presentation: 'fullScreenModal', statusBarStyle: 'light' }}
           />
           <Stack.Screen name="tools/nas-download" options={{ headerShown: false }} />
           <Stack.Screen name="tools/slingshot-lab" options={{ headerShown: false }} />

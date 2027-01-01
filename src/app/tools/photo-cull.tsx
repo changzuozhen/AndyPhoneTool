@@ -4218,6 +4218,16 @@ export default function PhotoCullScreen() {
     [currentAssetFaces],
   );
 
+  const handleSingleFaceUpperTap = useCallback(
+    (delta: -1 | 1) => {
+      showBoundaryNotice(
+        `当前仅识别到 1 张脸 · 再点/双击切换${delta === 1 ? '下一张' : '上一张'}`,
+        1800,
+      );
+    },
+    [showBoundaryNotice],
+  );
+
   const handleStepFace = useCallback(
     (delta: -1 | 1, _side?: 'left' | 'right') => {
       const totalFaces = currentAssetFaces.length;
@@ -7102,7 +7112,7 @@ export default function PhotoCullScreen() {
 
       return (
         <View style={styles.rootDark} onLayout={handleFloatingViewportLayout}>
-          <Stack.Screen options={{ headerShown: false }} />
+          <Stack.Screen options={{ headerShown: false, statusBarStyle: 'light' }} />
 
           {/* 全屏物理画布（StyleSheet.absoluteFill） */}
           <View style={StyleSheet.absoluteFill}>
@@ -7118,7 +7128,9 @@ export default function PhotoCullScreen() {
                     stageSideInset={0}
                     stageBorderless={true}
                     showCardBadges={deckDisplay.showCardBadges}
-                    topOverlayInset={0}
+                    topOverlayInset={insets.top + 48}
+                    topOverlayLeftInset={insets.left}
+                    topOverlayRightInset={insets.right}
                     bottomOverlayInset={0}
                     zoomLocked={false}
                     zoomScale={1}
@@ -7136,7 +7148,9 @@ export default function PhotoCullScreen() {
                     stageSideInset={0}
                     stageBorderless={true}
                     showCardBadges={deckDisplay.showCardBadges}
-                    topOverlayInset={0}
+                    topOverlayInset={insets.top + 48}
+                    topOverlayLeftInset={insets.left}
+                    topOverlayRightInset={insets.right}
                     bottomOverlayInset={0}
                     zoomLocked={false}
                     zoomScale={1}
@@ -7157,7 +7171,9 @@ export default function PhotoCullScreen() {
                   stageSideInset={0}
                   stageBorderless={true}
                   showCardBadges={deckDisplay.showCardBadges}
-                  topOverlayInset={0}
+                  topOverlayInset={insets.top + (hudVisible && !hudEvading ? 48 : 8)}
+                  topOverlayLeftInset={insets.left}
+                  topOverlayRightInset={insets.right}
                   bottomOverlayInset={0}
                   zoomLocked={deckState.zoomLocked}
                   zoomScale={deckState.zoomScale}
@@ -7190,6 +7206,7 @@ export default function PhotoCullScreen() {
                   onEdgeTapFeedback={triggerEdgeTapFeedback}
                   onEnterFaceInspect={handleEnterFaceInspect}
                   onStepFace={handleStepFace}
+                  onSingleFaceUpperTap={handleSingleFaceUpperTap}
                   onExitFaceInspect={handleExitFaceInspect}
                   onManualZoomChange={handleManualZoomChange}
                   onToggleManualZoomLock={handleToggleManualZoomLock}
@@ -8521,7 +8538,7 @@ export default function PhotoCullScreen() {
 
     return (
       <View style={[styles.rootDark, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-        <Stack.Screen options={{ headerShown: false }} />
+        <Stack.Screen options={{ headerShown: false, statusBarStyle: 'light' }} />
 
         {/* 超精简 Phoom 顶栏 */}
         <View style={styles.deckTopBar}>
@@ -8782,6 +8799,7 @@ export default function PhotoCullScreen() {
                 onEdgeTapFeedback={triggerEdgeTapFeedback}
                 onEnterFaceInspect={handleEnterFaceInspect}
                 onStepFace={handleStepFace}
+                onSingleFaceUpperTap={handleSingleFaceUpperTap}
                 onExitFaceInspect={handleExitFaceInspect}
                 onManualZoomChange={handleManualZoomChange}
                 onToggleManualZoomLock={handleToggleManualZoomLock}

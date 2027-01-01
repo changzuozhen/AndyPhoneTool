@@ -17,6 +17,7 @@ export type EdgeTapResolution =
   | { action: 'ignore' }
   | { action: 'step'; delta: -1 | 1; side: 'left' | 'right' }
   | { action: 'step_face'; delta: -1 | 1; side: 'left' | 'right' }
+  | { action: 'single_face_hint'; delta: -1 | 1; side: 'left' | 'right' }
   | { action: 'boundary'; side: 'left' | 'right' };
 
 /**
@@ -188,7 +189,9 @@ export function shouldFailDoubleTapOnTouchDown(params: {
  * - 中间安全区 [26%, 74%] -> 忽略；
  * - 验脸放大态（faceInspectActive）且多人脸（faceCount >= 2）：
  *   上半区（< 50%）返回 step_face，下半区（>= 50%）返回 step / boundary；
- * - 其余全部场景（1x、验脸单脸/无脸、以及手动放大态 currentScale > 1.02）：
+ * - 验脸放大态（faceInspectActive）且仅单人脸（faceCount === 1）且开启 `confirmSingleFaceUpper`：
+ *   上半区（< 50%）返回 single_face_hint（交由交互层提示仅 1 张脸，双击/再点才切图），下半区仍直切照片；
+ * - 其余全部场景（1x、未启用单脸确认、无脸、以及手动放大态 currentScale > 1.02）：
  *   全高左右 26% 贴边均直接切上/下一张照片（step / boundary）；
  * - 多指捏合、拖拽中或底层卡自动禁用；
  * - 触点落在动态 HUD 排除框内时返回 ignore。
@@ -207,6 +210,7 @@ export function evaluateEdgeTapNavigation(params: {
   canStepNext: boolean;
   faceInspectActive?: boolean;
   faceCount?: number;
+  confirmSingleFaceUpper?: boolean;
   topExclusionH?: number;
   bottomExclusionH?: number;
   leftExclusionW?: number;
@@ -244,10 +248,14 @@ export function evaluateEdgeTapNavigation(params: {
     return { action: 'ignore' };
   }
 
-  if (Boolean(params.faceInspectActive) && (params.faceCount ?? 0) >= 2) {
+  if (Boolean(params.faceInspectActive)) {
+    const faceCount = params.faceCount ?? 0;
     const band = resolveFaceInspectEdgeBand(params.tapY, params.viewportH);
-    if (band === 'upper') {
+    if (faceCount >= 2 && band === 'upper') {
       return { action: 'step_face', delta, side };
+    }
+    if (faceCount === 1 && params.confirmSingleFaceUpper && band === 'upper') {
+      return { action: 'single_face_hint', delta, side };
     }
   }
 

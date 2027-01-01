@@ -9,11 +9,12 @@
       "andyphonetool",
       "magnet"
     ],
-    "userInterfaceStyle": "automatic",
+    "userInterfaceStyle": "dark",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.changzuozhen.AndyPhoneTool",
       "infoPlist": {
+        "UIStatusBarStyle": "UIStatusBarStyleLightContent",
         "NSPhotoLibraryUsageDescription": "AndyPhoneTool 需要读取您的系统相册，以便通过手势快速筛选、查重与归类照片。",
         "NSPhotoLibraryAddUsageDescription": "AndyPhoneTool 需要相册写入权限，以便将选中的照片加入您指定的相册。",
         "NSMicrophoneUsageDescription": "AndyPhoneTool 需要访问麦克风以在手电筒相机录像时录制声音。",
