@@ -85,6 +85,13 @@ import {
 const FLING_VELOCITY = 740;
 const VERTICAL_THRESHOLD = 88;
 const CARD_STAGE_SIDE_INSET = 10;
+const STAMP_REVEAL_START_PX = 12;
+// Crisp rebound spring (mass=1, damping=38, stiffness=520 => zeta~0.83, ~210ms settle vs ~444ms before)
+const DRAG_REBOUND_SPRING_CONFIG = {
+  damping: 38,
+  stiffness: 520,
+  mass: 1,
+} as const;
 const EMPTY_FACES: DetectedFace[] = [];
 
 function isInExclusion(
@@ -1148,11 +1155,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             isPinching.value = true;
             hadActiveDragOrPinchSV.value = true;
             if (panMode.value === 1) {
-              translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
-              translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
+              translateX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+              translateY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
               if (dragX && dragY) {
-                dragX.value = withSpring(0, { damping: 18, stiffness: 220 });
-                dragY.value = withSpring(0, { damping: 18, stiffness: 220 });
+                dragX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                dragY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
               }
             }
             panMode.value = 3;
@@ -1274,11 +1281,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
           .onUpdate((e) => {
             if (isPinching.value || e.numberOfPointers > 1) {
               if (panMode.value === 1) {
-                translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
-                translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
+                translateX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                translateY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
                 if (dragX && dragY) {
-                  dragX.value = withSpring(0, { damping: 18, stiffness: 220 });
-                  dragY.value = withSpring(0, { damping: 18, stiffness: 220 });
+                  dragX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                  dragY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
                 }
               }
               panMode.value = 3;
@@ -1317,11 +1324,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             }
             if (panMode.value !== 1 || isPinching.value || scaleSV.value > 1.02) {
               if (translateX.value !== 0 || translateY.value !== 0) {
-                translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
-                translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
+                translateX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                translateY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
                 if (dragX && dragY) {
-                  dragX.value = withSpring(0, { damping: 18, stiffness: 220 });
-                  dragY.value = withSpring(0, { damping: 18, stiffness: 220 });
+                  dragX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                  dragY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
                 }
               }
               return;
@@ -1337,11 +1344,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               if (isPhoomUp) {
                 // Phoom 原生模式：左右轻滑仅浏览上一张 / 下一张（非破坏性）
                 const delta: -1 | 1 = e.translationX < 0 ? 1 : -1;
-                translateX.value = withSpring(0, { damping: 20, stiffness: 240 });
-                translateY.value = withSpring(0, { damping: 20, stiffness: 240 });
+                translateX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                translateY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
                 if (dragX && dragY) {
-                  dragX.value = withSpring(0, { damping: 20, stiffness: 240 });
-                  dragY.value = withSpring(0, { damping: 20, stiffness: 240 });
+                  dragX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+                  dragY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
                 }
                 runOnJS(completeStep)(delta);
                 return;
@@ -1388,11 +1395,11 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               return;
             }
 
-            translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
-            translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
+            translateX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+            translateY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
             if (dragX && dragY) {
-              dragX.value = withSpring(0, { damping: 18, stiffness: 220 });
-              dragY.value = withSpring(0, { damping: 18, stiffness: 220 });
+              dragX.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
+              dragY.value = withSpring(0, DRAG_REBOUND_SPRING_CONFIG);
             }
           })
           .onFinalize(() => {
@@ -1704,34 +1711,212 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       ],
     }));
 
-    const keepStampStyle = useAnimatedStyle(() => ({
-      opacity: isPhoomUp
-        ? 0
-        : interpolate(translateX.value, [18, horizontalThreshold], [0, 1], Extrapolation.CLAMP),
-    }));
-    const trashStampStyle = useAnimatedStyle(() => ({
-      opacity: isPhoomUp
-        ? interpolate(translateY.value, [-VERTICAL_THRESHOLD, -18], [1, 0], Extrapolation.CLAMP)
-        : interpolate(translateX.value, [-horizontalThreshold, -18], [1, 0], Extrapolation.CLAMP),
-    }));
-    const favStampStyle = useAnimatedStyle(() => ({
-      opacity: isPhoomUp
-        ? 0
-        : interpolate(translateY.value, [-VERTICAL_THRESHOLD, -18], [1, 0], Extrapolation.CLAMP),
-    }));
-    const skipStampStyle = useAnimatedStyle(() => ({
-      opacity: interpolate(translateY.value, [18, VERTICAL_THRESHOLD], [0, 1], Extrapolation.CLAMP),
-    }));
-    const browsePrevStyle = useAnimatedStyle(() => ({
-      opacity: isPhoomUp
-        ? interpolate(translateX.value, [18, horizontalThreshold], [0, 1], Extrapolation.CLAMP)
-        : 0,
-    }));
-    const browseNextStyle = useAnimatedStyle(() => ({
-      opacity: isPhoomUp
-        ? interpolate(translateX.value, [-horizontalThreshold, -18], [1, 0], Extrapolation.CLAMP)
-        : 0,
-    }));
+    const dragFeedbackOverlayStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const absX = Math.abs(tx);
+      const absY = Math.abs(ty);
+      const isHorizontal = absX >= absY;
+
+      let progress = 0;
+      let tint = 'rgba(0,0,0,0)';
+      let border = 'rgba(0,0,0,0)';
+
+      if (isHorizontal) {
+        if (!isPhoomUp && tx > STAMP_REVEAL_START_PX) {
+          progress = interpolate(
+            tx,
+            [STAMP_REVEAL_START_PX, horizontalThreshold * 0.85],
+            [0, 1],
+            Extrapolation.CLAMP,
+          );
+          tint = 'rgba(74, 222, 128, 0.16)';
+          border = AppTheme.success;
+        } else if (!isPhoomUp && tx < -STAMP_REVEAL_START_PX) {
+          progress = interpolate(
+            -tx,
+            [STAMP_REVEAL_START_PX, horizontalThreshold * 0.85],
+            [0, 1],
+            Extrapolation.CLAMP,
+          );
+          tint = 'rgba(239, 68, 68, 0.18)';
+          border = '#EF4444';
+        }
+      } else if (ty < -STAMP_REVEAL_START_PX) {
+        progress = interpolate(
+          -ty,
+          [STAMP_REVEAL_START_PX, VERTICAL_THRESHOLD * 0.85],
+          [0, 1],
+          Extrapolation.CLAMP,
+        );
+        tint = 'rgba(255, 179, 71, 0.18)';
+        border = AppTheme.accentWarm;
+      } else if (ty > STAMP_REVEAL_START_PX) {
+        progress = interpolate(
+          ty,
+          [STAMP_REVEAL_START_PX, VERTICAL_THRESHOLD * 0.85],
+          [0, 1],
+          Extrapolation.CLAMP,
+        );
+        tint = 'rgba(77, 163, 255, 0.16)';
+        border = AppTheme.accent;
+      }
+
+      return {
+        opacity: progress,
+        backgroundColor: tint,
+        borderColor: border,
+      };
+    });
+
+    const keepStampStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const active = !isPhoomUp && tx > 0 && Math.abs(tx) >= Math.abs(ty);
+      return {
+        opacity: active
+          ? interpolate(
+              tx,
+              [STAMP_REVEAL_START_PX, horizontalThreshold * 0.4, horizontalThreshold * 0.85],
+              [0, 0.82, 1],
+              Extrapolation.CLAMP,
+            )
+          : 0,
+        transform: [
+          { rotate: '-6deg' },
+          {
+            scale: interpolate(
+              tx,
+              [STAMP_REVEAL_START_PX, horizontalThreshold * 0.85, horizontalThreshold * 1.15],
+              [0.84, 1.0, 1.08],
+              Extrapolation.CLAMP,
+            ),
+          },
+        ],
+      };
+    });
+    const trashStampStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const active = isPhoomUp
+        ? ty < 0 && Math.abs(ty) > Math.abs(tx)
+        : tx < 0 && Math.abs(tx) >= Math.abs(ty);
+      const dist = isPhoomUp ? -ty : -tx;
+      const threshold = isPhoomUp ? VERTICAL_THRESHOLD : horizontalThreshold;
+      return {
+        opacity: active
+          ? interpolate(
+              dist,
+              [STAMP_REVEAL_START_PX, threshold * 0.4, threshold * 0.85],
+              [0, 0.82, 1],
+              Extrapolation.CLAMP,
+            )
+          : 0,
+        transform: isPhoomUp
+          ? [
+              {
+                scale: interpolate(
+                  dist,
+                  [STAMP_REVEAL_START_PX, threshold * 0.85, threshold * 1.15],
+                  [0.84, 1.0, 1.08],
+                  Extrapolation.CLAMP,
+                ),
+              },
+            ]
+          : [
+              { rotate: '6deg' },
+              {
+                scale: interpolate(
+                  dist,
+                  [STAMP_REVEAL_START_PX, threshold * 0.85, threshold * 1.15],
+                  [0.84, 1.0, 1.08],
+                  Extrapolation.CLAMP,
+                ),
+              },
+            ],
+      };
+    });
+    const favStampStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const active = !isPhoomUp && ty < 0 && Math.abs(ty) > Math.abs(tx);
+      const dist = -ty;
+      return {
+        opacity: active
+          ? interpolate(
+              dist,
+              [STAMP_REVEAL_START_PX, VERTICAL_THRESHOLD * 0.4, VERTICAL_THRESHOLD * 0.85],
+              [0, 0.82, 1],
+              Extrapolation.CLAMP,
+            )
+          : 0,
+        transform: [
+          {
+            scale: interpolate(
+              dist,
+              [STAMP_REVEAL_START_PX, VERTICAL_THRESHOLD * 0.85, VERTICAL_THRESHOLD * 1.15],
+              [0.84, 1.0, 1.08],
+              Extrapolation.CLAMP,
+            ),
+          },
+        ],
+      };
+    });
+    const skipStampStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const active = ty > 0 && Math.abs(ty) > Math.abs(tx);
+      return {
+        opacity: active
+          ? interpolate(
+              ty,
+              [STAMP_REVEAL_START_PX, VERTICAL_THRESHOLD * 0.4, VERTICAL_THRESHOLD * 0.85],
+              [0, 0.82, 1],
+              Extrapolation.CLAMP,
+            )
+          : 0,
+        transform: [
+          {
+            scale: interpolate(
+              ty,
+              [STAMP_REVEAL_START_PX, VERTICAL_THRESHOLD * 0.85, VERTICAL_THRESHOLD * 1.15],
+              [0.84, 1.0, 1.08],
+              Extrapolation.CLAMP,
+            ),
+          },
+        ],
+      };
+    });
+    const browsePrevStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const active = isPhoomUp && tx > 0 && Math.abs(tx) >= Math.abs(ty);
+      return {
+        opacity: active
+          ? interpolate(
+              tx,
+              [STAMP_REVEAL_START_PX, horizontalThreshold * 0.45, horizontalThreshold * 0.9],
+              [0, 0.78, 1],
+              Extrapolation.CLAMP,
+            )
+          : 0,
+      };
+    });
+    const browseNextStyle = useAnimatedStyle(() => {
+      const tx = translateX.value;
+      const ty = translateY.value;
+      const active = isPhoomUp && tx < 0 && Math.abs(tx) >= Math.abs(ty);
+      return {
+        opacity: active
+          ? interpolate(
+              -tx,
+              [STAMP_REVEAL_START_PX, horizontalThreshold * 0.45, horizontalThreshold * 0.9],
+              [0, 0.78, 1],
+              Extrapolation.CLAMP,
+            )
+          : 0,
+      };
+    });
 
     // 计算 AF 对焦框相对 fitted image rect 的精准坐标（修复横图黑边偏移）
     const focusBoxStyle = useMemo(() => {
@@ -2316,22 +2501,32 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               </View>
             </View>
 
-            {/* 拖拽实时浮标（Phoom 风格黑底高对比胶囊；NAS 模式严格遵循方案 A 星标语义，禁止误导性删除字样） */}
+            {/* 拖拽方向反馈色罩与发光边框（UI 线程实时驱动，增强亮/暗图方向感知） */}
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.dragFeedbackOverlay,
+                isBorderless && styles.rejectedOverlayBorderless,
+                dragFeedbackOverlayStyle,
+              ]}
+            />
+
+            {/* 拖拽实时浮标（高对比实心语义胶囊 + 阴影；NAS 模式严格遵循方案 A 星标语义，禁止误导性删除字样） */}
             <Animated.View
               style={[
                 styles.stampPill,
                 styles.stampKeep,
-                topOverlayInset > 0 && { top: 48 + topOverlayInset },
+                topOverlayInset > 0 && { top: 60 + topOverlayInset },
                 keepStampStyle,
               ]}
               pointerEvents="none"
             >
               <Ionicons
                 name={asset.source === 'synology' ? 'star' : 'checkmark-circle'}
-                size={18}
-                color={AppTheme.success}
+                size={23}
+                color={AppTheme.textOnBright}
               />
-              <Text style={[styles.stampText, { color: AppTheme.success }]}>
+              <Text style={[styles.stampText, { color: AppTheme.textOnBright }]}>
                 {asset.source === 'synology' ? '3★ 入库' : '保留'}
               </Text>
             </Animated.View>
@@ -2341,7 +2536,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                 styles.stampPill,
                 isPhoomUp ? styles.stampPhoomTrash : styles.stampTrash,
                 topOverlayInset > 0 && {
-                  top: (isPhoomUp ? 16 : 48) + topOverlayInset,
+                  top: (isPhoomUp ? 22 : 60) + topOverlayInset,
                 },
                 trashStampStyle,
               ]}
@@ -2349,13 +2544,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             >
               <Ionicons
                 name={asset.source === 'synology' ? 'star-outline' : 'trash'}
-                size={18}
-                color={isPhoomUp ? AppTheme.accentWarm : AppTheme.danger}
+                size={23}
+                color={isPhoomUp ? AppTheme.textOnBright : '#FFFFFF'}
               />
               <Text
                 style={[
                   styles.stampText,
-                  { color: isPhoomUp ? AppTheme.accentWarm : AppTheme.danger },
+                  { color: isPhoomUp ? AppTheme.textOnBright : '#FFFFFF' },
                 ]}
               >
                 {asset.source === 'synology' ? '1★ 淘汰' : isPhoomUp ? '移入待删' : '待删'}
@@ -2366,13 +2561,13 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               style={[
                 styles.stampPill,
                 styles.stampFav,
-                bottomOverlayInset > 0 && { bottom: 24 + bottomOverlayInset },
+                bottomOverlayInset > 0 && { bottom: 32 + bottomOverlayInset },
                 favStampStyle,
               ]}
               pointerEvents="none"
             >
-              <Ionicons name="star" size={18} color={AppTheme.accentWarm} />
-              <Text style={[styles.stampText, { color: AppTheme.accentWarm }]}>
+              <Ionicons name="star" size={23} color={AppTheme.textOnBright} />
+              <Text style={[styles.stampText, { color: AppTheme.textOnBright }]}>
                 {asset.source === 'synology' ? '5★ 精选' : '精选'}
               </Text>
             </Animated.View>
@@ -2381,23 +2576,23 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               style={[
                 styles.stampPill,
                 styles.stampSkip,
-                topOverlayInset > 0 && { top: 48 + topOverlayInset },
+                topOverlayInset > 0 && { top: 60 + topOverlayInset },
                 skipStampStyle,
               ]}
               pointerEvents="none"
             >
-              <Ionicons name="arrow-down-circle" size={18} color={AppTheme.accent} />
-              <Text style={[styles.stampText, { color: AppTheme.accent }]}>本轮跳过</Text>
+              <Ionicons name="arrow-down-circle" size={23} color={AppTheme.textOnBright} />
+              <Text style={[styles.stampText, { color: AppTheme.textOnBright }]}>本轮跳过</Text>
             </Animated.View>
 
             <Animated.View style={[styles.stampPill, styles.stampBrowseLeft, browsePrevStyle]} pointerEvents="none">
-              <Ionicons name="chevron-back" size={17} color={AppTheme.textPrimary} />
+              <Ionicons name="chevron-back" size={20} color={AppTheme.textPrimary} />
               <Text style={[styles.stampText, { color: AppTheme.textPrimary }]}>上一张</Text>
             </Animated.View>
 
             <Animated.View style={[styles.stampPill, styles.stampBrowseRight, browseNextStyle]} pointerEvents="none">
               <Text style={[styles.stampText, { color: AppTheme.textPrimary }]}>下一张</Text>
-              <Ionicons name="chevron-forward" size={17} color={AppTheme.textPrimary} />
+              <Ionicons name="chevron-forward" size={20} color={AppTheme.textPrimary} />
             </Animated.View>
           </View>
         </Animated.View>
@@ -2961,57 +3156,76 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
+  dragFeedbackOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: 18,
+    borderWidth: 3,
+  },
   stampPill: {
     position: 'absolute',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    borderWidth: 1.5,
+    gap: 8,
+    borderWidth: 2,
     borderRadius: 999,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    backgroundColor: 'rgba(8,10,14,0.88)',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    backgroundColor: 'rgba(8,10,14,0.92)',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.42,
+    shadowRadius: 12,
+    elevation: 10,
   },
   stampKeep: {
-    top: 48,
-    left: 16,
-    borderColor: AppTheme.success,
-    transform: [{ rotate: '-6deg' }],
+    top: 60,
+    left: 20,
+    backgroundColor: AppTheme.success,
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampTrash: {
-    top: 48,
-    right: 16,
-    borderColor: AppTheme.danger,
-    transform: [{ rotate: '6deg' }],
+    top: 60,
+    right: 20,
+    backgroundColor: '#DC2626',
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampPhoomTrash: {
-    top: 16,
+    top: 22,
     alignSelf: 'center',
-    borderColor: AppTheme.accentWarm,
+    backgroundColor: AppTheme.accentWarm,
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampFav: {
-    bottom: 24,
+    bottom: 32,
     alignSelf: 'center',
-    borderColor: AppTheme.accentWarm,
+    backgroundColor: AppTheme.accentWarm,
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampSkip: {
-    top: 48,
+    top: 60,
     alignSelf: 'center',
-    borderColor: AppTheme.accent,
+    backgroundColor: AppTheme.accent,
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampBrowseLeft: {
-    left: 16,
+    left: 20,
     top: '46%',
-    borderColor: 'rgba(255,255,255,0.35)',
+    backgroundColor: 'rgba(10,14,22,0.90)',
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampBrowseRight: {
-    right: 16,
+    right: 20,
     top: '46%',
-    borderColor: 'rgba(255,255,255,0.35)',
+    backgroundColor: 'rgba(10,14,22,0.90)',
+    borderColor: 'rgba(255,255,255,0.48)',
   },
   stampText: {
-    fontSize: 15,
-    fontWeight: '800',
-    letterSpacing: 0.3,
+    fontSize: 19,
+    fontWeight: '900',
+    letterSpacing: 0.4,
   },
 });
