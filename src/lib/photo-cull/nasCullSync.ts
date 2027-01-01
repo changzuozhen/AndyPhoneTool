@@ -13,6 +13,7 @@ import type {
   DeckHudChromeMode,
   DeckImageFitMode,
   DeckLayoutPresetId,
+  DeckRejectVisualMode,
   DeckStageWidthMode,
   DeckTopBarMode,
 } from './deckDisplayModel';
@@ -198,6 +199,7 @@ const DEFAULT_SYNC_DECK_DISPLAY: DeckDisplayConfig = {
   hudChromeMode: 'floating',
   imageFit: 'contain',
   stageWidthMode: 'full',
+  rejectVisualMode: 'dim',
   floatOverlaysInStage: true,
   topBarMode: 'compact',
   showExifHud: false,
@@ -227,6 +229,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
+    rejectVisualMode: 'dim',
     floatOverlaysInStage: true,
     topBarMode: 'compact',
     showExifHud: false,
@@ -252,6 +255,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     hudChromeMode: 'floating',
     imageFit: 'smart',
     stageWidthMode: 'full',
+    rejectVisualMode: 'dim',
     floatOverlaysInStage: true,
     topBarMode: 'compact',
     showExifHud: false,
@@ -277,6 +281,7 @@ const DECK_PRESET_TEMPLATES: Readonly<
     hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
+    rejectVisualMode: 'dim',
     floatOverlaysInStage: true,
     topBarMode: 'full',
     showExifHud: true,
@@ -730,11 +735,18 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
     obj.hudChromeMode === 'floating' || obj.hudChromeMode === 'docked'
       ? obj.hudChromeMode
       : defaults.hudChromeMode;
+  const rejectVisualMode: DeckRejectVisualMode =
+    obj.rejectVisualMode === 'border' ||
+    obj.rejectVisualMode === 'dim' ||
+    obj.rejectVisualMode === 'stamp'
+      ? obj.rejectVisualMode
+      : defaults.rejectVisualMode;
 
   const fields: Omit<DeckDisplayConfig, 'presetId'> = {
     hudChromeMode,
     imageFit,
     stageWidthMode,
+    rejectVisualMode,
     floatOverlaysInStage:
       typeof obj.floatOverlaysInStage === 'boolean'
         ? obj.floatOverlaysInStage
@@ -799,6 +811,7 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
       fields.hudChromeMode === tpl.hudChromeMode &&
       fields.imageFit === tpl.imageFit &&
       fields.stageWidthMode === tpl.stageWidthMode &&
+      fields.rejectVisualMode === tpl.rejectVisualMode &&
       fields.floatOverlaysInStage === tpl.floatOverlaysInStage &&
       fields.topBarMode === tpl.topBarMode &&
       fields.showExifHud === tpl.showExifHud &&

@@ -139,6 +139,8 @@ interface Props {
   isTop: boolean;
   deckRole?: 'prev' | 'current' | 'next';
   reviewBadge?: AssetReviewBadge | null;
+  rejectVisualMode?: 'border' | 'dim' | 'stamp';
+  onUnmarkCurrent?: () => void;
   contentFit?: 'contain' | 'cover';
   stageSideInset?: number;
   stageBorderless?: boolean;
@@ -199,6 +201,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       isTop,
       deckRole,
       reviewBadge = null,
+      rejectVisualMode = 'dim',
+      onUnmarkCurrent,
       contentFit = 'contain',
       stageSideInset = CARD_STAGE_SIDE_INSET,
       stageBorderless = false,
@@ -258,6 +262,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const translateX = useSharedValue(0);
     const translateY = useSharedValue(0);
+    const exitScale = useSharedValue(1);
+    const exitOpacity = useSharedValue(1);
 
     const scaleSV = useSharedValue(MIN_ZOOM);
     const panX = useSharedValue(0);
@@ -374,6 +380,7 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const [coverRetryNonce, setCoverRetryNonce] = useState(0);
     const [extractingCover, setExtractingCover] = useState(false);
     const [isPlayingVideo, setIsPlayingVideo] = useState(false);
+    const [peekingOriginal, setPeekingOriginal] = useState(false);
     const [videoControlState, setVideoControlState] = useState<DeckVideoControlState | null>(null);
     const videoPlayerRef = useRef<DeckVideoPlayerHandle | null>(null);
     const isPlayingVideoRef = useRef(false);
@@ -414,6 +421,20 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       setCoverAllFailed(false);
       setExtractingCover(false);
     }, [asset.id, asset.uri, asset.previewUri]);
+
+    const isRejectedCard = reviewBadge?.tone === 'danger';
+    const showRejectedBorder = Boolean(isRejectedCard && !isPlayingVideo);
+    const showRejectedVisuals = Boolean(showRejectedBorder && !peekingOriginal);
+    const showDimEffects =
+      showRejectedVisuals && (rejectVisualMode === 'dim' || rejectVisualMode === 'stamp');
+    const showStampEffect = showRejectedVisuals && rejectVisualMode === 'stamp';
+    const canPeekOriginal =
+      Boolean(isTop && showRejectedBorder) &&
+      (rejectVisualMode === 'dim' || rejectVisualMode === 'stamp');
+
+    useEffect(() => {
+      setPeekingOriginal(false);
+    }, [asset.id, isRejectedCard, isTop, isPlayingVideo]);
 
     useEffect(() => {
       if (!isTop) {
@@ -544,7 +565,9 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
     const cancelFlyOut = useCallback(() => {
       isFlyingOutRef.current = false;
-    }, []);
+      exitScale.value = 1;
+      exitOpacity.value = 1;
+    }, [exitOpacity, exitScale]);
 
     const completeDecision = useCallback((decision: CullDecision) => {
       isFlyingOutRef.current = false;
@@ -676,6 +699,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         isFlyingOutRef.current = false;
         translateX.value = 0;
         translateY.value = 0;
+        exitScale.value = 1;
+        exitOpacity.value = 1;
         if (isTop && dragX && dragY) {
           dragX.value = 0;
           dragY.value = 0;
@@ -908,6 +933,8 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
       dragY,
       effectiveFit,
       emitManualZoomSnapshot,
+      exitOpacity,
+      exitScale,
       faceInspectActive,
       hadActiveDragOrPinchSV,
       heldFaceAnchor,
@@ -938,31 +965,65 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
 
         let targetX = 0;
         let targetY = 0;
+        let targetScale = 1;
+        let targetOpacity = 1;
+        let duration = 220;
+
         if (isPhoomUp && decision === 'trash') {
           targetY = -screenHeight * 0.78;
           targetX = -18;
+          targetScale = 0.92;
+          targetOpacity = 0.35;
+          duration = 210;
+        } else if (decision === 'trash') {
+          targetX = -effectiveCardWidth * 1.45;
+          targetY = 48;
+          targetScale = 0.92;
+          targetOpacity = 0.35;
+          duration = 210;
+        } else if (decision === 'keep') {
+          targetX = effectiveCardWidth * 1.45;
+          targetY = -24;
+          targetScale = 1;
+          targetOpacity = 1;
+        } else if (decision === 'favorite') {
+          targetX = 0;
+          targetY = -screenHeight * 0.72;
+          targetScale = 1;
+          targetOpacity = 1;
         } else {
-          targetX =
-            decision === 'keep'
-              ? effectiveCardWidth * 1.45
-              : decision === 'trash'
-                ? -effectiveCardWidth * 1.45
-                : 0;
-          targetY =
-            decision === 'favorite' ? -screenHeight * 0.72 : decision === 'skip' ? screenHeight * 0.72 : 0;
+          targetX = 0;
+          targetY = screenHeight * 0.72;
+          targetScale = 0.97;
+          targetOpacity = 0.85;
         }
 
         if (isTop && dragX && dragY) {
-          dragX.value = withTiming(targetX, { duration: 220 });
-          dragY.value = withTiming(targetY, { duration: 220 });
+          dragX.value = withTiming(targetX, { duration });
+          dragY.value = withTiming(targetY, { duration });
         }
-        translateX.value = withTiming(targetX, { duration: 220 });
-        translateY.value = withTiming(targetY, { duration: 220 }, (finished) => {
+        exitScale.value = withTiming(targetScale, { duration });
+        exitOpacity.value = withTiming(targetOpacity, { duration });
+        translateX.value = withTiming(targetX, { duration });
+        translateY.value = withTiming(targetY, { duration }, (finished) => {
           if (finished) runOnJS(completeDecision)(decision);
           else runOnJS(cancelFlyOut)();
         });
       },
-      [cancelFlyOut, completeDecision, dragX, dragY, effectiveCardWidth, isPhoomUp, isTop, screenHeight, translateX, translateY],
+      [
+        cancelFlyOut,
+        completeDecision,
+        dragX,
+        dragY,
+        effectiveCardWidth,
+        exitOpacity,
+        exitScale,
+        isPhoomUp,
+        isTop,
+        screenHeight,
+        translateX,
+        translateY,
+      ],
     );
 
     const resetZoom = useCallback(() => {
@@ -1287,13 +1348,18 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               }
 
               const decision: CullDecision = e.translationX > 0 ? 'keep' : 'trash';
-              const outX =
-                decision === 'keep'
-                  ? effectiveCardWidth * 1.45
-                  : -effectiveCardWidth * 1.45;
-              if (dragX) dragX.value = withTiming(outX, { duration: 200 });
-              translateX.value = withTiming(outX, { duration: 200 }, (ok) => {
+              const isTrash = decision === 'trash';
+              const outX = isTrash ? -effectiveCardWidth * 1.45 : effectiveCardWidth * 1.45;
+              const outY = isTrash ? 48 : -24;
+              const exitDuration = isTrash ? 210 : 200;
+              if (dragX) dragX.value = withTiming(outX, { duration: exitDuration });
+              if (dragY) dragY.value = withTiming(outY, { duration: exitDuration });
+              exitScale.value = withTiming(isTrash ? 0.92 : 1, { duration: exitDuration });
+              exitOpacity.value = withTiming(isTrash ? 0.35 : 1, { duration: exitDuration });
+              translateY.value = withTiming(outY, { duration: exitDuration });
+              translateX.value = withTiming(outX, { duration: exitDuration }, (ok) => {
                 if (ok) runOnJS(completeDecision)(decision);
+                else runOnJS(cancelFlyOut)();
               });
               return;
             }
@@ -1304,10 +1370,20 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             ) {
               const decision: CullDecision =
                 e.translationY < 0 ? (isPhoomUp ? 'trash' : 'favorite') : 'skip';
+              const isTrash = decision === 'trash';
+              const isSkip = decision === 'skip';
               const outY = e.translationY < 0 ? -screenHeight * 0.78 : screenHeight * 0.72;
-              if (dragY) dragY.value = withTiming(outY, { duration: 200 });
-              translateY.value = withTiming(outY, { duration: 200 }, (ok) => {
+              const exitDuration = isTrash ? 210 : 200;
+              if (dragY) dragY.value = withTiming(outY, { duration: exitDuration });
+              exitScale.value = withTiming(isTrash ? 0.92 : isSkip ? 0.97 : 1, {
+                duration: exitDuration,
+              });
+              exitOpacity.value = withTiming(isTrash ? 0.35 : isSkip ? 0.85 : 1, {
+                duration: exitDuration,
+              });
+              translateY.value = withTiming(outY, { duration: exitDuration }, (ok) => {
                 if (ok) runOnJS(completeDecision)(decision);
+                else runOnJS(cancelFlyOut)();
               });
               return;
             }
@@ -1323,11 +1399,14 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
             panMode.value = 0;
           }),
       [
+        cancelFlyOut,
         completeDecision,
         completeStep,
         dragX,
         dragY,
         emitManualZoomSnapshot,
+        exitOpacity,
+        exitScale,
         fitModeSV,
         hadActiveDragOrPinchSV,
         horizontalThreshold,
@@ -1607,12 +1686,12 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
         : interpolate(translateX.value, [-effectiveCardWidth, 0, effectiveCardWidth], [-13, 0, 13], Extrapolation.CLAMP);
 
       return {
-        opacity: 1,
+        opacity: exitOpacity.value,
         transform: [
           { translateX: translateX.value },
           { translateY: translateY.value },
           { rotate: `${rotateDeg}deg` },
-          { scale: 1 },
+          { scale: exitScale.value },
         ],
       };
     });
@@ -1733,25 +1812,25 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     const reviewBadgeColors = reviewBadge
       ? reviewBadge.tone === 'danger'
         ? {
-            bg: 'rgba(255, 107, 107, 0.2)',
-            border: 'rgba(255, 107, 107, 0.72)',
-            text: AppTheme.danger,
+            bg: '#DC2626',
+            border: 'rgba(254, 202, 202, 0.72)',
+            text: '#FFFFFF',
           }
         : reviewBadge.tone === 'success'
           ? {
-              bg: 'rgba(74, 222, 128, 0.18)',
-              border: 'rgba(74, 222, 128, 0.68)',
+              bg: 'rgba(10, 12, 16, 0.90)',
+              border: 'rgba(74, 222, 128, 0.80)',
               text: AppTheme.success,
             }
           : reviewBadge.tone === 'accent'
             ? {
-                bg: 'rgba(77, 163, 255, 0.2)',
-                border: 'rgba(77, 163, 255, 0.7)',
+                bg: 'rgba(10, 12, 16, 0.90)',
+                border: 'rgba(77, 163, 255, 0.80)',
                 text: AppTheme.accent,
               }
             : {
-                bg: 'rgba(255, 179, 71, 0.22)',
-                border: 'rgba(255, 179, 71, 0.75)',
+                bg: 'rgba(10, 12, 16, 0.90)',
+                border: 'rgba(255, 179, 71, 0.82)',
                 text: AppTheme.accentWarm,
               }
       : null;
@@ -1977,6 +2056,59 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               )}
             </Animated.View>
 
+            {/* 已淘汰视觉层（全卡无死角警示，不阻塞任何手势；按住原图时隐藏压暗/红晕/印章） */}
+            {showDimEffects && (
+              <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+                <View style={styles.rejectedDimScrim} />
+                <View style={styles.rejectedRedWash} />
+                <View
+                  style={[
+                    styles.rejectedGlowOuter,
+                    isBorderless && styles.rejectedOverlayBorderless,
+                  ]}
+                />
+                <View
+                  style={[
+                    styles.rejectedGlowMid,
+                    isBorderless && styles.rejectedOverlayBorderless,
+                  ]}
+                />
+                <View
+                  style={[
+                    styles.rejectedGlowInner,
+                    isBorderless && styles.rejectedOverlayBorderless,
+                  ]}
+                />
+              </View>
+            )}
+
+            {showStampEffect && reviewBadge && (
+              <View pointerEvents="none" style={styles.rejectedStampOverlay}>
+                <View style={[styles.rejectedCornerAccent, styles.rejectedCornerTL]} />
+                <View style={[styles.rejectedCornerAccent, styles.rejectedCornerTR]} />
+                <View style={[styles.rejectedCornerAccent, styles.rejectedCornerBL]} />
+                <View style={[styles.rejectedCornerAccent, styles.rejectedCornerBR]} />
+                <View style={styles.rejectedDiagonalStamp}>
+                  <View style={styles.rejectedDiagonalStampInner}>
+                    <Ionicons name="close-circle" size={26} color="#EF4444" />
+                    <Text style={styles.rejectedDiagonalStampText} numberOfLines={1}>
+                      {reviewBadge.label}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            )}
+
+            {showRejectedBorder && (
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.rejectedPerimeterBorder,
+                  isBorderless && styles.rejectedOverlayBorderless,
+                ]}
+              />
+            )}
+
             {/* 极简角标：不遮挡摄影主体（Phoom 沉浸暗房原则） */}
             <View
               style={[
@@ -1987,11 +2119,78 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               ]}
               pointerEvents="box-none"
             >
-              <View style={styles.badgeRow} pointerEvents="none">
+              <View style={styles.badgeRow} pointerEvents="box-none">
+                {isRejectedCard && reviewBadge && reviewBadgeColors && !isPlayingVideo && (
+                  <View style={styles.rejectedBannerCluster} pointerEvents="box-none">
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.reviewStatusBadgeDanger,
+                        {
+                          backgroundColor: reviewBadgeColors.bg,
+                          borderColor: reviewBadgeColors.border,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="close-circle" size={13} color={reviewBadgeColors.text} />
+                      <Text
+                        style={[
+                          styles.reviewStatusBadgeDangerText,
+                          { color: reviewBadgeColors.text },
+                        ]}
+                      >
+                        {reviewBadge.label}
+                      </Text>
+                    </View>
+                    {isTop && onUnmarkCurrent && (
+                      <Pressable
+                        onPress={onUnmarkCurrent}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="撤销当前标记"
+                        style={({ pressed }) => [
+                          styles.rejectedActionPill,
+                          pressed && styles.rejectedActionPillPressed,
+                        ]}
+                      >
+                        <Ionicons name="arrow-undo" size={11} color="#FFFFFF" />
+                        <Text style={styles.rejectedActionPillText}>撤标</Text>
+                      </Pressable>
+                    )}
+                    {canPeekOriginal && (
+                      <Pressable
+                        onPressIn={() => setPeekingOriginal(true)}
+                        onPressOut={() => setPeekingOriginal(false)}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="按住看原图"
+                        style={({ pressed }) => [
+                          styles.rejectedActionPill,
+                          (peekingOriginal || pressed) && styles.rejectedPeekPillActive,
+                        ]}
+                      >
+                        <Ionicons
+                          name={peekingOriginal ? 'eye' : 'eye-outline'}
+                          size={12}
+                          color={peekingOriginal ? '#090D14' : '#FFFFFF'}
+                        />
+                        <Text
+                          style={[
+                            styles.rejectedActionPillText,
+                            peekingOriginal && styles.rejectedPeekPillActiveText,
+                          ]}
+                        >
+                          {peekingOriginal ? '原图' : '按住看原图'}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                )}
                 {showCardBadges && !isPlayingVideo && (
                   <>
-                    {reviewBadge && reviewBadgeColors && (
+                    {!isRejectedCard && reviewBadge && reviewBadgeColors && (
                       <View
+                        pointerEvents="none"
                         style={[
                           styles.reviewStatusBadge,
                           {
@@ -2000,13 +2199,18 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                           },
                         ]}
                       >
-                        <Text style={[styles.reviewStatusBadgeText, { color: reviewBadgeColors.text }]}>
+                        <Text
+                          style={[
+                            styles.reviewStatusBadgeText,
+                            { color: reviewBadgeColors.text },
+                          ]}
+                        >
                           {reviewBadge.label}
                         </Text>
                       </View>
                     )}
                     {asset.mediaType === 'video' && (
-                      <View style={styles.badgeDark}>
+                      <View pointerEvents="none" style={styles.badgeDark}>
                         <Ionicons name="videocam" size={11} color={AppTheme.accentWarm} />
                         <Text style={styles.badgeDarkText}>
                           {videoDurationText || '视频'}
@@ -2014,18 +2218,18 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
                       </View>
                     )}
                     {asset.isScreenshot && (
-                      <View style={styles.badgeDark}>
+                      <View pointerEvents="none" style={styles.badgeDark}>
                         <Ionicons name="crop" size={11} color={AppTheme.accentWarm} />
                         <Text style={styles.badgeDarkText}>截图</Text>
                       </View>
                     )}
                     {asset.sidecarBadges?.map((b) => (
-                      <View key={b} style={styles.badgeGoldOutline}>
+                      <View key={b} pointerEvents="none" style={styles.badgeGoldOutline}>
                         <Text style={styles.badgeGoldText}>{b}</Text>
                       </View>
                     ))}
                     {!reviewBadge && typeof asset.rating === 'number' && asset.rating > 0 && (
-                      <View style={styles.badgeDark}>
+                      <View pointerEvents="none" style={styles.badgeDark}>
                         <Ionicons name="star" size={10} color={AppTheme.accentWarm} />
                         <Text style={styles.badgeDarkText}>{asset.rating}</Text>
                       </View>
@@ -2296,15 +2500,201 @@ const styles = StyleSheet.create({
     borderWidth: 0,
     borderColor: 'transparent',
   },
-  reviewStatusBadge: {
-    backgroundColor: 'rgba(10,12,16,0.82)',
+  rejectedDimScrim: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(10, 12, 18, 0.34)',
+  },
+  rejectedRedWash: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(220, 38, 38, 0.10)',
+  },
+  rejectedGlowOuter: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: 18,
+    borderWidth: 28,
+    borderColor: 'rgba(220, 38, 38, 0.08)',
+  },
+  rejectedGlowMid: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: 18,
+    borderWidth: 14,
+    borderColor: 'rgba(220, 38, 38, 0.16)',
+  },
+  rejectedGlowInner: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: 18,
+    borderWidth: 7,
+    borderColor: 'rgba(220, 38, 38, 0.28)',
+  },
+  rejectedPerimeterBorder: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderRadius: 18,
+    borderWidth: 3.5,
+    borderColor: '#EF4444',
+  },
+  rejectedOverlayBorderless: {
+    borderRadius: 0,
+  },
+  rejectedStampOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  rejectedCornerAccent: {
+    position: 'absolute',
+    width: 26,
+    height: 26,
+    borderColor: 'rgba(239, 68, 68, 0.72)',
+  },
+  rejectedCornerTL: {
+    top: 10,
+    left: 10,
+    borderTopWidth: 3,
+    borderLeftWidth: 3,
+  },
+  rejectedCornerTR: {
+    top: 10,
+    right: 10,
+    borderTopWidth: 3,
+    borderRightWidth: 3,
+  },
+  rejectedCornerBL: {
+    bottom: 10,
+    left: 10,
+    borderBottomWidth: 3,
+    borderLeftWidth: 3,
+  },
+  rejectedCornerBR: {
+    bottom: 10,
+    right: 10,
+    borderBottomWidth: 3,
+    borderRightWidth: 3,
+  },
+  rejectedDiagonalStamp: {
+    opacity: 0.26,
+    transform: [{ rotate: '-18deg' }],
+    padding: 4,
+    borderWidth: 3,
+    borderColor: '#EF4444',
+    borderRadius: 10,
+    backgroundColor: 'rgba(127, 29, 29, 0.18)',
+  },
+  rejectedDiagonalStampInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1.5,
+    borderColor: '#EF4444',
+    borderRadius: 6,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  rejectedDiagonalStampText: {
+    color: '#EF4444',
+    fontSize: 28,
+    fontWeight: '900',
+    letterSpacing: 3,
+  },
+  rejectedBannerCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  reviewStatusBadgeDanger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
     borderWidth: 1,
     borderRadius: 7,
-    paddingHorizontal: 7,
-    paddingVertical: 3,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    shadowColor: '#000',
+    shadowOpacity: 0.42,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
+  },
+  reviewStatusBadgeDangerText: {
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  rejectedActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.40)',
+    backgroundColor: 'rgba(10, 12, 16, 0.92)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    shadowColor: '#000',
+    shadowOpacity: 0.36,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 3,
+  },
+  rejectedActionPillPressed: {
+    opacity: 0.78,
+    backgroundColor: 'rgba(32, 37, 49, 0.96)',
+  },
+  rejectedPeekPillActive: {
+    backgroundColor: AppTheme.accentWarm,
+    borderColor: AppTheme.accentWarm,
+  },
+  rejectedActionPillText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  rejectedPeekPillActiveText: {
+    color: '#090D14',
+    fontWeight: '800',
+  },
+  reviewStatusBadge: {
+    backgroundColor: 'rgba(10, 12, 16, 0.90)',
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    shadowColor: '#000',
+    shadowOpacity: 0.32,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 2,
   },
   reviewStatusBadgeText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: '800',
   },
   viewport: {
@@ -2474,9 +2864,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    backgroundColor: 'rgba(10,12,16,0.72)',
+    backgroundColor: 'rgba(10,12,16,0.88)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.18)',
+    borderColor: 'rgba(255,255,255,0.22)',
     borderRadius: 7,
     paddingHorizontal: 7,
     paddingVertical: 3,
@@ -2488,9 +2878,9 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   badgeGoldOutline: {
-    backgroundColor: 'rgba(10,12,16,0.72)',
+    backgroundColor: 'rgba(10,12,16,0.88)',
     borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.58)',
+    borderColor: 'rgba(255,179,71,0.68)',
     borderRadius: 7,
     paddingHorizontal: 7,
     paddingVertical: 3,

@@ -118,10 +118,12 @@ import {
   cullDeckReducer,
   cycleZoomLockMode,
   DEFAULT_FAVORITE_ALBUM,
+  type DeckQuickFilterMode,
   extractCommittedOneStarNasAssets,
   filterAssetsByScope,
   filterNasAssetsByRating,
   filterPendingByTab,
+  findNextFilteredIndex,
   formatAssetMetaLine,
   formatCompactSize,
   formatCompactUndoAction,
@@ -129,7 +131,9 @@ import {
   formatLastActionLabel,
   formatNasStarLabel,
   getCapsuleMonogram,
+  getDeckQuickFilterLabel,
   matchesAnnotatedReviewFilter,
+  matchesDeckQuickFilter,
   matchesPendingScopeFilter,
   mergePaginatedAssets,
   type NasStarCounts,
@@ -137,6 +141,8 @@ import {
   reconcileNasCleanupCandidates,
   reconcileReviewedIds,
   resolveAssetReviewBadge,
+  resolveBurstGroupRejectOthersIds,
+  resolveCurrentAssetMark,
   resolveNasThumbConcurrency,
   runWithConcurrencyLimit,
   shouldOfferPostCommitCleanup,
@@ -373,6 +379,13 @@ const PHOTO_CULL_NAS_ACCESSORY_IDS = {
   otp: 'photo-cull-nas-otp-kb',
 } as const;
 
+const DECK_QUICK_FILTER_ORDER: readonly DeckQuickFilterMode[] = [
+  'all',
+  'unreviewed',
+  'keep_plus',
+  'rejected',
+];
+
 const DEFAULT_LOCAL_CAPSULES: QuickCapsule[] = [
   {
     id: 'cap-fav',
@@ -536,6 +549,9 @@ export default function PhotoCullScreen() {
   const gestureModeRef = useRef<CullGestureMode>(gestureMode);
   gestureModeRef.current = gestureMode;
   const [albumDockOpen, setAlbumDockOpen] = useState(true);
+  const [deckQuickFilter, setDeckQuickFilter] = useState<DeckQuickFilterMode>('all');
+  const deckQuickFilterRef = useRef<DeckQuickFilterMode>('all');
+  deckQuickFilterRef.current = deckQuickFilter;
   const [deckDisplay, setDeckDisplay] = useState<DeckDisplayConfig>(DEFAULT_DECK_DISPLAY_CONFIG);
   const deckDisplayRef = useRef<DeckDisplayConfig>(deckDisplay);
   deckDisplayRef.current = deckDisplay;
@@ -4921,13 +4937,177 @@ export default function PhotoCullScreen() {
           },
         });
       }
-      if (appliedCap) {
-        dispatchDeck({ type: 'DECIDE_CURRENT', decision, capsule: appliedCap });
-      } else {
-        dispatchDeck({ type: 'DECIDE_CURRENT', decision });
+      const decideAction: Parameters<typeof cullDeckReducer>[1] = appliedCap
+        ? { type: 'DECIDE_CURRENT', decision, capsule: appliedCap }
+        : { type: 'DECIDE_CURRENT', decision };
+      dispatchDeck(decideAction);
+
+      const activeFilter = deckQuickFilterRef.current;
+      if (activeFilter === 'unreviewed' || activeFilter === 'rejected') {
+        const predicted = cullDeckReducer(curDeck, decideAction);
+        const curNext = predicted.assets[predicted.currentIndex];
+        const nextMatches =
+          Boolean(curNext) &&
+          matchesDeckQuickFilter({
+            asset: curNext,
+            pending: predicted.pendingMutations[curNext.id] ?? null,
+            reviewedDecision: predicted.reviewedIds[curNext.id],
+            isSessionSkipped: predicted.sessionSkippedIds.includes(curNext.id),
+            filterMode: activeFilter,
+          });
+        if (!nextMatches) {
+          const nextIdx = findNextFilteredIndex({
+            assets: predicted.assets,
+            startIndex: curDeck.currentIndex,
+            delta: 1,
+            filterMode: activeFilter,
+            pendingMutations: predicted.pendingMutations,
+            reviewedIds: predicted.reviewedIds,
+            sessionSkippedIds: predicted.sessionSkippedIds,
+            wrap: false,
+          });
+          if (nextIdx >= 0) {
+            dispatchDeck({ type: 'JUMP_TO_INDEX', index: nextIdx });
+          } else {
+            showBoundaryNotice('当前筛选已全部处理完', 1600);
+          }
+        }
       }
     },
-    [dispatchDeck, zoomLockMode],
+    [dispatchDeck, showBoundaryNotice, zoomLockMode],
+  );
+
+  const handleUnmarkCurrent = useCallback(() => {
+    const curDeck = ownedDeckRef.current.deck;
+    const curAsset = curDeck.assets[curDeck.currentIndex];
+    if (!curAsset) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    const isNasCloudRated =
+      curAsset.source === 'synology' && (curAsset.rating ?? 0) > 0;
+    dispatchDeck({
+      type: 'UNMARK_ASSET',
+      assetId: curAsset.id,
+      isNasCloudRated,
+    });
+    showBoundaryNotice('已取消标记', 1400);
+  }, [dispatchDeck, showBoundaryNotice]);
+
+  const handleCycleQuickFilter = useCallback(() => {
+    const curFilter = deckQuickFilterRef.current;
+    const curPos = DECK_QUICK_FILTER_ORDER.indexOf(curFilter);
+    const nextFilter =
+      DECK_QUICK_FILTER_ORDER[(curPos + 1) % DECK_QUICK_FILTER_ORDER.length];
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    deckQuickFilterRef.current = nextFilter;
+    setDeckQuickFilter(nextFilter);
+    const nasModeNow = sourceRef.current === 'synology';
+    if (nextFilter === 'all') {
+      showBoundaryNotice('已显示全部照片', 1200);
+      return;
+    }
+    const curDeck = ownedDeckRef.current.deck;
+    const curAsset = curDeck.assets[curDeck.currentIndex];
+    const curMatches =
+      Boolean(curAsset) &&
+      matchesDeckQuickFilter({
+        asset: curAsset,
+        pending: curDeck.pendingMutations[curAsset.id] ?? null,
+        reviewedDecision: curDeck.reviewedIds[curAsset.id],
+        isSessionSkipped: curDeck.sessionSkippedIds.includes(curAsset.id),
+        filterMode: nextFilter,
+      });
+    if (curMatches) {
+      showBoundaryNotice(
+        `快筛：${getDeckQuickFilterLabel(nextFilter, nasModeNow)}`,
+        1300,
+      );
+      return;
+    }
+    const nextIdx = findNextFilteredIndex({
+      assets: curDeck.assets,
+      startIndex: curDeck.currentIndex,
+      delta: 1,
+      filterMode: nextFilter,
+      pendingMutations: curDeck.pendingMutations,
+      reviewedIds: curDeck.reviewedIds,
+      sessionSkippedIds: curDeck.sessionSkippedIds,
+      wrap: true,
+    });
+    if (nextIdx >= 0) {
+      dispatchDeck({ type: 'JUMP_TO_INDEX', index: nextIdx });
+      showBoundaryNotice(
+        `快筛：${getDeckQuickFilterLabel(nextFilter, nasModeNow)}`,
+        1300,
+      );
+    } else {
+      showBoundaryNotice('当前筛选暂无照片', 1800);
+    }
+  }, [dispatchDeck, showBoundaryNotice]);
+
+  const handleResetQuickFilter = useCallback(() => {
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    deckQuickFilterRef.current = 'all';
+    setDeckQuickFilter('all');
+    showBoundaryNotice('已显示全部照片', 1200);
+  }, [showBoundaryNotice]);
+
+  const handleDeckStepRelative = useCallback(
+    (delta: number) => {
+      const curDeck = ownedDeckRef.current.deck;
+      const activeFilter = deckQuickFilterRef.current;
+      if (activeFilter !== 'all') {
+        if (faceInspectState.active) {
+          preserveFaceInspectAcrossStepRef.current = true;
+        }
+        const nextIdx = findNextFilteredIndex({
+          assets: curDeck.assets,
+          startIndex: curDeck.currentIndex,
+          delta,
+          filterMode: activeFilter,
+          pendingMutations: curDeck.pendingMutations,
+          reviewedIds: curDeck.reviewedIds,
+          sessionSkippedIds: curDeck.sessionSkippedIds,
+          wrap: false,
+        });
+        if (nextIdx >= 0) {
+          dispatchDeck({ type: 'JUMP_TO_INDEX', index: nextIdx });
+        } else if (delta < 0 && windowStartOffsetRef.current > 0) {
+          void handleLoadEarlierAssets({ stepBackAfterPrepend: true });
+        } else {
+          showBoundaryNotice(
+            delta > 0 ? '没有更多符合筛选的照片' : '前面没有符合筛选的照片',
+            1300,
+          );
+        }
+        return;
+      }
+      if (delta < 0 && curDeck.currentIndex === 0 && windowStartOffsetRef.current > 0) {
+        void handleLoadEarlierAssets({ stepBackAfterPrepend: true });
+        return;
+      }
+      if (faceInspectState.active) {
+        preserveFaceInspectAcrossStepRef.current = true;
+      }
+      const fromIdx = curDeck.currentIndex;
+      const toIdx = Math.min(Math.max(0, fromIdx + delta), Math.max(0, curDeck.assets.length - 1));
+      logActionEvent('cull.deck.step', `切卡：${fromIdx + 1} -> ${toIdx + 1}`, {
+        meta: {
+          delta,
+          fromIdx,
+          toIdx,
+          fromItemIds: curDeck.assets[fromIdx]?.synologyItemIds,
+          toItemIds: curDeck.assets[toIdx]?.synologyItemIds,
+        },
+      });
+      dispatchDeck({ type: 'STEP_RELATIVE', delta });
+    },
+    [dispatchDeck, faceInspectState.active, handleLoadEarlierAssets, showBoundaryNotice],
   );
 
   const refreshTrustStatus = useCallback(
@@ -8065,6 +8245,175 @@ export default function PhotoCullScreen() {
         })
       : null;
 
+    const currentAssetMark = currentAsset
+      ? resolveCurrentAssetMark({
+          asset: currentAsset,
+          pending: deckState.pendingMutations[currentAsset.id] ?? null,
+          reviewedDecision: deckState.reviewedIds[currentAsset.id],
+          isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
+        })
+      : null;
+    const isTrashActive = Boolean(currentAssetMark?.isRejected);
+    const isSkipActive = Boolean(
+      currentAssetMark &&
+        currentAssetMark.decision === 'skip' &&
+        currentAssetMark.starRating !== 0,
+    );
+    const isKeepActive = Boolean(
+      currentAssetMark &&
+        (isNasMode
+          ? currentAssetMark.starRating === 3
+          : currentAssetMark.decision === 'keep'),
+    );
+    const isFourStarActive = Boolean(
+      currentAssetMark && isNasMode && currentAssetMark.starRating === 4,
+    );
+    const isFavActive = Boolean(
+      currentAssetMark &&
+        (isNasMode
+          ? currentAssetMark.starRating === 5
+          : currentAssetMark.decision === 'favorite'),
+    );
+    const handleDockDecisionPress = (
+      decision: 'trash' | 'skip' | 'keep' | 'favorite',
+      isActive: boolean,
+    ) => {
+      if (isActive) {
+        handleUnmarkCurrent();
+        return;
+      }
+      topCardRef.current?.triggerSwipe(decision);
+    };
+    const handleFourStarPress = () => {
+      if (isFourStarActive) {
+        handleUnmarkCurrent();
+        return;
+      }
+      handleCapsulePress(nasFourStarCapsule);
+    };
+
+    const quickFilterLabel = getDeckQuickFilterLabel(deckQuickFilter, isNasMode);
+    const currentMatchesQuickFilter =
+      deckQuickFilter === 'all' ||
+      (Boolean(currentAsset) &&
+        matchesDeckQuickFilter({
+          asset: currentAsset,
+          pending: deckState.pendingMutations[currentAsset.id] ?? null,
+          reviewedDecision: deckState.reviewedIds[currentAsset.id],
+          isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
+          filterMode: deckQuickFilter,
+        }));
+    const quickFilterEmptyMatchCount =
+      deckQuickFilter !== 'all' && !currentMatchesQuickFilter;
+
+    const burstRejectInfo = currentAsset
+      ? resolveBurstGroupRejectOthersIds({
+          assets: allAssets,
+          currentAsset,
+          pendingMutations: deckState.pendingMutations,
+          reviewedIds: deckState.reviewedIds,
+        })
+      : { totalInGroup: 0, otherIds: [], unrejectedOtherIds: [] };
+    const handleRejectRestOfBurst = () => {
+      const ids = burstRejectInfo.unrejectedOtherIds;
+      if (ids.length === 0) return;
+      const count = ids.length;
+      const executeBatch = () => {
+        const now = Date.now();
+        for (const id of ids) {
+          const targetAsset =
+            allAssets.find((a) => a.id === id) ??
+            deckState.assets.find((a) => a.id === id);
+          if (!targetAsset) continue;
+          dispatchDeck({
+            type: 'RETAG_ASSET',
+            assetId: id,
+            asset: targetAsset,
+            target: isNasMode
+              ? { kind: 'nas_star', starRating: 1 }
+              : { kind: 'local_decision', decision: 'trash' },
+            now,
+          });
+        }
+        if (Platform.OS !== 'web') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        }
+        showBoundaryNotice(
+          isNasMode
+            ? `已将其余 ${count} 张标 1★ 淘汰`
+            : `已将其余 ${count} 张标为待删`,
+          1800,
+        );
+      };
+      if (Platform.OS === 'web') {
+        executeBatch();
+        return;
+      }
+      Alert.alert(
+        isNasMode ? `其余 ${count} 张标 1★ 淘汰？` : `其余 ${count} 张标为待删？`,
+        isNasMode
+          ? '当前照片保留不改动，同连拍/相似组中尚未标 1★ 的其余照片将标记为 1★ 淘汰（可随时撤销）。'
+          : '当前照片保留不改动，同连拍/相似组中尚未标待删的其余照片将标记为待删（结算前可随时撤销）。',
+        [
+          { text: '取消', style: 'cancel' },
+          {
+            text: isNasMode ? `标 ${count} 张 1★` : `标 ${count} 张待删`,
+            style: 'destructive',
+            onPress: executeBatch,
+          },
+        ],
+      );
+    };
+
+    const renderQuickFilterPill = (compact = false) => (
+      <Pressable
+        onPress={handleCycleQuickFilter}
+        hitSlop={{ top: 5, bottom: 5, left: 6, right: 6 }}
+        accessibilityRole="button"
+        accessibilityLabel={`切换快筛模式，当前：${quickFilterLabel}`}
+        style={({ pressed }) => [
+          styles.deckQuickFilterPill,
+          compact && styles.deckQuickFilterPillCompact,
+          deckQuickFilter !== 'all' && styles.deckQuickFilterPillActive,
+          pressed && { opacity: 0.78 },
+        ]}
+      >
+        <Ionicons
+          name={deckQuickFilter === 'all' ? 'funnel-outline' : 'funnel'}
+          size={11}
+          color={deckQuickFilter === 'all' ? AppTheme.textSecondary : '#090D14'}
+        />
+        <Text
+          style={[
+            styles.deckQuickFilterText,
+            deckQuickFilter !== 'all' && styles.deckQuickFilterTextActive,
+          ]}
+          numberOfLines={1}
+        >
+          {deckQuickFilter === 'all' ? '全部' : quickFilterLabel}
+        </Text>
+      </Pressable>
+    );
+
+    const renderEmptyQuickFilterBanner = () =>
+      quickFilterEmptyMatchCount ? (
+        <View style={styles.quickFilterEmptyBanner}>
+          <Ionicons name="filter-circle-outline" size={14} color={AppTheme.accentWarm} />
+          <Text style={styles.quickFilterEmptyText} numberOfLines={1}>
+            当前筛选暂无照片
+          </Text>
+          <Pressable
+            onPress={handleResetQuickFilter}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="重置快筛查看全部照片"
+            style={styles.quickFilterResetBtn}
+          >
+            <Text style={styles.quickFilterResetText}>看全部</Text>
+          </Pressable>
+        </View>
+      ) : null;
+
     const isFullStageWidth = deckDisplay.stageWidthMode === 'full';
     const stageSideInset = isFullStageWidth ? 0 : 10;
     const stageBorderless = isFullStageWidth;
@@ -8482,9 +8831,7 @@ export default function PhotoCullScreen() {
         Boolean(currentAsset) &&
         (showCollapsedFilmstripChip || showCompactMetaChip || compactRowShowsUndo);
       const showRightRailCompactRow =
-        isRightRail &&
-        Boolean(currentAsset) &&
-        (showCollapsedFilmstripChip || showCompactMetaChip || compactRowShowsUndo);
+        isRightRail && Boolean(currentAsset);
 
       const bottomStackOffset =
         insets.bottom +
@@ -8587,6 +8934,9 @@ export default function PhotoCullScreen() {
               sessionSkippedIds={deckState.sessionSkippedIds}
               showNearbyFallback={deckDisplay.filmstripMode === 'always'}
               onSelectAsset={handleFilmstripSelect}
+              isNasMode={isNasMode}
+              burstRestCount={burstRejectInfo.unrejectedOtherIds.length}
+              onRejectRestOfBurst={handleRejectRestOfBurst}
               orientation={collapsedVertical ? 'vertical' : 'horizontal'}
               collapsed
               glass
@@ -8645,6 +8995,7 @@ export default function PhotoCullScreen() {
                     asset={mapAssetUri(prevAsset)}
                     isTop={false}
                     deckRole="prev"
+                    rejectVisualMode={deckDisplay.rejectVisualMode}
                     contentFit={floatingPrevFit}
                     stageSideInset={0}
                     stageBorderless={true}
@@ -8665,6 +9016,7 @@ export default function PhotoCullScreen() {
                     asset={mapAssetUri(nextAsset)}
                     isTop={false}
                     deckRole="next"
+                    rejectVisualMode={deckDisplay.rejectVisualMode}
                     contentFit={floatingNextFit}
                     stageSideInset={0}
                     stageBorderless={true}
@@ -8688,6 +9040,8 @@ export default function PhotoCullScreen() {
                   isTop={true}
                   deckRole="current"
                   reviewBadge={currentReviewBadge}
+                  rejectVisualMode={deckDisplay.rejectVisualMode}
+                  onUnmarkCurrent={handleUnmarkCurrent}
                   contentFit={floatingCurrentFit}
                   stageSideInset={0}
                   stageBorderless={true}
@@ -8716,27 +9070,7 @@ export default function PhotoCullScreen() {
                   edgeTapExclusions={activeExclusions}
                   onCenterTap={handleToggleHudVisible}
                   onSwipeDecision={handleCardSwipeDecision}
-                  onStepRelative={(delta) => {
-                    if (delta < 0 && deckState.currentIndex === 0 && windowStartOffset > 0) {
-                      void handleLoadEarlierAssets({ stepBackAfterPrepend: true });
-                      return;
-                    }
-                    if (faceInspectState.active) {
-                      preserveFaceInspectAcrossStepRef.current = true;
-                    }
-                    const fromIdx = deckState.currentIndex;
-                    const toIdx = Math.min(Math.max(0, fromIdx + delta), Math.max(0, deckState.assets.length - 1));
-                    logActionEvent('cull.deck.step', `切卡：${fromIdx + 1} -> ${toIdx + 1}`, {
-                      meta: {
-                        delta,
-                        fromIdx,
-                        toIdx,
-                        fromItemIds: deckState.assets[fromIdx]?.synologyItemIds,
-                        toItemIds: deckState.assets[toIdx]?.synologyItemIds,
-                      },
-                    });
-                    dispatchDeck({ type: 'STEP_RELATIVE', delta });
-                  }}
+                  onStepRelative={handleDeckStepRelative}
                   onEdgeTapFeedback={triggerEdgeTapFeedback}
                   onEnterFaceInspect={handleEnterFaceInspect}
                   onStepFace={handleStepFace}
@@ -8995,7 +9329,7 @@ export default function PhotoCullScreen() {
                     overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
                     borderRadius={999}
                     animateStyle
-                    style={styles.floatingTopPillGlass}
+                    style={[styles.floatingTopPillGlass, styles.floatingProgressPillGlass]}
                   >
                     <Pressable
                       onPress={() => {
@@ -9006,10 +9340,10 @@ export default function PhotoCullScreen() {
                       accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
                       style={({ pressed }) => [
                         styles.floatingProgressBtn,
-                        pressed && { opacity: 0.72 },
+                        pressed && { opacity: 0.78 },
                       ]}
                     >
-                      <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
+                      <Ionicons name="grid-outline" size={12} color="#FFD166" />
                       <Text style={styles.deckProgressChipText} numberOfLines={1}>
                         {progressDisplay.chipLabel}
                       </Text>
@@ -9051,19 +9385,20 @@ export default function PhotoCullScreen() {
               </LiquidGlassContainer>
             </View>
 
-            {/* 居中续审提示胶囊（4.5s 或游标移动 1 张自动退场）与云同步自动跳转提示 */}
-            {(showResumeBanner || showCloudAutoJumpBanner) && (
+            {/* 居中续审提示胶囊（4.5s 或游标移动 1 张自动退场）与云同步自动跳转提示 + 快筛空状态提示 */}
+            {(showResumeBanner || showCloudAutoJumpBanner || remoteScopeSwitchOffer || quickFilterEmptyMatchCount) && (
               <View
                 pointerEvents="box-none"
                 style={[
                   styles.floatingBannerStack,
                   {
-                    top: insets.top + 56,
+                    top: insets.top + (isRightRail ? 56 : 86),
                     left: insets.left + 12,
                     right: insets.right + 12,
                   },
                 ]}
               >
+                {renderEmptyQuickFilterBanner()}
                 {showResumeBanner && (
                   <LiquidGlassSurface
                     overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
@@ -9211,6 +9546,22 @@ export default function PhotoCullScreen() {
               </View>
             )}
 
+            {/* 竖屏悬浮快筛胶囊（顶部左侧独立一行，避开右上进度与底部主控坞） */}
+            {!isRightRail && currentAsset && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingQuickFilterRow,
+                  {
+                    top: insets.top + 54,
+                    left: insets.left + 12,
+                  },
+                ]}
+              >
+                {renderQuickFilterPill(true)}
+              </View>
+            )}
+
             {/* 左侧垂直胶片列（横屏默认常驻纵向表，或用户强制固定纵向） */}
             {showVerticalFilmstrip && currentAsset && (
               <View
@@ -9242,6 +9593,9 @@ export default function PhotoCullScreen() {
                     sessionSkippedIds={deckState.sessionSkippedIds}
                     showNearbyFallback={deckDisplay.filmstripMode === 'always'}
                     onSelectAsset={handleFilmstripSelect}
+                    isNasMode={isNasMode}
+                    burstRestCount={burstRejectInfo.unrejectedOtherIds.length}
+                    onRejectRestOfBurst={handleRejectRestOfBurst}
                     orientation="vertical"
                     glass
                     maxHeight={Math.max(
@@ -9344,6 +9698,7 @@ export default function PhotoCullScreen() {
                 ]}
               >
                 {showCollapsedFilmstripChip && renderCollapsedFilmstripPill()}
+                {renderQuickFilterPill(true)}
                 {showCompactMetaChip && renderCompactMetaChip()}
                 {compactRowShowsUndo && renderCompactUndoChip()}
               </View>
@@ -9389,49 +9744,73 @@ export default function PhotoCullScreen() {
                     )}
                   {renderRailToolBtn(
                     'trash',
-                    () => topCardRef.current?.triggerSwipe('trash'),
-                    isPhoomUp && !isNasMode ? 'trash-outline' : 'close-circle-outline',
-                    AppTheme.danger,
-                    isNasMode ? '1★ 淘汰' : '待删',
-                    undefined,
+                    () => handleDockDecisionPress('trash', isTrashActive),
+                    isTrashActive
+                      ? isPhoomUp && !isNasMode
+                        ? 'trash'
+                        : 'close-circle'
+                      : isPhoomUp && !isNasMode
+                        ? 'trash-outline'
+                        : 'close-circle-outline',
+                    isTrashActive ? '#FFFFFF' : AppTheme.danger,
+                    isTrashActive
+                      ? `${isNasMode ? '1★ 淘汰' : '待删'}（再点取消）`
+                      : isNasMode
+                        ? '1★ 淘汰'
+                        : '待删',
+                    isTrashActive ? styles.toolItemTrashActive : undefined,
                     trashBtnAnim,
                   )}
                   {!isPhoomUp &&
                     renderRailToolBtn(
                       'skip',
-                      () => topCardRef.current?.triggerSwipe('skip'),
-                      'arrow-down-circle-outline',
-                      AppTheme.textSecondary,
-                      '仅本轮跳过',
-                      undefined,
+                      () => handleDockDecisionPress('skip', isSkipActive),
+                      isSkipActive ? 'arrow-down-circle' : 'arrow-down-circle-outline',
+                      isSkipActive ? '#FFFFFF' : AppTheme.textSecondary,
+                      isSkipActive ? '跳过（再点取消）' : '仅本轮跳过',
+                      isSkipActive ? styles.toolItemSkipActive : undefined,
                       skipBtnAnim,
                     )}
                   {!isPhoomUp &&
                     renderRailToolBtn(
                       'keep',
-                      () => topCardRef.current?.triggerSwipe('keep'),
-                      'checkmark-circle-outline',
+                      () => handleDockDecisionPress('keep', isKeepActive),
+                      isKeepActive ? 'checkmark-circle' : 'checkmark-circle-outline',
                       AppTheme.success,
-                      isNasMode ? '3★ 入库' : '保留',
-                      undefined,
+                      isKeepActive
+                        ? `${isNasMode ? '3★ 入库' : '保留'}（再点取消）`
+                        : isNasMode
+                          ? '3★ 入库'
+                          : '保留',
+                      isKeepActive ? styles.toolItemKeepActive : undefined,
                       keepBtnAnim,
                     )}
                   {isNasMode &&
                     renderRailToolBtn(
                       'fourstar',
-                      () => handleCapsulePress(nasFourStarCapsule),
-                      'sparkles-outline',
+                      handleFourStarPress,
+                      isFourStarActive ? 'sparkles' : 'sparkles-outline',
                       AppTheme.accent,
-                      '4★ 优选',
-                      styles.floatingRailFourStar,
+                      isFourStarActive ? '4★ 优选（再点取消）' : '4★ 优选',
+                      isFourStarActive ? styles.toolItemFourStarActive : styles.floatingRailFourStar,
                     )}
                   {renderRailToolBtn(
                     'favorite',
-                    () => topCardRef.current?.triggerSwipe('favorite'),
-                    isPhoomUp && !isNasMode ? 'heart-outline' : 'star-outline',
+                    () => handleDockDecisionPress('favorite', isFavActive),
+                    isFavActive
+                      ? isPhoomUp && !isNasMode
+                        ? 'heart'
+                        : 'star'
+                      : isPhoomUp && !isNasMode
+                        ? 'heart-outline'
+                        : 'star-outline',
                     AppTheme.accentWarm,
-                    isNasMode ? '5★ 精选' : '精选',
-                    undefined,
+                    isFavActive
+                      ? `${isNasMode ? '5★ 精选' : '精选'}（再点取消）`
+                      : isNasMode
+                        ? '5★ 精选'
+                        : '精选',
+                    isFavActive ? styles.toolItemFavActive : undefined,
                     favBtnAnim,
                   )}
                   <Pressable
@@ -9548,6 +9927,9 @@ export default function PhotoCullScreen() {
                       sessionSkippedIds={deckState.sessionSkippedIds}
                       showNearbyFallback={deckDisplay.filmstripMode === 'always'}
                       onSelectAsset={handleFilmstripSelect}
+                      isNasMode={isNasMode}
+                      burstRestCount={burstRejectInfo.unrejectedOtherIds.length}
+                      onRejectRestOfBurst={handleRejectRestOfBurst}
                       orientation="horizontal"
                       glass
                       showCollapseAction={true}
@@ -9676,6 +10058,9 @@ export default function PhotoCullScreen() {
                           sessionSkippedIds={deckState.sessionSkippedIds}
                           showNearbyFallback={deckDisplay.filmstripMode === 'always'}
                           onSelectAsset={handleFilmstripSelect}
+                          isNasMode={isNasMode}
+                          burstRestCount={burstRejectInfo.unrejectedOtherIds.length}
+                          onRejectRestOfBurst={handleRejectRestOfBurst}
                           orientation="horizontal"
                           glass
                           showCollapseAction={true}
@@ -9701,7 +10086,14 @@ export default function PhotoCullScreen() {
                       </LiquidGlassSurface>
                     )}
 
-                    {showBottomIsland && (
+                    {showBottomIsland && (() => {
+                      const effectiveDockWidth = Math.min(
+                        adaptiveLayout.dockWidth,
+                        vpW - insets.left - insets.right - 24,
+                      );
+                      const floatingCompactLabels =
+                        isIconsOnlyDock || effectiveDockWidth < 336;
+                      return (
                       <LiquidGlassSurface
                         overlapsPhoto={adaptiveLayout.overlapsPhoto.bottomDock}
                         borderRadius={28}
@@ -9712,23 +10104,32 @@ export default function PhotoCullScreen() {
                       style={[
                         styles.phoomToolbar,
                         styles.floatingIslandToolbar,
-                        isIconsOnlyDock && styles.phoomToolbarCompact,
+                        floatingCompactLabels && styles.phoomToolbarCompact,
                       ]}
                     >
                       <View style={styles.toolbarLeft}>
                         <Pressable
                           onPress={handleRequestExitDeck}
-                          hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                          hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                           accessibilityRole="button"
                           accessibilityLabel="暂离并返回"
-                          style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                          style={[styles.toolItem, floatingCompactLabels && styles.toolItemCompact]}
                         >
                           <Ionicons
                             name="chevron-down-circle-outline"
-                            size={21}
+                            size={20}
                             color={AppTheme.textSecondary}
                           />
-                          {!isIconsOnlyDock && <Text style={styles.toolLabel}>暂离</Text>}
+                          {!floatingCompactLabels && (
+                            <Text
+                              style={styles.toolLabel}
+                              numberOfLines={1}
+                              adjustsFontSizeToFit
+                              minimumFontScale={0.78}
+                            >
+                              暂离
+                            </Text>
+                          )}
                         </Pressable>
 
                         {!isNasMode && (
@@ -9737,22 +10138,25 @@ export default function PhotoCullScreen() {
                               if (Platform.OS !== 'web') void Haptics.selectionAsync();
                               setAlbumDockOpen((v) => !v);
                             }}
-                            hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                            hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                             accessibilityRole="button"
                             accessibilityLabel="展开或收起相册栏"
-                            style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                            style={[styles.toolItem, floatingCompactLabels && styles.toolItemCompact]}
                           >
                             <Ionicons
                               name={albumDockOpen ? 'albums' : 'albums-outline'}
-                              size={21}
+                              size={20}
                               color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
                             />
-                            {!isIconsOnlyDock && (
+                            {!floatingCompactLabels && (
                               <Text
                                 style={[
                                   styles.toolLabel,
                                   albumDockOpen && { color: AppTheme.accentWarm },
                                 ]}
+                                numberOfLines={1}
+                                adjustsFontSizeToFit
+                                minimumFontScale={0.78}
                               >
                                 相册
                               </Text>
@@ -9762,21 +10166,49 @@ export default function PhotoCullScreen() {
 
                         {isPhoomUp ? (
                           <>
-                            <Animated.View style={trashBtnAnim}>
+                            <Animated.View style={[styles.toolItemSlot, trashBtnAnim]}>
                               <Pressable
-                                onPress={() => topCardRef.current?.triggerSwipe('trash')}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={() => handleDockDecisionPress('trash', isTrashActive)}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
-                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                                accessibilityState={{ selected: isTrashActive }}
+                                accessibilityLabel={
+                                  isTrashActive
+                                    ? `${isNasMode ? '1★ 淘汰' : '待删'}（已选中，再点取消）`
+                                    : isNasMode
+                                      ? '1★ 淘汰'
+                                      : '待删'
+                                }
+                                style={[
+                                  styles.toolItem,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isTrashActive && styles.toolItemTrashActive,
+                                ]}
                               >
                                 <Ionicons
-                                  name={isNasMode ? 'close-circle-outline' : 'trash-outline'}
-                                  size={21}
-                                  color={AppTheme.danger}
+                                  name={
+                                    isTrashActive
+                                      ? isNasMode
+                                        ? 'close-circle'
+                                        : 'trash'
+                                      : isNasMode
+                                        ? 'close-circle-outline'
+                                        : 'trash-outline'
+                                  }
+                                  size={20}
+                                  color={isTrashActive ? '#FFFFFF' : AppTheme.danger}
                                 />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: isTrashActive ? '#FFFFFF' : AppTheme.danger },
+                                      isTrashActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     {isNasMode ? '1★淘汰' : '删除'}
                                   </Text>
                                 )}
@@ -9785,40 +10217,85 @@ export default function PhotoCullScreen() {
 
                             {isNasMode && (
                               <Pressable
-                                onPress={() => handleCapsulePress(nasFourStarCapsule)}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={handleFourStarPress}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel="4★ 优选"
+                                accessibilityState={{ selected: isFourStarActive }}
+                                accessibilityLabel={
+                                  isFourStarActive ? '4★ 优选（已选中，再点取消）' : '4★ 优选'
+                                }
                                 style={[
                                   styles.toolItem,
                                   styles.fourStarToolItem,
-                                  isIconsOnlyDock && styles.toolItemCompact,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isFourStarActive && styles.toolItemFourStarActive,
                                 ]}
                               >
-                                <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>
+                                <Ionicons
+                                  name={isFourStarActive ? 'sparkles' : 'sparkles-outline'}
+                                  size={19}
+                                  color={isFourStarActive ? '#FFFFFF' : AppTheme.accent}
+                                />
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: isFourStarActive ? '#FFFFFF' : AppTheme.accent },
+                                      isFourStarActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     4★优选
                                   </Text>
                                 )}
                               </Pressable>
                             )}
 
-                            <Animated.View style={favBtnAnim}>
+                            <Animated.View style={[styles.toolItemSlot, favBtnAnim]}>
                               <Pressable
-                                onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={() => handleDockDecisionPress('favorite', isFavActive)}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
-                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                                accessibilityState={{ selected: isFavActive }}
+                                accessibilityLabel={
+                                  isFavActive
+                                    ? `${isNasMode ? '5★ 精选' : '收藏精选'}（已选中，再点取消）`
+                                    : isNasMode
+                                      ? '5★ 精选'
+                                      : '收藏精选'
+                                }
+                                style={[
+                                  styles.toolItem,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isFavActive && styles.toolItemFavActive,
+                                ]}
                               >
                                 <Ionicons
-                                  name={isNasMode ? 'star-outline' : 'heart-outline'}
-                                  size={21}
+                                  name={
+                                    isFavActive
+                                      ? isNasMode
+                                        ? 'star'
+                                        : 'heart'
+                                      : isNasMode
+                                        ? 'star-outline'
+                                        : 'heart-outline'
+                                  }
+                                  size={20}
                                   color={AppTheme.accentWarm}
                                 />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: AppTheme.accentWarm },
+                                      isFavActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     {isNasMode ? '5★精选' : '精选'}
                                   </Text>
                                 )}
@@ -9827,59 +10304,122 @@ export default function PhotoCullScreen() {
                           </>
                         ) : (
                           <>
-                            <Animated.View style={trashBtnAnim}>
+                            <Animated.View style={[styles.toolItemSlot, trashBtnAnim]}>
                               <Pressable
-                                onPress={() => topCardRef.current?.triggerSwipe('trash')}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={() => handleDockDecisionPress('trash', isTrashActive)}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
-                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                                accessibilityState={{ selected: isTrashActive }}
+                                accessibilityLabel={
+                                  isTrashActive
+                                    ? `${isNasMode ? '1★ 淘汰' : '待删'}（已选中，再点取消）`
+                                    : isNasMode
+                                      ? '1★ 淘汰'
+                                      : '待删'
+                                }
+                                style={[
+                                  styles.toolItem,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isTrashActive && styles.toolItemTrashActive,
+                                ]}
                               >
                                 <Ionicons
-                                  name="close-circle-outline"
-                                  size={21}
-                                  color={AppTheme.danger}
+                                  name={isTrashActive ? 'close-circle' : 'close-circle-outline'}
+                                  size={20}
+                                  color={isTrashActive ? '#FFFFFF' : AppTheme.danger}
                                 />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: isTrashActive ? '#FFFFFF' : AppTheme.danger },
+                                      isTrashActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     {isNasMode ? '1★淘汰' : '待删'}
                                   </Text>
                                 )}
                               </Pressable>
                             </Animated.View>
 
-                            <Animated.View style={skipBtnAnim}>
+                            <Animated.View style={[styles.toolItemSlot, skipBtnAnim]}>
                               <Pressable
-                                onPress={() => topCardRef.current?.triggerSwipe('skip')}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={() => handleDockDecisionPress('skip', isSkipActive)}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel="仅本轮跳过"
-                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                                accessibilityState={{ selected: isSkipActive }}
+                                accessibilityLabel={
+                                  isSkipActive ? '跳过（已选中，再点取消）' : '仅本轮跳过'
+                                }
+                                style={[
+                                  styles.toolItem,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isSkipActive && styles.toolItemSkipActive,
+                                ]}
                               >
                                 <Ionicons
-                                  name="arrow-down-circle-outline"
-                                  size={20}
-                                  color={AppTheme.textSecondary}
+                                  name={
+                                    isSkipActive
+                                      ? 'arrow-down-circle'
+                                      : 'arrow-down-circle-outline'
+                                  }
+                                  size={19}
+                                  color={isSkipActive ? '#FFFFFF' : AppTheme.textSecondary}
                                 />
-                                {!isIconsOnlyDock && <Text style={styles.toolLabel}>跳过</Text>}
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      isSkipActive && { color: '#FFFFFF', fontWeight: '800' },
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.78}
+                                  >
+                                    跳过
+                                  </Text>
+                                )}
                               </Pressable>
                             </Animated.View>
 
-                            <Animated.View style={keepBtnAnim}>
+                            <Animated.View style={[styles.toolItemSlot, keepBtnAnim]}>
                               <Pressable
-                                onPress={() => topCardRef.current?.triggerSwipe('keep')}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={() => handleDockDecisionPress('keep', isKeepActive)}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
-                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                                accessibilityState={{ selected: isKeepActive }}
+                                accessibilityLabel={
+                                  isKeepActive
+                                    ? `${isNasMode ? '3★ 入库' : '保留'}（已选中，再点取消）`
+                                    : isNasMode
+                                      ? '3★ 入库'
+                                      : '保留'
+                                }
+                                style={[
+                                  styles.toolItem,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isKeepActive && styles.toolItemKeepActive,
+                                ]}
                               >
                                 <Ionicons
-                                  name="checkmark-circle-outline"
-                                  size={21}
+                                  name={isKeepActive ? 'checkmark-circle' : 'checkmark-circle-outline'}
+                                  size={20}
                                   color={AppTheme.success}
                                 />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: AppTheme.success },
+                                      isKeepActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     {isNasMode ? '3★入库' : '保留'}
                                   </Text>
                                 )}
@@ -9888,40 +10428,77 @@ export default function PhotoCullScreen() {
 
                             {isNasMode && (
                               <Pressable
-                                onPress={() => handleCapsulePress(nasFourStarCapsule)}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={handleFourStarPress}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel="4★ 优选"
+                                accessibilityState={{ selected: isFourStarActive }}
+                                accessibilityLabel={
+                                  isFourStarActive ? '4★ 优选（已选中，再点取消）' : '4★ 优选'
+                                }
                                 style={[
                                   styles.toolItem,
                                   styles.fourStarToolItem,
-                                  isIconsOnlyDock && styles.toolItemCompact,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isFourStarActive && styles.toolItemFourStarActive,
                                 ]}
                               >
-                                <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>
+                                <Ionicons
+                                  name={isFourStarActive ? 'sparkles' : 'sparkles-outline'}
+                                  size={19}
+                                  color={isFourStarActive ? '#FFFFFF' : AppTheme.accent}
+                                />
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: isFourStarActive ? '#FFFFFF' : AppTheme.accent },
+                                      isFourStarActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     4★优选
                                   </Text>
                                 )}
                               </Pressable>
                             )}
 
-                            <Animated.View style={favBtnAnim}>
+                            <Animated.View style={[styles.toolItemSlot, favBtnAnim]}>
                               <Pressable
-                                onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                                hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                                onPress={() => handleDockDecisionPress('favorite', isFavActive)}
+                                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                                 accessibilityRole="button"
-                                accessibilityLabel={isNasMode ? '5★ 精选' : '精选'}
-                                style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                                accessibilityState={{ selected: isFavActive }}
+                                accessibilityLabel={
+                                  isFavActive
+                                    ? `${isNasMode ? '5★ 精选' : '精选'}（已选中，再点取消）`
+                                    : isNasMode
+                                      ? '5★ 精选'
+                                      : '精选'
+                                }
+                                style={[
+                                  styles.toolItem,
+                                  floatingCompactLabels && styles.toolItemCompact,
+                                  isFavActive && styles.toolItemFavActive,
+                                ]}
                               >
                                 <Ionicons
-                                  name="star-outline"
-                                  size={21}
+                                  name={isFavActive ? 'star' : 'star-outline'}
+                                  size={20}
                                   color={AppTheme.accentWarm}
                                 />
-                                {!isIconsOnlyDock && (
-                                  <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                                {!floatingCompactLabels && (
+                                  <Text
+                                    style={[
+                                      styles.toolLabel,
+                                      { color: AppTheme.accentWarm },
+                                      isFavActive && styles.toolLabelActive,
+                                    ]}
+                                    numberOfLines={1}
+                                    adjustsFontSizeToFit
+                                    minimumFontScale={0.75}
+                                  >
                                     {isNasMode ? '5★精选' : '精选'}
                                   </Text>
                                 )}
@@ -9953,7 +10530,7 @@ export default function PhotoCullScreen() {
                         style={({ pressed }) => [
                           styles.liveTrashPill,
                           styles.floatingLiveTrashPill,
-                          isIconsOnlyDock && styles.liveTrashPillCompact,
+                          floatingCompactLabels && styles.liveTrashPillCompact,
                           pendingItems.length > 0 && styles.liveTrashPillActive,
                           pressed && { opacity: 0.78 },
                         ]}
@@ -9962,7 +10539,7 @@ export default function PhotoCullScreen() {
                           <Text style={styles.liveTrashCount} numberOfLines={1}>
                             {annotationBreakdown.labels.deckCornerPrimaryText}
                           </Text>
-                          {!isIconsOnlyDock && (
+                          {!floatingCompactLabels && (
                             <Text style={styles.liveTrashBytes} numberOfLines={1}>
                               {!isNasMode && trashBytes > 0
                                 ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
@@ -9972,16 +10549,17 @@ export default function PhotoCullScreen() {
                         </View>
                         <Ionicons
                           name={isNasMode ? 'star-outline' : 'trash-outline'}
-                          size={16}
+                          size={15}
                           color={
                             pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary
                           }
                         />
-                        <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
+                        <Ionicons name="chevron-forward" size={13} color={AppTheme.textSecondary} />
                       </Pressable>
                     </View>
                   </LiquidGlassSurface>
-                    )}
+                      );
+                    })()}
                 </View>
               </View>
             )}
@@ -10377,6 +10955,13 @@ export default function PhotoCullScreen() {
           </View>
         )}
 
+        {currentAsset && (
+          <View style={styles.dockedQuickFilterBar}>
+            {renderQuickFilterPill(true)}
+            {renderEmptyQuickFilterBanner()}
+          </View>
+        )}
+
         {!floatOverlays && resumeBannerElement}
         {!floatOverlays && cloudAutoJumpBannerElement}
 
@@ -10395,6 +10980,9 @@ export default function PhotoCullScreen() {
                 sessionSkippedIds={deckState.sessionSkippedIds}
                 showNearbyFallback={deckDisplay.filmstripMode === 'always'}
                 onSelectAsset={handleFilmstripSelect}
+                isNasMode={isNasMode}
+                burstRestCount={burstRejectInfo.unrejectedOtherIds.length}
+                onRejectRestOfBurst={handleRejectRestOfBurst}
                 orientation="vertical"
                 maxHeight={Math.max(150, stageLayout.height - 12)}
               />
@@ -10428,6 +11016,7 @@ export default function PhotoCullScreen() {
                   asset={mapAssetUri(prevAsset)}
                   isTop={false}
                   deckRole="prev"
+                  rejectVisualMode={deckDisplay.rejectVisualMode}
                   contentFit={prevEffectiveFit}
                   stageSideInset={stageSideInset}
                   stageBorderless={stageBorderless}
@@ -10446,6 +11035,7 @@ export default function PhotoCullScreen() {
                   asset={mapAssetUri(nextAsset)}
                   isTop={false}
                   deckRole="next"
+                  rejectVisualMode={deckDisplay.rejectVisualMode}
                   contentFit={nextEffectiveFit}
                   stageSideInset={stageSideInset}
                   stageBorderless={stageBorderless}
@@ -10467,6 +11057,8 @@ export default function PhotoCullScreen() {
                 isTop={true}
                 deckRole="current"
                 reviewBadge={currentReviewBadge}
+                rejectVisualMode={deckDisplay.rejectVisualMode}
+                onUnmarkCurrent={handleUnmarkCurrent}
                 contentFit={currentEffectiveFit}
                 stageSideInset={stageSideInset}
                 stageBorderless={stageBorderless}
@@ -10491,27 +11083,7 @@ export default function PhotoCullScreen() {
                 panXSV={panXSV}
                 panYSV={panYSV}
                 onSwipeDecision={handleCardSwipeDecision}
-                onStepRelative={(delta) => {
-                  if (delta < 0 && deckState.currentIndex === 0 && windowStartOffset > 0) {
-                    void handleLoadEarlierAssets({ stepBackAfterPrepend: true });
-                    return;
-                  }
-                  if (faceInspectState.active) {
-                    preserveFaceInspectAcrossStepRef.current = true;
-                  }
-                  const fromIdx = deckState.currentIndex;
-                  const toIdx = Math.min(Math.max(0, fromIdx + delta), Math.max(0, deckState.assets.length - 1));
-                  logActionEvent('cull.deck.step', `切卡：${fromIdx + 1} -> ${toIdx + 1}`, {
-                    meta: {
-                      delta,
-                      fromIdx,
-                      toIdx,
-                      fromItemIds: deckState.assets[fromIdx]?.synologyItemIds,
-                      toItemIds: deckState.assets[toIdx]?.synologyItemIds,
-                    },
-                  });
-                  dispatchDeck({ type: 'STEP_RELATIVE', delta });
-                }}
+                onStepRelative={handleDeckStepRelative}
                 onEdgeTapFeedback={triggerEdgeTapFeedback}
                 onEnterFaceInspect={handleEnterFaceInspect}
                 onStepFace={handleStepFace}
@@ -10852,12 +11424,18 @@ export default function PhotoCullScreen() {
               sessionSkippedIds={deckState.sessionSkippedIds}
               showNearbyFallback={deckDisplay.filmstripMode === 'always'}
               onSelectAsset={handleFilmstripSelect}
+              isNasMode={isNasMode}
+              burstRestCount={burstRejectInfo.unrejectedOtherIds.length}
+              onRejectRestOfBurst={handleRejectRestOfBurst}
             />
           )}
 
         {/* 单层高可达拇指主控舱（NAS 去重并突出 4★ 优选 + 左下「暂离」；本机保留可折叠自定义相册） */}
-        {currentAsset && deckDisplay.actionDockMode !== 'hidden' && (
-          <View style={[styles.bottomDeckBar, isIconsOnlyDock && styles.bottomDeckBarCompact]}>
+        {currentAsset && deckDisplay.actionDockMode !== 'hidden' && (() => {
+          const dockedCompactLabels =
+            isIconsOnlyDock || screenWidth - insets.left - insets.right < 336;
+          return (
+          <View style={[styles.bottomDeckBar, dockedCompactLabels && styles.bottomDeckBarCompact]}>
             {!isNasMode && albumDockOpen && (
               <QuickTagDock
                 capsules={activeCapsules}
@@ -10867,17 +11445,26 @@ export default function PhotoCullScreen() {
               />
             )}
 
-            <View style={[styles.phoomToolbar, isIconsOnlyDock && styles.phoomToolbarCompact]}>
+            <View style={[styles.phoomToolbar, dockedCompactLabels && styles.phoomToolbarCompact]}>
               <View style={styles.toolbarLeft}>
                 <Pressable
                   onPress={handleRequestExitDeck}
-                  hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                  hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                   accessibilityRole="button"
                   accessibilityLabel="暂离并返回"
-                  style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                  style={[styles.toolItem, dockedCompactLabels && styles.toolItemCompact]}
                 >
-                  <Ionicons name="chevron-down-circle-outline" size={21} color={AppTheme.textSecondary} />
-                  {!isIconsOnlyDock && <Text style={styles.toolLabel}>暂离</Text>}
+                  <Ionicons name="chevron-down-circle-outline" size={20} color={AppTheme.textSecondary} />
+                  {!dockedCompactLabels && (
+                    <Text
+                      style={styles.toolLabel}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.78}
+                    >
+                      暂离
+                    </Text>
+                  )}
                 </Pressable>
 
                 {!isNasMode && (
@@ -10886,22 +11473,25 @@ export default function PhotoCullScreen() {
                       if (Platform.OS !== 'web') void Haptics.selectionAsync();
                       setAlbumDockOpen((v) => !v);
                     }}
-                    hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                     accessibilityRole="button"
                     accessibilityLabel="展开或收起相册栏"
-                    style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                    style={[styles.toolItem, dockedCompactLabels && styles.toolItemCompact]}
                   >
                     <Ionicons
                       name={albumDockOpen ? 'albums' : 'albums-outline'}
-                      size={21}
+                      size={20}
                       color={albumDockOpen ? AppTheme.accentWarm : AppTheme.textSecondary}
                     />
-                    {!isIconsOnlyDock && (
+                    {!dockedCompactLabels && (
                       <Text
                         style={[
                           styles.toolLabel,
                           albumDockOpen && { color: AppTheme.accentWarm },
                         ]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.78}
                       >
                         相册
                       </Text>
@@ -10911,21 +11501,49 @@ export default function PhotoCullScreen() {
 
                 {isPhoomUp ? (
                   <>
-                    <Animated.View style={trashBtnAnim}>
+                    <Animated.View style={[styles.toolItemSlot, trashBtnAnim]}>
                       <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('trash')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={() => handleDockDecisionPress('trash', isTrashActive)}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
-                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        accessibilityState={{ selected: isTrashActive }}
+                        accessibilityLabel={
+                          isTrashActive
+                            ? `${isNasMode ? '1★ 淘汰' : '待删'}（已选中，再点取消）`
+                            : isNasMode
+                              ? '1★ 淘汰'
+                              : '待删'
+                        }
+                        style={[
+                          styles.toolItem,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isTrashActive && styles.toolItemTrashActive,
+                        ]}
                       >
                         <Ionicons
-                          name={isNasMode ? 'close-circle-outline' : 'trash-outline'}
-                          size={21}
-                          color={AppTheme.danger}
+                          name={
+                            isTrashActive
+                              ? isNasMode
+                                ? 'close-circle'
+                                : 'trash'
+                              : isNasMode
+                                ? 'close-circle-outline'
+                                : 'trash-outline'
+                          }
+                          size={20}
+                          color={isTrashActive ? '#FFFFFF' : AppTheme.danger}
                         />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: isTrashActive ? '#FFFFFF' : AppTheme.danger },
+                              isTrashActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
                             {isNasMode ? '1★淘汰' : '删除'}
                           </Text>
                         )}
@@ -10934,38 +11552,85 @@ export default function PhotoCullScreen() {
 
                     {isNasMode && (
                       <Pressable
-                        onPress={() => handleCapsulePress(nasFourStarCapsule)}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={handleFourStarPress}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel="4★ 优选"
+                        accessibilityState={{ selected: isFourStarActive }}
+                        accessibilityLabel={
+                          isFourStarActive ? '4★ 优选（已选中，再点取消）' : '4★ 优选'
+                        }
                         style={[
                           styles.toolItem,
                           styles.fourStarToolItem,
-                          isIconsOnlyDock && styles.toolItemCompact,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isFourStarActive && styles.toolItemFourStarActive,
                         ]}
                       >
-                        <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                        <Ionicons
+                          name={isFourStarActive ? 'sparkles' : 'sparkles-outline'}
+                          size={19}
+                          color={isFourStarActive ? '#FFFFFF' : AppTheme.accent}
+                        />
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: isFourStarActive ? '#FFFFFF' : AppTheme.accent },
+                              isFourStarActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
+                            4★优选
+                          </Text>
                         )}
                       </Pressable>
                     )}
 
-                    <Animated.View style={favBtnAnim}>
+                    <Animated.View style={[styles.toolItemSlot, favBtnAnim]}>
                       <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={() => handleDockDecisionPress('favorite', isFavActive)}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '5★ 精选' : '收藏精选'}
-                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        accessibilityState={{ selected: isFavActive }}
+                        accessibilityLabel={
+                          isFavActive
+                            ? `${isNasMode ? '5★ 精选' : '收藏精选'}（已选中，再点取消）`
+                            : isNasMode
+                              ? '5★ 精选'
+                              : '收藏精选'
+                        }
+                        style={[
+                          styles.toolItem,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isFavActive && styles.toolItemFavActive,
+                        ]}
                       >
                         <Ionicons
-                          name={isNasMode ? 'star-outline' : 'heart-outline'}
-                          size={21}
+                          name={
+                            isFavActive
+                              ? isNasMode
+                                ? 'star'
+                                : 'heart'
+                              : isNasMode
+                                ? 'star-outline'
+                                : 'heart-outline'
+                          }
+                          size={20}
                           color={AppTheme.accentWarm}
                         />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: AppTheme.accentWarm },
+                              isFavActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
                             {isNasMode ? '5★精选' : '精选'}
                           </Text>
                         )}
@@ -10974,47 +11639,122 @@ export default function PhotoCullScreen() {
                   </>
                 ) : (
                   <>
-                    <Animated.View style={trashBtnAnim}>
+                    <Animated.View style={[styles.toolItemSlot, trashBtnAnim]}>
                       <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('trash')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={() => handleDockDecisionPress('trash', isTrashActive)}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '1★ 淘汰' : '待删'}
-                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        accessibilityState={{ selected: isTrashActive }}
+                        accessibilityLabel={
+                          isTrashActive
+                            ? `${isNasMode ? '1★ 淘汰' : '待删'}（已选中，再点取消）`
+                            : isNasMode
+                              ? '1★ 淘汰'
+                              : '待删'
+                        }
+                        style={[
+                          styles.toolItem,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isTrashActive && styles.toolItemTrashActive,
+                        ]}
                       >
-                        <Ionicons name="close-circle-outline" size={21} color={AppTheme.danger} />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.danger }]}>
+                        <Ionicons
+                          name={isTrashActive ? 'close-circle' : 'close-circle-outline'}
+                          size={20}
+                          color={isTrashActive ? '#FFFFFF' : AppTheme.danger}
+                        />
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: isTrashActive ? '#FFFFFF' : AppTheme.danger },
+                              isTrashActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
                             {isNasMode ? '1★淘汰' : '待删'}
                           </Text>
                         )}
                       </Pressable>
                     </Animated.View>
 
-                    <Animated.View style={skipBtnAnim}>
+                    <Animated.View style={[styles.toolItemSlot, skipBtnAnim]}>
                       <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('skip')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={() => handleDockDecisionPress('skip', isSkipActive)}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel="仅本轮跳过"
-                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        accessibilityState={{ selected: isSkipActive }}
+                        accessibilityLabel={
+                          isSkipActive ? '跳过（已选中，再点取消）' : '仅本轮跳过'
+                        }
+                        style={[
+                          styles.toolItem,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isSkipActive && styles.toolItemSkipActive,
+                        ]}
                       >
-                        <Ionicons name="arrow-down-circle-outline" size={20} color={AppTheme.textSecondary} />
-                        {!isIconsOnlyDock && <Text style={styles.toolLabel}>跳过</Text>}
+                        <Ionicons
+                          name={
+                            isSkipActive
+                              ? 'arrow-down-circle'
+                              : 'arrow-down-circle-outline'
+                          }
+                          size={19}
+                          color={isSkipActive ? '#FFFFFF' : AppTheme.textSecondary}
+                        />
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              isSkipActive && { color: '#FFFFFF', fontWeight: '800' },
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.78}
+                          >
+                            跳过
+                          </Text>
+                        )}
                       </Pressable>
                     </Animated.View>
 
-                    <Animated.View style={keepBtnAnim}>
+                    <Animated.View style={[styles.toolItemSlot, keepBtnAnim]}>
                       <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('keep')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={() => handleDockDecisionPress('keep', isKeepActive)}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '3★ 入库' : '保留'}
-                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        accessibilityState={{ selected: isKeepActive }}
+                        accessibilityLabel={
+                          isKeepActive
+                            ? `${isNasMode ? '3★ 入库' : '保留'}（已选中，再点取消）`
+                            : isNasMode
+                              ? '3★ 入库'
+                              : '保留'
+                        }
+                        style={[
+                          styles.toolItem,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isKeepActive && styles.toolItemKeepActive,
+                        ]}
                       >
-                        <Ionicons name="checkmark-circle-outline" size={21} color={AppTheme.success} />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.success }]}>
+                        <Ionicons
+                          name={isKeepActive ? 'checkmark-circle' : 'checkmark-circle-outline'}
+                          size={20}
+                          color={AppTheme.success}
+                        />
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: AppTheme.success },
+                              isKeepActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
                             {isNasMode ? '3★入库' : '保留'}
                           </Text>
                         )}
@@ -11023,34 +11763,77 @@ export default function PhotoCullScreen() {
 
                     {isNasMode && (
                       <Pressable
-                        onPress={() => handleCapsulePress(nasFourStarCapsule)}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={handleFourStarPress}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel="4★ 优选"
+                        accessibilityState={{ selected: isFourStarActive }}
+                        accessibilityLabel={
+                          isFourStarActive ? '4★ 优选（已选中，再点取消）' : '4★ 优选'
+                        }
                         style={[
                           styles.toolItem,
                           styles.fourStarToolItem,
-                          isIconsOnlyDock && styles.toolItemCompact,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isFourStarActive && styles.toolItemFourStarActive,
                         ]}
                       >
-                        <Ionicons name="sparkles-outline" size={20} color={AppTheme.accent} />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.accent }]}>4★优选</Text>
+                        <Ionicons
+                          name={isFourStarActive ? 'sparkles' : 'sparkles-outline'}
+                          size={19}
+                          color={isFourStarActive ? '#FFFFFF' : AppTheme.accent}
+                        />
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: isFourStarActive ? '#FFFFFF' : AppTheme.accent },
+                              isFourStarActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
+                            4★优选
+                          </Text>
                         )}
                       </Pressable>
                     )}
 
-                    <Animated.View style={favBtnAnim}>
+                    <Animated.View style={[styles.toolItemSlot, favBtnAnim]}>
                       <Pressable
-                        onPress={() => topCardRef.current?.triggerSwipe('favorite')}
-                        hitSlop={{ top: 4, bottom: 4, left: 3, right: 3 }}
+                        onPress={() => handleDockDecisionPress('favorite', isFavActive)}
+                        hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
                         accessibilityRole="button"
-                        accessibilityLabel={isNasMode ? '5★ 精选' : '精选'}
-                        style={[styles.toolItem, isIconsOnlyDock && styles.toolItemCompact]}
+                        accessibilityState={{ selected: isFavActive }}
+                        accessibilityLabel={
+                          isFavActive
+                            ? `${isNasMode ? '5★ 精选' : '精选'}（已选中，再点取消）`
+                            : isNasMode
+                              ? '5★ 精选'
+                              : '精选'
+                        }
+                        style={[
+                          styles.toolItem,
+                          dockedCompactLabels && styles.toolItemCompact,
+                          isFavActive && styles.toolItemFavActive,
+                        ]}
                       >
-                        <Ionicons name="star-outline" size={21} color={AppTheme.accentWarm} />
-                        {!isIconsOnlyDock && (
-                          <Text style={[styles.toolLabel, { color: AppTheme.accentWarm }]}>
+                        <Ionicons
+                          name={isFavActive ? 'star' : 'star-outline'}
+                          size={20}
+                          color={AppTheme.accentWarm}
+                        />
+                        {!dockedCompactLabels && (
+                          <Text
+                            style={[
+                              styles.toolLabel,
+                              { color: AppTheme.accentWarm },
+                              isFavActive && styles.toolLabelActive,
+                            ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.75}
+                          >
                             {isNasMode ? '5★精选' : '精选'}
                           </Text>
                         )}
@@ -11082,7 +11865,7 @@ export default function PhotoCullScreen() {
                 }
                 style={({ pressed }) => [
                   styles.liveTrashPill,
-                  isIconsOnlyDock && styles.liveTrashPillCompact,
+                  dockedCompactLabels && styles.liveTrashPillCompact,
                   pendingItems.length > 0 && styles.liveTrashPillActive,
                   pressed && { opacity: 0.78 },
                 ]}
@@ -11091,7 +11874,7 @@ export default function PhotoCullScreen() {
                   <Text style={styles.liveTrashCount} numberOfLines={1}>
                     {annotationBreakdown.labels.deckCornerPrimaryText}
                   </Text>
-                  {!isIconsOnlyDock && (
+                  {!dockedCompactLabels && (
                     <Text style={styles.liveTrashBytes} numberOfLines={1}>
                       {!isNasMode && trashBytes > 0
                         ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
@@ -11101,10 +11884,10 @@ export default function PhotoCullScreen() {
                 </View>
                 <Ionicons
                   name={isNasMode ? 'star-outline' : 'trash-outline'}
-                  size={16}
+                  size={15}
                   color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
                 />
-                <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
+                <Ionicons name="chevron-forward" size={13} color={AppTheme.textSecondary} />
               </Pressable>
             </View>
             {Platform.OS === 'web' && (
@@ -11113,7 +11896,8 @@ export default function PhotoCullScreen() {
               </Text>
             )}
           </View>
-        )}
+          );
+        })()}
 
         <DeckDisplaySheet
           visible={displaySheetOpen}
@@ -14406,21 +15190,102 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   deckProgressChipText: {
-    color: AppTheme.textPrimary,
+    color: '#FFFFFF',
     fontSize: 11,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0,0,0,0.45)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
   },
   deckProgressChipSep: {
     width: StyleSheet.hairlineWidth,
     height: 11,
-    backgroundColor: 'rgba(255,255,255,0.22)',
+    backgroundColor: 'rgba(255,255,255,0.34)',
   },
   deckProgressChipAnnotated: {
-    color: AppTheme.accentWarm,
+    color: '#FFD166',
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    textShadowColor: 'rgba(0,0,0,0.45)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
+  },
+  dockedQuickFilterBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 2,
+  },
+  floatingQuickFilterRow: {
+    position: 'absolute',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  deckQuickFilterPill: {
+    height: 28,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(10,12,18,0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
+    flexShrink: 0,
+  },
+  deckQuickFilterPillCompact: {
+    height: 26,
+    paddingHorizontal: 9,
+  },
+  deckQuickFilterPillActive: {
+    backgroundColor: '#FFD166',
+    borderColor: '#FDE68A',
+  },
+  deckQuickFilterText: {
+    color: '#F3F4F6',
     fontSize: 11,
     fontWeight: '700',
-    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+  },
+  deckQuickFilterTextActive: {
+    color: '#090D14',
+    fontWeight: '800',
+  },
+  quickFilterEmptyBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(10,12,18,0.88)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.55)',
+    maxWidth: 320,
+  },
+  quickFilterEmptyText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  quickFilterResetBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,179,71,0.22)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppTheme.accentWarm,
+  },
+  quickFilterResetText: {
+    color: '#FFD166',
+    fontSize: 11,
+    fontWeight: '800',
   },
   resumedBanner: {
     flexDirection: 'row',
@@ -14834,7 +15699,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingTop: 4,
     paddingBottom: 4,
-    gap: 8,
+    gap: 6,
   },
   phoomToolbarCompact: {
     paddingTop: 2,
@@ -14847,32 +15712,77 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 2,
     minWidth: 0,
+    overflow: 'hidden',
+  },
+  toolItemSlot: {
+    flex: 1,
+    minWidth: 0,
+    maxWidth: 64,
+    alignItems: 'stretch',
+    justifyContent: 'center',
   },
   toolItem: {
+    flex: 1,
+    minWidth: 0,
+    maxWidth: 64,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
-    minWidth: 42,
     minHeight: 44,
-    flexShrink: 1,
+    paddingHorizontal: 1,
+    borderRadius: 10,
   },
   toolItemCompact: {
-    minWidth: 40,
-    minHeight: 42,
+    minHeight: 40,
     gap: 0,
+    paddingHorizontal: 0,
+  },
+  toolItemTrashActive: {
+    backgroundColor: '#DC2626',
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+  },
+  toolItemSkipActive: {
+    backgroundColor: 'rgba(255,255,255,0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.42)',
+  },
+  toolItemKeepActive: {
+    backgroundColor: 'rgba(34,197,94,0.28)',
+    borderWidth: 1,
+    borderColor: AppTheme.success,
+  },
+  toolItemFourStarActive: {
+    backgroundColor: 'rgba(77,163,255,0.34)',
+    borderWidth: 1.5,
+    borderColor: AppTheme.accent,
+  },
+  toolItemFavActive: {
+    backgroundColor: 'rgba(255,179,71,0.30)',
+    borderWidth: 1.5,
+    borderColor: AppTheme.accentWarm,
+  },
+  toolLabelActive: {
+    fontWeight: '800',
   },
   liveTrashPillCompact: {
-    paddingVertical: 6,
-    paddingHorizontal: 9,
+    paddingVertical: 5,
+    paddingHorizontal: 7,
+    maxWidth: 78,
   },
   fourStarToolItem: {
     borderRadius: 10,
     backgroundColor: 'rgba(77, 163, 255, 0.14)',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(77, 163, 255, 0.45)',
-    paddingHorizontal: 4,
+    paddingHorizontal: 1,
   },
-  toolLabel: { color: AppTheme.textSecondary, fontSize: 9, fontWeight: '700' },
+  toolLabel: {
+    color: AppTheme.textSecondary,
+    fontSize: 9,
+    fontWeight: '700',
+    includeFontPadding: false,
+  },
   undoIconWrap: { position: 'relative' },
   undoMiniBadge: {
     position: 'absolute',
@@ -14892,26 +15802,27 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    paddingHorizontal: 7,
-    paddingVertical: 6,
-    borderRadius: 11,
+    marginLeft: 2,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 14,
     backgroundColor: '#161922',
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    borderColor: 'rgba(255,255,255,0.14)',
     flexShrink: 0,
-    maxWidth: 124,
+    maxWidth: 106,
   },
   liveTrashPillActive: {
     borderColor: 'rgba(255,179,71,0.55)',
     backgroundColor: 'rgba(255,179,71,0.12)',
   },
-  liveTrashTextCol: { alignItems: 'flex-end' },
+  liveTrashTextCol: { alignItems: 'flex-end', flexShrink: 1, minWidth: 0 },
   liveTrashCount: {
     color: AppTheme.textPrimary,
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
-    lineHeight: 15,
+    lineHeight: 14,
   },
   liveTrashBytes: {
     color: AppTheme.accentWarm,
@@ -15087,7 +15998,8 @@ const styles = StyleSheet.create({
     paddingRight: 10,
     height: 40,
     flexShrink: 1,
-    maxWidth: '48%',
+    minWidth: 0,
+    maxWidth: '42%',
   },
   floatingTopLeftBtn: {
     flexDirection: 'row',
@@ -15113,6 +16025,12 @@ const styles = StyleSheet.create({
     height: 40,
     justifyContent: 'center',
     alignItems: 'center',
+    flexShrink: 0,
+  },
+  floatingProgressPillGlass: {
+    backgroundColor: 'rgba(10,12,18,0.82)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
   },
   floatingTopCloudBtn: {
     height: 40,
@@ -15131,10 +16049,13 @@ const styles = StyleSheet.create({
   },
   floatingProgressBtn: {
     height: 40,
-    paddingHorizontal: 11,
+    paddingHorizontal: 13,
+    borderRadius: 999,
+    backgroundColor: 'rgba(10,12,18,0.72)',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+    flexShrink: 0,
   },
   floatingSettingsBtn: {
     width: 40,
@@ -15269,13 +16190,14 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   floatingIslandToolbar: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingTop: 6,
     paddingBottom: 6,
+    gap: 6,
   },
   floatingLiveTrashPill: {
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderRadius: 18,
+    backgroundColor: 'rgba(16,19,28,0.82)',
+    borderRadius: 16,
   },
   floatingRightRailWrap: {
     position: 'absolute',

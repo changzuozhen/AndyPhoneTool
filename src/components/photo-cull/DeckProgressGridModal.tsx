@@ -112,10 +112,10 @@ function getStatusBadge(cell: ProgressGridCellItem): BadgeAppearance | null {
   const star = cell.effectiveStarRating;
   if (star === 1) {
     return {
-      label: cell.isPendingSync ? '待·1★删' : '1★删',
+      label: cell.isPendingSync ? '待·1★' : '1★ 淘汰',
       color: '#FFFFFF',
-      bgColor: 'rgba(255,107,107,0.88)',
-      borderColor: AppTheme.danger,
+      bgColor: '#EF4444',
+      borderColor: '#DC2626',
     };
   }
   if (star >= 5) {
@@ -154,8 +154,8 @@ function getStatusBadge(cell: ProgressGridCellItem): BadgeAppearance | null {
     return {
       label: cell.isPendingSync ? '待删' : '删',
       color: '#FFFFFF',
-      bgColor: 'rgba(255,107,107,0.86)',
-      borderColor: AppTheme.danger,
+      bgColor: '#EF4444',
+      borderColor: '#DC2626',
     };
   }
   if (cell.decision === 'favorite') {
@@ -214,6 +214,7 @@ const ProgressGridCell = React.memo(function ProgressGridCell({
 }: GridCellProps) {
   const statusBadge = getStatusBadge(cell);
   const isVideo = cell.asset.mediaType === 'video';
+  const isRejected = cell.effectiveStarRating === 1 || cell.decision === 'trash';
 
   return (
     <Pressable
@@ -223,6 +224,7 @@ const ProgressGridCell = React.memo(function ProgressGridCell({
       style={({ pressed }) => [
         styles.cell,
         { width: cellSize, height: cellSize },
+        isRejected && !cell.isCurrent && styles.cellRejected,
         cell.isCurrent && styles.cellCurrent,
         pressed && styles.cellPressed,
       ]}
@@ -261,6 +263,14 @@ const ProgressGridCell = React.memo(function ProgressGridCell({
           }}
         />
       ) : null}
+
+      {isRejected && (
+        <View pointerEvents="none" style={styles.cellRejectedOverlay}>
+          <View style={styles.cellRejectedScrimDark} />
+          <View style={styles.cellRejectedScrimTint} />
+          <View style={styles.cellRejectedBottomStrip} />
+        </View>
+      )}
 
       {/* Top row: global #N badge (left) and burst/group or video badge (right) */}
       <View style={styles.cellTopRow} pointerEvents="none">
@@ -1596,6 +1606,29 @@ const styles = StyleSheet.create({
   cellCurrent: {
     borderWidth: 2,
     borderColor: AppTheme.accentWarm,
+  },
+  cellRejected: {
+    borderWidth: 2,
+    borderColor: '#EF4444',
+  },
+  cellRejectedOverlay: {
+    ...StyleSheet.absoluteFill,
+  },
+  cellRejectedScrimDark: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(10,12,18,0.48)',
+  },
+  cellRejectedScrimTint: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(220,38,38,0.16)',
+  },
+  cellRejectedBottomStrip: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 2.5,
+    backgroundColor: '#EF4444',
   },
   cellPressed: {
     opacity: 0.78,

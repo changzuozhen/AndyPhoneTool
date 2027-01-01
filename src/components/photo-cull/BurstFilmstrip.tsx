@@ -46,6 +46,12 @@ export interface BurstFilmstripProps {
   collapseLabel?: string;
   /** 邻近胶片窗口半径（默认纵向 12 / 横向 7） */
   nearbyRadius?: number;
+  /** 是否为 NAS 模式（用于文案区分：1★ vs 待删） */
+  isNasMode?: boolean;
+  /** 一键将当前连拍组其余照片标为淘汰（NAS 1★ / 本地待删） */
+  onRejectRestOfBurst?: () => void;
+  /** 当前连拍组内除当前张外待处理的其余照片数量 */
+  burstRestCount?: number;
 }
 
 const ITEM_GAP = 6;
@@ -174,6 +180,9 @@ export function BurstFilmstrip({
   showFrameIndicator = true,
   collapseLabel,
   nearbyRadius,
+  isNasMode = false,
+  onRejectRestOfBurst,
+  burstRestCount,
 }: BurstFilmstripProps) {
   const isVertical = orientation === 'vertical';
   const resolvedRadius = nearbyRadius ?? (isVertical ? DEFAULT_VERTICAL_RADIUS : DEFAULT_HORIZONTAL_RADIUS);
@@ -352,7 +361,11 @@ export function BurstFilmstrip({
   }
 
   const canShowCollapse = Boolean(showCollapseAction && onToggleExpand);
-  const showHeader = !hideHeader || canShowCollapse;
+  const canShowRejectRest = Boolean(burstRestCount && burstRestCount > 0 && onRejectRestOfBurst);
+  const rejectRestLabel = isNasMode
+    ? `其余 ${burstRestCount} 标 1★`
+    : `其余 ${burstRestCount} 待删`;
+  const showHeader = !hideHeader || canShowCollapse || canShowRejectRest;
   const captionText = isVertical
     ? isBurst
       ? `连拍 ${burstIdx}/${burstCount}`
@@ -380,6 +393,7 @@ export function BurstFilmstrip({
       const decision: CullDecision | undefined =
         reviewedIds[peer.id] ?? (skippedIdSet.has(peer.id) ? 'skip' : undefined);
       const decMeta = decision ? DECISION_META[decision] : null;
+      const isRejected = effectiveStar === 1 || decision === 'trash';
       const isOutOfDeck = !inDeck && !active;
 
       return (
@@ -423,25 +437,56 @@ export function BurstFilmstrip({
                 : isBurst
                   ? styles.thumbBurstHorizontal
                   : styles.thumbNearbyHorizontal,
+              isRejected && !active && styles.thumbRejected,
               active && styles.thumbActive,
               isOutOfDeck && styles.thumbOutOfDeck,
               pressed && { opacity: 0.72 },
             ]}
           >
             <FilmstripThumbImage peer={peer} />
+            {isRejected && (
+              <View pointerEvents="none" style={styles.rejectedOverlay}>
+                <View style={styles.rejectedScrimDark} />
+                <View style={styles.rejectedScrimTint} />
+                <View style={styles.rejectedSlash} />
+                <View style={styles.rejectedBottomStrip} />
+              </View>
+            )}
             {peer.mediaType === 'video' && (
               <View style={styles.videoCorner}>
                 <Ionicons name="videocam" size={9} color="#fff" />
               </View>
             )}
             {typeof effectiveStar === 'number' && effectiveStar > 0 ? (
-              <View style={[styles.starPillDot, { backgroundColor: starColor }]}>
-                <Text style={styles.starPillText}>{effectiveStar}★</Text>
+              <View
+                style={[
+                  styles.starPillDot,
+                  { backgroundColor: effectiveStar === 1 ? '#EF4444' : starColor },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.starPillText,
+                    effectiveStar === 1 && styles.starPillTextLight,
+                  ]}
+                >
+                  {effectiveStar}★
+                </Text>
               </View>
             ) : (
               decMeta && (
-                <View style={[styles.decisionDot, { backgroundColor: decMeta.color }]}>
-                  <Ionicons name={decMeta.icon} size={8} color="#090D14" />
+                <View
+                  style={[
+                    styles.decisionDot,
+                    { backgroundColor: isRejected ? '#EF4444' : decMeta.color },
+                    isRejected && styles.decisionDotRejected,
+                  ]}
+                >
+                  <Ionicons
+                    name={decMeta.icon}
+                    size={isRejected ? 9 : 8}
+                    color={isRejected ? '#FFFFFF' : '#090D14'}
+                  />
                 </View>
               )
             )}
@@ -475,6 +520,22 @@ export function BurstFilmstrip({
                   />
                 </View>
               </>
+            )}
+            {canShowRejectRest && (
+              <Pressable
+                onPress={onRejectRestOfBurst}
+                hitSlop={4}
+                accessibilityRole="button"
+                accessibilityLabel={rejectRestLabel}
+                style={({ pressed }) => [
+                  styles.rejectRestPillVertical,
+                  pressed && { opacity: 0.72 },
+                ]}
+              >
+                <Text style={styles.rejectRestPillTextVertical} numberOfLines={2}>
+                  {rejectRestLabel}
+                </Text>
+              </Pressable>
             )}
             {canShowCollapse && (
               <Pressable
@@ -517,21 +578,39 @@ export function BurstFilmstrip({
           ) : (
             <View />
           )}
-          {canShowCollapse && (
-            <Pressable
-              onPress={onToggleExpand}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="收起胶片条"
-              style={({ pressed }) => [
-                styles.collapseBtn,
-                glass && styles.collapseBtnGlass,
-                pressed && { opacity: 0.7 },
-              ]}
-            >
-              <Text style={styles.collapseBtnText}>{resolvedCollapseLabel}</Text>
-            </Pressable>
-          )}
+          <View style={styles.headerRowActions}>
+            {canShowRejectRest && (
+              <Pressable
+                onPress={onRejectRestOfBurst}
+                hitSlop={4}
+                accessibilityRole="button"
+                accessibilityLabel={rejectRestLabel}
+                style={({ pressed }) => [
+                  styles.rejectRestPill,
+                  pressed && { opacity: 0.72 },
+                ]}
+              >
+                <Text style={styles.rejectRestPillText} numberOfLines={1}>
+                  {rejectRestLabel}
+                </Text>
+              </Pressable>
+            )}
+            {canShowCollapse && (
+              <Pressable
+                onPress={onToggleExpand}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="收起胶片条"
+                style={({ pressed }) => [
+                  styles.collapseBtn,
+                  glass && styles.collapseBtnGlass,
+                  pressed && { opacity: 0.7 },
+                ]}
+              >
+                <Text style={styles.collapseBtnText}>{resolvedCollapseLabel}</Text>
+              </Pressable>
+            )}
+          </View>
         </View>
       )}
       <ScrollView
@@ -578,6 +657,42 @@ const styles = StyleSheet.create({
     gap: 8,
     marginBottom: 4,
     paddingHorizontal: 4,
+  },
+  headerRowActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  rejectRestPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 9,
+    backgroundColor: 'rgba(220,38,38,0.18)',
+    borderWidth: 1,
+    borderColor: '#EF4444',
+  },
+  rejectRestPillText: {
+    color: '#FCA5A5',
+    fontSize: 9.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  rejectRestPillVertical: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+    borderRadius: 7,
+    backgroundColor: 'rgba(220,38,38,0.18)',
+    borderWidth: 1,
+    borderColor: '#EF4444',
+    maxWidth: 56,
+  },
+  rejectRestPillTextVertical: {
+    color: '#FCA5A5',
+    fontSize: 8.5,
+    fontWeight: '800',
+    textAlign: 'center',
+    lineHeight: 10,
+    fontVariant: ['tabular-nums'],
   },
   headerColumn: {
     width: '100%',
@@ -778,6 +893,39 @@ const styles = StyleSheet.create({
     shadowRadius: 6,
     shadowOffset: { width: 0, height: 0 },
   },
+  thumbRejected: {
+    borderColor: '#EF4444',
+    borderWidth: 2,
+  },
+  rejectedOverlay: {
+    ...StyleSheet.absoluteFill,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rejectedScrimDark: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(10,12,18,0.48)',
+  },
+  rejectedScrimTint: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(220,38,38,0.16)',
+  },
+  rejectedSlash: {
+    position: 'absolute',
+    width: '150%',
+    height: 1.5,
+    backgroundColor: 'rgba(239,68,68,0.78)',
+    transform: [{ rotate: '-45deg' }],
+  },
+  rejectedBottomStrip: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 2.5,
+    backgroundColor: '#EF4444',
+  },
   thumbOutOfDeck: {
     opacity: 0.56,
     borderStyle: 'dashed',
@@ -813,6 +961,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  decisionDotRejected: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#FFFFFF',
+  },
   starPillDot: {
     position: 'absolute',
     top: 2,
@@ -828,6 +980,9 @@ const styles = StyleSheet.create({
     fontSize: 8,
     fontWeight: '900',
     fontVariant: ['tabular-nums'],
+  },
+  starPillTextLight: {
+    color: '#FFFFFF',
   },
   idxBadge: {
     position: 'absolute',

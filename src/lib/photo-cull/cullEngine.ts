@@ -754,6 +754,7 @@ export type DeckAction =
           };
       now?: number;
     }
+  | { type: 'UNMARK_ASSET'; assetId: string; isNasCloudRated?: boolean; now?: number }
   | { type: 'REMOVE_DELETED_ASSETS'; removedIds: string[] }
   | { type: 'TOGGLE_ZOOM_LOCK'; scale?: number }
   | { type: 'SET_ZOOM_LOCK'; locked: boolean; scale?: number }
@@ -1258,6 +1259,79 @@ export function cullDeckReducer(state: CullDeckState, action: DeckAction): CullD
             capsuleLabel: targetAlbumName
               ? `归入「${targetAlbumName}」`
               : DECISION_LABELS[nextDecision],
+            prevPending,
+            newPending: createdPending,
+          },
+        ],
+      };
+    }
+
+    case 'UNMARK_ASSET': {
+      const { assetId } = action;
+      const deckAssetIdx = state.assets.findIndex((a) => a.id === assetId);
+      const deckAsset = deckAssetIdx >= 0 ? state.assets[deckAssetIdx] : undefined;
+      const prevPending = state.pendingMutations[assetId] ?? null;
+      const prevDecision = state.reviewedIds[assetId];
+      const prevSessionSkipped = state.sessionSkippedIds.includes(assetId);
+      const prevAssetRating = deckAsset ? deckAsset.rating : prevPending?.asset.rating;
+      const effectiveAsset = deckAsset ?? prevPending?.asset;
+      const isCloudRated =
+        action.isNasCloudRated !== undefined
+          ? action.isNasCloudRated
+          : Boolean(effectiveAsset && effectiveAsset.source === 'synology' && (effectiveAsset.rating ?? 0) > 0);
+      const shouldWriteZeroPending = isCloudRated && Boolean(effectiveAsset);
+
+      if (!prevPending && prevDecision === undefined && !prevSessionSkipped && !shouldWriteZeroPending) {
+        return state;
+      }
+
+      const nextReviewed = { ...state.reviewedIds };
+      delete nextReviewed[assetId];
+      const nextPending = { ...state.pendingMutations };
+      const nextSessionSkipped = prevSessionSkipped
+        ? state.sessionSkippedIds.filter((id) => id !== assetId)
+        : state.sessionSkippedIds;
+      let nextAssets = state.assets;
+      let createdPending: PendingMutation | null = null;
+
+      if (shouldWriteZeroPending && effectiveAsset) {
+        createdPending = {
+          assetId,
+          asset: effectiveAsset,
+          decision: 'skip',
+          starRating: 0,
+          createdAt: action.now ?? Date.now(),
+        };
+        nextPending[assetId] = createdPending;
+        if (deckAssetIdx >= 0 && state.assets[deckAssetIdx].rating !== 0) {
+          nextAssets = state.assets.map((a, idx) =>
+            idx === deckAssetIdx ? { ...a, rating: 0 } : a,
+          );
+        }
+      } else {
+        delete nextPending[assetId];
+      }
+
+      return {
+        ...state,
+        assets: nextAssets,
+        reviewedIds: nextReviewed,
+        pendingMutations: nextPending,
+        sessionSkippedIds: nextSessionSkipped,
+        history: [
+          ...state.history,
+          {
+            kind: 'rescue',
+            source: effectiveAsset?.source ?? 'local',
+            assetId,
+            assetFilename: effectiveAsset?.filename ?? assetId,
+            prevIndex: state.currentIndex,
+            prevDecision,
+            prevSessionSkipped,
+            prevAssetRating,
+            decision: shouldWriteZeroPending ? 'skip' : undefined,
+            starRating: shouldWriteZeroPending ? 0 : undefined,
+            capsuleLabel: shouldWriteZeroPending ? '0★ 未标星' : undefined,
             prevPending,
             newPending: createdPending,
           },
@@ -2450,4 +2524,229 @@ export function resolveFaceInspectPillModel(params: {
     ...trackPatch,
     ...coarsePatch,
   };
+}
+
+export type DeckQuickFilterMode = 'all' | 'unreviewed' | 'keep_plus' | 'rejected';
+
+export function getDeckQuickFilterLabel(
+  mode: DeckQuickFilterMode,
+  isNasMode: boolean,
+): string {
+  switch (mode) {
+    case 'all':
+      return '全部';
+    case 'unreviewed':
+      return '未审';
+    case 'keep_plus':
+      return isNasMode ? '3★+' : '保留+';
+    case 'rejected':
+      return isNasMode ? '1★ 淘汰' : '待删';
+  }
+}
+
+export interface ResolvedCurrentAssetMark {
+  decision: CullDecision | null;
+  starRating: number | null;
+  isRejected: boolean;
+  source: 'pending' | 'reviewed' | 'cloud' | 'none';
+}
+
+export function resolveCurrentAssetMark(params: {
+  asset: CullAsset;
+  pending?: PendingMutation | null;
+  reviewedDecision?: CullDecision | null;
+  isSessionSkipped?: boolean;
+}): ResolvedCurrentAssetMark {
+  const { asset, pending, reviewedDecision, isSessionSkipped } = params;
+  const isSynology = asset.source === 'synology';
+
+  if (pending) {
+    if (pending.starRating === 0) {
+      return {
+        decision: null,
+        starRating: 0,
+        isRejected: false,
+        source: 'pending',
+      };
+    }
+    if (pending.decision === 'skip') {
+      return {
+        decision: 'skip',
+        starRating: typeof pending.starRating === 'number' ? pending.starRating : null,
+        isRejected: false,
+        source: 'pending',
+      };
+    }
+    const starRating =
+      typeof pending.starRating === 'number'
+        ? pending.starRating
+        : isSynology
+          ? NAS_SCHEME_A_STARS[pending.decision].starRating
+          : null;
+    const isRejected = pending.decision === 'trash' || (isSynology && starRating === 1);
+    return {
+      decision: pending.decision,
+      starRating,
+      isRejected,
+      source: 'pending',
+    };
+  }
+
+  if (isSynology && (asset.rating ?? 0) > 0) {
+    const rating = asset.rating ?? 0;
+    return {
+      decision: mapNasRatingToDecision(rating),
+      starRating: rating,
+      isRejected: rating === 1,
+      source: 'cloud',
+    };
+  }
+
+  if (reviewedDecision) {
+    if (reviewedDecision === 'skip') {
+      return {
+        decision: 'skip',
+        starRating: null,
+        isRejected: false,
+        source: 'reviewed',
+      };
+    }
+    return {
+      decision: reviewedDecision,
+      starRating: isSynology ? (typeof asset.rating === 'number' ? asset.rating : null) : null,
+      isRejected: reviewedDecision === 'trash',
+      source: 'reviewed',
+    };
+  }
+
+  if (isSessionSkipped) {
+    return {
+      decision: 'skip',
+      starRating: null,
+      isRejected: false,
+      source: 'reviewed',
+    };
+  }
+
+  return {
+    decision: null,
+    starRating: isSynology ? (asset.rating ?? 0) : null,
+    isRejected: false,
+    source: 'none',
+  };
+}
+
+export function matchesDeckQuickFilter(params: {
+  asset: CullAsset;
+  pending?: PendingMutation | null;
+  reviewedDecision?: CullDecision | null;
+  isSessionSkipped?: boolean;
+  filterMode: DeckQuickFilterMode;
+}): boolean {
+  const { asset, pending, reviewedDecision, isSessionSkipped, filterMode } = params;
+  if (filterMode === 'all') return true;
+  const mark = resolveCurrentAssetMark({ asset, pending, reviewedDecision, isSessionSkipped });
+  if (filterMode === 'unreviewed') {
+    return mark.decision === null || mark.decision === 'skip';
+  }
+  if (filterMode === 'keep_plus') {
+    return (
+      mark.decision === 'keep' ||
+      mark.decision === 'favorite' ||
+      (typeof mark.starRating === 'number' && mark.starRating >= 2)
+    );
+  }
+  return mark.isRejected;
+}
+
+export function findNextFilteredIndex(params: {
+  assets: readonly CullAsset[];
+  startIndex: number;
+  delta: number;
+  filterMode: DeckQuickFilterMode;
+  pendingMutations?: Record<string, PendingMutation>;
+  reviewedIds?: Record<string, CullDecision>;
+  sessionSkippedIds?: readonly string[];
+  wrap?: boolean;
+}): number {
+  const {
+    assets,
+    startIndex,
+    delta,
+    filterMode,
+    pendingMutations,
+    reviewedIds,
+    sessionSkippedIds,
+    wrap = false,
+  } = params;
+  const len = assets.length;
+  if (len === 0) return -1;
+
+  const skippedSet = sessionSkippedIds ? new Set(sessionSkippedIds) : null;
+  const matchesAt = (idx: number): boolean => {
+    const asset = assets[idx];
+    if (!asset) return false;
+    return matchesDeckQuickFilter({
+      asset,
+      pending: pendingMutations?.[asset.id] ?? null,
+      reviewedDecision: reviewedIds?.[asset.id] ?? null,
+      isSessionSkipped: skippedSet ? skippedSet.has(asset.id) : false,
+      filterMode,
+    });
+  };
+
+  if (delta === 0) {
+    return startIndex >= 0 && startIndex < len && matchesAt(startIndex) ? startIndex : -1;
+  }
+
+  const step = delta > 0 ? 1 : -1;
+  const maxSteps = wrap ? len - 1 : len;
+  for (let i = 1; i <= maxSteps; i += 1) {
+    let idx = startIndex + step * i;
+    if (wrap) {
+      idx = ((idx % len) + len) % len;
+    } else if (idx < 0 || idx >= len) {
+      break;
+    }
+    if (matchesAt(idx)) return idx;
+  }
+  return -1;
+}
+
+export function resolveBurstGroupRejectOthersIds(params: {
+  assets: readonly CullAsset[];
+  currentAsset: CullAsset | null | undefined;
+  pendingMutations?: Record<string, PendingMutation>;
+  reviewedIds?: Record<string, CullDecision>;
+}): {
+  totalInGroup: number;
+  otherIds: string[];
+  unrejectedOtherIds: string[];
+} {
+  const { assets, currentAsset, pendingMutations, reviewedIds } = params;
+  const groupId = currentAsset?.burstGroupId;
+  if (!currentAsset || !groupId) {
+    return { totalInGroup: 0, otherIds: [], unrejectedOtherIds: [] };
+  }
+
+  let totalInGroup = 0;
+  const otherIds: string[] = [];
+  const unrejectedOtherIds: string[] = [];
+
+  for (const asset of assets) {
+    if (asset.burstGroupId !== groupId) continue;
+    totalInGroup += 1;
+    if (asset.id === currentAsset.id) continue;
+    otherIds.push(asset.id);
+    const mark = resolveCurrentAssetMark({
+      asset,
+      pending: pendingMutations?.[asset.id] ?? null,
+      reviewedDecision: reviewedIds?.[asset.id] ?? null,
+    });
+    if (!mark.isRejected) {
+      unrejectedOtherIds.push(asset.id);
+    }
+  }
+
+  return { totalInGroup, otherIds, unrejectedOtherIds };
 }

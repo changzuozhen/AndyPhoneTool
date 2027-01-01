@@ -14,6 +14,7 @@ export type DeckFilmstripOrientation = 'auto' | 'vertical' | 'horizontal';
 export type DeckFilmstripLandscapePolicy = 'always_vertical' | 'slack_auto' | 'collapsed';
 export type DeckActionDockMode = 'full' | 'icons_only' | 'hidden';
 export type DeckHudChromeMode = 'floating' | 'docked';
+export type DeckRejectVisualMode = 'border' | 'dim' | 'stamp';
 export type DeckLayoutPresetId = 'immersive' | 'balanced' | 'professional' | 'custom';
 
 export interface DeckDisplayConfig {
@@ -21,6 +22,7 @@ export interface DeckDisplayConfig {
   hudChromeMode: DeckHudChromeMode;
   imageFit: DeckImageFitMode;
   stageWidthMode: DeckStageWidthMode;
+  rejectVisualMode: DeckRejectVisualMode;
   floatOverlaysInStage: boolean;
   topBarMode: DeckTopBarMode;
   showExifHud: boolean;
@@ -68,6 +70,12 @@ export const DECK_HUD_CHROME_LABELS: Readonly<Record<DeckHudChromeMode, string>>
   docked: '传统分栏',
 };
 
+export const DECK_REJECT_VISUAL_MODE_LABELS: Readonly<Record<DeckRejectVisualMode, string>> = {
+  border: '红框',
+  dim: '废片压暗',
+  stamp: '斜角印章',
+};
+
 export const DECK_FILMSTRIP_ORIENTATION_LABELS: Readonly<
   Record<DeckFilmstripOrientation, string>
 > = {
@@ -90,6 +98,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
+    rejectVisualMode: 'dim',
     floatOverlaysInStage: true,
     topBarMode: 'compact',
     showExifHud: false,
@@ -116,6 +125,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     hudChromeMode: 'floating',
     imageFit: 'smart',
     stageWidthMode: 'full',
+    rejectVisualMode: 'dim',
     floatOverlaysInStage: true,
     topBarMode: 'compact',
     showExifHud: false,
@@ -142,6 +152,7 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     hudChromeMode: 'floating',
     imageFit: 'contain',
     stageWidthMode: 'full',
+    rejectVisualMode: 'dim',
     floatOverlaysInStage: true,
     topBarMode: 'full',
     showExifHud: true,
@@ -205,6 +216,10 @@ function isValidHudChromeMode(value: unknown): value is DeckHudChromeMode {
   return value === 'floating' || value === 'docked';
 }
 
+function isValidRejectVisualMode(value: unknown): value is DeckRejectVisualMode {
+  return value === 'border' || value === 'dim' || value === 'stamp';
+}
+
 function matchesPresetFields(
   cfg: Omit<DeckDisplayConfig, 'presetId'>,
   preset: DeckDisplayConfig,
@@ -213,6 +228,7 @@ function matchesPresetFields(
     cfg.hudChromeMode === preset.hudChromeMode &&
     cfg.imageFit === preset.imageFit &&
     cfg.stageWidthMode === preset.stageWidthMode &&
+    cfg.rejectVisualMode === preset.rejectVisualMode &&
     cfg.floatOverlaysInStage === preset.floatOverlaysInStage &&
     cfg.topBarMode === preset.topBarMode &&
     cfg.showExifHud === preset.showExifHud &&
@@ -283,6 +299,9 @@ export function sanitizeDeckDisplayConfig(raw: unknown): DeckDisplayConfig {
     stageWidthMode: isValidStageWidthMode(obj.stageWidthMode)
       ? obj.stageWidthMode
       : defaults.stageWidthMode,
+    rejectVisualMode: isValidRejectVisualMode(obj.rejectVisualMode)
+      ? obj.rejectVisualMode
+      : defaults.rejectVisualMode,
     floatOverlaysInStage:
       typeof obj.floatOverlaysInStage === 'boolean'
         ? obj.floatOverlaysInStage

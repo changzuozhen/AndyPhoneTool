@@ -31,6 +31,7 @@ import {
   DECK_FILMSTRIP_LANDSCAPE_LABELS,
   DECK_FILMSTRIP_ORIENTATION_LABELS,
   DECK_HUD_CHROME_LABELS,
+  DECK_REJECT_VISUAL_MODE_LABELS,
   formatDeckDisplaySummary,
   type DeckActionDockMode,
   type DeckDisplayConfig,
@@ -40,6 +41,7 @@ import {
   type DeckHudChromeMode,
   type DeckImageFitMode,
   type DeckLayoutPresetId,
+  type DeckRejectVisualMode,
   type DeckStageWidthMode,
   type DeckTopBarMode,
 } from '@/lib/photo-cull/deckDisplayModel';
@@ -90,6 +92,12 @@ const IMAGE_FIT_OPTIONS: { value: DeckImageFitMode; label: string }[] = [
 const STAGE_WIDTH_OPTIONS: { value: DeckStageWidthMode; label: string }[] = [
   { value: 'full', label: '贴边全宽' },
   { value: 'framed', label: '居中画框' },
+];
+
+const REJECT_VISUAL_OPTIONS: { value: DeckRejectVisualMode; label: string }[] = [
+  { value: 'border', label: DECK_REJECT_VISUAL_MODE_LABELS.border },
+  { value: 'dim', label: DECK_REJECT_VISUAL_MODE_LABELS.dim },
+  { value: 'stamp', label: DECK_REJECT_VISUAL_MODE_LABELS.stamp },
 ];
 
 const TOP_BAR_OPTIONS: { value: DeckTopBarMode; label: string }[] = [
@@ -572,6 +580,17 @@ export function DeckDisplaySheet({
                 value={config.stageWidthMode}
                 options={STAGE_WIDTH_OPTIONS}
                 onSelect={(stageWidthMode) => onPatchConfig({ stageWidthMode })}
+              />
+              <SegmentedRow
+                label="已淘汰视觉"
+                value={config.rejectVisualMode}
+                options={REJECT_VISUAL_OPTIONS}
+                onSelect={(rejectVisualMode) => onPatchConfig({ rejectVisualMode })}
+                hint={
+                  isNasMode
+                    ? '区分「1★ 淘汰」照片的卡片提示强度，默认废片压暗。'
+                    : '区分「待删」照片的卡片提示强度，默认废片压暗。'
+                }
               />
               <View style={styles.switchCard}>
                 <SwitchRow
