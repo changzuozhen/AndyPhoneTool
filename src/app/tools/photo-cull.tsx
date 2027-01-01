@@ -178,7 +178,8 @@ import {
 import {
   configureCullImageCachesOnce,
   createSlidingWindowPrefetchController,
-  measureQuickImageCacheUsage,
+  getCachedQuickImageCacheUsage,
+  measureQuickImageCacheUsageAsync,
   type QuickImageCacheUsage,
   type SlidingWindowPrefetchController,
 } from '@/lib/photo-cull/imageCacheManager';
@@ -438,10 +439,22 @@ export default function PhotoCullScreen() {
   const { enabled: floatingDebugEnabled } = useFloatingDebugPreferences();
   const [storagePolicy, setStoragePolicy] = useState(() => getCachedStorageCachePolicy());
   const [quickCacheUsage, setQuickCacheUsage] = useState<QuickImageCacheUsage>(() =>
-    measureQuickImageCacheUsage(),
+    getCachedQuickImageCacheUsage(),
   );
-  const refreshQuickCacheUsage = useCallback(() => {
-    setQuickCacheUsage(measureQuickImageCacheUsage());
+  const refreshQuickCacheUsage = useCallback((options?: { force?: boolean }) => {
+    void measureQuickImageCacheUsageAsync({
+      force: options?.force,
+      maxAgeMs: 15_000,
+    }).then((usage) => {
+      setQuickCacheUsage((prev) =>
+        prev.totalBytes === usage.totalBytes &&
+        prev.totalFiles === usage.totalFiles &&
+        prev.duplicateImgCount === usage.duplicateImgCount &&
+        prev.orphanTmpCount === usage.orphanTmpCount
+          ? prev
+          : usage,
+      );
+    });
   }, []);
   const [source, setSource] = useState<PhotoSourceKind>('demo');
   const sourceRef = useRef<PhotoSourceKind>(source);
@@ -4103,7 +4116,7 @@ export default function PhotoCullScreen() {
       setLogoutModalOpen(false);
       setNasModalOpen(false);
       setViewMode((prev) => (prev === 'home' ? prev : 'home'));
-      refreshQuickCacheUsage();
+      refreshQuickCacheUsage({ force: true });
       setCommitNotice('已安全退出 NAS 会话并清理本地图片缓存（账号密码已保留）');
     } finally {
       setLogoutBusy(false);

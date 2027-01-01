@@ -19,6 +19,13 @@ import {
   type NormalizedPhotoMetadata,
   type SynologyItemMetadataRaw,
 } from './photoMetadata';
+import {
+  FALLBACK_SYNOLOGY_ADDITIONAL,
+  FULL_SYNOLOGY_ADDITIONAL,
+  buildSynologyMetadataInFlightKey,
+  sharedSynologyMetadataCapabilityCache,
+  shouldDowngradeSynologyAdditionalOnError120,
+} from './synologyMetadataStrategy';
 import type { CullAsset, SynologyPhotosSpace } from './types';
 
 export interface FetchAssetRichMetadataOptions {
@@ -29,9 +36,7 @@ export interface FetchAssetRichMetadataOptions {
   albumPassphrase?: string;
 }
 
-const FULL_SYNOLOGY_ADDITIONAL =
-  '["resolution","rating","exif","gps","address","video_meta","orientation"]';
-const FALLBACK_SYNOLOGY_ADDITIONAL = '["resolution","exif","gps"]';
+const synologyMetadataInFlight = new Map<string, Promise<NormalizedPhotoMetadata>>();
 
 function getMediaLibSafe(): typeof MediaLibraryTypes | null {
   if (Platform.OS === 'web') return null;
@@ -231,6 +236,18 @@ async function fetchSynologyRichMetadata(
   const space = resolveSynologySpace(asset, options.nasSpace);
   const api = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
   const cleanPassphrase = options.albumPassphrase?.trim();
+  const hasPassphrase = Boolean(cleanPassphrase);
+
+  const inFlightKey = buildSynologyMetadataInFlightKey({
+    baseUrl,
+    api,
+    itemId: primaryId,
+    hasPassphrase,
+  });
+  const existingInFlight = synologyMetadataInFlight.get(inFlightKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
 
   const buildParams = (additional: string, includePassphrase: boolean): Record<string, string> => {
     const params: Record<string, string> = {
@@ -247,53 +264,69 @@ async function fetchSynologyRichMetadata(
     return params;
   };
 
-  try {
-    let includePassphrase = Boolean(cleanPassphrase);
-    let resp = await postSynologyForm<SynoItemGetResponse>(
-      baseUrl,
-      '/webapi/entry.cgi',
-      buildParams(FULL_SYNOLOGY_ADDITIONAL, includePassphrase),
-    );
+  const task = (async (): Promise<NormalizedPhotoMetadata> => {
+    try {
+      let includePassphrase = hasPassphrase;
+      const initialMode = sharedSynologyMetadataCapabilityCache.getMode(baseUrl, api);
+      const initialAdditional =
+        initialMode === 'fallback' ? FALLBACK_SYNOLOGY_ADDITIONAL : FULL_SYNOLOGY_ADDITIONAL;
 
-    if (!resp.success && resp.error?.code === 120) {
-      const detail = extractSynologyErrorReason(resp.error?.errors);
-      if (detail?.name === 'passphrase' && includePassphrase) {
-        includePassphrase = false;
-        resp = await postSynologyForm<SynoItemGetResponse>(
-          baseUrl,
-          '/webapi/entry.cgi',
-          buildParams(FULL_SYNOLOGY_ADDITIONAL, false),
-        );
+      let resp = await postSynologyForm<SynoItemGetResponse>(
+        baseUrl,
+        '/webapi/entry.cgi',
+        buildParams(initialAdditional, includePassphrase),
+      );
+
+      if (!resp.success && resp.error?.code === 120) {
+        const detail = extractSynologyErrorReason(resp.error?.errors);
+        if (detail?.name === 'passphrase' && includePassphrase) {
+          includePassphrase = false;
+          resp = await postSynologyForm<SynoItemGetResponse>(
+            baseUrl,
+            '/webapi/entry.cgi',
+            buildParams(initialAdditional, false),
+          );
+        }
       }
-    }
 
-    if (!resp.success && resp.error?.code === 120) {
-      const detail = extractSynologyErrorReason(resp.error?.errors);
-      if (!detail?.name || detail.name === 'additional') {
-        resp = await postSynologyForm<SynoItemGetResponse>(
-          baseUrl,
-          '/webapi/entry.cgi',
-          buildParams(FALLBACK_SYNOLOGY_ADDITIONAL, includePassphrase),
-        );
+      if (!resp.success && initialMode === 'full') {
+        const detail = extractSynologyErrorReason(resp.error?.errors);
+        if (shouldDowngradeSynologyAdditionalOnError120(resp.error?.code, detail?.name)) {
+          const fallbackResp = await postSynologyForm<SynoItemGetResponse>(
+            baseUrl,
+            '/webapi/entry.cgi',
+            buildParams(FALLBACK_SYNOLOGY_ADDITIONAL, includePassphrase),
+          );
+          if (fallbackResp.success) {
+            // 仅在降级请求确实成功时按 (baseUrl, api) 持久化缓存，避免瞬时异常误锁降级态
+            sharedSynologyMetadataCapabilityCache.markFallback(baseUrl, api);
+          }
+          resp = fallbackResp;
+        }
       }
-    }
 
-    if (!resp.success) {
+      if (!resp.success) {
+        return buildInstantAssetMetadata(asset);
+      }
+
+      const additional = resp.data?.list?.[0]?.additional ?? null;
+      if (!additional) {
+        return buildInstantAssetMetadata(asset);
+      }
+
+      return normalizePhotoMetadata({
+        asset,
+        synologyAdditional: additional,
+      });
+    } catch {
       return buildInstantAssetMetadata(asset);
+    } finally {
+      synologyMetadataInFlight.delete(inFlightKey);
     }
+  })();
 
-    const additional = resp.data?.list?.[0]?.additional ?? null;
-    if (!additional) {
-      return buildInstantAssetMetadata(asset);
-    }
-
-    return normalizePhotoMetadata({
-      asset,
-      synologyAdditional: additional,
-    });
-  } catch {
-    return buildInstantAssetMetadata(asset);
-  }
+  synologyMetadataInFlight.set(inFlightKey, task);
+  return task;
 }
 
 export async function fetchAssetRichMetadata(

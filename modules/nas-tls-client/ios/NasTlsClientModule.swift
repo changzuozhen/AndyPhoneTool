@@ -508,6 +508,124 @@ public final class NasTlsClientModule: Module {
       nil
     }
 
+    AsyncFunction("scanImageCachesAsync") { (options: [String: Any]?, promise: Promise) in
+      let includeEntries = (options?["includeEntries"] as? Bool) ?? false
+      let tlsOnly = (options?["tlsOnly"] as? Bool) ?? false
+      DispatchQueue.global(qos: .utility).async {
+        let fm = FileManager.default
+        guard let cachesRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+          promise.resolve([
+            "totalBytes": 0,
+            "totalFiles": 0,
+            "tlsBytes": 0,
+            "engineBytes": 0,
+            "orphanTmpCount": 0,
+            "duplicateImgCount": 0,
+          ])
+          return
+        }
+
+        let specs: [(name: String, bucketId: String)] = tlsOnly
+          ? [("nas-tls-cache", "image_cache_tls")]
+          : [
+              ("nas-tls-cache", "image_cache_tls"),
+              ("com.hackemist.SDImageCache", "image_cache_engine"),
+              ("image_manager_disk_cache", "image_cache_engine"),
+            ]
+
+        let keys: [URLResourceKey] = [
+          .isRegularFileKey,
+          .isDirectoryKey,
+          .fileSizeKey,
+          .contentModificationDateKey,
+        ]
+
+        var tlsBytes: Int64 = 0
+        var engineBytes: Int64 = 0
+        var totalFiles = 0
+        var orphanTmpCount = 0
+        var duplicateImgCount = 0
+        var entries: [[String: Any]] = []
+
+        for spec in specs {
+          let rootURL = cachesRoot.appendingPathComponent(spec.name, isDirectory: true)
+          var isDir: ObjCBool = false
+          guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
+            continue
+          }
+          let basePath = rootURL.path
+          let baseDepth = rootURL.pathComponents.count
+          guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+          ) else {
+            continue
+          }
+
+          for case let fileURL as URL in enumerator {
+            let depth = fileURL.pathComponents.count - baseDepth
+            if depth > 5 {
+              enumerator.skipDescendants()
+              continue
+            }
+            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+              values.isRegularFile == true
+            else {
+              continue
+            }
+
+            let name = fileURL.lastPathComponent
+            let lowerName = name.lowercased()
+            let sizeBytes = Int64(max(0, values.fileSize ?? 0))
+            let modifiedMs = Int64(((values.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000)
+            let isOrphanTmp = lowerName.hasSuffix(".tmp") || lowerName.hasSuffix(".part")
+            let isDuplicateLocalImg = spec.bucketId == "image_cache_engine" && lowerName.hasSuffix(".img")
+
+            totalFiles += 1
+            if spec.bucketId == "image_cache_tls" {
+              tlsBytes += sizeBytes
+            } else {
+              engineBytes += sizeBytes
+            }
+            if isOrphanTmp { orphanTmpCount += 1 }
+            if isDuplicateLocalImg { duplicateImgCount += 1 }
+
+            if includeEntries {
+              let fullPath = fileURL.path
+              let suffix = fullPath.hasPrefix(basePath)
+                ? String(fullPath.dropFirst(basePath.count))
+                : "/\(name)"
+              let cleanSuffix = suffix.hasPrefix("/") ? String(suffix.dropFirst()) : suffix
+              entries.append([
+                "uri": fileURL.absoluteString,
+                "name": name,
+                "relativePath": "cache/\(spec.name)/\(cleanSuffix)",
+                "bucketId": spec.bucketId,
+                "sizeBytes": sizeBytes,
+                "modifiedAt": modifiedMs,
+                "isOrphanTmp": isOrphanTmp,
+                "isDuplicateLocalImg": isDuplicateLocalImg,
+              ])
+            }
+          }
+        }
+
+        var result: [String: Any] = [
+          "totalBytes": tlsBytes + engineBytes,
+          "totalFiles": totalFiles,
+          "tlsBytes": tlsBytes,
+          "engineBytes": engineBytes,
+          "orphanTmpCount": orphanTmpCount,
+          "duplicateImgCount": duplicateImgCount,
+        ]
+        if includeEntries {
+          result["entries"] = entries
+        }
+        promise.resolve(result)
+      }
+    }
+
     AsyncFunction("launchAppPackageAsync") { (_: String) -> Bool in
       false
     }

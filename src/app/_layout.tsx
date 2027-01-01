@@ -16,7 +16,8 @@ import {
   logLifecycleEvent,
   logNavEvent,
 } from '@/lib/diagnostics/appLogger';
-import { enforceImageCacheQuota } from '@/lib/photo-cull/imageCacheManager';
+import { hydratePerfMonitorPreferences } from '@/lib/diagnostics/perfMonitorPrefs';
+import { enforceImageCacheQuotaAsync } from '@/lib/photo-cull/imageCacheManager';
 import {
   getCachedStorageCachePolicy,
   loadStorageCachePolicy,
@@ -59,6 +60,7 @@ function AppDiagnosticsObserver() {
   useEffect(() => {
     initDebugBridge();
     void loadStorageCachePolicy();
+    void hydratePerfMonitorPreferences();
   }, []);
 
   useEffect(() => {
@@ -91,15 +93,15 @@ function AppDiagnosticsObserver() {
       if (nextState === 'background') {
         try {
           if (getCachedStorageCachePolicy().autoEnforceOnBackground) {
-            enforceImageCacheQuota();
+            void enforceImageCacheQuotaAsync();
           }
         } catch {
           // 后台缓存配额裁剪异常不阻塞生命周期
         }
-      }
-      if (nextState === 'background' || nextState === 'inactive') {
         flushAppLogsSync();
         void persistLatestDebugSnapshot();
+      } else if (nextState === 'inactive') {
+        flushAppLogsSync();
       }
     });
     return () => sub.remove();

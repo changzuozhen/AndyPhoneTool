@@ -8,8 +8,10 @@ public class DeviceTelemetryModule: Module {
       true
     }
 
-    AsyncFunction("getSnapshotAsync") {
-      DeviceTelemetryCollector.collect()
+    AsyncFunction("getSnapshotAsync") { (promise: Promise) in
+      DeviceTelemetryCollector.collectAsync { snapshot in
+        promise.resolve(snapshot)
+      }
     }
   }
 }

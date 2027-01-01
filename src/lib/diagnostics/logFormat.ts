@@ -306,6 +306,8 @@ export class LogRingBuffer {
   private readonly dedupeWindowMs: number;
   private items: AppLogEntry[] = [];
   private seq = 0;
+  private errorCount = 0;
+  private warnCount = 0;
 
   constructor(capacity = 600, dedupeWindowMs = 3000) {
     this.capacity = Math.max(10, Math.floor(capacity));
@@ -358,8 +360,14 @@ export class LogRingBuffer {
     };
 
     this.items.push(entry);
+    if (entry.level === 'error') this.errorCount += 1;
+    else if (entry.level === 'warn') this.warnCount += 1;
     if (this.items.length > this.capacity) {
-      this.items.splice(0, this.items.length - this.capacity);
+      const removed = this.items.splice(0, this.items.length - this.capacity);
+      for (const old of removed) {
+        if (old.level === 'error') this.errorCount = Math.max(0, this.errorCount - 1);
+        else if (old.level === 'warn') this.warnCount = Math.max(0, this.warnCount - 1);
+      }
     }
     return { entry, folded: false };
   }
@@ -368,8 +376,18 @@ export class LogRingBuffer {
     return [...this.items];
   }
 
+  getStats(): { total: number; errorCount: number; warnCount: number } {
+    return {
+      total: this.items.length,
+      errorCount: this.errorCount,
+      warnCount: this.warnCount,
+    };
+  }
+
   clear(): void {
     this.items = [];
+    this.errorCount = 0;
+    this.warnCount = 0;
   }
 
   size(): number {

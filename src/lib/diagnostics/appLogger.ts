@@ -276,14 +276,7 @@ export function getMemoryLogEntries(): AppLogEntry[] {
 }
 
 export function getLogStats(): { total: number; errorCount: number; warnCount: number } {
-  const all = ringBuffer.getAll();
-  let errorCount = 0;
-  let warnCount = 0;
-  for (const it of all) {
-    if (it.level === 'error') errorCount += 1;
-    else if (it.level === 'warn') warnCount += 1;
-  }
-  return { total: all.length, errorCount, warnCount };
+  return ringBuffer.getStats();
 }
 
 export function subscribeAppLogs(listener: () => void): () => void {

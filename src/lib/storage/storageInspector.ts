@@ -43,8 +43,9 @@ import {
 } from '@/lib/photo-cull/faceIndexStore';
 import {
   configureCullImageCaches,
-  enforceImageCacheQuota,
+  enforceImageCacheQuotaAsync,
   setActiveImageCacheQuotaMb,
+  setCachedQuickImageCacheUsage,
 } from '@/lib/photo-cull/imageCacheManager';
 import { loadNasConfig, saveNasConfig } from '@/lib/synology/nasKeychain';
 import {
@@ -753,6 +754,16 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
     buckets.image_cache_tls.bytes + buckets.image_cache_engine.bytes;
   const totalImageCacheFiles =
     buckets.image_cache_tls.fileCount + buckets.image_cache_engine.fileCount;
+  setCachedQuickImageCacheUsage({
+    totalBytes: totalImageCacheBytes,
+    totalFiles: totalImageCacheFiles,
+    tlsBytes: buckets.image_cache_tls.bytes,
+    engineBytes: buckets.image_cache_engine.bytes,
+    orphanTmpCount:
+      buckets.image_cache_tls.orphanTmpCount + buckets.image_cache_engine.orphanTmpCount,
+    duplicateImgCount:
+      buckets.image_cache_tls.duplicateImgCount + buckets.image_cache_engine.duplicateImgCount,
+  });
   const reclaimableL1Bytes =
     totalImageCacheBytes +
     buckets.face_detect_cache.bytes +
@@ -1168,7 +1179,7 @@ export async function executeStorageCleanup(
   const notes: string[] = [];
 
   if (request.tier === 'prune_quota') {
-    const pruneResult = enforceImageCacheQuota({
+    const pruneResult = await enforceImageCacheQuotaAsync({
       maxImageCacheMb: beforeSnapshot.policy.maxImageCacheMb,
       protectedFileUris: request.protectedFileUris,
       forceToTarget: true,

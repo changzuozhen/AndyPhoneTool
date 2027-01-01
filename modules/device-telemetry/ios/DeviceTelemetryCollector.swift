@@ -4,59 +4,99 @@ import UIKit
 import os
 
 enum DeviceTelemetryCollector {
-  static func collect() -> [String: Any] {
+  private static let collectorQueue = DispatchQueue(
+    label: "com.andyphonetool.device-telemetry",
+    qos: .utility
+  )
+  private static let stateLock = NSLock()
+  private static let cachedModelId: String = readMachineIdentifier()
+  private static var cachedUserInterfaceIdiom: String?
+  private static var cachedScreenMetrics: ScreenMetrics?
+
+  private struct ScreenMetrics {
+    let widthPx: Int?
+    let heightPx: Int?
+    let scale: Double?
+    let maxFps: Int?
+  }
+
+  static func collectAsync(completion: @escaping ([String: Any]) -> Void) {
     let processInfo = ProcessInfo.processInfo
-    let mem = collectMemory()
-    let storage = collectStorage()
-    let screen = collectScreenMetrics()
-    let network = collectNetworkInterfaces()
     let isIosAppOnMac = processInfo.isiOSAppOnMac
     #if targetEnvironment(macCatalyst)
     let isMacCatalyst = true
     #else
     let isMacCatalyst = false
     #endif
-    let userInterfaceIdiom = resolveUserInterfaceIdiom(
-      isIosAppOnMac: isIosAppOnMac,
-      isMacCatalyst: isMacCatalyst
-    )
 
-    var result: [String: Any] = [
-      "platform": "ios",
-      "timestamp": Int64(Date().timeIntervalSince1970 * 1000),
-      "deviceModelId": machineIdentifier(),
-      "socManufacturer": "Apple",
-      "cpuCount": processInfo.processorCount,
-      "activeCpuCount": processInfo.activeProcessorCount,
-      "cpuFrequenciesKhz": [Int](),
-      "memoryTotalBytes": Int64(processInfo.physicalMemory),
-      "thermalState": thermalStateLabel(processInfo.thermalState),
-      "isIosAppOnMac": isIosAppOnMac,
-      "isMacCatalyst": isMacCatalyst,
-      "userInterfaceIdiom": userInterfaceIdiom,
-      "vpnActive": network.vpnActive,
-      "interfaces": network.items,
-    ]
+    collectorQueue.async {
+      let mem = collectMemory()
+      let storage = collectStorage()
+      let network = collectNetworkInterfaces()
 
-    if let used = mem.usedBytes { result["memoryUsedBytes"] = used }
-    if let available = mem.availableBytes { result["memoryAvailableBytes"] = available }
-    if let active = mem.activeBytes { result["memoryActiveBytes"] = active }
-    if let wired = mem.wiredBytes { result["memoryWiredBytes"] = wired }
-    if let compressed = mem.compressedBytes { result["memoryCompressedBytes"] = compressed }
-    if let appAvail = mem.appAvailableBytes { result["appAvailableMemoryBytes"] = appAvail }
+      let finish: (String, ScreenMetrics) -> Void = { idiom, screen in
+        var result: [String: Any] = [
+          "platform": "ios",
+          "timestamp": Int64(Date().timeIntervalSince1970 * 1000),
+          "deviceModelId": cachedModelId,
+          "socManufacturer": "Apple",
+          "cpuCount": processInfo.processorCount,
+          "activeCpuCount": processInfo.activeProcessorCount,
+          "cpuFrequenciesKhz": [Int](),
+          "memoryTotalBytes": Int64(processInfo.physicalMemory),
+          "thermalState": thermalStateLabel(processInfo.thermalState),
+          "isIosAppOnMac": isIosAppOnMac,
+          "isMacCatalyst": isMacCatalyst,
+          "userInterfaceIdiom": idiom,
+          "vpnActive": network.vpnActive,
+          "interfaces": network.items,
+        ]
 
-    if let totalStorage = storage.totalBytes { result["storageTotalBytes"] = totalStorage }
-    if let availStorage = storage.availableBytes { result["storageAvailableBytes"] = availStorage }
+        if let used = mem.usedBytes { result["memoryUsedBytes"] = used }
+        if let available = mem.availableBytes { result["memoryAvailableBytes"] = available }
+        if let active = mem.activeBytes { result["memoryActiveBytes"] = active }
+        if let wired = mem.wiredBytes { result["memoryWiredBytes"] = wired }
+        if let compressed = mem.compressedBytes { result["memoryCompressedBytes"] = compressed }
+        if let appAvail = mem.appAvailableBytes { result["appAvailableMemoryBytes"] = appAvail }
 
-    if let w = screen.widthPx { result["screenWidthPx"] = w }
-    if let h = screen.heightPx { result["screenHeightPx"] = h }
-    if let scale = screen.scale { result["screenScale"] = scale }
-    if let fps = screen.maxFps { result["maxRefreshRateHz"] = fps }
+        if let totalStorage = storage.totalBytes { result["storageTotalBytes"] = totalStorage }
+        if let availStorage = storage.availableBytes { result["storageAvailableBytes"] = availStorage }
 
-    return result
+        if let w = screen.widthPx { result["screenWidthPx"] = w }
+        if let h = screen.heightPx { result["screenHeightPx"] = h }
+        if let scale = screen.scale { result["screenScale"] = scale }
+        if let fps = screen.maxFps { result["maxRefreshRateHz"] = fps }
+
+        completion(result)
+      }
+
+      stateLock.lock()
+      let cachedIdiom = cachedUserInterfaceIdiom
+      let cachedScreen = cachedScreenMetrics
+      stateLock.unlock()
+
+      if let cachedIdiom, let cachedScreen {
+        // 首次主线程异步采样后不再阻塞等待主线程，避免与 UI 渲染抢占
+        finish(cachedIdiom, cachedScreen)
+        return
+      }
+
+      DispatchQueue.main.async {
+        let idiom = readUserInterfaceIdiomOnMain(
+          isIosAppOnMac: isIosAppOnMac,
+          isMacCatalyst: isMacCatalyst
+        )
+        let screen = readScreenMetricsOnMain()
+        stateLock.lock()
+        cachedUserInterfaceIdiom = idiom
+        cachedScreenMetrics = screen
+        stateLock.unlock()
+        finish(idiom, screen)
+      }
+    }
   }
 
-  private static func machineIdentifier() -> String {
+  private static func readMachineIdentifier() -> String {
     var systemInfo = utsname()
     uname(&systemInfo)
     let mirror = Mirror(reflecting: systemInfo.machine)
@@ -152,61 +192,43 @@ enum DeviceTelemetryCollector {
     }
   }
 
-  private static func resolveUserInterfaceIdiom(
+  private static func readUserInterfaceIdiomOnMain(
     isIosAppOnMac: Bool,
     isMacCatalyst: Bool
   ) -> String {
     if isIosAppOnMac || isMacCatalyst {
       return "mac"
     }
-    let block: () -> String = {
-      switch UIDevice.current.userInterfaceIdiom {
-      case .pad:
-        return "pad"
-      case .phone:
-        return "phone"
-      default:
-        return "unknown"
-      }
+    switch UIDevice.current.userInterfaceIdiom {
+    case .pad:
+      return "pad"
+    case .phone:
+      return "phone"
+    default:
+      return "unknown"
     }
-    if Thread.isMainThread {
-      return block()
-    }
-    return DispatchQueue.main.sync(execute: block)
   }
 
-  private static func collectScreenMetrics() -> (
-    widthPx: Int?,
-    heightPx: Int?,
-    scale: Double?,
-    maxFps: Int?
-  ) {
-    let block: () -> (Int?, Int?, Double?, Int?) = {
-      guard let screen = UIApplication.shared.connectedScenes
-        .compactMap({ $0 as? UIWindowScene })
-        .first?.screen else {
-        return (nil, nil, nil, nil)
-      }
-      let nativeBounds = screen.nativeBounds
-      let widthPx = nativeBounds.width.isFinite && nativeBounds.width > 0
-        ? Int(nativeBounds.width)
-        : nil
-      let heightPx = nativeBounds.height.isFinite && nativeBounds.height > 0
-        ? Int(nativeBounds.height)
-        : nil
-      let scale = screen.scale.isFinite && screen.scale > 0
-        ? Double(screen.scale)
-        : nil
-      let maxFps = screen.maximumFramesPerSecond > 0
-        ? screen.maximumFramesPerSecond
-        : nil
-      return (widthPx, heightPx, scale, maxFps)
+  private static func readScreenMetricsOnMain() -> ScreenMetrics {
+    guard let screen = UIApplication.shared.connectedScenes
+      .compactMap({ $0 as? UIWindowScene })
+      .first?.screen else {
+      return ScreenMetrics(widthPx: nil, heightPx: nil, scale: nil, maxFps: nil)
     }
-
-    if Thread.isMainThread {
-      return block()
-    }
-    return DispatchQueue.main.sync(execute: block)
+    let nativeBounds = screen.nativeBounds
+    let widthPx = nativeBounds.width.isFinite && nativeBounds.width > 0
+      ? Int(nativeBounds.width)
+      : nil
+    let heightPx = nativeBounds.height.isFinite && nativeBounds.height > 0
+      ? Int(nativeBounds.height)
+      : nil
+    let scale = screen.scale.isFinite && screen.scale > 0
+      ? Double(screen.scale)
+      : nil
+    let maxFps = screen.maximumFramesPerSecond > 0
+      ? screen.maximumFramesPerSecond
+      : nil
+    return ScreenMetrics(widthPx: widthPx, heightPx: heightPx, scale: scale, maxFps: maxFps)
   }
 
   private final class InterfaceBuilder {

@@ -50,6 +50,12 @@ import {
   snapPillToHorizontalEdge,
 } from '@/lib/diagnostics/floatingPillMath';
 import {
+  setAllPerfMonitorsEnabled,
+  updatePerfMonitorPreferences,
+  usePerfMonitorPreferences,
+} from '@/lib/diagnostics/perfMonitorPrefs';
+import { countEnabledPerfMonitors } from '@/lib/diagnostics/perfMonitorModel';
+import {
   getLiveDebugBridgeState,
   subscribeLiveDebugBridge,
 } from '@/lib/diagnostics/liveDebugClient';
@@ -96,6 +102,8 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
   const insets = useSafeAreaInsets();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const prefs = useFloatingDebugPreferences();
+  const perfPrefs = usePerfMonitorPreferences();
+  const enabledPerfCount = countEnabledPerfMonitors(perfPrefs);
   const provenance = useMemo(() => getRuntimeBuildProvenance(), []);
 
   // iOS fullScreenModal 路由（如 photo-cull）下由页面内宿主机承载，避免被原生 Modal 遮挡
@@ -172,7 +180,22 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
 
   useEffect(() => {
     const syncLogs = () => {
-      setLogStats(getLogStats());
+      const nextStats = getLogStats();
+      setLogStats((prev) => {
+        if (!drawerOpen) {
+          // 抽屉收起时浮球只展示告警/错误角标，普通 INFO 日志不触发重渲染
+          if (prev.errorCount === nextStats.errorCount && prev.warnCount === nextStats.warnCount) {
+            return prev;
+          }
+        } else if (
+          prev.total === nextStats.total &&
+          prev.errorCount === nextStats.errorCount &&
+          prev.warnCount === nextStats.warnCount
+        ) {
+          return prev;
+        }
+        return nextStats;
+      });
       if (drawerOpen) {
         setEntries(getMemoryLogEntries());
       }
@@ -604,6 +627,44 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         </Text>
                       </Pressable>
                     ))}
+                  </ScrollView>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.chipRow}
+                  >
+                    <Pressable
+                      onPress={() => void updatePerfMonitorPreferences({ liveFpsEnabled: !perfPrefs.liveFpsEnabled })}
+                      style={[styles.chip, perfPrefs.liveFpsEnabled && styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, perfPrefs.liveFpsEnabled && styles.chipTextActive]}>
+                        FPS {perfPrefs.liveFpsEnabled ? '开' : '关'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void updatePerfMonitorPreferences({ liveSensorsEnabled: !perfPrefs.liveSensorsEnabled })}
+                      style={[styles.chip, perfPrefs.liveSensorsEnabled && styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, perfPrefs.liveSensorsEnabled && styles.chipTextActive]}>
+                        传感器 {perfPrefs.liveSensorsEnabled ? '开' : '关'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void updatePerfMonitorPreferences({ telemetryPollingEnabled: !perfPrefs.telemetryPollingEnabled })}
+                      style={[styles.chip, perfPrefs.telemetryPollingEnabled && styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, perfPrefs.telemetryPollingEnabled && styles.chipTextActive]}>
+                        定时轮询 {perfPrefs.telemetryPollingEnabled ? '开' : '关'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void setAllPerfMonitorsEnabled(enabledPerfCount === 0)}
+                      style={[styles.chip, enabledPerfCount > 0 && styles.chipDangerActive]}
+                    >
+                      <Text style={[styles.chipText, enabledPerfCount > 0 && styles.chipTextActive]}>
+                        {enabledPerfCount > 0 ? `全关 (${enabledPerfCount}/3)` : '全开监控'}
+                      </Text>
+                    </Pressable>
                   </ScrollView>
                 </View>
 

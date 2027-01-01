@@ -5,6 +5,12 @@ import {
   PhotoMetadataLruCache,
   type MetadataAssetSummary,
 } from '../src/lib/photo-cull/photoMetadata.ts';
+import {
+  buildSynologyMetadataEndpointKey,
+  buildSynologyMetadataInFlightKey,
+  createSynologyMetadataCapabilityCache,
+  shouldDowngradeSynologyAdditionalOnError120,
+} from '../src/lib/photo-cull/synologyMetadataStrategy.ts';
 
 function makeAsset(overrides?: Partial<MetadataAssetSummary>): MetadataAssetSummary {
   return {
@@ -341,4 +347,45 @@ test('PhotoMetadataLruCache enforces capacity and evicts least-recently-used ent
   assert.equal(cache.size, 1);
   cache.clear();
   assert.equal(cache.size, 0);
+});
+
+test('synologyMetadataStrategy caches DSM 120 fallback per endpoint and API independently', () => {
+  const cap = createSynologyMetadataCapabilityCache();
+  assert.equal(cap.getMode('https://nas.example:5001/', 'SYNO.Foto.Browse.Item'), 'full');
+  assert.equal(cap.getMode('https://nas.example:5001', 'SYNO.FotoTeam.Browse.Item'), 'full');
+
+  cap.markFallback('https://nas.example:5001/', 'SYNO.Foto.Browse.Item');
+  assert.equal(cap.getMode('https://nas.example:5001', 'SYNO.Foto.Browse.Item'), 'fallback');
+  assert.equal(cap.getMode('https://NAS.EXAMPLE:5001', 'SYNO.Foto.Browse.Item'), 'fallback');
+  assert.equal(cap.getMode('https://nas.example:5001', 'SYNO.FotoTeam.Browse.Item'), 'full');
+  assert.equal(cap.getMode('https://other.example:5001', 'SYNO.Foto.Browse.Item'), 'full');
+  assert.equal(cap.size(), 1);
+
+  assert.equal(shouldDowngradeSynologyAdditionalOnError120(120, 'additional'), true);
+  assert.equal(shouldDowngradeSynologyAdditionalOnError120(120, undefined), true);
+  assert.equal(shouldDowngradeSynologyAdditionalOnError120(120, 'passphrase'), false);
+  assert.equal(shouldDowngradeSynologyAdditionalOnError120(119, 'additional'), false);
+
+  assert.equal(
+    buildSynologyMetadataEndpointKey('https://nas.example:5001///', 'SYNO.Foto.Browse.Item'),
+    buildSynologyMetadataEndpointKey('https://nas.example:5001', 'SYNO.Foto.Browse.Item'),
+  );
+  assert.notEqual(
+    buildSynologyMetadataInFlightKey({
+      baseUrl: 'https://nas.example:5001',
+      api: 'SYNO.Foto.Browse.Item',
+      itemId: 70943,
+      hasPassphrase: false,
+    }),
+    buildSynologyMetadataInFlightKey({
+      baseUrl: 'https://nas.example:5001',
+      api: 'SYNO.Foto.Browse.Item',
+      itemId: 70943,
+      hasPassphrase: true,
+    }),
+  );
+
+  cap.clear();
+  assert.equal(cap.size(), 0);
+  assert.equal(cap.getMode('https://nas.example:5001', 'SYNO.Foto.Browse.Item'), 'full');
 });

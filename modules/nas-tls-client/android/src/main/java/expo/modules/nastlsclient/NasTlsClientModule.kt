@@ -164,6 +164,100 @@ class NasTlsClientModule : Module() {
         true
       }.getOrDefault(false)
     }
+
+    AsyncFunction("scanImageCachesAsync") { options: Map<String, Any?>? ->
+      handleScanImageCaches(options)
+    }
+  }
+
+  private fun handleScanImageCaches(options: Map<String, Any?>?): Map<String, Any?> {
+    val includeEntries = options?.get("includeEntries") as? Boolean ?: false
+    val tlsOnly = options?.get("tlsOnly") as? Boolean ?: false
+    val ctx = appContext.reactContext
+    val cacheRoot = ctx?.cacheDir ?: return mapOf(
+      "totalBytes" to 0L,
+      "totalFiles" to 0,
+      "tlsBytes" to 0L,
+      "engineBytes" to 0L,
+      "orphanTmpCount" to 0,
+      "duplicateImgCount" to 0,
+    )
+
+    val specs = if (tlsOnly) {
+      listOf("nas-tls-cache" to "image_cache_tls")
+    } else {
+      listOf(
+        "nas-tls-cache" to "image_cache_tls",
+        "com.hackemist.SDImageCache" to "image_cache_engine",
+        "image_manager_disk_cache" to "image_cache_engine",
+      )
+    }
+
+    var tlsBytes = 0L
+    var engineBytes = 0L
+    var totalFiles = 0
+    var orphanTmpCount = 0
+    var duplicateImgCount = 0
+    val entries = if (includeEntries) mutableListOf<Map<String, Any?>>() else null
+
+    fun walk(dir: File, rootDir: File, dirName: String, bucketId: String, depth: Int) {
+      if (depth > 4 || !dir.exists() || !dir.isDirectory) return
+      val children = dir.listFiles() ?: return
+      for (child in children) {
+        if (child.isDirectory) {
+          walk(child, rootDir, dirName, bucketId, depth + 1)
+        } else if (child.isFile) {
+          val name = child.name
+          val lower = name.lowercase()
+          val sizeBytes = child.length().coerceAtLeast(0L)
+          val modifiedAt = child.lastModified().coerceAtLeast(0L)
+          val isOrphanTmp = lower.endsWith(".tmp") || lower.endsWith(".part")
+          val isDuplicateLocalImg = bucketId == "image_cache_engine" && lower.endsWith(".img")
+
+          totalFiles += 1
+          if (bucketId == "image_cache_tls") {
+            tlsBytes += sizeBytes
+          } else {
+            engineBytes += sizeBytes
+          }
+          if (isOrphanTmp) orphanTmpCount += 1
+          if (isDuplicateLocalImg) duplicateImgCount += 1
+
+          if (entries != null) {
+            val relSuffix = runCatching { child.relativeTo(rootDir).path }.getOrDefault(name)
+            entries.add(
+              mapOf(
+                "uri" to Uri.fromFile(child).toString(),
+                "name" to name,
+                "relativePath" to "cache/$dirName/$relSuffix",
+                "bucketId" to bucketId,
+                "sizeBytes" to sizeBytes,
+                "modifiedAt" to modifiedAt,
+                "isOrphanTmp" to isOrphanTmp,
+                "isDuplicateLocalImg" to isDuplicateLocalImg,
+              ),
+            )
+          }
+        }
+      }
+    }
+
+    for ((dirName, bucketId) in specs) {
+      walk(File(cacheRoot, dirName), File(cacheRoot, dirName), dirName, bucketId, 0)
+    }
+
+    val result = linkedMapOf<String, Any?>(
+      "totalBytes" to (tlsBytes + engineBytes),
+      "totalFiles" to totalFiles,
+      "tlsBytes" to tlsBytes,
+      "engineBytes" to engineBytes,
+      "orphanTmpCount" to orphanTmpCount,
+      "duplicateImgCount" to duplicateImgCount,
+    )
+    if (entries != null) {
+      result["entries"] = entries
+    }
+    return result
   }
 
   private fun buildErrorResult(

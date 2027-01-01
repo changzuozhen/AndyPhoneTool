@@ -3,11 +3,17 @@ import { AppState, Platform } from 'react-native';
 
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import { getFloatingDebugPreferencesSync } from '@/lib/diagnostics/debugPreferences';
-import { loadOverlayPrefs } from '@/lib/netSpeedOverlay';
-import { inspectPersistedFaceIndexSummary } from '@/lib/photo-cull/faceIndexStore';
 import {
-  enforceImageCacheQuota,
-  measureQuickImageCacheUsage,
+  getPerfMonitorPreferencesSync,
+  updatePerfMonitorPreferences,
+} from '@/lib/diagnostics/perfMonitorPrefs';
+import { loadOverlayPrefs } from '@/lib/netSpeedOverlay';
+import { getQuickPersistedFaceIndexSummary } from '@/lib/photo-cull/faceIndexStore';
+import {
+  enforceImageCacheQuotaAsync,
+  getCachedQuickImageCacheUsage,
+  invalidateQuickImageCacheUsage,
+  measureQuickImageCacheUsageAsync,
 } from '@/lib/photo-cull/imageCacheManager';
 import { clearFotoApiInfoCache } from '@/lib/photo-cull/nasPhotosProvider';
 import { buildMaskedNasStatusSummary } from '@/lib/settings/settingsModel';
@@ -205,6 +211,7 @@ function registerBuiltinProvidersAndActions(): void {
       logStats: getLogStats(),
       activeFault: getSynologyFaultState(),
       liveBridge: getLiveDebugBridgeState(),
+      perfMonitorPrefs: getPerfMonitorPreferencesSync(),
     }),
     '应用运行态'
   );
@@ -219,8 +226,8 @@ function registerBuiltinProvidersAndActions(): void {
     'storage',
     () => ({
       policy: getCachedStorageCachePolicy(),
-      quickCacheUsage: measureQuickImageCacheUsage(),
-      faceCache: inspectPersistedFaceIndexSummary(),
+      quickCacheUsage: getCachedQuickImageCacheUsage(),
+      faceCache: getQuickPersistedFaceIndexSummary(),
     }),
     '本地存储配额'
   );
@@ -268,8 +275,32 @@ function registerBuiltinProvidersAndActions(): void {
       description: '立即采集全部页面快照并落盘 state-snapshot.json',
       group: 'logs',
       run: async () => {
+        await measureQuickImageCacheUsageAsync({ force: true });
         const snap = await persistLatestDebugSnapshot();
         return snap;
+      },
+    },
+    {
+      name: 'perf.set',
+      label: '更新性能监控开关',
+      description: '按需开关 FPS / 传感器 / 定时遥测轮询',
+      group: 'logs',
+      run: async (args) => {
+        const next = await updatePerfMonitorPreferences({
+          ...(typeof args?.liveFpsEnabled === 'boolean'
+            ? { liveFpsEnabled: args.liveFpsEnabled }
+            : {}),
+          ...(typeof args?.liveSensorsEnabled === 'boolean'
+            ? { liveSensorsEnabled: args.liveSensorsEnabled }
+            : {}),
+          ...(typeof args?.telemetryPollingEnabled === 'boolean'
+            ? { telemetryPollingEnabled: args.telemetryPollingEnabled }
+            : {}),
+        });
+        logActionEvent('debug.perf.set', '调试台更新性能监控开关', {
+          meta: { ...next },
+        });
+        return next;
       },
     },
     {
@@ -279,6 +310,8 @@ function registerBuiltinProvidersAndActions(): void {
       group: 'cache',
       run: async () => {
         await clearLocalNasImageCaches();
+        invalidateQuickImageCacheUsage();
+        await measureQuickImageCacheUsageAsync({ force: true });
         logActionEvent('debug.cache.clear_nas_images', '调试台清理 NAS 本地图片缓存');
         return { cleared: true };
       },
@@ -327,6 +360,7 @@ function registerBuiltinProvidersAndActions(): void {
           pinnedCertCount: nasStatus.pinnedCertCount,
         });
         const debugPillPrefs = getFloatingDebugPreferencesSync();
+        const perfMonitorPrefs = getPerfMonitorPreferencesSync();
         return {
           storagePolicy: getCachedStorageCachePolicy(),
           nasSummary,
@@ -339,6 +373,7 @@ function registerBuiltinProvidersAndActions(): void {
           },
           overlayPrefs,
           debugPillPrefs,
+          perfMonitorPrefs,
           toolHubCounts: {
             pinnedCount: toolPrefs.pinnedIds.length,
             recentCount: toolPrefs.recentIds.length,
@@ -368,8 +403,8 @@ function registerBuiltinProvidersAndActions(): void {
       label: '执行图片缓存配额裁剪',
       description: '清理孤立临时文件、重复图缓存并按 LRU 裁剪至配额目标',
       group: 'storage',
-      run: () => {
-        const result = enforceImageCacheQuota();
+      run: async () => {
+        const result = await enforceImageCacheQuotaAsync();
         logActionEvent('debug.storage.enforce_quota', '调试台执行图片缓存配额裁剪', {
           meta: {
             deletedCount: result.deletedCount,

@@ -28,6 +28,7 @@ import {
   shouldRetrySynologyBrowseWithoutSort,
   type SynologyApiVersionEntry,
 } from './cullEngine';
+import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy';
 import type {
   CullAsset,
   CullSortOrder,
@@ -59,6 +60,7 @@ const apiInfoInFlightByBaseUrl = new Map<
 export function clearFotoApiInfoCache(): void {
   apiInfoCacheByBaseUrl.clear();
   apiInfoInFlightByBaseUrl.clear();
+  clearSynologyMetadataCapabilityCache();
 }
 
 async function getFotoApiInfoMap(

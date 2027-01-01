@@ -270,6 +270,28 @@ export function flushPersistedFaceIndexSync(): void {
   }
 }
 
+/**
+ * O(1) 轻量验脸索引摘要：绝不在未水合时调用 `textSync()` 同步读盘，
+ * 供调试快照 provider 与高频视图安全读取。
+ */
+export function getQuickPersistedFaceIndexSummary(): PersistedFaceIndexSummary {
+  if (!hydrated) {
+    return {
+      exists: false,
+      fileBytes: 0,
+      entryCount: 0,
+      maxEntries: FACE_INDEX_MAX_ENTRIES,
+      maxBytes: FACE_INDEX_MAX_BYTES,
+      localCount: 0,
+      synologyCount: 0,
+      corrupt: false,
+      oldestUpdatedAt: null,
+      newestUpdatedAt: null,
+    };
+  }
+  return inspectPersistedFaceIndexSummary();
+}
+
 export function inspectPersistedFaceIndexSummary(): PersistedFaceIndexSummary {
   const { exists, fileBytes, indexFile } = readDiskStatsSync();
 

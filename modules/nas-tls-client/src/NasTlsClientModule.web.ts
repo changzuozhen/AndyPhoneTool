@@ -2,6 +2,8 @@ import { NativeModule, registerWebModule } from 'expo';
 
 import type {
   NasTlsClientModuleEvents,
+  NativeCacheScanOptions,
+  NativeCacheScanResult,
   NativeTlsDownloadOptions,
   NativeTlsDownloadResponse,
   NativeTlsGetOptions,
@@ -41,6 +43,12 @@ class NasTlsClientModule extends NativeModule<NasTlsClientModuleEvents> {
 
   async launchAppPackageAsync(_packageName: string): Promise<boolean> {
     return false;
+  }
+
+  async scanImageCachesAsync(
+    _options?: NativeCacheScanOptions,
+  ): Promise<NativeCacheScanResult | null> {
+    return null;
   }
 }
 

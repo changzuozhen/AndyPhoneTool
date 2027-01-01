@@ -11,14 +11,7 @@ import * as Device from 'expo-device';
 import * as Haptics from 'expo-haptics';
 import { getIpAddressAsync, useNetworkState } from 'expo-network';
 import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
-import {
-  Accelerometer,
-  Barometer,
-  Gyroscope,
-  LightSensor,
-  Magnetometer,
-} from 'expo-sensors';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
   Platform,
@@ -32,6 +25,8 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { DebugIconPreview } from '@/components/DebugIconPreview';
+import { LiveFpsDashTile, LiveFpsValueRow } from '@/components/device-info/LiveFpsViews';
+import { SensorLabSection } from '@/components/device-info/SensorLabSection';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
@@ -41,14 +36,13 @@ import { maskEndpointIp } from '@/lib/build-provenance/buildProvenance';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import {
   buildDiagnosticMarkdownReport,
-  computeTiltAndCompass,
   estimateBatteryPowerWatts,
   formatStorageOrMemoryBytes,
   formatThermalState,
   maskIpAddress,
   type DeviceTelemetrySnapshot,
-  type Vector3,
 } from '@/lib/device-info/deviceDiagnostics';
+import { getLastSampledLiveFps } from '@/lib/device-info/liveFpsSampler';
 import {
   clearAllAppLogs,
   getMemoryLogEntries,
@@ -64,8 +58,17 @@ import {
   exportDiagnosticLogFile,
 } from '@/lib/diagnostics/diagnosticExport';
 import type { AppLogEntry } from '@/lib/diagnostics/logFormat';
+import { countEnabledPerfMonitors } from '@/lib/diagnostics/perfMonitorModel';
+import {
+  setAllPerfMonitorsEnabled,
+  updatePerfMonitorPreferences,
+  usePerfMonitorPreferences,
+} from '@/lib/diagnostics/perfMonitorPrefs';
 import { formatTrafficTotal } from '@/lib/net-speed/speedMetrics';
-import { measureQuickImageCacheUsage } from '@/lib/photo-cull/imageCacheManager';
+import {
+  getCachedQuickImageCacheUsage,
+  measureQuickImageCacheUsageAsync,
+} from '@/lib/photo-cull/imageCacheManager';
 import {
   getCachedStorageCachePolicy,
   loadStorageCachePolicy,
@@ -105,8 +108,6 @@ const LOG_FILTERS: Array<{ key: LogFilterKey; label: string }> = [
   { key: 'nav', label: '路由' },
   { key: 'errors', label: '仅异常' },
 ];
-
-const ZERO_VECTOR: Vector3 = { x: 0, y: 0, z: 0 };
 
 const BATTERY_STATE_LABEL: Record<number, string> = {
   [BatteryState.UNKNOWN]: '未知',
@@ -149,23 +150,16 @@ export default function DeviceInfoScreen() {
   const [uptime, setUptime] = useState<string>('—');
   const [ipAddress, setIpAddress] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<DeviceTelemetrySnapshot | null>(null);
-  const [liveFps, setLiveFps] = useState<number | null>(null);
+  const [isFocused, setIsFocused] = useState(true);
+  const [isAppActive, setIsAppActive] = useState(() => AppState.currentState === 'active');
 
-  const [sensorPaused, setSensorPaused] = useState(false);
-  const [sensorIntervalMs, setSensorIntervalMs] = useState<100 | 300>(100);
-  const [motionSensorStatus, setMotionSensorStatus] = useState<
-    'checking' | 'available' | 'partial' | 'unavailable'
-  >(() => (Platform.OS === 'web' ? 'unavailable' : 'checking'));
-  const [accel, setAccel] = useState<Vector3>(ZERO_VECTOR);
-  const [gyro, setGyro] = useState<Vector3>(ZERO_VECTOR);
-  const [magnet, setMagnet] = useState<Vector3>(ZERO_VECTOR);
-  const [pressureHpa, setPressureHpa] = useState<number | null>(null);
-  const [illuminanceLx, setIlluminanceLx] = useState<number | null>(null);
+  const perfPrefs = usePerfMonitorPreferences();
+  const enabledPerfCount = countEnabledPerfMonitors(perfPrefs);
   const [logEntries, setLogEntries] = useState<AppLogEntry[]>(() => getMemoryLogEntries());
   const [logFilter, setLogFilter] = useState<LogFilterKey>('all');
   const [exportBusy, setExportBusy] = useState(false);
   const [storagePolicy, setStoragePolicy] = useState(() => getCachedStorageCachePolicy());
-  const [quickCacheUsage, setQuickCacheUsage] = useState(() => measureQuickImageCacheUsage());
+  const [quickCacheUsage, setQuickCacheUsage] = useState(() => getCachedQuickImageCacheUsage());
 
   const batteryLevel = useBatteryLevel();
   const batteryState = useBatteryState();
@@ -190,8 +184,17 @@ export default function DeviceInfoScreen() {
     [showToast],
   );
 
-  const refreshStaticAndTelemetry = useCallback(async () => {
-    setQuickCacheUsage(measureQuickImageCacheUsage());
+  const refreshStaticAndTelemetry = useCallback(async (forceCache = false) => {
+    void measureQuickImageCacheUsageAsync({
+      force: forceCache,
+      maxAgeMs: 15_000,
+    }).then((usage) => {
+      setQuickCacheUsage((prev) =>
+        prev.totalBytes === usage.totalBytes && prev.totalFiles === usage.totalFiles
+          ? prev
+          : usage,
+      );
+    });
     Device.getUptimeAsync()
       .then((ms) => setUptime(formatUptime(ms)))
       .catch(() => {});
@@ -205,12 +208,32 @@ export default function DeviceInfoScreen() {
   }, []);
 
   useEffect(() => {
-    refreshStaticAndTelemetry().catch(() => {});
-    const timer = setInterval(() => {
-      refreshStaticAndTelemetry().catch(() => {});
-    }, 3000);
-    return () => clearInterval(timer);
+    const sub = AppState.addEventListener('change', (next) => {
+      setIsAppActive(next === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  // 进页读取一次；仅在用户主动开启「定时遥测与缓存轮询」且页面聚焦在前台时才启动定时器
+  useEffect(() => {
+    refreshStaticAndTelemetry(false).catch(() => {});
   }, [refreshStaticAndTelemetry]);
+
+  useEffect(() => {
+    if (!perfPrefs.telemetryPollingEnabled || !isFocused || !isAppActive) {
+      return;
+    }
+    const timer = setInterval(() => {
+      refreshStaticAndTelemetry(false).catch(() => {});
+    }, perfPrefs.telemetryPollingIntervalMs);
+    return () => clearInterval(timer);
+  }, [
+    isAppActive,
+    isFocused,
+    perfPrefs.telemetryPollingEnabled,
+    perfPrefs.telemetryPollingIntervalMs,
+    refreshStaticAndTelemetry,
+  ]);
 
   useEffect(() => {
     setLogEntries(getMemoryLogEntries());
@@ -227,123 +250,15 @@ export default function DeviceInfoScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      setIsFocused(true);
       setStoragePolicy(getCachedStorageCachePolicy());
-      setQuickCacheUsage(measureQuickImageCacheUsage());
+      void measureQuickImageCacheUsageAsync({ maxAgeMs: 15_000 }).then(setQuickCacheUsage);
+      return () => setIsFocused(false);
     }, []),
   );
 
   const floatingDebugPrefs = useFloatingDebugPreferences();
-
-  // 实时渲染 FPS 计数器
-  useEffect(() => {
-    let active = true;
-    let rafId = 0;
-    let frameCount = 0;
-    let windowStart = Date.now();
-
-    const tick = () => {
-      if (!active) return;
-      frameCount += 1;
-      const now = Date.now();
-      const elapsed = now - windowStart;
-      if (elapsed >= 1000) {
-        setLiveFps(Math.round((frameCount * 1000) / elapsed));
-        frameCount = 0;
-        windowStart = now;
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-
-    const sub = AppState.addEventListener('change', (next) => {
-      if (next === 'active') {
-        windowStart = Date.now();
-        frameCount = 0;
-      }
-    });
-
-    rafId = requestAnimationFrame(tick);
-    return () => {
-      active = false;
-      cancelAnimationFrame(rafId);
-      sub.remove();
-    };
-  }, []);
-
-  // 传感器订阅（Web 端、暂停态与无传感器桌面端安全降级）
-  useEffect(() => {
-    if (Platform.OS === 'web') {
-      setMotionSensorStatus('unavailable');
-      return;
-    }
-    if (sensorPaused) {
-      return;
-    }
-
-    const subs: Array<{ remove: () => void }> = [];
-    let cancelled = false;
-
-    void (async () => {
-      const [accelOk, gyroOk, magnetOk] = await Promise.all([
-        Accelerometer.isAvailableAsync().catch(() => false),
-        Gyroscope.isAvailableAsync().catch(() => false),
-        Magnetometer.isAvailableAsync().catch(() => false),
-      ]);
-      if (cancelled) return;
-
-      const availableCount = Number(accelOk) + Number(gyroOk) + Number(magnetOk);
-      setMotionSensorStatus(
-        availableCount === 3
-          ? 'available'
-          : availableCount === 0
-            ? 'unavailable'
-            : 'partial',
-      );
-
-      if (accelOk) {
-        Accelerometer.setUpdateInterval(sensorIntervalMs);
-        subs.push(Accelerometer.addListener(setAccel));
-      }
-      if (gyroOk) {
-        Gyroscope.setUpdateInterval(sensorIntervalMs);
-        subs.push(Gyroscope.addListener(setGyro));
-      }
-      if (magnetOk) {
-        Magnetometer.setUpdateInterval(sensorIntervalMs);
-        subs.push(Magnetometer.addListener(setMagnet));
-      }
-    })();
-
-    Barometer.isAvailableAsync()
-      .then((ok) => {
-        if (!ok || cancelled) return;
-        Barometer.setUpdateInterval(500);
-        subs.push(
-          Barometer.addListener((data) => {
-            setPressureHpa(data.pressure);
-          }),
-        );
-      })
-      .catch(() => {});
-
-    if (Platform.OS === 'android') {
-      LightSensor.isAvailableAsync()
-        .then((ok) => {
-          if (!ok || cancelled) return;
-          LightSensor.setUpdateInterval(500);
-          subs.push(
-            LightSensor.addListener((data) => {
-              setIlluminanceLx(data.illuminance);
-            }),
-          );
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      cancelled = true;
-      subs.forEach((s) => s.remove());
-    };
-  }, [sensorIntervalMs, sensorPaused]);
+  const isMonitoringActive = isFocused && isAppActive;
 
   const brand = Device.brand ?? Device.manufacturer ?? '—';
   const modelName = Device.modelName ?? '—';
@@ -371,7 +286,6 @@ export default function DeviceInfoScreen() {
     telemetry?.batteryVoltageMv,
     telemetry?.batteryCurrentMicroAmps,
   );
-  const tilt = useMemo(() => computeTiltAndCompass(accel, magnet), [accel, magnet]);
 
   const displayIp = maskSensitive ? maskIpAddress(ipAddress) : ipAddress ?? '—';
   const buildProvenance = useMemo(() => getRuntimeBuildProvenance(), []);
@@ -397,7 +311,7 @@ export default function DeviceInfoScreen() {
           isConnected: Boolean(network.isConnected),
           isInternetReachable: Boolean(network.isInternetReachable),
           ipAddress,
-          liveFps,
+          liveFps: perfPrefs.liveFpsEnabled ? getLastSampledLiveFps() : null,
           telemetry,
           buildProvenance,
         },
@@ -410,7 +324,6 @@ export default function DeviceInfoScreen() {
       brand,
       buildProvenance,
       ipAddress,
-      liveFps,
       lowPowerMode,
       modelName,
       maskSensitive,
@@ -418,6 +331,7 @@ export default function DeviceInfoScreen() {
       network.isInternetReachable,
       network.type,
       osLabel,
+      perfPrefs.liveFpsEnabled,
       telemetry,
       uptime,
     ],
@@ -531,7 +445,7 @@ export default function DeviceInfoScreen() {
           <View style={styles.toolbarRight}>
             <Pressable
               style={styles.toolChip}
-              onPress={() => refreshStaticAndTelemetry().catch(() => {})}>
+              onPress={() => refreshStaticAndTelemetry(true).catch(() => {})}>
               <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
               <Text style={styles.toolChipText}>刷新</Text>
             </Pressable>
@@ -608,22 +522,126 @@ export default function DeviceInfoScreen() {
             barColor={getToneColor(thermal.tone)}
             expanded={layout.isExpanded}
           />
-          <DashTile
-            title="显示与帧率"
-            primary={liveFps != null ? `${liveFps} FPS` : '—'}
-            secondary={`上限 ${
-              telemetry?.maxRefreshRateHz
-                ? `${Math.round(telemetry.maxRefreshRateHz)} Hz`
-                : '—'
-            }`}
-            ratio={
-              liveFps != null && telemetry?.maxRefreshRateHz
-                ? Math.min(1, liveFps / telemetry.maxRefreshRateHz)
-                : null
-            }
-            barColor={AppTheme.success}
+          <LiveFpsDashTile
+            active={isMonitoringActive}
+            enabled={perfPrefs.liveFpsEnabled}
+            maxRefreshRateHz={telemetry?.maxRefreshRateHz}
             expanded={layout.isExpanded}
+            onPress={() =>
+              void updatePerfMonitorPreferences({ liveFpsEnabled: !perfPrefs.liveFpsEnabled })
+            }
           />
+        </View>
+
+        {/* 按需性能监控快捷开关栏 */}
+        <View style={styles.perfBarCard}>
+          <View style={styles.perfBarHeader}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={styles.perfBarTitle}>
+                性能监控（默认关闭 · 已开 {enabledPerfCount}/3）
+              </Text>
+              <Text style={styles.perfBarDesc}>
+                高开销采样默认休眠，仅在排查卡顿或硬件状态时按需打开；全局设置与调试台可同步控制。
+              </Text>
+            </View>
+            <Pressable
+              style={[
+                styles.toolChip,
+                enabledPerfCount > 0 && styles.toolChipActive,
+              ]}
+              onPress={() => void setAllPerfMonitorsEnabled(enabledPerfCount === 0)}
+            >
+              <Ionicons
+                name={enabledPerfCount > 0 ? 'pause-outline' : 'play-outline'}
+                size={13}
+                color={enabledPerfCount > 0 ? AppTheme.accent : AppTheme.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.toolChipText,
+                  enabledPerfCount > 0 && styles.toolChipTextActive,
+                ]}
+              >
+                {enabledPerfCount > 0 ? '全关' : '全开'}
+              </Text>
+            </Pressable>
+          </View>
+          <View style={styles.perfChipRow}>
+            <Pressable
+              style={[styles.toolChip, perfPrefs.liveFpsEnabled && styles.toolChipActive]}
+              onPress={() =>
+                void updatePerfMonitorPreferences({ liveFpsEnabled: !perfPrefs.liveFpsEnabled })
+              }
+            >
+              <Ionicons
+                name="speedometer-outline"
+                size={13}
+                color={perfPrefs.liveFpsEnabled ? AppTheme.accent : AppTheme.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.toolChipText,
+                  perfPrefs.liveFpsEnabled && styles.toolChipTextActive,
+                ]}
+              >
+                实时 FPS {perfPrefs.liveFpsEnabled ? '开' : '关'}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={[styles.toolChip, perfPrefs.liveSensorsEnabled && styles.toolChipActive]}
+              onPress={() =>
+                void updatePerfMonitorPreferences({
+                  liveSensorsEnabled: !perfPrefs.liveSensorsEnabled,
+                })
+              }
+            >
+              <Ionicons
+                name="compass-outline"
+                size={13}
+                color={perfPrefs.liveSensorsEnabled ? AppTheme.accent : AppTheme.textSecondary}
+              />
+              <Text
+                style={[
+                  styles.toolChipText,
+                  perfPrefs.liveSensorsEnabled && styles.toolChipTextActive,
+                ]}
+              >
+                传感器 {perfPrefs.liveSensorsEnabled ? `${perfPrefs.sensorIntervalMs}ms` : '关'}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.toolChip,
+                perfPrefs.telemetryPollingEnabled && styles.toolChipActive,
+              ]}
+              onPress={() =>
+                void updatePerfMonitorPreferences({
+                  telemetryPollingEnabled: !perfPrefs.telemetryPollingEnabled,
+                })
+              }
+            >
+              <Ionicons
+                name="pulse-outline"
+                size={13}
+                color={
+                  perfPrefs.telemetryPollingEnabled ? AppTheme.accent : AppTheme.textSecondary
+                }
+              />
+              <Text
+                style={[
+                  styles.toolChipText,
+                  perfPrefs.telemetryPollingEnabled && styles.toolChipTextActive,
+                ]}
+              >
+                定时轮询{' '}
+                {perfPrefs.telemetryPollingEnabled
+                  ? `${perfPrefs.telemetryPollingIntervalMs / 1000}s`
+                  : '关'}
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* 分类过滤胶囊栏 */}
@@ -1043,11 +1061,10 @@ export default function DeviceInfoScreen() {
                 value={telemetry?.maxRefreshRateHz != null ? `${Math.round(telemetry.maxRefreshRateHz)} Hz` : '—'}
                 onCopy={copyText}
               />
-              <InfoRow
-                label="当前 UI 渲染帧率"
-                value={liveFps != null ? `${liveFps} FPS` : '—'}
+              <LiveFpsValueRow
+                active={isMonitoringActive}
+                enabled={perfPrefs.liveFpsEnabled}
                 onCopy={copyText}
-                last
               />
             </View>
           </Section>
@@ -1121,99 +1138,17 @@ export default function DeviceInfoScreen() {
         ) : null}
 
         {shouldShow('sensors') ? (
-          <Section title="传感器实验室 · 实时">
-            <View style={styles.card}>
-              <View style={styles.sensorControls}>
-                <Pressable
-                  style={[styles.toolChip, !sensorPaused && styles.toolChipActive]}
-                  onPress={() => setSensorPaused((p) => !p)}>
-                  <Ionicons
-                    name={sensorPaused ? 'play-outline' : 'pause-outline'}
-                    size={14}
-                    color={!sensorPaused ? AppTheme.accent : AppTheme.textSecondary}
-                  />
-                  <Text
-                    style={[
-                      styles.toolChipText,
-                      !sensorPaused && styles.toolChipTextActive,
-                    ]}>
-                    {sensorPaused ? '已冻结 · 点击恢复' : '实时采集'}
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  style={styles.toolChip}
-                  onPress={() =>
-                    setSensorIntervalMs((prev) => (prev === 100 ? 300 : 100))
-                  }>
-                  <Text style={styles.toolChipText}>间隔 {sensorIntervalMs}ms</Text>
-                </Pressable>
-              </View>
-
-              {/* 2D 电子水平仪靶心与罗盘方位 */}
-              <View style={styles.levelLabRow}>
-                <View style={styles.levelTarget}>
-                  <View style={styles.levelCrossH} />
-                  <View style={styles.levelCrossV} />
-                  <View
-                    style={[
-                      styles.levelBubble,
-                      {
-                        backgroundColor: tilt.isLevel ? AppTheme.success : AppTheme.accent,
-                        transform: [
-                          { translateX: tilt.bubbleX * 34 },
-                          { translateY: tilt.bubbleY * 34 },
-                        ],
-                      },
-                    ]}
-                  />
-                </View>
-
-                <View style={styles.levelReadout}>
-                  <Text style={styles.levelTitle}>
-                    电子水平仪 {tilt.isLevel ? '· 已水平' : ''}
-                  </Text>
-                  <Text style={styles.levelMeta}>
-                    俯仰 {tilt.pitchDeg.toFixed(1)}° · 横滚 {tilt.rollDeg.toFixed(1)}°
-                  </Text>
-                  <Text style={styles.levelMeta}>合加速度 |G| {tilt.gForce.toFixed(2)} g</Text>
-                  <Text style={styles.levelCompass}>
-                    电子罗盘：{tilt.headingDeg != null ? `${tilt.headingDeg}° ${tilt.cardinal}` : '—'}
-                  </Text>
-                </View>
-              </View>
-
-              {motionSensorStatus === 'unavailable' || motionSensorStatus === 'partial' ? (
-                <View style={styles.sensorFallbackNotice}>
-                  <Ionicons name="information-circle-outline" size={15} color={AppTheme.accentWarm} />
-                  <Text style={styles.sensorFallbackText}>
-                    当前设备（如 Mac / 桌面端）未配备部分运动传感器，以下读数保持静默
-                  </Text>
-                </View>
-              ) : null}
-
-              <View style={styles.sensorGrid}>
-                <SensorTriAxisCard title="加速度计 (g)" vector={accel} unit="" />
-                <SensorTriAxisCard title="陀螺仪 (rad/s)" vector={gyro} unit="" />
-                <SensorTriAxisCard title="磁力计 (μT)" vector={magnet} unit="" />
-              </View>
-
-              {pressureHpa != null || illuminanceLx != null ? (
-                <View style={styles.envSensorRow}>
-                  {pressureHpa != null ? (
-                    <Text style={styles.envSensorText}>
-                      气压计：{pressureHpa.toFixed(1)} hPa
-                    </Text>
-                  ) : null}
-                  {illuminanceLx != null ? (
-                    <Text style={styles.envSensorText}>
-                      环境照度：{Math.round(illuminanceLx)} lx
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
-          </Section>
+          <SensorLabSection
+            enabled={perfPrefs.liveSensorsEnabled}
+            active={isMonitoringActive}
+            intervalMs={perfPrefs.sensorIntervalMs}
+            onToggleEnabled={(next) =>
+              void updatePerfMonitorPreferences({ liveSensorsEnabled: next })
+            }
+            onChangeInterval={(next) =>
+              void updatePerfMonitorPreferences({ sensorIntervalMs: next })
+            }
+          />
         ) : null}
         </ResponsiveContainer>
       </ScrollView>
@@ -1269,7 +1204,7 @@ function DashTile({
   );
 }
 
-function InfoRow({
+const InfoRow = React.memo(function InfoRow({
   label,
   value,
   valueColor,
@@ -1294,26 +1229,7 @@ function InfoRow({
       </Text>
     </Pressable>
   );
-}
-
-function SensorTriAxisCard({
-  title,
-  vector,
-  unit,
-}: {
-  title: string;
-  vector: Vector3;
-  unit: string;
-}) {
-  return (
-    <View style={styles.sensorCard}>
-      <Text style={styles.sensorTitle}>{title}</Text>
-      <Text style={styles.sensorData}>X: {vector.x.toFixed(2)}{unit}</Text>
-      <Text style={styles.sensorData}>Y: {vector.y.toFixed(2)}{unit}</Text>
-      <Text style={styles.sensorData}>Z: {vector.z.toFixed(2)}{unit}</Text>
-    </View>
-  );
-}
+});
 
 const styles = StyleSheet.create({
   root: {
@@ -1891,5 +1807,33 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
+  },
+  perfBarCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: AppLayout.cardRadius,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 12,
+    gap: 10,
+  },
+  perfBarHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  perfBarTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  perfBarDesc: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  perfChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
   },
 });

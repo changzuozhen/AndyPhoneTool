@@ -689,6 +689,30 @@ export function classifyAsyncStorageEntry(
       };
     }
 
+    case 'andyphonetool:perf-monitor:v1': {
+      const parsed = parseJsonSafe(rawValue);
+      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+      const count = obj ? Object.keys(obj).length : 0;
+      const onCount =
+        (obj?.liveFpsEnabled === true ? 1 : 0) +
+        (obj?.liveSensorsEnabled === true ? 1 : 0) +
+        (obj?.telemetryPollingEnabled === true ? 1 : 0);
+      return {
+        key,
+        title: '性能监控按需开关偏好',
+        moduleLabel: '系统调试',
+        category: 'preferences_config',
+        bytes,
+        itemCount: parsed.ok ? count : null,
+        summaryText: parsed.ok
+          ? `已开启 ${onCount}/3 项高开销实时监控`
+          : 'JSON 解析异常',
+        parseHealthy: parsed.ok,
+        canClearInL3: false,
+        protectedReason: '性能监控开关偏好',
+      };
+    }
+
     case 'andyphonetool:tool-hub-prefs:v1': {
       const parsed = parseJsonSafe(rawValue);
       const obj = isPlainRecord(parsed.value) ? parsed.value : null;

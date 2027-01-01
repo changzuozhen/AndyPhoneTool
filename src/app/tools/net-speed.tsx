@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { type Href, Stack, useRouter } from 'expo-router';
+import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -126,6 +126,8 @@ export default function NetSpeedToolScreen() {
   const [history, setHistory] = useState<SpeedHistoryPoint[]>([]);
   const [probing, setProbing] = useState(false);
   const [probeResults, setProbeResults] = useState<LatencyProbeResult[]>([]);
+  const [isFocused, setIsFocused] = useState(true);
+  const [isAppActive, setIsAppActive] = useState(() => AppState.currentState === 'active');
 
   const refreshStatusAndConfig = useCallback(async () => {
     const supported = NetSpeedOverlay.isSupported();
@@ -182,9 +184,18 @@ export default function NetSpeedToolScreen() {
     };
   }, [refreshStatusAndConfig, pollSample]);
 
+  useFocusEffect(
+    useCallback(() => {
+      setIsFocused(true);
+      return () => setIsFocused(false);
+    }, []),
+  );
+
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextAppState) => {
-      if (nextAppState === 'active') {
+      const active = nextAppState === 'active';
+      setIsAppActive(active);
+      if (active) {
         refreshStatusAndConfig().catch((e) => setError(mapOverlayError(e)));
         pollSample().catch(() => {});
       }
@@ -209,12 +220,12 @@ export default function NetSpeedToolScreen() {
   }, []);
 
   useEffect(() => {
-    if (!state.supported) return;
+    if (!state.supported || !isFocused || !isAppActive) return;
     const timer = setInterval(() => {
       pollSample().catch(() => {});
     }, config.intervalMs);
     return () => clearInterval(timer);
-  }, [state.supported, config.intervalMs, pollSample]);
+  }, [state.supported, config.intervalMs, isFocused, isAppActive, pollSample]);
 
   const handlePatchConfig = async (patch: Partial<OverlayConfig>) => {
     const optimistic = { ...config, ...patch };

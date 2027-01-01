@@ -8,7 +8,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
-import { type Href, Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { type Href, Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -161,6 +161,8 @@ export default function NasDownloadScreen() {
   const [taskListWidth, setTaskListWidth] = useState(0);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isFocused, setIsFocused] = useState(true);
+  const [isAppActive, setIsAppActive] = useState(() => AppState.currentState === 'active');
 
   // 登录抽屉状态（QuickConnect / 直连 + 两段式 OTP + 可信设备 device_id）
   const [loginOpen, setLoginOpen] = useState(false);
@@ -507,13 +509,27 @@ export default function NasDownloadScreen() {
     };
   }, []);
 
+  useFocusEffect(
+    useCallback(() => {
+      setIsFocused(true);
+      return () => setIsFocused(false);
+    }, []),
+  );
+
   useEffect(() => {
-    if (mode !== 'nas' || !sid) return;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      setIsAppActive(nextState === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'nas' || !sid || !isFocused || !isAppActive) return;
     const timer = setInterval(() => {
       void refreshTasks(true);
     }, 5000);
     return () => clearInterval(timer);
-  }, [mode, refreshTasks, sid]);
+  }, [isAppActive, isFocused, mode, refreshTasks, sid]);
 
   const totalDown = useMemo(
     () => tasks.reduce((acc, t) => acc + (t.speedDownload || 0), 0),

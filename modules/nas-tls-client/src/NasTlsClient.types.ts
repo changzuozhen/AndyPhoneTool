@@ -56,3 +56,29 @@ export type NativeTlsDownloadResponse = {
   osErrorCode?: number;
   errorMessage?: string;
 };
+
+export type NativeCacheScanEntry = {
+  uri: string;
+  name: string;
+  relativePath: string;
+  bucketId: 'image_cache_tls' | 'image_cache_engine';
+  sizeBytes: number;
+  modifiedAt: number;
+  isOrphanTmp: boolean;
+  isDuplicateLocalImg: boolean;
+};
+
+export type NativeCacheScanOptions = {
+  includeEntries?: boolean;
+  tlsOnly?: boolean;
+};
+
+export type NativeCacheScanResult = {
+  totalBytes: number;
+  totalFiles: number;
+  tlsBytes: number;
+  engineBytes: number;
+  orphanTmpCount: number;
+  duplicateImgCount: number;
+  entries?: NativeCacheScanEntry[];
+};

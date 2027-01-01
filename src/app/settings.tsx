@@ -41,8 +41,19 @@ import {
   updateOverlayPrefs,
 } from '@/lib/netSpeedOverlay';
 import {
-  enforceImageCacheQuota,
-  measureQuickImageCacheUsage,
+  countEnabledPerfMonitors,
+  type SensorSampleIntervalMs,
+  type TelemetryPollingIntervalMs,
+} from '@/lib/diagnostics/perfMonitorModel';
+import {
+  setAllPerfMonitorsEnabled,
+  updatePerfMonitorPreferences,
+  usePerfMonitorPreferences,
+} from '@/lib/diagnostics/perfMonitorPrefs';
+import {
+  enforceImageCacheQuotaAsync,
+  getCachedQuickImageCacheUsage,
+  measureQuickImageCacheUsageAsync,
   type QuickImageCacheUsage,
 } from '@/lib/photo-cull/imageCacheManager';
 import type { CullGestureMode, CullSortOrder, SynologyPhotosSpace } from '@/lib/photo-cull/types';
@@ -159,6 +170,9 @@ const DEBUG_EDGE_OPTIONS: readonly { value: 'left' | 'right'; label: string }[] 
   { value: 'right', label: '右侧' },
 ];
 
+const TELEMETRY_POLLING_INTERVAL_OPTIONS: readonly TelemetryPollingIntervalMs[] = [5000, 10000];
+const SENSOR_INTERVAL_OPTIONS: readonly SensorSampleIntervalMs[] = [300, 100];
+
 function formatShortTime(raw: string | undefined | null): string {
   if (!raw) return '—';
   const trimmed = raw.trim();
@@ -178,6 +192,8 @@ export default function GlobalSettingsScreen() {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
   const debugPrefs = useFloatingDebugPreferences();
+  const perfPrefs = usePerfMonitorPreferences();
+  const enabledPerfCount = countEnabledPerfMonitors(perfPrefs);
   const buildProvenance = useMemo(() => getRuntimeBuildProvenance(), []);
 
   const [activeFilter, setActiveFilter] = useState<SettingsFilterKey>('all');
@@ -190,7 +206,7 @@ export default function GlobalSettingsScreen() {
     DEFAULT_STORAGE_CACHE_POLICY,
   );
   const [cacheUsage, setCacheUsage] = useState<QuickImageCacheUsage>(() =>
-    measureQuickImageCacheUsage(),
+    getCachedQuickImageCacheUsage(),
   );
   const [customMbInput, setCustomMbInput] = useState(
     String(DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb),
@@ -266,19 +282,23 @@ export default function GlobalSettingsScreen() {
     }
   }, []);
 
-  const refreshCacheUsage = useCallback(() => {
-    const next = measureQuickImageCacheUsage();
+  const refreshCacheUsage = useCallback(async (options?: { force?: boolean }) => {
+    const next = await measureQuickImageCacheUsageAsync({
+      force: options?.force,
+      maxAgeMs: 10_000,
+    });
     if (isMountedRef.current) setCacheUsage(next);
     return next;
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [policy, nas, cullUi, overlay, hub] = await Promise.all([
+    const [policy, nas, cullUi, overlay, hub, usage] = await Promise.all([
       loadStorageCachePolicy().catch(() => null),
       inspectNasSharedCredentialStatus().catch(() => null),
       loadGlobalPhotoCullUiPrefs().catch(() => null),
       loadOverlayPrefs().catch(() => null),
       loadToolHubPreferences().catch(() => null),
+      measureQuickImageCacheUsageAsync({ maxAgeMs: 10_000 }).catch(() => null),
     ]);
     if (!isMountedRef.current) return;
     if (policy) {
@@ -289,7 +309,7 @@ export default function GlobalSettingsScreen() {
     if (cullUi) setPhotoCullUi(cullUi);
     if (overlay) setOverlayPrefs(overlay);
     if (hub) setToolHubPrefs(hub);
-    setCacheUsage(measureQuickImageCacheUsage());
+    if (usage) setCacheUsage(usage);
   }, []);
 
   // 订阅跨页面同源变更
@@ -370,16 +390,16 @@ export default function GlobalSettingsScreen() {
       haptic('selection');
       try {
         const saved = await saveStorageCachePolicy({ maxImageCacheMb });
-        const currentUsage = measureQuickImageCacheUsage();
+        const currentUsage = await measureQuickImageCacheUsageAsync({ force: true });
         const nextBudget = computeImageCacheByteBudgets(saved.maxImageCacheMb);
 
         if (currentUsage.totalBytes > nextBudget.maxTotalBytes) {
           const beforeBytes = currentUsage.totalBytes;
-          const pruneResult = enforceImageCacheQuota({
+          const pruneResult = await enforceImageCacheQuotaAsync({
             maxImageCacheMb: saved.maxImageCacheMb,
             forceToTarget: true,
           });
-          const afterUsage = measureQuickImageCacheUsage();
+          const afterUsage = await measureQuickImageCacheUsageAsync({ force: true });
           const freedBytes = Math.max(0, beforeBytes - afterUsage.totalBytes);
           if (isMountedRef.current) {
             setStoragePolicy(saved);
@@ -436,16 +456,16 @@ export default function GlobalSettingsScreen() {
     [haptic, showBanner],
   );
 
-  const handleManualPrune = useCallback(() => {
+  const handleManualPrune = useCallback(async () => {
     setBusyKey('prune');
     haptic('selection');
     try {
-      const beforeBytes = measureQuickImageCacheUsage().totalBytes;
-      const result = enforceImageCacheQuota({
+      const beforeBytes = (await measureQuickImageCacheUsageAsync({ force: true })).totalBytes;
+      const result = await enforceImageCacheQuotaAsync({
         maxImageCacheMb: storagePolicy.maxImageCacheMb,
         forceToTarget: true,
       });
-      const afterUsage = measureQuickImageCacheUsage();
+      const afterUsage = await measureQuickImageCacheUsageAsync({ force: true });
       const freedBytes = Math.max(0, beforeBytes - afterUsage.totalBytes);
       setCacheUsage(afterUsage);
       haptic('success');
@@ -502,7 +522,7 @@ export default function GlobalSettingsScreen() {
             clearImageCache: true,
           });
           await refreshNasStatus();
-          refreshCacheUsage();
+          await refreshCacheUsage({ force: true });
           haptic('success');
           const remoteParts = [
             result.fotoRemoteLoggedOut ? 'Photos 已远端注销' : 'Photos 本地已清除',
@@ -797,7 +817,7 @@ export default function GlobalSettingsScreen() {
                   style={({ pressed }) => [styles.inlineRefreshBtn, pressed && styles.pressed]}
                   onPress={() => {
                     haptic('selection');
-                    refreshCacheUsage();
+                    void refreshCacheUsage({ force: true });
                   }}
                 >
                   <Ionicons name="refresh-outline" size={13} color={AppTheme.accent} />
@@ -968,7 +988,7 @@ export default function GlobalSettingsScreen() {
                       isBusy && styles.disabledOpacity,
                     ]}
                     disabled={isBusy}
-                    onPress={handleManualPrune}
+                    onPress={() => void handleManualPrune()}
                   >
                     {busyKey === 'prune' ? (
                       <ActivityIndicator size="small" color={AppTheme.accent} />
@@ -1488,6 +1508,135 @@ export default function GlobalSettingsScreen() {
                     })}
                   </View>
                 </View>
+
+                <View style={styles.divider} />
+
+                <View style={styles.optionGroup}>
+                  <View style={styles.sectionTopRow}>
+                    <Text style={styles.subLabel}>
+                      性能监控按需开关（默认全部关闭 · 当前已开 {enabledPerfCount}/3）
+                    </Text>
+                    <Pressable
+                      style={({ pressed }) => [styles.inlineRefreshBtn, pressed && styles.pressed]}
+                      onPress={() => {
+                        haptic('selection');
+                        void setAllPerfMonitorsEnabled(enabledPerfCount === 0);
+                      }}
+                    >
+                      <Ionicons
+                        name={enabledPerfCount > 0 ? 'pause-circle-outline' : 'play-circle-outline'}
+                        size={13}
+                        color={enabledPerfCount > 0 ? AppTheme.accentWarm : AppTheme.accent}
+                      />
+                      <Text
+                        style={[
+                          styles.inlineRefreshText,
+                          enabledPerfCount > 0 && { color: AppTheme.accentWarm },
+                        ]}
+                      >
+                        {enabledPerfCount > 0 ? '全部关闭' : '全部开启'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+
+                <SwitchRow
+                  title="实时 FPS 计数"
+                  subtitle="开启后仅在设备信息中心前台运行 rAF 帧率采样（已独立 memo 隔离）"
+                  value={perfPrefs.liveFpsEnabled}
+                  onValueChange={(v) => {
+                    haptic('selection');
+                    void updatePerfMonitorPreferences({ liveFpsEnabled: v });
+                  }}
+                />
+
+                <SwitchRow
+                  title="实时传感器实验室"
+                  subtitle="开启后按需订阅加速度/陀螺仪/磁力计/气压计，默认关闭零耗电"
+                  value={perfPrefs.liveSensorsEnabled}
+                  onValueChange={(v) => {
+                    haptic('selection');
+                    void updatePerfMonitorPreferences({ liveSensorsEnabled: v });
+                  }}
+                />
+
+                {perfPrefs.liveSensorsEnabled ? (
+                  <View style={styles.optionGroup}>
+                    <Text style={styles.subLabel}>传感器刷新间隔</Text>
+                    <View style={styles.pillRow}>
+                      {SENSOR_INTERVAL_OPTIONS.map((ms) => {
+                        const active = perfPrefs.sensorIntervalMs === ms;
+                        return (
+                          <Pressable
+                            key={ms}
+                            style={({ pressed }) => [
+                              styles.compactOptionPill,
+                              active && styles.optionPillActive,
+                              pressed && styles.pressed,
+                            ]}
+                            onPress={() => {
+                              haptic('selection');
+                              void updatePerfMonitorPreferences({ sensorIntervalMs: ms });
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.optionPillText,
+                                active && styles.optionPillTextActive,
+                              ]}
+                            >
+                              {ms}ms{ms === 300 ? '（省电）' : '（高频）'}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
+                <SwitchRow
+                  title="定时遥测与缓存轮询"
+                  subtitle="关闭时仅在进入设备信息中心或手动点击刷新时采集一次"
+                  value={perfPrefs.telemetryPollingEnabled}
+                  onValueChange={(v) => {
+                    haptic('selection');
+                    void updatePerfMonitorPreferences({ telemetryPollingEnabled: v });
+                  }}
+                />
+
+                {perfPrefs.telemetryPollingEnabled ? (
+                  <View style={styles.optionGroup}>
+                    <Text style={styles.subLabel}>遥测轮询间隔</Text>
+                    <View style={styles.pillRow}>
+                      {TELEMETRY_POLLING_INTERVAL_OPTIONS.map((ms) => {
+                        const active = perfPrefs.telemetryPollingIntervalMs === ms;
+                        return (
+                          <Pressable
+                            key={ms}
+                            style={({ pressed }) => [
+                              styles.compactOptionPill,
+                              active && styles.optionPillActive,
+                              pressed && styles.pressed,
+                            ]}
+                            onPress={() => {
+                              haptic('selection');
+                              void updatePerfMonitorPreferences({ telemetryPollingIntervalMs: ms });
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.optionPillText,
+                                active && styles.optionPillTextActive,
+                              ]}
+                            >
+                              {ms / 1000}s
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
 
                 <View style={styles.divider} />
 

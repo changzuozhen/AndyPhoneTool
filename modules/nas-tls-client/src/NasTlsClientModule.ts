@@ -2,6 +2,8 @@ import { NativeModule, requireOptionalNativeModule } from 'expo';
 
 import type {
   NasTlsClientModuleEvents,
+  NativeCacheScanOptions,
+  NativeCacheScanResult,
   NativeTlsDownloadOptions,
   NativeTlsDownloadResponse,
   NativeTlsGetOptions,
@@ -18,6 +20,7 @@ declare class NativeNasTlsClientModule extends NativeModule<NasTlsClientModuleEv
   downloadToCacheAsync(options: NativeTlsDownloadOptions): Promise<NativeTlsDownloadResponse>;
   getExternalCacheDirUri(): string | null;
   launchAppPackageAsync(packageName: string): Promise<boolean>;
+  scanImageCachesAsync(options?: NativeCacheScanOptions): Promise<NativeCacheScanResult>;
 }
 
 const nativeModule = requireOptionalNativeModule<NativeNasTlsClientModule>('NasTlsClient');
@@ -124,6 +127,19 @@ const safeNasTlsClient = {
       return await nativeModule.launchAppPackageAsync(packageName);
     } catch {
       return false;
+    }
+  },
+
+  async scanImageCachesAsync(
+    options?: NativeCacheScanOptions,
+  ): Promise<NativeCacheScanResult | null> {
+    if (!nativeModule || typeof nativeModule.scanImageCachesAsync !== 'function') {
+      return null;
+    }
+    try {
+      return await nativeModule.scanImageCachesAsync(options ?? {});
+    } catch {
+      return null;
     }
   },
 };
