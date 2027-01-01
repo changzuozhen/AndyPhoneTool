@@ -7,6 +7,9 @@ import {
   buildBrowseItemAdditionalList,
   buildNasThumbnailFallbackChain,
   buildNasVideoStreamCandidates,
+  buildVideoKeyframeCacheKey,
+  computeVideoKeyframeSlots,
+  formatShortVideoDuration,
   normalizeSynologyVideoDurationSec,
   parseNasThumbnailState,
   resolveNasVideoStreamCandidatesFromAsset,
@@ -317,4 +320,34 @@ test('slidingWindowPrefetch prioritizes immediate visible filmstrip thumbs (±4)
 
   assert.ok(maxImmediateThumbPrio < minOuterThumbPrio);
   assert.ok(minOuterThumbPrio < minWarmPrio);
+});
+
+test('computeVideoKeyframeSlots picks bounded non-overlapping timestamps and formats labels', () => {
+  const normal = computeVideoKeyframeSlots(30, { count: 4 });
+  assert.equal(normal.length, 4);
+  assert.equal(normal[0].timeSec, 0.5);
+  assert.equal(normal[0].label, '0:00');
+  assert.ok(normal[1].timeSec > normal[0].timeSec);
+  assert.ok(normal[2].timeSec > normal[1].timeSec);
+  assert.ok(normal[3].timeSec <= 29.8);
+  assert.equal(normal[3].label, '0:27');
+
+  const shortClip = computeVideoKeyframeSlots(0.9, { count: 4 });
+  assert.equal(shortClip.length, 2);
+  assert.ok(shortClip[0].timeSec < shortClip[1].timeSec);
+
+  const microClip = computeVideoKeyframeSlots(0.4, { count: 4 });
+  assert.equal(microClip.length, 1);
+
+  const unknown = computeVideoKeyframeSlots(undefined, { count: 4 });
+  assert.equal(unknown.length, 4);
+  assert.equal(unknown[0].label, '首段');
+
+  assert.equal(formatShortVideoDuration(0), '0:00');
+  assert.equal(formatShortVideoDuration(75.9), '1:15');
+  assert.equal(formatShortVideoDuration(3661), '1:01:01');
+  assert.equal(formatShortVideoDuration(null), '--:--');
+
+  assert.equal(buildVideoKeyframeCacheKey('syno:personal:1', 2, 1024), 'syno:personal:1_kf_2_1024');
+  assert.equal(buildVideoKeyframeCacheKey('syno:personal:1', 0), 'syno:personal:1_kf_0');
 });

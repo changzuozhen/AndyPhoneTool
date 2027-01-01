@@ -22,6 +22,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
+  DeckVideoPlayer,
+  extractNasVideoCoverFrame,
+  extractNasVideoKeyframes,
+  type ExtractedVideoKeyframe,
+} from '@/components/photo-cull/DeckVideoPlayer';
+import {
   ActionButton,
   FilterPill,
   InfoBadge,
@@ -54,23 +60,34 @@ import {
   type RunDuplicateScanResult,
 } from '@/lib/photo-cull/duplicateScanRuntime';
 import type { CameraReviewPreset, CullAsset } from '@/lib/photo-cull/types';
+import { formatShortVideoDuration } from '@/lib/photo-cull/videoStreamHelper';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { formatBytes } from '@/lib/synology/formEncoding';
 import { trySilentRelogin, type NasServerConfig } from '@/lib/synology/nasKeychain';
 import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
-type ModalStage = 'main' | 'confirm_mark' | 'done' | 'preview';
+type ModalStage = 'main' | 'confirm_mark' | 'done' | 'preview' | 'compare';
 type ActiveTab = 'pairs' | 'manual';
 type ManualFilter = 'all' | 'undecided' | 'already_one_star';
+
+interface KeyframeMemberState {
+  status: 'idle' | 'loading' | 'done' | 'error' | 'unsupported';
+  frames: ExtractedVideoKeyframe[];
+  durationSec?: number;
+  errorMessage?: string;
+}
 
 export interface NasDuplicateCleanupModalProps {
   visible: boolean;
   nasCfg: NasServerConfig;
   fotoSid: string | null;
+  albumPassphrase?: string;
   presets: readonly CameraReviewPreset[];
   defaultScope: DuplicateScanScope;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   onRequestThumbs?: (assets: CullAsset[]) => void;
   onRequestPreview?: (assets: CullAsset[]) => void;
+  onVideoFrameCached?: (assetId: string, fileUri: string, durationSec?: number) => void;
   onFotoSidRefreshed?: (sid: string) => void;
   onOpenNasLogin: () => void;
   onMarkedOneStarAssets?: (itemIds: number[]) => void;
@@ -79,7 +96,8 @@ export interface NasDuplicateCleanupModalProps {
   onClose: () => void;
 }
 
-function memberToThumbAsset(m: DupScanMember): CullAsset {
+function memberToThumbAsset(m: DupScanMember, fallbackPassphrase?: string): CullAsset {
+  const effectivePassphrase = m.passphrase ?? fallbackPassphrase;
   return {
     id: `syno:${m.space}:${m.folderId}:${m.baseStem}:${m.id}`,
     source: 'synology',
@@ -88,6 +106,11 @@ function memberToThumbAsset(m: DupScanMember): CullAsset {
     uri: m.previewUri || m.thumbUri,
     thumbUri: m.thumbUri,
     previewUri: m.previewUri,
+    ...(m.thumbFallbackUris?.length ? { thumbFallbackUris: m.thumbFallbackUris } : {}),
+    ...(m.previewFallbackUris?.length ? { previewFallbackUris: m.previewFallbackUris } : {}),
+    ...(m.thumbReadyState ? { thumbReadyState: m.thumbReadyState } : {}),
+    ...(m.ownerUserId !== undefined ? { ownerUserId: m.ownerUserId } : {}),
+    ...(m.durationSec !== undefined ? { durationSec: m.durationSec } : {}),
     width: m.width || 1600,
     height: m.height || 1067,
     createdAt: (m.time || 0) * 1000,
@@ -95,7 +118,19 @@ function memberToThumbAsset(m: DupScanMember): CullAsset {
     synologyItemIds: [m.id],
     rating: m.rating,
     subtitle: m.folderPath,
+    ...(effectivePassphrase ? { videoDownloadUrl: undefined } : {}),
   };
+}
+
+function isThumbStateUnusable(m: DupScanMember): boolean {
+  const s = m.thumbReadyState;
+  if (!s) return false;
+  const values = [s.sm, s.m, s.xl].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  if (values.length === 0) return false;
+  return values.every((v) => {
+    const low = v.trim().toLowerCase();
+    return low === 'broken' || low === 'converting';
+  });
 }
 
 function formatMtimeShort(mtimeSec: number | null): string {
@@ -103,15 +138,132 @@ function formatMtimeShort(mtimeSec: number | null): string {
   return formatAssetDateTime(mtimeSec * 1000);
 }
 
+interface DupMemberThumbProps {
+  member: DupScanMember;
+  styleObj: object;
+  mappedAsset: CullAsset;
+  overrideUri?: string;
+  durationSec?: number;
+  coverExtracting?: boolean;
+  onImageFailed?: (member: DupScanMember) => void;
+  contentFit?: 'cover' | 'contain';
+  compact?: boolean;
+}
+
+function DupMemberThumb({
+  member,
+  styleObj,
+  mappedAsset,
+  overrideUri,
+  durationSec,
+  coverExtracting = false,
+  onImageFailed,
+  contentFit = 'cover',
+  compact = false,
+}: DupMemberThumbProps) {
+  const candidates = useMemo(() => {
+    const raw = [
+      overrideUri,
+      mappedAsset.thumbUri,
+      ...(mappedAsset.thumbFallbackUris ?? []),
+      mappedAsset.previewUri,
+      mappedAsset.uri,
+    ];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const u of raw) {
+      const clean = typeof u === 'string' ? u.trim() : '';
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }, [
+    mappedAsset.previewUri,
+    mappedAsset.thumbFallbackUris,
+    mappedAsset.thumbUri,
+    mappedAsset.uri,
+    overrideUri,
+  ]);
+
+  const candidatesKey = candidates.join('|');
+  const [candIdx, setCandIdx] = useState(0);
+  const [failedAll, setFailedAll] = useState(false);
+
+  useEffect(() => {
+    setCandIdx(0);
+    setFailedAll(false);
+  }, [candidatesKey]);
+
+  const activeUri = !failedAll && candIdx < candidates.length ? candidates[candIdx] : '';
+  const effectiveDuration = durationSec ?? member.durationSec;
+  const isVideo = member.kind === 'video';
+
+  return (
+    <View style={[styleObj, styles.thumbFrame]}>
+      {activeUri ? (
+        <Image
+          source={{ uri: activeUri }}
+          style={StyleSheet.absoluteFill}
+          contentFit={contentFit}
+          cachePolicy={resolveImageViewCachePolicy(activeUri)}
+          onError={() => {
+            if (candIdx + 1 < candidates.length) {
+              setCandIdx((prev) => prev + 1);
+            } else {
+              setFailedAll(true);
+              onImageFailed?.(member);
+            }
+          }}
+        />
+      ) : null}
+
+      {!activeUri ? (
+        <View style={styles.thumbPlaceholder}>
+          {coverExtracting ? (
+            <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+          ) : (
+            <Ionicons
+              name={isVideo ? 'videocam-outline' : 'image-outline'}
+              size={compact ? 18 : 24}
+              color={AppTheme.textSecondary}
+            />
+          )}
+          <Text style={styles.thumbPlaceholderText} numberOfLines={2}>
+            {coverExtracting
+              ? '正在抽取封面帧…'
+              : isVideo
+                ? '暂无缩略图\n点对比可播放/截帧'
+                : '缩略图加载失败'}
+          </Text>
+        </View>
+      ) : null}
+
+      {isVideo ? (
+        <View style={styles.videoBadge}>
+          <Ionicons name="play" size={9} color="#090D14" />
+          <Text style={styles.videoBadgeText}>
+            {effectiveDuration && effectiveDuration > 0
+              ? formatShortVideoDuration(effectiveDuration)
+              : '视频'}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export function NasDuplicateCleanupModal({
   visible,
   nasCfg,
   fotoSid,
+  albumPassphrase,
   presets,
   defaultScope,
   mapAssetUri,
   onRequestThumbs,
   onRequestPreview,
+  onVideoFrameCached,
   onFotoSidRefreshed,
   onOpenNasLogin,
   onMarkedOneStarAssets,
@@ -120,6 +272,8 @@ export function NasDuplicateCleanupModal({
   onClose,
 }: NasDuplicateCleanupModalProps) {
   const insets = useSafeAreaInsets();
+  const responsive = useResponsiveLayout();
+  const isWideCompare = responsive.width >= 760;
   const [stage, setStage] = useState<ModalStage>('main');
   const [activeTab, setActiveTab] = useState<ActiveTab>('pairs');
   const [manualFilter, setManualFilter] = useState<ManualFilter>('all');
@@ -139,6 +293,19 @@ export function NasDuplicateCleanupModal({
   );
   const [expandedPairs, setExpandedPairs] = useState<Record<string, boolean>>({});
   const [previewMember, setPreviewMember] = useState<DupScanMember | null>(null);
+  const [previewGroupKey, setPreviewGroupKey] = useState<string | null>(null);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [previewSeekSec, setPreviewSeekSec] = useState<number | undefined>(undefined);
+  const [compareGroupKey, setCompareGroupKey] = useState<string | null>(null);
+  const [activePlayMemberIds, setActivePlayMemberIds] = useState<number[]>([]);
+  const [dualMutedPlay, setDualMutedPlay] = useState(false);
+  const [playSeekByMemberId, setPlaySeekByMemberId] = useState<Record<number, number>>({});
+  const [selectedKeyframeSlot, setSelectedKeyframeSlot] = useState<number | null>(null);
+  const [keyframesByMemberId, setKeyframesByMemberId] = useState<Record<number, KeyframeMemberState>>({});
+  const [keyframeBatchBusy, setKeyframeBatchBusy] = useState(false);
+  const [videoCoverByMemberId, setVideoCoverByMemberId] = useState<Record<number, string>>({});
+  const [videoDurationByMemberId, setVideoDurationByMemberId] = useState<Record<number, number>>({});
+  const [coverExtractingIds, setCoverExtractingIds] = useState<Record<number, boolean>>({});
   const [markingBusy, setMarkingBusy] = useState(false);
   const [markProgress, setMarkProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
   const [markDoneInfo, setMarkDoneInfo] = useState<{
@@ -148,8 +315,13 @@ export function NasDuplicateCleanupModal({
   } | null>(null);
 
   const abortRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const keyframeAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const coverAttemptedIdsRef = useRef<Set<number>>(new Set());
+  const coverActiveRef = useRef<boolean>(false);
+  const coverQueueRef = useRef<DupScanMember[]>([]);
   const autoScanOnceRef = useRef(false);
   const lastScannedScopeLabelRef = useRef<string | null>(null);
+  const autoExtractedGroupRef = useRef<string | null>(null);
 
   const effectiveScope = useMemo<DuplicateScanScope>(() => {
     if (scopeChoice === 'personal_all') {
@@ -269,6 +441,7 @@ export function NasDuplicateCleanupModal({
         cfg: nasCfg,
         sid: fotoSid,
         scope: targetScope,
+        albumPassphrase: targetScope.kind === 'album' ? albumPassphrase : undefined,
         presets,
         abortSignal: abortRef.current,
         onProgress: (info) => {
@@ -290,6 +463,11 @@ export function NasDuplicateCleanupModal({
       // 扫描完成后仅保留空偏好（保守默认，由用户点「全部采用建议」或逐对选择），并切到有内容的 tab
       setPrefs(buildEmptyDuplicatePreferences());
       setExpandedPairs({});
+      setVideoCoverByMemberId({});
+      setVideoDurationByMemberId({});
+      setKeyframesByMemberId({});
+      coverAttemptedIdsRef.current.clear();
+      coverQueueRef.current = [];
       setActiveTab(res.analysis.folderPairSuggestions.length > 0 ? 'pairs' : 'manual');
       setManualFilter('all');
     } catch (err) {
@@ -297,15 +475,25 @@ export function NasDuplicateCleanupModal({
     } finally {
       setScanning(false);
     }
-  }, [effectiveScope, fotoSid, nasCfg, onFotoSidRefreshed, onOpenNasLogin, presets]);
+  }, [albumPassphrase, effectiveScope, fotoSid, nasCfg, onFotoSidRefreshed, onOpenNasLogin, presets]);
 
   useEffect(() => {
     if (!visible) {
       abortRef.current.aborted = true;
+      keyframeAbortRef.current.aborted = true;
       autoScanOnceRef.current = false;
+      setActivePlayMemberIds([]);
+      setPreviewPlaying(false);
+      setKeyframeBatchBusy(false);
+      coverQueueRef.current = [];
       return;
     }
     setStage('main');
+    setCompareGroupKey(null);
+    setActivePlayMemberIds([]);
+    setPreviewPlaying(false);
+    setPreviewSeekSec(undefined);
+    setSelectedKeyframeSlot(null);
     const desiredLabel = formatDuplicateScanScopeLabel(defaultScope);
     const scopeChanged =
       lastScannedScopeLabelRef.current !== null && lastScannedScopeLabelRef.current !== desiredLabel;
@@ -319,8 +507,9 @@ export function NasDuplicateCleanupModal({
   // 打开大图预览时按需拉取 size=xl 高清预览图（而非沿用模糊小缩略图）
   useEffect(() => {
     if (!visible || stage !== 'preview' || !previewMember || !onRequestPreview) return;
-    onRequestPreview([memberToThumbAsset(previewMember)]);
-  }, [onRequestPreview, previewMember, stage, visible]);
+    if (previewMember.kind === 'video') return;
+    onRequestPreview([memberToThumbAsset(previewMember, albumPassphrase)]);
+  }, [albumPassphrase, onRequestPreview, previewMember, stage, visible]);
 
   // 为当前展示的待人工核对与展开的目录样本预热缩略图（兼容自签 TLS 缓存）
   useEffect(() => {
@@ -329,7 +518,7 @@ export function NasDuplicateCleanupModal({
     if (activeTab === 'manual') {
       for (const item of visibleManualItems.slice(0, 12)) {
         for (const m of item.group.members.slice(0, 4)) {
-          assets.push(memberToThumbAsset(m));
+          assets.push(memberToThumbAsset(m, albumPassphrase));
         }
       }
     } else if (analysis) {
@@ -337,7 +526,7 @@ export function NasDuplicateCleanupModal({
         if (!expandedPairs[pair.pairKey]) continue;
         for (const g of pair.sampleGroups.slice(0, 4)) {
           for (const m of g.members.slice(0, 2)) {
-            assets.push(memberToThumbAsset(m));
+            assets.push(memberToThumbAsset(m, albumPassphrase));
           }
         }
       }
@@ -345,7 +534,249 @@ export function NasDuplicateCleanupModal({
     if (assets.length > 0) {
       onRequestThumbs(assets);
     }
-  }, [activeTab, analysis, expandedPairs, onRequestThumbs, plan, visible, visibleManualItems]);
+  }, [activeTab, albumPassphrase, analysis, expandedPairs, onRequestThumbs, plan, visible, visibleManualItems]);
+
+  // 串行懒抽取缺失/损坏缩略图的视频封面帧（仅在 DSM 缩略图不可用或加载失败时触发，避免冲击 NAS）
+  const pumpCoverQueue = useCallback(async () => {
+    if (coverActiveRef.current || !visible || !fotoSid || !nasCfg.host.trim()) return;
+    coverActiveRef.current = true;
+    try {
+      while (coverQueueRef.current.length > 0) {
+        const nextMember = coverQueueRef.current.shift();
+        if (!nextMember) break;
+        if (Platform.OS === 'android' || Platform.OS === 'web') break;
+        setCoverExtractingIds((prev) => ({ ...prev, [nextMember.id]: true }));
+        try {
+          const thumbAsset = memberToThumbAsset(nextMember, albumPassphrase);
+          const res = await extractNasVideoCoverFrame({
+            asset: thumbAsset,
+            nasCfg,
+            fotoSid,
+            nasSpace: nextMember.space,
+            passphrase: nextMember.passphrase ?? albumPassphrase,
+          });
+          if (res?.fileUri) {
+            setVideoCoverByMemberId((prev) => ({ ...prev, [nextMember.id]: res.fileUri }));
+            if (res.durationSec && res.durationSec > 0) {
+              setVideoDurationByMemberId((prev) => ({ ...prev, [nextMember.id]: res.durationSec! }));
+            }
+            onVideoFrameCached?.(thumbAsset.id, res.fileUri, res.durationSec);
+          }
+        } catch {
+          // 忽略单个视频封面抽取失败，由占位卡引导用户点击对比播放
+        } finally {
+          setCoverExtractingIds((prev) => {
+            if (!prev[nextMember.id]) return prev;
+            const copy = { ...prev };
+            delete copy[nextMember.id];
+            return copy;
+          });
+        }
+      }
+    } finally {
+      coverActiveRef.current = false;
+    }
+  }, [albumPassphrase, fotoSid, nasCfg, onVideoFrameCached, visible]);
+
+  const enqueueVideoCoverExtraction = useCallback(
+    (member: DupScanMember) => {
+      if (member.kind !== 'video') return;
+      if (!fotoSid || !nasCfg.host.trim()) return;
+      if (coverAttemptedIdsRef.current.has(member.id)) return;
+      coverAttemptedIdsRef.current.add(member.id);
+      coverQueueRef.current.push(member);
+      void pumpCoverQueue();
+    },
+    [fotoSid, nasCfg.host, pumpCoverQueue],
+  );
+
+  // 对明确标记全部缩略图尺寸不可用的视频主动排队抽封面帧
+  useEffect(() => {
+    if (!visible || !plan || activeTab !== 'manual') return;
+    if (Platform.OS === 'android' || Platform.OS === 'web') return;
+    for (const item of visibleManualItems.slice(0, 8)) {
+      for (const m of item.group.members) {
+        if (m.kind === 'video' && isThumbStateUnusable(m)) {
+          enqueueVideoCoverExtraction(m);
+        }
+      }
+    }
+  }, [activeTab, enqueueVideoCoverExtraction, plan, visible, visibleManualItems]);
+
+  const compareGroup = useMemo(() => {
+    if (!compareGroupKey || !analysis) return null;
+    return analysis.groups.find((g) => g.groupKey === compareGroupKey) ?? null;
+  }, [analysis, compareGroupKey]);
+
+  const compareManualItem = useMemo(() => {
+    if (!compareGroupKey || !plan) return null;
+    return plan.needsManual.find((item) => item.group.groupKey === compareGroupKey) ?? null;
+  }, [compareGroupKey, plan]);
+
+  const handleExtractMemberKeyframes = useCallback(
+    async (member: DupScanMember) => {
+      if (member.kind !== 'video' || !fotoSid || !nasCfg.host.trim()) return;
+      if (keyframeAbortRef.current.aborted) {
+        keyframeAbortRef.current = { aborted: false };
+      }
+      const thumbAsset = memberToThumbAsset(member, albumPassphrase);
+      setKeyframesByMemberId((prev) => ({
+        ...prev,
+        [member.id]: {
+          status: 'loading',
+          frames: prev[member.id]?.frames ?? [],
+          durationSec: videoDurationByMemberId[member.id] ?? member.durationSec,
+        },
+      }));
+      const res = await extractNasVideoKeyframes({
+        asset: {
+          ...thumbAsset,
+          durationSec: videoDurationByMemberId[member.id] ?? member.durationSec,
+        },
+        nasCfg,
+        fotoSid,
+        nasSpace: member.space,
+        passphrase: member.passphrase ?? albumPassphrase,
+        count: 4,
+        maxDimensionPx: 640,
+        isCancelled: () => keyframeAbortRef.current.aborted,
+        onKeyframe: (frame, dur) => {
+          if (dur && dur > 0) {
+            setVideoDurationByMemberId((prev) => ({ ...prev, [member.id]: dur }));
+          }
+          if (frame.index === 0) {
+            setVideoCoverByMemberId((prev) =>
+              prev[member.id] ? prev : { ...prev, [member.id]: frame.fileUri },
+            );
+            onVideoFrameCached?.(thumbAsset.id, frame.fileUri, dur);
+          }
+          setKeyframesByMemberId((prev) => {
+            const cur = prev[member.id]?.frames ?? [];
+            const nextFrames = [...cur.filter((f) => f.index !== frame.index), frame].sort(
+              (a, b) => a.index - b.index,
+            );
+            return {
+              ...prev,
+              [member.id]: {
+                status: 'loading',
+                frames: nextFrames,
+                durationSec: dur ?? prev[member.id]?.durationSec,
+              },
+            };
+          });
+        },
+      });
+
+      if (res.durationSec && res.durationSec > 0) {
+        setVideoDurationByMemberId((prev) => ({ ...prev, [member.id]: res.durationSec! }));
+      }
+
+      setKeyframesByMemberId((prev) => ({
+        ...prev,
+        [member.id]: {
+          status: res.unsupported
+            ? 'unsupported'
+            : res.frames.length > 0
+              ? 'done'
+              : 'error',
+          frames: res.frames.length > 0 ? res.frames : prev[member.id]?.frames ?? [],
+          durationSec: res.durationSec ?? prev[member.id]?.durationSec,
+          errorMessage: res.errorMessage,
+        },
+      }));
+    },
+    [albumPassphrase, fotoSid, nasCfg, onVideoFrameCached, videoDurationByMemberId],
+  );
+
+  const handleExtractGroupKeyframes = useCallback(
+    async (group: DupGroup, force = false) => {
+      const videoMembers = group.members.filter((m) => m.kind === 'video');
+      if (videoMembers.length === 0 || !fotoSid || !nasCfg.host.trim()) return;
+      keyframeAbortRef.current = { aborted: false };
+      setKeyframeBatchBusy(true);
+      try {
+        for (const m of videoMembers) {
+          if (keyframeAbortRef.current.aborted) break;
+          const existing = keyframesByMemberId[m.id];
+          if (!force && existing?.status === 'done' && existing.frames.length > 0) {
+            continue;
+          }
+          await handleExtractMemberKeyframes(m);
+        }
+      } finally {
+        setKeyframeBatchBusy(false);
+      }
+    },
+    [fotoSid, handleExtractMemberKeyframes, keyframesByMemberId, nasCfg.host],
+  );
+
+  // 打开视频组对比台时，自动温和触发一次关键帧提取
+  useEffect(() => {
+    if (!visible || stage !== 'compare' || !compareGroup) {
+      if (stage !== 'compare') autoExtractedGroupRef.current = null;
+      return;
+    }
+    const hasVideo = compareGroup.members.some((m) => m.kind === 'video');
+    if (!hasVideo) return;
+    if (autoExtractedGroupRef.current === compareGroup.groupKey) return;
+    autoExtractedGroupRef.current = compareGroup.groupKey;
+    void handleExtractGroupKeyframes(compareGroup, false);
+  }, [compareGroup, handleExtractGroupKeyframes, stage, visible]);
+
+  const handleOpenCompare = useCallback((group: DupGroup) => {
+    if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+    keyframeAbortRef.current.aborted = true;
+    setCompareGroupKey(group.groupKey);
+    setActivePlayMemberIds([]);
+    setDualMutedPlay(false);
+    setPlaySeekByMemberId({});
+    setSelectedKeyframeSlot(null);
+    setPreviewPlaying(false);
+    setStage('compare');
+  }, []);
+
+  const handleOpenPreview = useCallback((member: DupScanMember, groupKey?: string) => {
+    setPreviewMember(member);
+    setPreviewGroupKey(groupKey ?? null);
+    setPreviewPlaying(false);
+    setPreviewSeekSec(undefined);
+    setStage('preview');
+  }, []);
+
+  const handleToggleComparePlay = useCallback(
+    (memberId: number, seekSec?: number) => {
+      if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+      if (seekSec !== undefined) {
+        setPlaySeekByMemberId((prev) => ({ ...prev, [memberId]: seekSec }));
+      }
+      setActivePlayMemberIds((prev) => {
+        if (seekSec === undefined && prev.includes(memberId)) {
+          return prev.filter((id) => id !== memberId);
+        }
+        if (dualMutedPlay) {
+          return prev.includes(memberId) ? prev : [...prev, memberId];
+        }
+        return [memberId];
+      });
+    },
+    [dualMutedPlay],
+  );
+
+  const handleToggleDualPlayAll = useCallback(
+    (group: DupGroup) => {
+      if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+      const videoIds = group.members.filter((m) => m.kind === 'video').map((m) => m.id);
+      if (videoIds.length < 2) return;
+      if (dualMutedPlay && activePlayMemberIds.length > 0) {
+        setDualMutedPlay(false);
+        setActivePlayMemberIds([]);
+      } else {
+        setDualMutedPlay(true);
+        setActivePlayMemberIds(videoIds.slice(0, 3));
+      }
+    },
+    [activePlayMemberIds.length, dualMutedPlay],
+  );
 
   const handleCancelScan = useCallback(() => {
     abortRef.current.aborted = true;
@@ -468,15 +899,18 @@ export function NasDuplicateCleanupModal({
   const progressRatio =
     scanTotal && scanTotal > 0 ? Math.min(1, scanLoaded / scanTotal) : null;
 
-  const renderThumbnail = (m: DupScanMember, styleObj: object) => {
-    const mapped = mapAssetUri(memberToThumbAsset(m));
-    const uri = mapped.thumbUri || mapped.uri;
+  const renderThumbnail = (m: DupScanMember, styleObj: object, compact = false) => {
+    const mapped = mapAssetUri(memberToThumbAsset(m, albumPassphrase));
     return (
-      <Image
-        source={{ uri }}
-        style={styleObj}
-        contentFit="cover"
-        cachePolicy={resolveImageViewCachePolicy(uri)}
+      <DupMemberThumb
+        member={m}
+        styleObj={styleObj}
+        mappedAsset={mapped}
+        overrideUri={videoCoverByMemberId[m.id]}
+        durationSec={videoDurationByMemberId[m.id] ?? m.durationSec}
+        coverExtracting={Boolean(coverExtractingIds[m.id])}
+        onImageFailed={enqueueVideoCoverExtraction}
+        compact={compact}
       />
     );
   };
@@ -488,7 +922,13 @@ export function NasDuplicateCleanupModal({
       presentationStyle="fullScreen"
       onRequestClose={() => {
         if (stage === 'preview') {
+          setPreviewPlaying(false);
           setPreviewMember(null);
+          setStage(compareGroupKey ? 'compare' : 'main');
+        } else if (stage === 'compare') {
+          keyframeAbortRef.current.aborted = true;
+          setActivePlayMemberIds([]);
+          setCompareGroupKey(null);
           setStage('main');
         } else if (stage === 'confirm_mark' && !markingBusy) {
           setStage('main');
@@ -503,7 +943,13 @@ export function NasDuplicateCleanupModal({
           <Pressable
             onPress={() => {
               if (stage === 'preview') {
+                setPreviewPlaying(false);
                 setPreviewMember(null);
+                setStage(compareGroupKey ? 'compare' : 'main');
+              } else if (stage === 'compare') {
+                keyframeAbortRef.current.aborted = true;
+                setActivePlayMemberIds([]);
+                setCompareGroupKey(null);
                 setStage('main');
               } else if (stage === 'confirm_mark' && !markingBusy) {
                 setStage('main');
@@ -522,20 +968,41 @@ export function NasDuplicateCleanupModal({
           </Pressable>
           <View style={{ flex: 1 }}>
             <Text style={styles.headerTitle} numberOfLines={1}>
-              {stage === 'preview'
-                ? '副本大图查看'
-                : stage === 'confirm_mark'
-                  ? '确认标为 1★ 淘汰'
-                  : stage === 'done'
-                    ? '已完成 1★ 标记'
-                    : '重复照片扫描与去重建议'}
+              {stage === 'compare'
+                ? `播放与关键帧对比${compareGroup ? ` · ${compareGroup.label}` : ''}`
+                : stage === 'preview'
+                  ? previewMember?.kind === 'video'
+                    ? '副本视频查看'
+                    : '副本大图查看'
+                  : stage === 'confirm_mark'
+                    ? '确认标为 1★ 淘汰'
+                    : stage === 'done'
+                      ? '已完成 1★ 标记'
+                      : '重复照片扫描与去重建议'}
             </Text>
             <Text style={styles.headerSub} numberOfLines={1}>
-              {scanResult && !scanning
-                ? `${scanResult.scopeLabel} · 已扫 ${scanResult.scannedItemCount} 项`
-                : currentScopeLabel}
+              {stage === 'compare' && compareGroup
+                ? `${compareGroup.members.length} 份副本 · ${compareGroup.diffSummaryTags.slice(0, 3).join(' · ') || '核对后可直接标记 1★'}`
+                : scanResult && !scanning
+                  ? `${scanResult.scopeLabel} · 已扫 ${scanResult.scannedItemCount} 项`
+                  : currentScopeLabel}
             </Text>
           </View>
+          {stage === 'preview' && previewGroupKey && analysis ? (
+            <Pressable
+              onPress={() => {
+                const grp = analysis.groups.find((g) => g.groupKey === previewGroupKey);
+                if (grp) handleOpenCompare(grp);
+              }}
+              hitSlop={6}
+              style={styles.headerRescanBtn}
+            >
+              <Ionicons name="albums-outline" size={15} color={AppTheme.accentWarm} />
+              <Text style={[styles.headerRescanText, { color: AppTheme.accentWarm }]}>
+                整组对比
+              </Text>
+            </Pressable>
+          ) : null}
           {stage === 'main' ? (
             <Pressable
               onPress={() => {
@@ -562,54 +1029,525 @@ export function NasDuplicateCleanupModal({
           ) : null}
         </View>
 
-        {/* Stage: 大图预览（按需加载 size=xl 高清图，缩略图作占位） */}
+        {/* Stage: 大图/视频预览（视频支持直接播放与关键帧快捷跳转） */}
         {stage === 'preview' && previewMember ? (() => {
-          const mappedPreview = mapAssetUri(memberToThumbAsset(previewMember));
-          const thumbUri = mappedPreview.thumbUri || '';
-          const xlUri = mappedPreview.previewUri || mappedPreview.uri;
-          const isXlCached = Boolean(mappedPreview.previewUri?.startsWith('file://'));
+          const previewAsset = memberToThumbAsset(previewMember, albumPassphrase);
+          const mappedPreview = mapAssetUri(previewAsset);
+          const thumbUri = videoCoverByMemberId[previewMember.id] || mappedPreview.thumbUri || '';
+          const xlUri = videoCoverByMemberId[previewMember.id] || mappedPreview.previewUri || mappedPreview.uri;
+          const isXlCached = Boolean((videoCoverByMemberId[previewMember.id] || mappedPreview.previewUri)?.startsWith('file://'));
+          const isVideo = previewMember.kind === 'video';
+          const effectiveDuration = videoDurationByMemberId[previewMember.id] ?? previewMember.durationSec;
+          const kfState = keyframesByMemberId[previewMember.id];
           return (
-            <View style={styles.previewWrap}>
+            <ScrollView contentContainerStyle={styles.previewWrap}>
               <View style={styles.previewImgBox}>
-                <Image
-                  source={{ uri: xlUri }}
-                  placeholder={thumbUri ? { uri: thumbUri } : undefined}
-                  placeholderContentFit="contain"
-                  style={styles.previewImg}
-                  contentFit="contain"
-                  transition={160}
-                  cachePolicy={resolveImageViewCachePolicy(xlUri)}
-                />
-                <View style={styles.previewQualityBadge}>
-                  {!isXlCached && nasCfg.scheme === 'https' ? (
-                    <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-                  ) : (
-                    <Ionicons
-                      name={isXlCached ? 'checkmark-circle' : 'image-outline'}
-                      size={13}
-                      color={isXlCached ? AppTheme.success : AppTheme.accentWarm}
-                    />
-                  )}
-                  <Text style={styles.previewQualityText}>
-                    {isXlCached
-                      ? '高清预览 (XL)'
-                      : nasCfg.scheme === 'https'
-                        ? '正在加载高清预览 (XL)…'
-                        : '预览 (XL)'}
-                  </Text>
-                </View>
+                {isVideo && previewPlaying ? (
+                  <DeckVideoPlayer
+                    asset={{ ...previewAsset, durationSec: effectiveDuration }}
+                    active
+                    nasCfg={nasCfg}
+                    fotoSid={fotoSid}
+                    nasSpace={previewMember.space}
+                    passphrase={previewMember.passphrase ?? albumPassphrase}
+                    autoPlay
+                    initialSeekSec={previewSeekSec}
+                    extractMissingCover
+                    nativeControls
+                    renderControls
+                    onVideoFrameCached={onVideoFrameCached}
+                    onClose={() => setPreviewPlaying(false)}
+                  />
+                ) : (
+                  <>
+                    {isVideo ? (
+                      <DupMemberThumb
+                        member={previewMember}
+                        styleObj={styles.previewImg}
+                        mappedAsset={mappedPreview}
+                        overrideUri={videoCoverByMemberId[previewMember.id]}
+                        durationSec={effectiveDuration}
+                        coverExtracting={Boolean(coverExtractingIds[previewMember.id])}
+                        onImageFailed={enqueueVideoCoverExtraction}
+                        contentFit="contain"
+                      />
+                    ) : (
+                      <Image
+                        source={{ uri: xlUri }}
+                        placeholder={thumbUri ? { uri: thumbUri } : undefined}
+                        placeholderContentFit="contain"
+                        style={styles.previewImg}
+                        contentFit="contain"
+                        transition={160}
+                        cachePolicy={resolveImageViewCachePolicy(xlUri)}
+                      />
+                    )}
+                    <View style={styles.previewQualityBadge}>
+                      {!isVideo && !isXlCached && nasCfg.scheme === 'https' ? (
+                        <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                      ) : (
+                        <Ionicons
+                          name={isVideo ? 'videocam-outline' : isXlCached ? 'checkmark-circle' : 'image-outline'}
+                          size={13}
+                          color={isVideo ? AppTheme.accentWarm : isXlCached ? AppTheme.success : AppTheme.accentWarm}
+                        />
+                      )}
+                      <Text style={styles.previewQualityText}>
+                        {isVideo
+                          ? effectiveDuration && effectiveDuration > 0
+                            ? `视频封面 · ${formatShortVideoDuration(effectiveDuration)}`
+                            : '视频封面'
+                          : isXlCached
+                            ? '高清预览 (XL)'
+                            : nasCfg.scheme === 'https'
+                              ? '正在加载高清预览 (XL)…'
+                              : '预览 (XL)'}
+                      </Text>
+                    </View>
+                    {isVideo ? (
+                      <Pressable
+                        onPress={() => {
+                          setPreviewSeekSec(undefined);
+                          setPreviewPlaying(true);
+                        }}
+                        style={styles.previewPlayCenterBtn}
+                      >
+                        <Ionicons name="play" size={28} color="#090D14" style={{ marginLeft: 3 }} />
+                        <Text style={styles.previewPlayCenterText}>播放视频</Text>
+                      </Pressable>
+                    ) : null}
+                  </>
+                )}
               </View>
+
+              {isVideo ? (
+                <View style={styles.previewKeyframeCard}>
+                  <View style={styles.previewKfHeader}>
+                    <Text style={styles.previewKfTitle}>关键帧快捷对比（点任意帧跳到该秒播放）</Text>
+                    <Pressable
+                      onPress={() => void handleExtractMemberKeyframes(previewMember)}
+                      disabled={kfState?.status === 'loading'}
+                      style={styles.compareActionChip}
+                    >
+                      {kfState?.status === 'loading' ? (
+                        <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                      ) : (
+                        <Ionicons name="film-outline" size={13} color={AppTheme.accentWarm} />
+                      )}
+                      <Text style={styles.compareActionChipText}>
+                        {kfState?.status === 'loading'
+                          ? '截帧中…'
+                          : kfState?.frames.length
+                            ? '重截'
+                            : '截取关键帧'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {kfState?.frames.length ? (
+                    <View style={styles.kfStripRow}>
+                      {kfState.frames.map((frame) => (
+                        <Pressable
+                          key={frame.index}
+                          onPress={() => {
+                            setPreviewSeekSec(frame.timeSec);
+                            setPreviewPlaying(true);
+                          }}
+                          style={styles.kfTile}
+                        >
+                          <Image
+                            source={{ uri: frame.fileUri }}
+                            style={styles.kfTileImg}
+                            contentFit="cover"
+                            cachePolicy={resolveImageViewCachePolicy(frame.fileUri)}
+                          />
+                          <View style={styles.kfTileLabelBar}>
+                            <Text style={styles.kfTileLabel}>{frame.label}</Text>
+                          </View>
+                        </Pressable>
+                      ))}
+                    </View>
+                  ) : kfState?.errorMessage ? (
+                    <Text style={styles.kfHintText}>{kfState.errorMessage}</Text>
+                  ) : (
+                    <Text style={styles.kfHintText}>点击「截取关键帧」可快速抽取首段 / 1/3 / 2/3 / 尾段画面</Text>
+                  )}
+                </View>
+              ) : null}
+
               <View style={styles.previewMetaCard}>
                 <Text style={styles.previewFilename}>{previewMember.filename}</Text>
                 <Text style={styles.previewPath}>{previewMember.folderPath}</Text>
                 <Text style={styles.previewMetaLine}>
-                  {`#${previewMember.id} · ${previewMember.width}×${previewMember.height} · ${formatBytes(previewMember.filesize)} · ${formatNasStarLabel(previewMember.rating)}`}
+                  {`#${previewMember.id} · ${previewMember.width}×${previewMember.height}${effectiveDuration ? ` · ${formatShortVideoDuration(effectiveDuration)}` : ''} · ${formatBytes(previewMember.filesize)} · ${formatNasStarLabel(previewMember.rating)}`}
                 </Text>
                 <Text style={styles.previewMetaLine}>
                   {`拍摄 ${formatAssetDateTime(previewMember.time * 1000)} · 写入 ${formatMtimeShort(previewMember.mtimeSec)}`}
                 </Text>
               </View>
-            </View>
+            </ScrollView>
+          );
+        })() : null}
+
+        {/* Stage: 整组播放与关键帧并排对比台 */}
+        {stage === 'compare' && compareGroup ? (() => {
+          const videoMembers = compareGroup.members.filter((m) => m.kind === 'video');
+          const hasVideos = videoMembers.length > 0;
+          const canDualPlay = videoMembers.length >= 2;
+          const keepSet = new Set(compareManualItem?.effectiveKeepIds ?? []);
+          const trashSet = new Set(compareManualItem?.effectiveTrashIds ?? []);
+          const suggestedKeepIds = compareManualItem?.suggestedKeepIds ?? [compareGroup.members[0]?.id].filter((id): id is number => typeof id === 'number');
+
+          return (
+            <ScrollView contentContainerStyle={[styles.compareScroll, { paddingBottom: Math.max(24, insets.bottom + 12) }]}>
+              <View style={styles.compareToolbar}>
+                <View style={styles.diffTagsRow}>
+                  {compareGroup.diffSummaryTags.map((tag) => (
+                    <InfoBadge
+                      key={tag}
+                      label={tag}
+                      tone={
+                        tag.includes('星级不一致')
+                          ? 'danger'
+                          : tag.includes('大小差') || tag.includes('分辨率') || tag.includes('时长差')
+                            ? 'warm'
+                            : 'neutral'
+                      }
+                    />
+                  ))}
+                </View>
+
+                {hasVideos ? (
+                  <View style={styles.compareToolbarActions}>
+                    <Pressable
+                      onPress={() => {
+                        if (keyframeBatchBusy) {
+                          keyframeAbortRef.current.aborted = true;
+                        } else {
+                          void handleExtractGroupKeyframes(compareGroup, true);
+                        }
+                      }}
+                      style={[
+                        styles.compareToolbarBtn,
+                        keyframeBatchBusy && styles.compareToolbarBtnDanger,
+                      ]}
+                    >
+                      {keyframeBatchBusy ? (
+                        <ActivityIndicator size="small" color={AppTheme.danger} />
+                      ) : (
+                        <Ionicons name="film-outline" size={14} color={AppTheme.accentWarm} />
+                      )}
+                      <Text
+                        style={[
+                          styles.compareToolbarBtnText,
+                          keyframeBatchBusy && { color: AppTheme.danger },
+                        ]}
+                      >
+                        {keyframeBatchBusy ? '停止截帧' : '重截关键帧'}
+                      </Text>
+                    </Pressable>
+
+                    {canDualPlay ? (
+                      <Pressable
+                        onPress={() => handleToggleDualPlayAll(compareGroup)}
+                        style={[
+                          styles.compareToolbarBtn,
+                          dualMutedPlay && activePlayMemberIds.length > 0 && styles.compareToolbarBtnActive,
+                        ]}
+                      >
+                        <Ionicons
+                          name={dualMutedPlay && activePlayMemberIds.length > 0 ? 'stop-circle-outline' : 'play-circle-outline'}
+                          size={14}
+                          color={dualMutedPlay && activePlayMemberIds.length > 0 ? '#090D14' : AppTheme.accent}
+                        />
+                        <Text
+                          style={[
+                            styles.compareToolbarBtnText,
+                            dualMutedPlay && activePlayMemberIds.length > 0 && { color: '#090D14' },
+                          ]}
+                        >
+                          {dualMutedPlay && activePlayMemberIds.length > 0 ? '停止同播' : '同时静音播放'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    {selectedKeyframeSlot !== null ? (
+                      <Pressable
+                        onPress={() => setSelectedKeyframeSlot(null)}
+                        style={styles.compareToolbarBtn}
+                      >
+                        <Ionicons name="close-circle-outline" size={14} color={AppTheme.textSecondary} />
+                        <Text style={styles.compareToolbarBtnText}>回到封面</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+
+              {hasVideos ? (
+                <Text style={styles.compareTipText}>
+                  提示：点任意关键帧会在所有副本间同步高亮同一阶段画面，方便对比清晰度、画幅与内容；也可直接点「播放」或「同时静音播放」。
+                </Text>
+              ) : null}
+
+              <View style={[styles.compareGrid, isWideCompare && styles.compareGridWide]}>
+                {compareGroup.members.map((m) => {
+                  const isVideo = m.kind === 'video';
+                  const isPlaying = activePlayMemberIds.includes(m.id);
+                  const isTrash = trashSet.has(m.id);
+                  const isOnlyKeeper = keepSet.has(m.id) && keepSet.size <= 1;
+                  const isNasAlreadyOne = !isTrash && m.rating === 1;
+                  const mappedAsset = mapAssetUri(memberToThumbAsset(m, albumPassphrase));
+                  const effectiveDuration = videoDurationByMemberId[m.id] ?? m.durationSec;
+                  const kfState = keyframesByMemberId[m.id];
+                  const selectedFrame =
+                    selectedKeyframeSlot !== null
+                      ? kfState?.frames.find((f) => f.index === selectedKeyframeSlot) ??
+                        kfState?.frames[kfState.frames.length - 1]
+                      : undefined;
+                  const shownOverrideUri = selectedFrame?.fileUri || videoCoverByMemberId[m.id];
+
+                  return (
+                    <View
+                      key={m.id}
+                      style={[
+                        styles.compareCard,
+                        isWideCompare && styles.compareCardWide,
+                        isTrash && styles.memberCardTrash,
+                        !isTrash &&
+                          (isNasAlreadyOne ? styles.memberCardOneStar : styles.memberCardKeep),
+                      ]}
+                    >
+                      <View style={styles.compareMediaStage}>
+                        {isVideo && isPlaying ? (
+                          <DeckVideoPlayer
+                            asset={{ ...mappedAsset, durationSec: effectiveDuration }}
+                            active
+                            nasCfg={nasCfg}
+                            fotoSid={fotoSid}
+                            nasSpace={m.space}
+                            passphrase={m.passphrase ?? albumPassphrase}
+                            autoPlay
+                            initialMuted={dualMutedPlay}
+                            initialSeekSec={playSeekByMemberId[m.id]}
+                            extractMissingCover
+                            nativeControls
+                            renderControls={false}
+                            onVideoFrameCached={onVideoFrameCached}
+                            onClose={() =>
+                              setActivePlayMemberIds((prev) => prev.filter((id) => id !== m.id))
+                            }
+                          />
+                        ) : (
+                          <>
+                            <DupMemberThumb
+                              member={m}
+                              styleObj={styles.compareMediaFill}
+                              mappedAsset={mappedAsset}
+                              overrideUri={shownOverrideUri}
+                              durationSec={effectiveDuration}
+                              coverExtracting={Boolean(coverExtractingIds[m.id])}
+                              onImageFailed={enqueueVideoCoverExtraction}
+                              contentFit="contain"
+                            />
+                            {selectedFrame ? (
+                              <View style={styles.compareFramePill}>
+                                <Text style={styles.compareFramePillText}>
+                                  {`关键帧 #${selectedFrame.index + 1} · ${selectedFrame.label}`}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </>
+                        )}
+
+                        {isVideo ? (
+                          <View style={styles.compareMediaControlsRow}>
+                            <Pressable
+                              onPress={() =>
+                                handleToggleComparePlay(
+                                  m.id,
+                                  !isPlaying && selectedFrame ? selectedFrame.timeSec : undefined,
+                                )
+                              }
+                              style={[
+                                styles.comparePlayBtn,
+                                isPlaying && styles.comparePlayBtnActive,
+                              ]}
+                            >
+                              <Ionicons
+                                name={isPlaying ? 'stop' : 'play'}
+                                size={12}
+                                color={isPlaying ? '#FFFFFF' : '#090D14'}
+                              />
+                              <Text
+                                style={[
+                                  styles.comparePlayBtnText,
+                                  isPlaying && { color: '#FFFFFF' },
+                                ]}
+                              >
+                                {isPlaying
+                                  ? '停止播放'
+                                  : selectedFrame
+                                    ? `从 ${selectedFrame.label} 播`
+                                    : '播放视频'}
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => handleOpenPreview(m, compareGroup.groupKey)}
+                              style={styles.compareExpandBtn}
+                            >
+                              <Ionicons name="expand-outline" size={13} color={AppTheme.textPrimary} />
+                            </Pressable>
+                          </View>
+                        ) : null}
+                      </View>
+
+                      {isVideo ? (
+                        <View style={styles.compareKfSection}>
+                          <View style={styles.compareKfHeaderRow}>
+                            <Text style={styles.compareKfLabel}>
+                              {kfState?.status === 'loading'
+                                ? `正在抽取关键帧 (${kfState.frames.length}/4)…`
+                                : kfState?.frames.length
+                                  ? `关键帧 (${kfState.frames.length})`
+                                  : kfState?.status === 'unsupported'
+                                    ? '当前平台暂不支持截帧'
+                                    : kfState?.status === 'error'
+                                      ? '截帧失败'
+                                      : '待截取关键帧'}
+                            </Text>
+                            {kfState?.status === 'error' ? (
+                              <Pressable
+                                onPress={() => void handleExtractMemberKeyframes(m)}
+                                hitSlop={6}
+                              >
+                                <Text style={styles.compareRetryText}>重试</Text>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                          {kfState?.frames.length ? (
+                            <View style={styles.kfStripRow}>
+                              {kfState.frames.map((frame) => {
+                                const isSlotActive = selectedKeyframeSlot === frame.index;
+                                return (
+                                  <Pressable
+                                    key={frame.index}
+                                    onPress={() =>
+                                      setSelectedKeyframeSlot((prev) =>
+                                        prev === frame.index ? null : frame.index,
+                                      )
+                                    }
+                                    style={[
+                                      styles.kfTile,
+                                      isSlotActive && styles.kfTileActive,
+                                    ]}
+                                  >
+                                    <Image
+                                      source={{ uri: frame.fileUri }}
+                                      style={styles.kfTileImg}
+                                      contentFit="cover"
+                                      cachePolicy={resolveImageViewCachePolicy(frame.fileUri)}
+                                    />
+                                    <View
+                                      style={[
+                                        styles.kfTileLabelBar,
+                                        isSlotActive && styles.kfTileLabelBarActive,
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.kfTileLabel,
+                                          isSlotActive && { color: '#090D14' },
+                                        ]}
+                                      >
+                                        {frame.label}
+                                      </Text>
+                                    </View>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+                          ) : kfState?.status === 'loading' ? (
+                            <View style={styles.kfLoadingBox}>
+                              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                              <Text style={styles.kfHintText}>正在通过 Range 代理读取关键帧…</Text>
+                            </View>
+                          ) : (
+                            <Text style={styles.kfHintText}>
+                              {kfState?.errorMessage || '暂无关键帧'}
+                            </Text>
+                          )}
+                        </View>
+                      ) : null}
+
+                      <View style={styles.compareMetaBlock}>
+                        <Text style={styles.memberFilename} numberOfLines={1}>
+                          {m.filename}
+                        </Text>
+                        <Text style={styles.memberPath} numberOfLines={2}>
+                          {m.folderPath}
+                        </Text>
+                        <Text style={styles.compareMetaStrong}>
+                          {`${formatBytes(m.filesize)}${effectiveDuration ? ` · ${formatShortVideoDuration(effectiveDuration)}` : ''} · ${m.width}×${m.height}`}
+                        </Text>
+                        <Text style={styles.memberMeta}>
+                          {`#${m.id} · ${formatNasStarLabel(m.rating)} · 写入 ${formatMtimeShort(m.mtimeSec)}`}
+                        </Text>
+                      </View>
+
+                      <Pressable
+                        onPress={() =>
+                          handleToggleManualMember(compareGroup, m.id, suggestedKeepIds)
+                        }
+                        disabled={isOnlyKeeper}
+                        style={[
+                          styles.memberToggleBtn,
+                          isTrash
+                            ? styles.memberToggleBtnTrash
+                            : isNasAlreadyOne
+                              ? styles.memberToggleBtnOneStar
+                              : styles.memberToggleBtnKeep,
+                          isOnlyKeeper && { opacity: 0.65 },
+                        ]}
+                      >
+                        <Ionicons
+                          name={
+                            isTrash
+                              ? 'flag'
+                              : isNasAlreadyOne
+                                ? 'trash-outline'
+                                : 'checkmark-circle'
+                          }
+                          size={13}
+                          color={
+                            isTrash
+                              ? '#FFFFFF'
+                              : isNasAlreadyOne
+                                ? AppTheme.accentWarm
+                                : AppTheme.success
+                          }
+                        />
+                        <Text
+                          style={[
+                            styles.memberToggleText,
+                            isTrash && { color: '#FFFFFF' },
+                            isNasAlreadyOne && { color: AppTheme.accentWarm },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {isTrash
+                            ? '将标 1★ 淘汰'
+                            : isOnlyKeeper
+                              ? '保留（至少留1份）'
+                              : isNasAlreadyOne
+                                ? '已是1★ · 纳入清理'
+                                : '保留（点此标1★）'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>
           );
         })() : null}
 
@@ -1206,13 +2144,10 @@ export function NasDuplicateCleanupModal({
                                     {g.members.slice(0, 2).map((m) => (
                                       <Pressable
                                         key={m.id}
-                                        onPress={() => {
-                                          setPreviewMember(m);
-                                          setStage('preview');
-                                        }}
+                                        onPress={() => handleOpenPreview(m, g.groupKey)}
                                         style={styles.sampleThumbCell}
                                       >
-                                        {renderThumbnail(m, styles.sampleThumb)}
+                                        {renderThumbnail(m, styles.sampleThumb, true)}
                                         <Text style={styles.sampleCaption} numberOfLines={1}>
                                           {`${m.filename} · #${m.id}`}
                                         </Text>
@@ -1319,13 +2254,35 @@ export function NasDuplicateCleanupModal({
                                     : item.reason}
                                 </Text>
                               </View>
-                              <Pressable
-                                onPress={() => handleSkipManualGroup(group.groupKey)}
-                                hitSlop={6}
-                                style={styles.skipGroupBtn}
-                              >
-                                <Text style={styles.skipGroupText}>忽略此组</Text>
-                              </Pressable>
+                              <View style={styles.manualHeaderActions}>
+                                <Pressable
+                                  onPress={() => handleOpenCompare(group)}
+                                  hitSlop={6}
+                                  style={styles.compareGroupBtn}
+                                >
+                                  <Ionicons
+                                    name={
+                                      group.members.some((mm) => mm.kind === 'video')
+                                        ? 'film-outline'
+                                        : 'albums-outline'
+                                    }
+                                    size={13}
+                                    color={AppTheme.accentWarm}
+                                  />
+                                  <Text style={styles.compareGroupBtnText}>
+                                    {group.members.some((mm) => mm.kind === 'video')
+                                      ? '播放/关键帧对比'
+                                      : '并排对比'}
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  onPress={() => handleSkipManualGroup(group.groupKey)}
+                                  hitSlop={6}
+                                  style={styles.skipGroupBtn}
+                                >
+                                  <Text style={styles.skipGroupText}>忽略此组</Text>
+                                </Pressable>
+                              </View>
                             </View>
 
                             <View style={styles.diffTagsRow}>
@@ -1365,10 +2322,7 @@ export function NasDuplicateCleanupModal({
                                     ]}
                                   >
                                     <Pressable
-                                      onPress={() => {
-                                        setPreviewMember(m);
-                                        setStage('preview');
-                                      }}
+                                      onPress={() => handleOpenPreview(m, group.groupKey)}
                                     >
                                       {renderThumbnail(m, styles.memberThumb)}
                                     </Pressable>
@@ -1379,7 +2333,7 @@ export function NasDuplicateCleanupModal({
                                       {m.folderPath}
                                     </Text>
                                     <Text style={styles.memberMeta}>
-                                      {`#${m.id} · ${formatBytes(m.filesize)}`}
+                                      {`#${m.id} · ${formatBytes(m.filesize)}${(videoDurationByMemberId[m.id] ?? m.durationSec) ? ` · ${formatShortVideoDuration(videoDurationByMemberId[m.id] ?? m.durationSec)}` : ''}`}
                                     </Text>
                                     <Text style={styles.memberMeta}>
                                       {`${m.width}×${m.height} · ${formatNasStarLabel(m.rating)}`}
@@ -1732,7 +2686,7 @@ const styles = StyleSheet.create({
     width: '100%',
     aspectRatio: 1.5,
     borderRadius: DesignTokens.radius.sm,
-    backgroundColor: DesignTokens.surface.recessed,
+    backgroundColor: '#11161F',
   },
   sampleCaption: {
     fontSize: 10,
@@ -1813,7 +2767,7 @@ const styles = StyleSheet.create({
     width: '100%',
     aspectRatio: 1.35,
     borderRadius: DesignTokens.radius.sm,
-    backgroundColor: AppTheme.background,
+    backgroundColor: '#11161F',
   },
   memberFilename: {
     fontSize: 12,
@@ -1936,15 +2890,337 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   previewWrap: {
-    flex: 1,
     padding: 14,
-    gap: 14,
+    gap: 12,
+    paddingBottom: 32,
   },
   previewImgBox: {
-    flex: 1,
+    width: '100%',
+    aspectRatio: 1.45,
+    minHeight: 260,
+    maxHeight: 520,
     borderRadius: DesignTokens.radius.lg,
     overflow: 'hidden',
     backgroundColor: '#000',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  previewPlayCenterBtn: {
+    position: 'absolute',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: AppTheme.accentWarm,
+    shadowColor: '#000',
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  previewPlayCenterText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#090D14',
+  },
+  previewKeyframeCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: DesignTokens.radius.md,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 12,
+    gap: 8,
+  },
+  previewKfHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  previewKfTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '700',
+    color: AppTheme.textPrimary,
+  },
+  compareActionChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: 'rgba(255,179,71,0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.45)',
+  },
+  compareActionChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: AppTheme.accentWarm,
+  },
+  thumbFrame: {
+    overflow: 'hidden',
+    position: 'relative',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  thumbPlaceholder: {
+    flex: 1,
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    padding: 6,
+    backgroundColor: '#11161F',
+  },
+  thumbPlaceholderText: {
+    fontSize: 10,
+    color: AppTheme.textSecondary,
+    textAlign: 'center',
+    lineHeight: 13,
+  },
+  videoBadge: {
+    position: 'absolute',
+    left: 6,
+    bottom: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: 'rgba(255,179,71,0.92)',
+  },
+  videoBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#090D14',
+    fontVariant: ['tabular-nums'],
+  },
+  manualHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  compareGroupBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.sm,
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.5)',
+    backgroundColor: 'rgba(255,179,71,0.12)',
+  },
+  compareGroupBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: AppTheme.accentWarm,
+  },
+  compareScroll: {
+    padding: 14,
+    gap: 12,
+  },
+  compareToolbar: {
+    gap: 8,
+  },
+  compareToolbarActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  compareToolbarBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  compareToolbarBtnActive: {
+    backgroundColor: AppTheme.accent,
+    borderColor: AppTheme.accent,
+  },
+  compareToolbarBtnDanger: {
+    borderColor: AppTheme.danger,
+  },
+  compareToolbarBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: AppTheme.textPrimary,
+  },
+  compareTipText: {
+    fontSize: 11,
+    color: AppTheme.textSecondary,
+    lineHeight: 16,
+  },
+  compareGrid: {
+    gap: 12,
+  },
+  compareGridWide: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'stretch',
+  },
+  compareCard: {
+    backgroundColor: AppTheme.surface,
+    borderRadius: DesignTokens.radius.lg,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    padding: 10,
+    gap: 8,
+  },
+  compareCardWide: {
+    flex: 1,
+    minWidth: 220,
+  },
+  compareMediaStage: {
+    width: '100%',
+    aspectRatio: 1.35,
+    borderRadius: DesignTokens.radius.md,
+    overflow: 'hidden',
+    backgroundColor: '#050608',
+    position: 'relative',
+  },
+  compareMediaFill: {
+    width: '100%',
+    height: '100%',
+  },
+  compareFramePill: {
+    position: 'absolute',
+    top: 6,
+    left: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: 'rgba(9,11,16,0.82)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,179,71,0.55)',
+  },
+  compareFramePillText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: AppTheme.accentWarm,
+    fontVariant: ['tabular-nums'],
+  },
+  compareMediaControlsRow: {
+    position: 'absolute',
+    right: 6,
+    bottom: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  comparePlayBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: AppTheme.accentWarm,
+  },
+  comparePlayBtnActive: {
+    backgroundColor: AppTheme.danger,
+  },
+  comparePlayBtnText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#090D14',
+  },
+  compareExpandBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(9,11,16,0.82)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compareKfSection: {
+    gap: 6,
+  },
+  compareKfHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  compareKfLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: AppTheme.textSecondary,
+  },
+  compareRetryText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: AppTheme.accentWarm,
+  },
+  kfStripRow: {
+    flexDirection: 'row',
+    gap: 5,
+  },
+  kfTile: {
+    flex: 1,
+    aspectRatio: 1.25,
+    borderRadius: DesignTokens.radius.sm,
+    overflow: 'hidden',
+    borderWidth: 1.5,
+    borderColor: AppTheme.border,
+    backgroundColor: '#0A0D14',
+    position: 'relative',
+  },
+  kfTileActive: {
+    borderColor: AppTheme.accentWarm,
+  },
+  kfTileImg: {
+    width: '100%',
+    height: '100%',
+  },
+  kfTileLabelBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(9,11,16,0.78)',
+    paddingVertical: 1,
+    alignItems: 'center',
+  },
+  kfTileLabelBarActive: {
+    backgroundColor: AppTheme.accentWarm,
+  },
+  kfTileLabel: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: AppTheme.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  kfLoadingBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 8,
+  },
+  kfHintText: {
+    fontSize: 11,
+    color: AppTheme.textSecondary,
+    lineHeight: 15,
+  },
+  compareMetaBlock: {
+    gap: 2,
+  },
+  compareMetaStrong: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: AppTheme.textPrimary,
+    fontVariant: ['tabular-nums'],
   },
   previewQualityBadge: {
     position: 'absolute',

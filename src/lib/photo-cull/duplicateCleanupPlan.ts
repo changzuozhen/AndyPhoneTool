@@ -9,7 +9,7 @@
  * 4) RAW+JPG（不同扩展名且不同大小）绝不归入重复清理池；
  * 5) 单组至少保留 1 份副本（人工覆盖时强制护栏，不允许一组全部标清理）。
  */
-import type { CullAsset, SynologyPhotosSpace } from './types';
+import type { CullAsset, NasThumbReadyState, SynologyPhotosSpace } from './types';
 
 export type DupGroupCategory = 'exact' | 'renamed_exact' | 'diff_size_same_ext';
 
@@ -31,9 +31,14 @@ export interface DupScanMember {
   mtimeSec: number | null;
   rating: number;
   ownerUserId?: number;
+  passphrase?: string;
   cacheKey?: string;
+  durationSec?: number;
   thumbUri: string;
   previewUri: string;
+  thumbFallbackUris?: string[];
+  previewFallbackUris?: string[];
+  thumbReadyState?: NasThumbReadyState;
 }
 
 export interface DupGroup {
@@ -331,6 +336,16 @@ function buildGroupDiffTags(category: DupGroupCategory, members: readonly DupSca
 
   const resSet = new Set(members.map((m) => `${m.width}x${m.height}`));
   if (resSet.size > 1) tags.push('分辨率不同');
+
+  const durations = members
+    .map((m) => m.durationSec)
+    .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0);
+  if (durations.length >= 2) {
+    const durDelta = Math.max(...durations) - Math.min(...durations);
+    if (durDelta >= 1) {
+      tags.push(`时长差 ${durDelta >= 60 ? `${Math.round(durDelta / 60)}m${Math.round(durDelta % 60)}s` : `${Math.round(durDelta)}s`}`);
+    }
+  }
 
   const mtimes = members.map((m) => m.mtimeSec).filter((t): t is number => typeof t === 'number' && t > 0);
   if (mtimes.length >= 2) {

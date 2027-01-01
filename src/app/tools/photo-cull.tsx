@@ -5488,15 +5488,25 @@ export default function PhotoCullScreen() {
         const key = `${it.id}:${variant}`;
         inFlightThumbKeysRef.current.add(key);
         try {
-          const targetUrl =
+          const rawCandidates =
             variant === 'thumb'
-              ? it.thumbUri || it.uri
-              : it.previewUri || it.uri;
-          const localUri = await resolveNasThumbnailUriIfPinned(
-            nasCfg,
-            targetUrl,
-            `${it.id}_${variant}`,
-          );
+              ? [it.thumbUri, ...(it.thumbFallbackUris ?? []), it.uri]
+              : [it.previewUri, ...(it.previewFallbackUris ?? []), it.uri];
+          const seen = new Set<string>();
+          const candidates: string[] = [];
+          for (const u of rawCandidates) {
+            const clean = typeof u === 'string' ? u.trim() : '';
+            if (!clean || clean.startsWith('file://') || seen.has(clean)) continue;
+            seen.add(clean);
+            candidates.push(clean);
+          }
+          let localUri: string | null = null;
+          for (let i = 0; i < candidates.length; i += 1) {
+            if (reqEpoch !== requestEpochRef.current) return;
+            const cacheKey = i === 0 ? `${it.id}_${variant}` : `${it.id}_${variant}_fb${i}`;
+            localUri = await resolveNasThumbnailUriIfPinned(nasCfg, candidates[i], cacheKey);
+            if (localUri) break;
+          }
           if (localUri && reqEpoch === requestEpochRef.current) {
             updates[key] = localUri;
           }
@@ -6771,11 +6781,13 @@ export default function PhotoCullScreen() {
       visible={dupCleanupOpen}
       nasCfg={nasCfg}
       fotoSid={fotoSid}
+      albumPassphrase={!activePreset && nasBrowseMode === 'album' ? nasSelectedAlbum?.passphrase : undefined}
       presets={cameraPresets}
       defaultScope={defaultDupScanScope}
       mapAssetUri={mapAssetUri}
       onRequestThumbs={handleGlobalOneStarThumbs}
       onRequestPreview={handleGlobalOneStarPreviews}
+      onVideoFrameCached={handleVideoFrameCached}
       onFotoSidRefreshed={(sid) => setFotoSid(sid)}
       onOpenNasLogin={openNasModal}
       onMarkedOneStarAssets={handleDupMarkedOneStarAssets}

@@ -35,7 +35,11 @@ import {
 import { AppTheme } from '@/constants/theme';
 import { resolveNasVideoStreamCandidates } from '@/lib/photo-cull/nasPhotosProvider';
 import type { CullAsset, SynologyPhotosSpace } from '@/lib/photo-cull/types';
-import type { NasVideoStreamCandidate } from '@/lib/photo-cull/videoStreamHelper';
+import {
+  buildVideoKeyframeCacheKey,
+  computeVideoKeyframeSlots,
+  type NasVideoStreamCandidate,
+} from '@/lib/photo-cull/videoStreamHelper';
 import {
   getPinnedCertFingerprint,
   type NasServerConfig,
@@ -75,6 +79,8 @@ export interface DeckVideoPlayerProps {
   passphrase?: string;
   pinnedSha256?: string | null;
   autoPlay?: boolean;
+  initialMuted?: boolean;
+  initialSeekSec?: number;
   extractMissingCover?: boolean;
   nativeControls?: boolean;
   renderControls?: boolean;
@@ -99,6 +105,48 @@ export interface ExtractNasVideoCoverParams {
 export interface ExtractNasVideoCoverResult {
   fileUri: string;
   durationSec?: number;
+}
+
+export interface ExtractedVideoKeyframe {
+  index: number;
+  timeSec: number;
+  label: string;
+  fileUri: string;
+  width?: number;
+  height?: number;
+  cached?: boolean;
+}
+
+export interface ExtractNasVideoKeyframesParams {
+  asset: CullAsset;
+  nasCfg: NasServerConfig;
+  fotoSid: string;
+  nasSpace?: SynologyPhotosSpace;
+  passphrase?: string;
+  pinnedSha256?: string | null;
+  count?: number;
+  maxDimensionPx?: number;
+  isCancelled?: () => boolean;
+  onKeyframe?: (frame: ExtractedVideoKeyframe, durationSec?: number) => void;
+}
+
+export interface ExtractNasVideoKeyframesResult {
+  frames: ExtractedVideoKeyframe[];
+  durationSec?: number;
+  unsupported?: boolean;
+  errorMessage?: string;
+}
+
+const knownVideoDurationsByAssetId = new Map<string, number>();
+
+export function getCachedVideoDurationSec(assetId: string): number | undefined {
+  return knownVideoDurationsByAssetId.get(assetId);
+}
+
+function rememberVideoDuration(assetId: string, durationSec?: number): void {
+  if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+    knownVideoDurationsByAssetId.set(assetId, durationSec);
+  }
 }
 
 export function formatVideoClock(rawSeconds: number): string {
@@ -235,9 +283,10 @@ export async function extractNasVideoCoverFrame(
         timeoutMs: 25_000,
       });
       if (extracted.ok && extracted.fileUri) {
+        rememberVideoDuration(asset.id, extracted.durationSec);
         return {
           fileUri: extracted.fileUri,
-          durationSec: extracted.durationSec,
+          durationSec: extracted.durationSec ?? getCachedVideoDurationSec(asset.id),
         };
       }
     } finally {
@@ -245,6 +294,148 @@ export async function extractNasVideoCoverFrame(
     }
   }
   return null;
+}
+
+/**
+ * 复用单个原生回环 Range 代理 token，顺序截取视频多处关键帧（默认 4 帧）作为快捷对比图并落盘缓存。
+ * 若首帧命中磁盘缓存且未携带时长，则在后续非缓存帧返回真实时长后自动重算剩余采样点。
+ */
+export async function extractNasVideoKeyframes(
+  params: ExtractNasVideoKeyframesParams,
+): Promise<ExtractNasVideoKeyframesResult> {
+  const {
+    asset,
+    nasCfg,
+    fotoSid,
+    nasSpace,
+    passphrase,
+    pinnedSha256,
+    count = 4,
+    maxDimensionPx = 640,
+    isCancelled,
+    onKeyframe,
+  } = params;
+
+  if (asset.source !== 'synology' || asset.mediaType !== 'video') {
+    return { frames: [], errorMessage: '仅支持群晖视频关键帧截取' };
+  }
+
+  const candidates = await resolvePlayableCandidates({
+    asset,
+    nasCfg,
+    fotoSid,
+    nasSpace,
+    passphrase,
+  });
+  if (candidates.length === 0 || isCancelled?.()) {
+    return { frames: [], errorMessage: candidates.length === 0 ? '未找到可用的视频源' : undefined };
+  }
+
+  const effectivePin = await resolveEffectivePinnedSha256(nasCfg, pinnedSha256);
+  if (isCancelled?.()) return { frames: [] };
+
+  let lastErrorMessage: string | undefined;
+  let knownDuration: number | undefined =
+    (typeof asset.durationSec === 'number' && Number.isFinite(asset.durationSec) && asset.durationSec > 0
+      ? asset.durationSec
+      : undefined) ?? getCachedVideoDurationSec(asset.id);
+  const sig = asset.fileSize && asset.fileSize > 0 ? String(asset.fileSize) : undefined;
+
+  for (const candidate of candidates) {
+    if (isCancelled?.()) return { frames: [], durationSec: knownDuration };
+    const reg = await NasTlsClient.registerStreamProxyAsync({
+      url: candidate.url,
+      pinnedSha256: isHttpsUrl(candidate.url) ? effectivePin : undefined,
+      cacheKey: candidate.cacheKey,
+      timeoutMs: 25_000,
+    });
+    if (!reg.ok || !reg.proxyUrl || !reg.token) {
+      if (reg.token) {
+        void NasTlsClient.unregisterStreamProxyAsync(reg.token);
+      }
+      lastErrorMessage = reg.errorMessage || '本地串流代理初始化失败';
+      continue;
+    }
+
+    const frames: ExtractedVideoKeyframe[] = [];
+    try {
+      let slots = computeVideoKeyframeSlots(knownDuration, { count });
+      let slotIdx = 0;
+      let recomputedWithDuration = Boolean(knownDuration);
+
+      while (slotIdx < slots.length) {
+        if (isCancelled?.()) {
+          return { frames, durationSec: knownDuration };
+        }
+        const slot = slots[slotIdx];
+        const extracted = await NasTlsClient.extractVideoFrameToCacheAsync({
+          url: reg.proxyUrl,
+          cacheKey: buildVideoKeyframeCacheKey(asset.id, slot.index, sig),
+          maxDimensionPx,
+          timeSec: slot.timeSec,
+          timeoutMs: 25_000,
+        });
+
+        if (!extracted.ok || !extracted.fileUri) {
+          if (extracted.errorCode === 'UNSUPPORTED') {
+            return {
+              frames,
+              durationSec: knownDuration,
+              unsupported: true,
+              errorMessage: '当前平台暂不支持视频关键帧截取',
+            };
+          }
+          lastErrorMessage = extracted.errorMessage || '关键帧截取失败';
+          // 首帧就失败则尝试下一个候选源（如直连 -> 串流）
+          if (frames.length === 0) break;
+          slotIdx += 1;
+          continue;
+        }
+
+        if (
+          typeof extracted.durationSec === 'number' &&
+          Number.isFinite(extracted.durationSec) &&
+          extracted.durationSec > 0
+        ) {
+          knownDuration = extracted.durationSec;
+          rememberVideoDuration(asset.id, extracted.durationSec);
+        }
+
+        const frame: ExtractedVideoKeyframe = {
+          index: slot.index,
+          timeSec: slot.timeSec,
+          label: slot.label,
+          fileUri: extracted.fileUri,
+          width: extracted.width,
+          height: extracted.height,
+          cached: extracted.cached,
+        };
+        frames.push(frame);
+        onKeyframe?.(frame, knownDuration);
+
+        if (!recomputedWithDuration && knownDuration) {
+          recomputedWithDuration = true;
+          const updatedSlots = computeVideoKeyframeSlots(knownDuration, { count });
+          const nextRemaining = updatedSlots.filter((s) => s.index > slot.index);
+          slots = [...slots.slice(0, slotIdx + 1), ...nextRemaining];
+        }
+
+        slotIdx += 1;
+      }
+
+      if (frames.length > 0) {
+        return { frames, durationSec: knownDuration };
+      }
+    } finally {
+      void NasTlsClient.unregisterStreamProxyAsync(reg.token);
+    }
+  }
+
+  return {
+    frames: [],
+    durationSec: knownDuration,
+    errorMessage: lastErrorMessage || '关键帧截取失败',
+  };
 }
 
 export const DeckVideoPlayer = React.forwardRef<DeckVideoPlayerHandle, DeckVideoPlayerProps>(
@@ -258,6 +449,8 @@ export const DeckVideoPlayer = React.forwardRef<DeckVideoPlayerHandle, DeckVideo
       passphrase,
       pinnedSha256,
       autoPlay = true,
+      initialMuted = false,
+      initialSeekSec,
       extractMissingCover = false,
       nativeControls = true,
       renderControls = true,
@@ -293,9 +486,11 @@ export const DeckVideoPlayer = React.forwardRef<DeckVideoPlayerHandle, DeckVideo
     onControlStateChangeRef.current = onControlStateChange;
     const isEndedRef = useRef(false);
     isEndedRef.current = isEnded;
+    const appliedInitialSeekForRef = useRef<string | null>(null);
 
     const player = useVideoPlayer(null, (instance) => {
       instance.loop = false;
+      instance.muted = initialMuted;
       instance.timeUpdateEventInterval = 0.2;
     });
 
@@ -390,6 +585,7 @@ export const DeckVideoPlayer = React.forwardRef<DeckVideoPlayerHandle, DeckVideo
       setCurrentTime(0);
       setDurationSec(asset.durationSec ?? 0);
       coverExtractedForRef.current = null;
+      appliedInitialSeekForRef.current = null;
     }, [asset.durationSec, asset.id]);
 
     // 解析候选源 -> 注册回环代理 -> 异步挂载播放源
@@ -459,6 +655,20 @@ export const DeckVideoPlayer = React.forwardRef<DeckVideoPlayerHandle, DeckVideo
         try {
           await player.replaceAsync({ uri: playableUri });
           if (cancelled) return;
+          if (
+            typeof initialSeekSec === 'number' &&
+            Number.isFinite(initialSeekSec) &&
+            initialSeekSec > 0 &&
+            appliedInitialSeekForRef.current !== `${asset.id}:${initialSeekSec}`
+          ) {
+            appliedInitialSeekForRef.current = `${asset.id}:${initialSeekSec}`;
+            try {
+              player.currentTime = initialSeekSec;
+              setCurrentTime(initialSeekSec);
+            } catch {
+              // Ignore seek errors before readyToPlay
+            }
+          }
           if (autoPlay) {
             player.play();
           }
@@ -503,6 +713,7 @@ export const DeckVideoPlayer = React.forwardRef<DeckVideoPlayerHandle, DeckVideo
       candidateIndex,
       extractMissingCover,
       fotoSid,
+      initialSeekSec,
       nasCfg,
       nasSpace,
       passphrase,

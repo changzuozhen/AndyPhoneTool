@@ -503,3 +503,114 @@ export function resolveNasVideoStreamCandidatesFromAsset(
     cacheKey: asset.cacheKey ?? `${effectiveSpace}:${itemId}`,
   });
 }
+
+export interface VideoKeyframeSlot {
+  index: number;
+  timeSec: number;
+  label: string;
+  fraction?: number;
+}
+
+const DEFAULT_KEYFRAME_FRACTIONS: readonly number[] = [0.05, 0.35, 0.65, 0.9];
+const FALLBACK_UNKNOWN_DURATION_PROBES: readonly { timeSec: number; label: string }[] = [
+  { timeSec: 0.5, label: '首段' },
+  { timeSec: 2.5, label: '0:02' },
+  { timeSec: 6.0, label: '0:06' },
+  { timeSec: 12.0, label: '0:12' },
+];
+
+export function formatShortVideoDuration(rawSeconds?: number | null): string {
+  if (typeof rawSeconds !== 'number' || !Number.isFinite(rawSeconds) || rawSeconds < 0) {
+    return '--:--';
+  }
+  const safe = Math.floor(rawSeconds);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * 为视频快速关键帧对比计算有界采样时间点：
+ * - 已知时长时：超短视频（<=1.2s）采样 1~2 帧，常规视频默认按 `[5%, 35%, 65%, 90%]` 采样 4 帧，
+ *   首帧上限 0.5s 以尽量避开片头黑场，尾帧留 0.2s 安全边距，并剔除间距过近（<0.35s）的重复点；
+ * - 未知时长时：返回保守探测时间点，待首帧返回真实 `durationSec` 后再重算后续槽位。
+ */
+export function computeVideoKeyframeSlots(
+  durationSec?: number | null,
+  options?: { count?: number },
+): VideoKeyframeSlot[] {
+  const count = Math.max(1, Math.min(6, Math.floor(options?.count ?? 4)));
+  if (typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) {
+    return FALLBACK_UNKNOWN_DURATION_PROBES.slice(0, count).map((probe, idx) => ({
+      index: idx,
+      timeSec: probe.timeSec,
+      label: probe.label,
+    }));
+  }
+
+  if (durationSec <= 1.2) {
+    const first = Math.min(0.1, durationSec * 0.2);
+    if (durationSec >= 0.6 && count >= 2) {
+      const mid = Math.round(durationSec * 0.55 * 100) / 100;
+      return [
+        { index: 0, timeSec: Math.round(first * 100) / 100, label: formatShortVideoDuration(first), fraction: 0.2 },
+        { index: 1, timeSec: mid, label: formatShortVideoDuration(mid), fraction: 0.55 },
+      ];
+    }
+    return [
+      { index: 0, timeSec: Math.round(first * 100) / 100, label: formatShortVideoDuration(first), fraction: 0.2 },
+    ];
+  }
+
+  const fractions: number[] =
+    count === 4
+      ? [...DEFAULT_KEYFRAME_FRACTIONS]
+      : count === 1
+        ? [0.1]
+        : Array.from({ length: count }, (_, i) => {
+            const t = i / (count - 1);
+            return 0.05 + t * 0.85;
+          });
+
+  const maxSafe = Math.max(0, durationSec - 0.2);
+  const rawSlots: VideoKeyframeSlot[] = [];
+  for (let i = 0; i < fractions.length; i += 1) {
+    const frac = fractions[i];
+    let target = durationSec * frac;
+    if (i === 0) {
+      target = Math.min(0.5, Math.max(0.1, durationSec * 0.12));
+    }
+    target = Math.max(0, Math.min(maxSafe, Math.round(target * 100) / 100));
+    const prev = rawSlots[rawSlots.length - 1];
+    if (prev && Math.abs(target - prev.timeSec) < 0.35) {
+      continue;
+    }
+    rawSlots.push({
+      index: rawSlots.length,
+      timeSec: target,
+      label: formatShortVideoDuration(target),
+      fraction: frac,
+    });
+  }
+
+  return rawSlots.length > 0
+    ? rawSlots
+    : [{ index: 0, timeSec: 0, label: '0:00', fraction: 0 }];
+}
+
+export function buildVideoKeyframeCacheKey(
+  assetId: string,
+  slotIndex: number,
+  signature?: string | number | null,
+): string {
+  const cleanId = assetId.trim();
+  const cleanSig =
+    signature !== undefined && signature !== null ? String(signature).trim() : '';
+  return cleanSig
+    ? `${cleanId}_kf_${slotIndex}_${cleanSig}`
+    : `${cleanId}_kf_${slotIndex}`;
+}

@@ -280,3 +280,35 @@ test('1-star keep side vs 0-star unrated clean side forces manual protection and
   assert.equal(diffPlan.needsManual.length, 1);
   assert.deepEqual(diffPlan.needsManual[0].suggestedKeepIds, [200], 'default keeper must prefer 0★ unrated over 1★ rejected');
 });
+
+test('buildDuplicateScanAnalysis tags video duration deltas in diffSummaryTags', () => {
+  const members: DupScanMember[] = [
+    makeMember({
+      id: 301,
+      filename: 'IMG_1153.mov',
+      stem: 'img_1153',
+      baseStem: 'img_1153',
+      ext: '.mov',
+      kind: 'video',
+      filesize: 107_000_000,
+      durationSec: 12,
+    }),
+    makeMember({
+      id: 302,
+      filename: 'IMG_1153_1.MOV',
+      stem: 'img_1153_1',
+      baseStem: 'img_1153',
+      ext: '.mov',
+      kind: 'video',
+      hadCopySuffix: true,
+      filesize: 1_300_000_000,
+      durationSec: 95,
+    }),
+  ];
+  const analysis = buildDuplicateScanAnalysis(members);
+  assert.equal(analysis.groups.length, 1);
+  assert.ok(
+    analysis.groups[0].diffSummaryTags.some((t) => t.startsWith('时长差 ')),
+    `expected duration delta tag, got ${JSON.stringify(analysis.groups[0].diffSummaryTags)}`,
+  );
+});

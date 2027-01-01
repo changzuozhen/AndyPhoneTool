@@ -5,7 +5,6 @@
  */
 import { logActionEvent } from '@/lib/diagnostics/appLogger';
 import {
-  buildSynologyThumbnailUrl,
   selectNasGridThumbSize,
 } from './cullEngine';
 import {
@@ -26,6 +25,13 @@ import {
   trySilentRelogin,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
+import {
+  buildBrowseItemAdditionalList,
+  buildNasThumbnailFallbackChain,
+  normalizeSynologyVideoDurationSec,
+  parseNasThumbnailState,
+  shouldDowngradeVideoMetaOnError120,
+} from './videoStreamHelper';
 import type { CameraReviewPreset, SynologyPhotosSpace } from './types';
 
 const SCAN_PAGE_LIMIT = 500;
@@ -61,7 +67,16 @@ interface RawSynoScanItem {
   additional?: {
     resolution?: { width?: number; height?: number };
     rating?: number;
-    thumbnail?: { cache_key?: string };
+    thumbnail?: {
+      sm?: string;
+      m?: string;
+      xl?: string;
+      unit_id?: number;
+      cache_key?: string;
+    };
+    video_meta?: {
+      duration?: unknown;
+    };
   };
 }
 
@@ -90,6 +105,7 @@ export async function runNasDuplicateScan(params: {
   cfg: NasServerConfig;
   sid: string;
   scope: DuplicateScanScope;
+  albumPassphrase?: string;
   presets?: readonly CameraReviewPreset[];
   maxItems?: number;
   abortSignal?: { aborted: boolean };
@@ -103,6 +119,10 @@ export async function runNasDuplicateScan(params: {
   const space: SynologyPhotosSpace = scope.kind === 'album' ? 'personal' : scope.space;
   const itemApi = space === 'shared' ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item';
   const gridThumbSize = selectNasGridThumbSize(cfg.resolvedRoute);
+  const cleanPassphrase = (params.albumPassphrase ?? '').trim();
+  const effectiveThumbPassphrase =
+    scope.kind === 'album' && cleanPassphrase ? cleanPassphrase : undefined;
+  let additionalMode: 'full_with_video' | 'standard' = 'full_with_video';
   let activeSid = params.sid;
   let reloginAttempted = false;
 
@@ -152,7 +172,7 @@ export async function runNasDuplicateScan(params: {
       limit: String(SCAN_PAGE_LIMIT),
       sort_by: 'takentime',
       sort_direction: 'asc',
-      additional: '["resolution","rating","thumbnail"]',
+      additional: buildBrowseItemAdditionalList(additionalMode),
       _sid: activeSid,
     };
     if (scope.kind === 'album') listParams.album_id = String(scope.albumId);
@@ -175,6 +195,21 @@ export async function runNasDuplicateScan(params: {
         listParams._sid = activeSid;
         resp = await postSynologyForm<{ list?: RawSynoScanItem[] }>(baseUrl, '/webapi/entry.cgi', listParams);
       }
+    }
+
+    if (
+      !resp.success &&
+      additionalMode === 'full_with_video' &&
+      shouldDowngradeVideoMetaOnError120(
+        resp.error?.code,
+        typeof (resp.error?.errors as { name?: unknown } | undefined)?.name === 'string'
+          ? (resp.error?.errors as { name: string }).name
+          : undefined,
+      )
+    ) {
+      additionalMode = 'standard';
+      listParams.additional = buildBrowseItemAdditionalList('standard');
+      resp = await postSynologyForm<{ list?: RawSynoScanItem[] }>(baseUrl, '/webapi/entry.cgi', listParams);
     }
 
     if (!resp.success) {
@@ -204,7 +239,8 @@ export async function runNasDuplicateScan(params: {
   // 先粗跑一轮识别涉及重复的 folderId，再按需 BFS 解析真实目录路径（避免无关目录无谓遍历）
   const draftMembers: DupScanMember[] = rawItems.map((it) => {
     const parts = parseDupFilenameParts(it.filename);
-    const cacheKey = it.additional?.thumbnail?.cache_key ?? `${it.id}_${it.time}`;
+    const thumbState = parseNasThumbnailState(it.additional?.thumbnail, `${it.id}_${it.time}`);
+    const cacheKey = thumbState.cacheKey ?? `${it.id}_${it.time}`;
     const fidStr =
       it.folder_id !== undefined
         ? String(it.folder_id)
@@ -212,6 +248,18 @@ export async function runNasDuplicateScan(params: {
           ? String(scope.folderId)
           : '?';
     const itemSpace: SynologyPhotosSpace = it.owner_user_id === 0 ? 'shared' : space;
+    const chain = buildNasThumbnailFallbackChain({
+      baseUrl,
+      space: itemSpace,
+      itemId: it.id,
+      cacheKey,
+      sid: activeSid,
+      ownerUserId: it.owner_user_id,
+      passphrase: effectiveThumbPassphrase,
+      thumbState,
+      preferredThumbSize: gridThumbSize,
+    });
+    const durationSec = normalizeSynologyVideoDurationSec(it.additional?.video_meta?.duration);
     return {
       id: it.id,
       space: itemSpace,
@@ -230,25 +278,14 @@ export async function runNasDuplicateScan(params: {
       mtimeSec: parseCacheKeyMtimeSec(cacheKey),
       rating: it.additional?.rating ?? 0,
       ownerUserId: it.owner_user_id,
+      passphrase: effectiveThumbPassphrase,
       cacheKey,
-      thumbUri: buildSynologyThumbnailUrl({
-        baseUrl,
-        space: itemSpace,
-        itemId: it.id,
-        cacheKey,
-        sid: activeSid,
-        size: gridThumbSize,
-        ownerUserId: it.owner_user_id,
-      }),
-      previewUri: buildSynologyThumbnailUrl({
-        baseUrl,
-        space: itemSpace,
-        itemId: it.id,
-        cacheKey,
-        sid: activeSid,
-        size: 'xl',
-        ownerUserId: it.owner_user_id,
-      }),
+      ...(durationSec !== undefined ? { durationSec } : {}),
+      thumbUri: chain.thumbUri,
+      previewUri: chain.previewUri,
+      thumbFallbackUris: chain.thumbFallbackUris,
+      previewFallbackUris: chain.previewFallbackUris,
+      thumbReadyState: chain.thumbReadyState,
     };
   });
 
