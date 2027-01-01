@@ -2,7 +2,7 @@
 
 > **状态**：P0–P11 已分阶段全部落地（Expo SDK 58 / React Native 0.88） · **唯一事实源**：本文档作为后续迭代与多端协同开发的统一交互与工程规格。
 >
-> 适用范围：`src/app/tools/photo-cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`cullProgressMetrics.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`、`gestureGuideModel.ts`、`photoMetadata.ts`、`photoMetadataFetcher.ts`、`slidingWindowPrefetch.ts`、`imageCacheManager.ts`、`progressGridModel.ts`、`faceIndexPolicy.ts`、`faceIndexStore.ts`、`faceDetectionQueue.ts`）、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`DeckExitConfirmSheet.tsx`、`AssetPreviewModal.tsx`、`FaceInspectFloatingPill.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`、`CullGestureGuideOverlay.tsx`、`PhotoInfoOverlay.tsx`、`DeckProgressGridModal.tsx`）、`src/components/NasLoginStatusCards.tsx`、`src/lib/synology/nasKeychain.ts`、`src/lib/synology/secureSignInLauncher.ts`、`src/lib/storage/storagePolicy.ts`、`modules/vision-face-detector`。
+> 适用范围：`src/app/tools/photo-cull.tsx`、`src/app/settings/cull.tsx`、`src/lib/photo-cull/*`（含 `cullEngine.ts`、`cullPersistence.ts`、`cullProgressMetrics.ts`、`nasCullSync.ts`、`nasPhotosProvider.ts`、`localMediaProvider.ts`、`zoomMath.ts`、`faceZoomMath.ts`、`gestureGuideModel.ts`、`photoMetadata.ts`、`photoMetadataFetcher.ts`、`slidingWindowPrefetch.ts`、`imageCacheManager.ts`、`progressGridModel.ts`、`faceIndexPolicy.ts`、`faceIndexStore.ts`、`faceDetectionQueue.ts`、`timeAnchorModel.ts`）、`src/lib/settings/timeAnchorStorage.ts`、`src/components/photo-cull/*`（含 `SwipeDeckCard.tsx`、`DeckExitConfirmSheet.tsx`、`AssetPreviewModal.tsx`、`FaceInspectFloatingPill.tsx`、`CameraPresetModal.tsx`、`NasScopeBrowserModal.tsx`、`NasOneStarCleanupModal.tsx`、`CullGestureGuideOverlay.tsx`、`PhotoInfoOverlay.tsx`、`DeckProgressGridModal.tsx`、`DeckDisplaySheet.tsx`、`TimeAnchorBadge.tsx`、`TimeAnchorModal.tsx`、`WheelDateTimePicker.tsx`）、`src/components/NasLoginStatusCards.tsx`、`src/lib/synology/nasKeychain.ts`、`src/lib/synology/secureSignInLauncher.ts`、`src/lib/storage/storagePolicy.ts`、`modules/vision-face-detector`。
 
 ## 1. 文档定位与核心设计原则
 
@@ -257,6 +257,24 @@ export interface CameraReviewPreset {
   - `resolveImageViewCachePolicy` 强制将已落盘的 `file://.../nas-tls-cache/` 图片设为 `expo-image` `cachePolicy="memory"`，避免 `SDImageCache` / Glide 在磁盘再复制一份 `.img`；`resolvePrefetchActionForLocalFile` 对仅要求 `disk` 的本地文件直接跳过预取；
   - 配额统一由 `DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb = 512` 驱动（`IMAGE_CACHE_PRESETS_MB = [128, 256, 512, 1024, 2048]` MB），与全局设置中心和本地存储治理中心同源同步；按 `computeImageCacheByteBudgets` 分配 `45%` 给 `expo-image` 磁盘上限、`55%` 给 `nas-tls-cache` 软上限、超限时按 LRU 裁剪至 `80%` 安全线，并清理超时孤儿 `.tmp` 与历史重复 `.img`。
 
+#### 4.4.8 时间基准（Time Anchor）与相对月龄透出、滚轮选择器及底栏修复
+
+- **自然月龄计算模型（`016763d`）**：`src/lib/photo-cull/timeAnchorModel.ts`（单测 `tests/time-anchor-model.test.mts`）按自然日历月（含月末日期 clamp，避免 `days / 30` 漂移）计算拍摄时刻相对时间基准的差值：
+  - 里程碑识别：出生前倒计、出生当天（第 1 天）、满月、百天、半岁、周岁 / N 岁；
+  - 满 1 年展示制式 `TimeAnchorOverYearMode`：`years_months_days`（岁 · 月 · 天）与 `total_months_days`（总月 · 天 · 时）；
+  - 徽章显示模式 `TimeAnchorDisplayMode`：`compact`（自然月/天/时）与 `cumulative`（累计天数），支持点击徽章即时切换。
+- **纯本机隐私存储与预设绑定（`016763d`）**：`src/lib/settings/timeAnchorStorage.ts` 将时间基准配置仅存于本机 `AsyncStorage` 键 `andy_tool_photo_cull_time_anchor_v1` 并通过内存 Pub/Sub 实时同步跨页面状态；默认空列表，仓库内零个人姓名、真实生日或隐私数据。`CameraReviewPreset`（`src/lib/photo-cull/types.ts`）新增可选字段 `timeAnchorId`，在 `cullPersistence.ts` 与 `nasCullSync.ts` 中持久化与同步清洗。
+- **多位置透出与管理入口（`016763d` / `efa04ab`）**：
+  - `TimeAnchorBadge.tsx` 覆盖两类固定位置：**位置 A**（底栏元数据行首、紧凑 chip 及停靠态 `StageFooterBar`）与 **位置 B**（横屏 `left_card`）；
+  - `PhotoInfoOverlay.tsx` 提供 L2 相对月龄读数并支持以当前照片拍摄时间自动预填新增基准；
+  - `DeckDisplaySheet.tsx`（第 3 节下方）支持本场次时间基准覆盖、满 1 年格式切换及就地新增/编辑（保存后立即启用覆盖）；
+  - `CameraPresetModal.tsx` 支持「`+ 新建基准`」并通过延迟弹窗切换避免 iOS 双 `Modal` 冲突；
+  - `src/app/settings/cull.tsx` 新增时间基准管理卡片，统一经 `TimeAnchorModal.tsx` 增删改。
+- **滚轮日期时间选择器与暗房对比度/底栏修复（`2794cb5`）**：
+  - 新增零原生依赖的 `WheelDateTimePicker.tsx`：5 列联动暗房滚轮（年/月/日/时/分），支持闰年与月末天数 clamp、`snapToInterval` 吸附、`expo-haptics` 触感反馈、快捷「此刻」按钮及 `onLayout` 初始位置落点同步，并替换 `TimeAnchorModal.tsx` 内原输入方式；
+  - `TimeAnchorBadge.tsx` 强化高亮照片背景下的暗房对比度底板与边框（常规态 `rgba(18, 15, 10, 0.88)` / `#FFCB70`、出生前 `rgba(14, 18, 26, 0.90)` / `#8FC4FF`、里程碑 `rgba(34, 24, 10, 0.92)`）；
+  - 修复 `src/app/tools/photo-cull.tsx` 底部操作坞 Flex 塌陷问题：`toolItemSlot` / `toolItem` 改为 `flexGrow: 0, flexShrink: 1, minWidth: 34`，移除 `toolbarLeft` 的 `overflow: 'hidden'`，将 `fourStarToolItem` `paddingHorizontal` 增至 `4`，并为 `floatingBottomIslandGlass` / `floatingIslandToolbar` 补齐 `width: '100%'`。
+
 ---
 
 ## 5. 数据模型、分组契约与分源持久化（Layer 4）
@@ -316,6 +334,7 @@ stateDiagram-v2
 | `andy_nas_server_config_v1` / `andy_nas_server_config_backup_v1` | `AsyncStorage` + Keychain | `NasServerConfig` | NAS 连接配置主存与 Keychain 双写备份（供 `resolveSelfHealingNasConfig` 三级自愈） |
 | `andyphonetool.photo_cull.face_guide_seen.v1` | `AsyncStorage` | `'1'` | 验脸与手势引导蒙层已读标记 |
 | `andyphonetool.photo_cull.pin_exif_hud.v1` | `AsyncStorage` | `'1' \| '0'` | 常驻单行 `PinnedExifHudStrip` 显示偏好 |
+| `andy_tool_photo_cull_time_anchor_v1` | `AsyncStorage` | `TimeAnchorConfig` | 时间基准（相对月龄）列表与显示偏好；纯本机存储，默认空列表，不同步个人日期至仓库或云端 |
 | `andy_tool_storage_cache_policy_v1` | `AsyncStorage` | `StorageCachePolicyPrefs` | 全局五档图片缓存配额策略（默认 `512 MB`） |
 | `face-detect-cache/face-index-v1.json` | `Paths.cache` | `PersistedFaceIndexPayload` | 端侧人脸特征索引缓存（上限 `2000` 条 / `1.5 MB` / `30 天`，纯数值无隐私字段） |
 
