@@ -3,7 +3,7 @@
  * 约束：零 React Native / expo-* 运行时依赖，供 App 与 node --test 共用。
  */
 
-export type ImageCachePresetMb = 128 | 256 | 512 | 1024 | 2048;
+export type ImageCachePresetMb = 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192;
 
 export interface StorageCachePolicyPrefs {
   maxImageCacheMb: number;

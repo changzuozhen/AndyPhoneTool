@@ -1,7 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
+import DeviceTelemetry from 'device-telemetry';
+import { Paths } from 'expo-file-system';
 import { useFocusEffect, useRouter, type Href } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Keyboard, Platform, Pressable, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Keyboard, Platform, Pressable, Text, TextInput, View } from 'react-native';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
 import { SectionHeader } from '@/components/SectionHeader';
@@ -34,14 +36,55 @@ import {
 } from '@/lib/storage/storageInspector';
 import {
   DEFAULT_STORAGE_CACHE_POLICY,
+  IMAGE_CACHE_PRESETS_MB,
+  LARGE_IMAGE_CACHE_WARNING_MIN_MB,
   MAX_IMAGE_CACHE_MB,
   MIN_IMAGE_CACHE_MB,
   computeImageCacheByteBudgets,
+  evaluateImageCachePresetSpaceWarning,
   formatBytesHuman,
 } from '@/lib/storage/storagePolicy';
 import type { StorageCachePolicyPrefs } from '@/lib/storage/storageTypes';
 
 const CUSTOM_MB_ACCESSORY_ID = 'settings-storage-custom-quota-mb-done';
+
+const EXTRA_PRESET_TAGS: Readonly<Record<number, string>> = {
+  4096: '初筛推荐',
+  8192: '超大库',
+};
+
+const STORAGE_PRESET_BUTTON_OPTIONS = IMAGE_CACHE_PRESETS_MB.map((mb) => {
+  const existing = STORAGE_QUOTA_PRESET_OPTIONS.find((item) => item.mb === mb);
+  if (existing) return existing;
+  return {
+    mb,
+    label: formatStorageQuotaMbLabel(mb),
+    tag: EXTRA_PRESET_TAGS[mb] ?? '大容量',
+  };
+});
+
+async function readDeviceAvailableBytes(): Promise<number | null> {
+  if (Platform.OS !== 'web') {
+    try {
+      const value = Paths.availableDiskSpace;
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return value;
+      }
+    } catch {
+      // Fallback to DeviceTelemetry below.
+    }
+  }
+  try {
+    const telemetry = await DeviceTelemetry.getSnapshotAsync();
+    const value = telemetry?.storageAvailableBytes;
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return value;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 export default function SettingsStorageScreen() {
   const router = useRouter();
@@ -151,6 +194,35 @@ export default function SettingsStorageScreen() {
       }
     },
     [cacheUsage.totalBytes, cacheUsage.totalFiles, haptic, isMountedRef, showBanner],
+  );
+
+  const handleSelectPresetMb = useCallback(
+    async (mb: number) => {
+      if (mb >= LARGE_IMAGE_CACHE_WARNING_MIN_MB) {
+        const availableBytes = await readDeviceAvailableBytes();
+        const warning = evaluateImageCachePresetSpaceWarning(mb, availableBytes);
+        if (warning) {
+          haptic('warn');
+          const presetLabel = formatStorageQuotaMbLabel(warning.presetMb);
+          const recommendedLabel = formatStorageQuotaMbLabel(warning.recommendedMb);
+          Alert.alert('剩余空间不足', warning.message, [
+            { text: '取消', style: 'cancel' },
+            {
+              text: `降到 ${recommendedLabel}`,
+              onPress: () => void applyQuotaMb(warning.recommendedMb),
+            },
+            {
+              text: `仍要设为 ${presetLabel}`,
+              style: 'destructive',
+              onPress: () => void applyQuotaMb(warning.presetMb),
+            },
+          ]);
+          return;
+        }
+      }
+      await applyQuotaMb(mb);
+    },
+    [applyQuotaMb, haptic],
   );
 
   const handleApplyCustomMb = useCallback(() => {
@@ -301,7 +373,7 @@ export default function SettingsStorageScreen() {
               快捷容量档位（调低后超额部分将在后台自动回收，不阻塞操作）
             </Text>
             <View style={styles.presetGrid}>
-              {STORAGE_QUOTA_PRESET_OPTIONS.map((option) => {
+              {STORAGE_PRESET_BUTTON_OPTIONS.map((option) => {
                 const active = storagePolicy.maxImageCacheMb === option.mb;
                 return (
                   <Pressable
@@ -313,7 +385,7 @@ export default function SettingsStorageScreen() {
                       pressed && styles.pressed,
                       isBusy && styles.disabledOpacity,
                     ]}
-                    onPress={() => void applyQuotaMb(option.mb)}
+                    onPress={() => void handleSelectPresetMb(option.mb)}
                   >
                     <View style={styles.presetTopRow}>
                       <Text

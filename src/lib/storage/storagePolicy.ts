@@ -23,11 +23,13 @@ import type {
 export const STORAGE_CACHE_POLICY_KEY = 'andy_tool_storage_cache_policy_v1';
 
 export const IMAGE_CACHE_PRESETS_MB: readonly ImageCachePresetMb[] = [
-  128, 256, 512, 1024, 2048,
+  128, 256, 512, 1024, 2048, 4096, 8192,
 ];
 
 export const MIN_IMAGE_CACHE_MB = 32;
-export const MAX_IMAGE_CACHE_MB = 2048;
+export const MAX_IMAGE_CACHE_MB = 8192;
+export const LARGE_IMAGE_CACHE_WARNING_MIN_MB = 4096;
+export const MAX_IMAGE_CACHE_FILES = 24_576;
 
 export const DEFAULT_STORAGE_CACHE_POLICY: StorageCachePolicyPrefs = {
   maxImageCacheMb: 512,
@@ -60,6 +62,7 @@ const TEMP_EXPORT_WARN_BYTES = 30 * 1024 * 1024;
 const TEMP_EXPORT_INFO_FILE_COUNT = 20;
 const DEVICE_LOW_WARN_BYTES = 3 * BYTES_PER_GB;
 const DEVICE_LOW_DANGER_BYTES = 1 * BYTES_PER_GB;
+const LARGE_IMAGE_CACHE_HEADROOM_BYTES = 2 * BYTES_PER_GB;
 
 const L3_REVIEWED_HISTORY_KEYS = new Set([
   'andy_tool_photo_cull_local_reviewed_v2',
@@ -77,6 +80,14 @@ export interface ImageCacheByteBudgets {
   iosExpoImageMaxDiskBytes: number;
   tlsCacheSoftMaxBytes: number;
   maxTotalFiles: number;
+}
+
+export interface ImageCachePresetSpaceWarning {
+  presetMb: number;
+  recommendedMb: ImageCachePresetMb;
+  requiredBytes: number;
+  availableBytes: number;
+  message: string;
 }
 
 export interface PlanDiskCachePruningInput {
@@ -157,7 +168,66 @@ export function computeImageCacheByteBudgets(
     targetPruneBytes: Math.round(0.8 * maxTotalBytes),
     iosExpoImageMaxDiskBytes: Math.round(0.45 * maxTotalBytes),
     tlsCacheSoftMaxBytes: Math.round(0.55 * maxTotalBytes),
-    maxTotalFiles: Math.max(1200, Math.round(clampedMb * 3)),
+    maxTotalFiles: Math.max(1200, Math.min(MAX_IMAGE_CACHE_FILES, Math.round(clampedMb * 3))),
+  };
+}
+
+/**
+ * 评估选择大缓存上限（>= 4 GB）时的设备剩余空间风险。
+ * 当剩余空间已知且 `< 所选上限 + 2 GB` 时返回警告与建议降一档的推荐值；否则返回 `null`。
+ */
+export function evaluateImageCachePresetSpaceWarning(
+  presetMb: number,
+  deviceAvailableBytes: number | null,
+): ImageCachePresetSpaceWarning | null {
+  if (
+    typeof presetMb !== 'number' ||
+    !Number.isFinite(presetMb) ||
+    presetMb < LARGE_IMAGE_CACHE_WARNING_MIN_MB
+  ) {
+    return null;
+  }
+  if (
+    deviceAvailableBytes === null ||
+    typeof deviceAvailableBytes !== 'number' ||
+    !Number.isFinite(deviceAvailableBytes) ||
+    deviceAvailableBytes < 0
+  ) {
+    return null;
+  }
+  const clampedMb = clampImageCacheMb(presetMb);
+  if (clampedMb < LARGE_IMAGE_CACHE_WARNING_MIN_MB) {
+    return null;
+  }
+  const requiredBytes = clampedMb * BYTES_PER_MB + LARGE_IMAGE_CACHE_HEADROOM_BYTES;
+  if (deviceAvailableBytes >= requiredBytes) {
+    return null;
+  }
+
+  let recommendedMb: ImageCachePresetMb = 2048;
+  for (let i = IMAGE_CACHE_PRESETS_MB.length - 1; i >= 0; i -= 1) {
+    const candidate = IMAGE_CACHE_PRESETS_MB[i];
+    if (candidate < clampedMb) {
+      recommendedMb = candidate;
+      break;
+    }
+  }
+
+  const presetLabel =
+    clampedMb >= 1024 && clampedMb % 1024 === 0
+      ? `${clampedMb / 1024} GB`
+      : `${clampedMb} MB`;
+  const recommendedLabel =
+    recommendedMb >= 1024 && recommendedMb % 1024 === 0
+      ? `${recommendedMb / 1024} GB`
+      : `${recommendedMb} MB`;
+
+  return {
+    presetMb: clampedMb,
+    recommendedMb,
+    requiredBytes,
+    availableBytes: deviceAvailableBytes,
+    message: `当前设备剩余空间约 ${formatBytesHuman(deviceAvailableBytes)}，不足以在 ${presetLabel} 缓存上限外保留 2 GB 安全余量（建议至少 ${formatBytesHuman(requiredBytes)}）。建议降为 ${recommendedLabel}。`,
   };
 }
 

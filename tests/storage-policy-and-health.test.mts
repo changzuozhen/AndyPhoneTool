@@ -8,6 +8,7 @@ import {
   IMAGE_CACHE_ENGINE_DIR_NAMES,
   IMAGE_CACHE_MAX_SCAN_DEPTH,
   IMAGE_CACHE_PRESETS_MB,
+  MAX_IMAGE_CACHE_FILES,
   MAX_IMAGE_CACHE_MB,
   MIN_IMAGE_CACHE_MB,
   STORAGE_CACHE_POLICY_KEY,
@@ -18,6 +19,7 @@ import {
   computeImageCacheByteBudgets,
   createCacheLeaseRegistry,
   createEmptyBucketReports,
+  evaluateImageCachePresetSpaceWarning,
   evaluateStorageHealthFindings,
   formatBytesHuman,
   planDiskCachePruning,
@@ -36,7 +38,8 @@ const GB = 1024 * 1024 * 1024;
 
 test('quota clamping, sanitization, and byte budget derivation', () => {
   assert.equal(STORAGE_CACHE_POLICY_KEY, 'andy_tool_storage_cache_policy_v1');
-  assert.deepEqual([...IMAGE_CACHE_PRESETS_MB], [128, 256, 512, 1024, 2048]);
+  assert.deepEqual([...IMAGE_CACHE_PRESETS_MB], [128, 256, 512, 1024, 2048, 4096, 8192]);
+  assert.equal(MAX_IMAGE_CACHE_MB, 8192);
   assert.equal(DEFAULT_STORAGE_CACHE_POLICY.maxImageCacheMb, 512);
 
   assert.equal(clampImageCacheMb(8), MIN_IMAGE_CACHE_MB);
@@ -51,10 +54,17 @@ test('quota clamping, sanitization, and byte budget derivation', () => {
     updatedAt: 1700000000.4,
   });
   assert.deepEqual(sanitized, {
-    maxImageCacheMb: 2048,
+    maxImageCacheMb: 4096,
     autoEnforceOnBackground: false,
     updatedAt: 1700000000,
   });
+
+  const clampedOver = sanitizeStorageCachePolicy({
+    maxImageCacheMb: 16384,
+    autoEnforceOnBackground: true,
+    updatedAt: 1700000000,
+  });
+  assert.equal(clampedOver.maxImageCacheMb, 8192);
 
   const fallback = sanitizeStorageCachePolicy('corrupt');
   assert.deepEqual(fallback, DEFAULT_STORAGE_CACHE_POLICY);
@@ -70,9 +80,58 @@ test('quota clamping, sanitization, and byte budget derivation', () => {
   assert.equal(budget32.maxTotalBytes, 32 * MB);
   assert.equal(budget32.maxTotalFiles, 1200);
 
-  const budget2048 = computeImageCacheByteBudgets(5000);
-  assert.equal(budget2048.maxTotalBytes, 2048 * MB);
-  assert.equal(budget2048.maxTotalFiles, 6144);
+  const budget4096 = computeImageCacheByteBudgets(4096);
+  assert.equal(budget4096.maxTotalBytes, 4 * GB);
+  assert.equal(budget4096.targetPruneBytes, Math.round(0.8 * 4 * GB));
+  assert.equal(budget4096.iosExpoImageMaxDiskBytes, Math.round(0.45 * 4 * GB));
+  assert.equal(budget4096.tlsCacheSoftMaxBytes, Math.round(0.55 * 4 * GB));
+  assert.equal(budget4096.maxTotalFiles, 12288);
+
+  const budget8192 = computeImageCacheByteBudgets(99999);
+  assert.equal(budget8192.maxTotalBytes, 8 * GB);
+  assert.equal(Number.isSafeInteger(budget8192.maxTotalBytes), true);
+  assert.equal(budget8192.targetPruneBytes, Math.round(0.8 * 8 * GB));
+  assert.equal(budget8192.iosExpoImageMaxDiskBytes, Math.round(0.45 * 8 * GB));
+  assert.equal(budget8192.tlsCacheSoftMaxBytes, Math.round(0.55 * 8 * GB));
+  assert.equal(budget8192.maxTotalFiles, MAX_IMAGE_CACHE_FILES);
+  assert.equal(budget8192.maxTotalFiles, 24576);
+});
+
+test('evaluateImageCachePresetSpaceWarning enforces 2 GB headroom for >= 4 GB presets', () => {
+  // Below 4 GB never warns even when device space is tiny
+  assert.equal(evaluateImageCachePresetSpaceWarning(2048, 512 * MB), null);
+  assert.equal(evaluateImageCachePresetSpaceWarning(512, 0), null);
+
+  // Unknown or invalid free space skips warning
+  assert.equal(evaluateImageCachePresetSpaceWarning(4096, null), null);
+  assert.equal(evaluateImageCachePresetSpaceWarning(8192, null), null);
+  assert.equal(evaluateImageCachePresetSpaceWarning(8192, Number.NaN), null);
+  assert.equal(evaluateImageCachePresetSpaceWarning(8192, -1), null);
+
+  // 4 GB requires >= 6 GB available
+  assert.equal(evaluateImageCachePresetSpaceWarning(4096, 6 * GB), null);
+  const warn4g = evaluateImageCachePresetSpaceWarning(4096, 6 * GB - 1);
+  assert.ok(warn4g);
+  assert.equal(warn4g.presetMb, 4096);
+  assert.equal(warn4g.recommendedMb, 2048);
+  assert.equal(warn4g.requiredBytes, 6 * GB);
+  assert.match(warn4g.message, /4 GB/);
+  assert.match(warn4g.message, /2 GB/);
+
+  // 8 GB requires >= 10 GB available
+  assert.equal(evaluateImageCachePresetSpaceWarning(8192, 10 * GB), null);
+  const warn8g = evaluateImageCachePresetSpaceWarning(8192, 10 * GB - 1);
+  assert.ok(warn8g);
+  assert.equal(warn8g.presetMb, 8192);
+  assert.equal(warn8g.recommendedMb, 4096);
+  assert.equal(warn8g.requiredBytes, 10 * GB);
+  assert.match(warn8g.message, /8 GB/);
+  assert.match(warn8g.message, /4 GB/);
+
+  // Non-preset large value (>= 4096) recommends largest preset strictly below it
+  const warn5000 = evaluateImageCachePresetSpaceWarning(5000, 3 * GB);
+  assert.ok(warn5000);
+  assert.equal(warn5000.recommendedMb, 4096);
 });
 
 test('unified 5-bucket image cache constants and scan depth stay aligned across policy, inspector, and cache manager', () => {
