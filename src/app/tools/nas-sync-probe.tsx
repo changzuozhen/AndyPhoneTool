@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
-import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import { type Href, Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -25,6 +25,7 @@ import {
   TelemetryTile,
 } from '@/components/ui';
 import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
+import { appDebugRegistry } from '@/lib/diagnostics/debugBridgeRuntime';
 import { exportDiagnosticLogFile } from '@/lib/diagnostics/diagnosticExport';
 import {
   countProbeStatuses,
@@ -35,6 +36,11 @@ import {
   type ProbeStepId,
   type ProbeStepResult,
 } from '@/lib/diagnostics/nasSyncProbeLogic';
+import {
+  loadLastNasDupAuditReport,
+  runNasDuplicateAndP6Audit,
+  type NasDupAuditReport,
+} from '@/lib/diagnostics/nasDupAuditRunner';
 import {
   clearLastNasSyncProbeReport,
   loadLastNasSyncProbeReport,
@@ -78,6 +84,7 @@ function buildPendingSteps(): Record<ProbeStepId, ProbeStepResult> {
 
 export default function NasSyncProbeScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ autorun?: string }>();
   const insets = useSafeAreaInsets();
 
   const [nasStatus, setNasStatus] = useState<{
@@ -100,6 +107,10 @@ export default function NasSyncProbeScreen() {
   );
   const [lastReport, setLastReport] = useState<NasSyncProbeReport | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [dupAuditRunning, setDupAuditRunning] = useState(false);
+  const [dupAuditProgress, setDupAuditProgress] = useState<string>('');
+  const [dupAuditReport, setDupAuditReport] = useState<NasDupAuditReport | null>(null);
+  const autoRunTriggeredRef = useRef(false);
   const [notice, setNotice] = useState<{ tone: Exclude<SemanticTone, 'neutral'>; text: string } | null>(null);
 
   const refreshConnectionStatus = useCallback(async () => {
@@ -125,6 +136,10 @@ export default function NasSyncProbeScreen() {
           }
           return next;
         });
+      }
+      const savedAudit = loadLastNasDupAuditReport();
+      if (savedAudit) {
+        setDupAuditReport(savedAudit);
       }
       const unsub = subscribeNasAuthChanges(() => {
         void refreshConnectionStatus();
@@ -195,6 +210,39 @@ export default function NasSyncProbeScreen() {
     [includeAlbumLimit500, includeSharedSpace, refreshConnectionStatus, running, stepMap],
   );
 
+  const handleRunDupAudit = useCallback(async () => {
+    if (dupAuditRunning || running) return;
+    if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+    setDupAuditRunning(true);
+    setDupAuditProgress('准备扫描…');
+    setNotice(null);
+    try {
+      const report = await runNasDuplicateAndP6Audit({
+        onProgress: (msg) => setDupAuditProgress(msg),
+      });
+      setDupAuditReport(report);
+      setNotice({
+        tone: 'success',
+        text: `全量重复审计完成：已审计 ${report.albums.length} 个相册，解析 ${Object.keys(report.resolvedFolderPaths).length} 个相关目录（报告已落盘）`,
+      });
+    } catch (err) {
+      setNotice({
+        tone: 'danger',
+        text: `重复审计失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setDupAuditRunning(false);
+      setDupAuditProgress('');
+    }
+  }, [dupAuditRunning, running]);
+
+  useEffect(() => {
+    if (params.autorun === 'dup-audit' && !autoRunTriggeredRef.current) {
+      autoRunTriggeredRef.current = true;
+      void handleRunDupAudit();
+    }
+  }, [handleRunDupAudit, params.autorun]);
+
   const handleCopyMarkdown = useCallback(async () => {
     const activeReport: NasSyncProbeReport =
       lastReport ?? {
@@ -240,6 +288,37 @@ export default function NasSyncProbeScreen() {
     setExpandedIds({});
     setNotice({ tone: 'accent', text: '已清空本地上次验证结果' });
   }, []);
+
+  React.useEffect(() => {
+    return appDebugRegistry.registerAction({
+      name: 'nas_sync_probe.run',
+      label: '执行 NAS 只读探测',
+      description: '触发 P1–P11 只读验证并写入 nas-sync-probe-latest.json',
+      group: 'diag',
+      run: async (args) => {
+        const rawSteps = Array.isArray(args?.stepIds)
+          ? args.stepIds.filter((s): s is ProbeStepId => typeof s === 'string')
+          : undefined;
+        const report = await runNasSyncProbeSuite({
+          stepIds: rawSteps && rawSteps.length > 0 ? rawSteps : undefined,
+          includeSharedSpace,
+          includeAlbumLimit500,
+          onStepUpdate: (updated) => {
+            setStepMap((prev) => ({
+              ...prev,
+              [updated.id]: updated,
+            }));
+          },
+        });
+        setLastReport(report);
+        await refreshConnectionStatus();
+        return {
+          summaryCounts: report.summaryCounts,
+          generatedAtIso: report.generatedAtIso,
+        };
+      },
+    });
+  }, [includeAlbumLimit500, includeSharedSpace, refreshConnectionStatus]);
 
   return (
     <View style={styles.root}>
@@ -356,13 +435,26 @@ export default function NasSyncProbeScreen() {
               </View>
               <View style={styles.divider} />
               <ActionButton
-                label={running ? '正在执行只读验证…' : '一键执行全部验证 (P1–P10)'}
+                label={running ? '正在执行只读验证…' : '一键执行全部验证 (P1–P11)'}
                 icon={running ? undefined : 'play-circle-outline'}
                 variant="primary"
                 loading={running}
-                disabled={running}
+                disabled={running || dupAuditRunning}
                 fullWidth
                 onPress={() => void handleRun()}
+              />
+              <ActionButton
+                label={
+                  dupAuditRunning
+                    ? dupAuditProgress || '正在全量扫描重复与 P6 归属…'
+                    : '只读全量重复审计 (含目录名 + P6 归属)'
+                }
+                icon={dupAuditRunning ? undefined : 'albums-outline'}
+                variant="outline"
+                loading={dupAuditRunning}
+                disabled={running || dupAuditRunning}
+                fullWidth
+                onPress={() => void handleRunDupAudit()}
               />
               <View style={styles.subBtnRow}>
                 <ActionButton
@@ -392,6 +484,27 @@ export default function NasSyncProbeScreen() {
             </View>
           </View>
 
+          {dupAuditReport ? (
+            <View style={styles.section}>
+              <SectionHeader title="全相册重复审计与 P6 归属" />
+              {dupAuditReport.albums.map((entry) => (
+                <View key={entry.albumId} style={styles.stepCard}>
+                  <Text style={styles.stepTitle}>
+                    {`${entry.albumName} (#${entry.albumId} · ${entry.albumType})`}
+                  </Text>
+                  <Text style={styles.stepSummary}>
+                    {`总 ${entry.audit.totalItems} 项 · 精确重复 ${entry.audit.exactDupGroups} 组（多余 ${entry.audit.exactDupExtraItems} 份 / 浪费 ${(entry.audit.exactDupWastedBytes / (1024 * 1024)).toFixed(1)} MB / 星级冲突 ${entry.audit.exactDupRatingConflictGroups} 组） · 同秒同名不同大小 ${entry.audit.sameTimeStemDiffSizeSameExtGroups} 组`}
+                  </Text>
+                  {entry.p6Membership ? (
+                    <Text style={styles.stepDesc}>
+                      {`P6 归属：[${entry.p6Membership.verdict}] ${entry.p6Membership.reason}`}
+                    </Text>
+                  ) : null}
+                </View>
+              ))}
+            </View>
+          ) : null}
+
           <View style={styles.section}>
             <SectionHeader title="结果总览" />
             <View style={styles.summaryStrip}>
@@ -408,7 +521,7 @@ export default function NasSyncProbeScreen() {
           </View>
 
           <View style={styles.section}>
-            <SectionHeader title="探测清单 (P1–P10)" />
+            <SectionHeader title="探测清单 (P1–P11)" />
             <View style={styles.stepList}>
               {PROBE_STEP_CATALOG.map((item) => {
                 const res = stepMap[item.id];
