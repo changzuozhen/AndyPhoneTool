@@ -1,13 +1,21 @@
 /**
- * 连拍 / 邻近时间线胶片条：
+ * 连拍 / 邻近时间线胶片条（Darkroom Contact Sheet）：
  * - 处于 3s 连拍簇时优先展示「连拍优选」同簇缩略图，并在每张角标展示当前已审决策状态（待删/保留/精选/跳过）。
- * - 非连拍场景自动回退为当前切片的邻近胶片条，方便快速回溯/切换预览。
+ * - 非连拍场景自动回退为当前切片的邻近胶片条（纵向半径 12 / 最多 25 张，横向半径 7 / 最多 15 张），并平滑居中当前激活帧。
  * - 若点击的连拍同簇照片已不在当前 deck 队列（如已被审过过滤），回传 `inDeck=false` 由上层打开预览弹窗而非静默无响应。
  */
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
-import React, { useMemo } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type LayoutChangeEvent,
+  Pressable,
+  ScrollView,
+  type ScrollViewInstance,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { AppTheme } from '@/constants/theme';
 import { computeNearbyAssets } from '@/lib/photo-cull/cullEngine';
 import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
@@ -30,7 +38,25 @@ export interface BurstFilmstripProps {
   maxHeight?: number;
   glass?: boolean;
   hideHeader?: boolean;
+  /** 是否在当前激活帧显示琥珀金片门指示条（默认 true） */
+  showFrameIndicator?: boolean;
+  /** 收起按钮自定义文案（默认纵向 '收起' / 横向 '收起 ▴'） */
+  collapseLabel?: string;
+  /** 邻近胶片窗口半径（默认纵向 12 / 横向 7） */
+  nearbyRadius?: number;
 }
+
+const ITEM_GAP = 6;
+const VERTICAL_SLOT_HEIGHT = 50;
+const VERTICAL_SLOT_WIDTH = 54;
+const VERTICAL_PADDING_TOP = 4;
+const VERTICAL_PADDING_BOTTOM = 8;
+const HORIZONTAL_BURST_SLOT_WIDTH = 50;
+const HORIZONTAL_NEARBY_SLOT_WIDTH = 44;
+const HORIZONTAL_SLOT_HEIGHT = 48;
+const HORIZONTAL_PADDING_X = 4;
+const DEFAULT_VERTICAL_RADIUS = 12;
+const DEFAULT_HORIZONTAL_RADIUS = 7;
 
 const DECISION_META: Record<
   CullDecision,
@@ -59,7 +85,18 @@ export function BurstFilmstrip({
   maxHeight,
   glass = false,
   hideHeader = false,
+  showFrameIndicator = true,
+  collapseLabel,
+  nearbyRadius,
 }: BurstFilmstripProps) {
+  const isVertical = orientation === 'vertical';
+  const resolvedRadius = nearbyRadius ?? (isVertical ? DEFAULT_VERTICAL_RADIUS : DEFAULT_HORIZONTAL_RADIUS);
+
+  const scrollViewRef = useRef<ScrollViewInstance>(null);
+  const [viewportLen, setViewportLen] = useState(0);
+  const hasInitialScrolledRef = useRef(false);
+  const prevOrientationRef = useRef(orientation);
+
   const deckIdSet = useMemo(() => new Set(deckAssets.map((a) => a.id)), [deckAssets]);
   const skippedIdSet = useMemo(() => new Set(sessionSkippedIds), [sessionSkippedIds]);
 
@@ -71,23 +108,136 @@ export function BurstFilmstrip({
   const isBurst = burstPeers.length >= 2;
   const nearbyItems = useMemo(() => {
     if (isBurst || !showNearbyFallback) return [];
-    return computeNearbyAssets(deckAssets, currentIndex, 5);
-  }, [currentIndex, deckAssets, isBurst, showNearbyFallback]);
+    return computeNearbyAssets(deckAssets, currentIndex, resolvedRadius);
+  }, [currentIndex, deckAssets, isBurst, resolvedRadius, showNearbyFallback]);
 
-  const displayList = isBurst
-    ? burstPeers.map((asset, i) => ({ asset, label: `${i + 1}`, inDeck: deckIdSet.has(asset.id) }))
-    : nearbyItems.map(({ asset, index }) => ({ asset, label: `${index + 1}`, inDeck: true }));
+  const displayList = useMemo(
+    () =>
+      isBurst
+        ? burstPeers.map((asset, i) => ({
+            asset,
+            label: `${i + 1}`,
+            inDeck: deckIdSet.has(asset.id),
+          }))
+        : nearbyItems.map(({ asset, index }) => ({
+            asset,
+            label: `${index + 1}`,
+            inDeck: true,
+          })),
+    [burstPeers, deckIdSet, isBurst, nearbyItems],
+  );
+
+  const activeDisplayIndex = useMemo(
+    () => displayList.findIndex((item) => item.asset.id === currentAsset.id),
+    [currentAsset.id, displayList],
+  );
+
+  // 折叠或切换方向时重置首帧标志，确保再次展开/换向时无跳跃贴中当前帧
+  useEffect(() => {
+    if (collapsed) {
+      hasInitialScrolledRef.current = false;
+      setViewportLen(0);
+      return;
+    }
+    if (prevOrientationRef.current !== orientation) {
+      prevOrientationRef.current = orientation;
+      hasInitialScrolledRef.current = false;
+      setViewportLen(0);
+    }
+  }, [collapsed, orientation]);
+
+  // 自动居中当前激活帧（首帧无动画防跳跃，切图平滑滚动）
+  useEffect(() => {
+    if (collapsed || displayList.length < 2 || activeDisplayIndex < 0 || viewportLen <= 0) {
+      return;
+    }
+    const cellStep = isVertical
+      ? VERTICAL_SLOT_HEIGHT
+      : isBurst
+        ? HORIZONTAL_BURST_SLOT_WIDTH
+        : HORIZONTAL_NEARBY_SLOT_WIDTH;
+    const padStart = isVertical ? VERTICAL_PADDING_TOP : HORIZONTAL_PADDING_X;
+    const padEnd = isVertical ? VERTICAL_PADDING_BOTTOM : HORIZONTAL_PADDING_X;
+    const itemCenter = padStart + activeDisplayIndex * (cellStep + ITEM_GAP) + cellStep / 2;
+    const totalLen =
+      padStart +
+      displayList.length * cellStep +
+      Math.max(0, displayList.length - 1) * ITEM_GAP +
+      padEnd;
+    const maxOffset = Math.max(0, totalLen - viewportLen);
+    const targetOffset = Math.max(0, Math.min(maxOffset, itemCenter - viewportLen / 2));
+
+    const shouldAnimate = hasInitialScrolledRef.current;
+    hasInitialScrolledRef.current = true;
+
+    const rafId = requestAnimationFrame(() => {
+      if (isVertical) {
+        scrollViewRef.current?.scrollTo({ y: targetOffset, animated: shouldAnimate });
+      } else {
+        scrollViewRef.current?.scrollTo({ x: targetOffset, animated: shouldAnimate });
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [activeDisplayIndex, collapsed, currentAsset.id, displayList.length, isBurst, isVertical, viewportLen]);
+
+  const handleScrollLayout = (event: LayoutChangeEvent) => {
+    const measured = isVertical
+      ? event.nativeEvent.layout.height
+      : event.nativeEvent.layout.width;
+    if (measured > 0 && Math.abs(measured - viewportLen) > 1) {
+      setViewportLen(measured);
+    }
+  };
 
   if (displayList.length < 2) return null;
 
-  const isVertical = orientation === 'vertical';
   const burstIdx = currentAsset.burstIndex ?? 1;
   const burstCount = burstPeers.length;
+  const totalDeckCount = Math.max(1, deckAssets.length);
+  const progressRatio = Math.max(0, Math.min(1, (currentIndex + 1) / totalDeckCount));
+  const resolvedCollapseLabel = collapseLabel ?? (isVertical ? '收起' : '收起 ▴');
+
   const collapsedLabel = isBurst
     ? `连拍 ${burstIdx}/${burstCount} ▾`
     : `胶片 ${currentIndex + 1}/${deckAssets.length} ▾`;
+  const collapsedVerticalCount = isBurst
+    ? `${burstIdx}/${burstCount}`
+    : `${currentIndex + 1}/${deckAssets.length}`;
 
   if (collapsed) {
+    if (isVertical) {
+      return (
+        <Pressable
+          onPress={() => onToggleExpand?.()}
+          accessibilityRole="button"
+          accessibilityLabel={`展开${isBurst ? '连拍胶片表' : '邻近胶片表'}`}
+          style={({ pressed }) => [
+            styles.collapsedPillVertical,
+            glass ? styles.collapsedPillGlass : styles.collapsedPillSolid,
+            isBurst && !glass && styles.collapsedPillBurstSolid,
+            pressed && { opacity: 0.72 },
+          ]}
+        >
+          <Ionicons
+            name="film-outline"
+            size={13}
+            color={isBurst ? AppTheme.accentWarm : AppTheme.textSecondary}
+          />
+          <Text
+            style={[styles.collapsedTextVertical, isBurst && styles.captionBurst]}
+            numberOfLines={1}
+          >
+            {collapsedVerticalCount}
+          </Text>
+          <Text
+            style={[styles.collapsedChevronVertical, isBurst && styles.captionBurst]}
+          >
+            ▸
+          </Text>
+        </Pressable>
+      );
+    }
+
     return (
       <Pressable
         onPress={() => onToggleExpand?.()}
@@ -100,6 +250,11 @@ export function BurstFilmstrip({
           pressed && { opacity: 0.72 },
         ]}
       >
+        <Ionicons
+          name="film-outline"
+          size={12}
+          color={isBurst ? AppTheme.accentWarm : AppTheme.textSecondary}
+        />
         <Text
           style={[styles.collapsedText, isBurst && styles.captionBurst]}
           numberOfLines={1}
@@ -139,93 +294,131 @@ export function BurstFilmstrip({
       const decision: CullDecision | undefined =
         reviewedIds[peer.id] ?? (skippedIdSet.has(peer.id) ? 'skip' : undefined);
       const decMeta = decision ? DECISION_META[decision] : null;
+      const isOutOfDeck = !inDeck && !active;
+
       return (
-        <Pressable
+        <View
           key={peer.id}
-          onPress={() => onSelectAsset(peer.id, inDeck)}
-          accessibilityRole="button"
-          accessibilityLabel={`${isBurst ? '连拍' : '照片'} ${label}${
-            typeof effectiveStar === 'number'
-              ? `，星标：${effectiveStar}★`
-              : decision
-                ? `，状态：${decision}`
-                : ''
-          }`}
-          style={({ pressed }) => [
-            styles.thumbWrap,
-            glass && styles.thumbWrapGlass,
-            isBurst
-              ? styles.thumbBurst
-              : isVertical
-                ? styles.thumbNearbyVertical
-                : styles.thumbNearby,
-            active && styles.thumbActive,
-            !inDeck && !active && styles.thumbOutOfDeck,
-            pressed && { opacity: 0.72 },
+          style={[
+            styles.thumbSlot,
+            isVertical
+              ? styles.thumbSlotVertical
+              : isBurst
+                ? styles.thumbSlotHorizontalBurst
+                : styles.thumbSlotHorizontalNearby,
           ]}
         >
-          <Image
-            source={{ uri: peer.thumbUri || peer.uri }}
-            style={styles.thumb}
-            contentFit="cover"
-            cachePolicy={resolveImageViewCachePolicy(peer.thumbUri || peer.uri)}
-          />
-          {peer.mediaType === 'video' && (
-            <View style={styles.videoCorner}>
-              <Ionicons name="videocam" size={9} color="#fff" />
-            </View>
+          {active && showFrameIndicator && (
+            <View
+              pointerEvents="none"
+              style={
+                isVertical ? styles.frameIndicatorVertical : styles.frameIndicatorHorizontal
+              }
+            />
           )}
-          {typeof effectiveStar === 'number' && effectiveStar > 0 ? (
-            <View style={[styles.starPillDot, { backgroundColor: starColor }]}>
-              <Text style={styles.starPillText}>{effectiveStar}★</Text>
-            </View>
-          ) : (
-            decMeta && (
-              <View style={[styles.decisionDot, { backgroundColor: decMeta.color }]}>
-                <Ionicons name={decMeta.icon} size={8} color="#090D14" />
+          <Pressable
+            onPress={() => onSelectAsset(peer.id, inDeck)}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={`${isBurst ? '连拍' : '照片'} ${label}${
+              typeof effectiveStar === 'number'
+                ? `，星标：${effectiveStar}★`
+                : decision
+                  ? `，状态：${decision}`
+                  : ''
+            }`}
+            style={({ pressed }) => [
+              styles.thumbWrap,
+              glass && styles.thumbWrapGlass,
+              isVertical
+                ? isBurst
+                  ? styles.thumbBurstVertical
+                  : styles.thumbNearbyVertical
+                : isBurst
+                  ? styles.thumbBurstHorizontal
+                  : styles.thumbNearbyHorizontal,
+              active && styles.thumbActive,
+              isOutOfDeck && styles.thumbOutOfDeck,
+              pressed && { opacity: 0.72 },
+            ]}
+          >
+            <Image
+              source={{ uri: peer.thumbUri || peer.uri }}
+              style={styles.thumb}
+              contentFit="cover"
+              cachePolicy={resolveImageViewCachePolicy(peer.thumbUri || peer.uri)}
+            />
+            {peer.mediaType === 'video' && (
+              <View style={styles.videoCorner}>
+                <Ionicons name="videocam" size={9} color="#fff" />
               </View>
-            )
-          )}
-          <View style={styles.idxBadge}>
-            <Text style={styles.idxText}>{label}</Text>
-          </View>
-        </Pressable>
+            )}
+            {typeof effectiveStar === 'number' && effectiveStar > 0 ? (
+              <View style={[styles.starPillDot, { backgroundColor: starColor }]}>
+                <Text style={styles.starPillText}>{effectiveStar}★</Text>
+              </View>
+            ) : (
+              decMeta && (
+                <View style={[styles.decisionDot, { backgroundColor: decMeta.color }]}>
+                  <Ionicons name={decMeta.icon} size={8} color="#090D14" />
+                </View>
+              )
+            )}
+            <View style={styles.idxBadge}>
+              <Text style={styles.idxText}>{label}</Text>
+            </View>
+          </Pressable>
+        </View>
       );
     });
 
   if (isVertical) {
     return (
-      <View style={[styles.wrapperVertical, glass && styles.wrapperGlass]}>
+      <View style={[styles.wrapperVertical, glass && styles.wrapperGlassVertical]}>
         {showHeader && (
           <View style={styles.headerColumn}>
             {!hideHeader && (
-              <Text
-                style={[styles.caption, styles.captionVertical, isBurst && styles.captionBurst]}
-                numberOfLines={1}
-              >
-                {captionText}
-              </Text>
+              <>
+                <Text
+                  style={[styles.caption, styles.captionVertical, isBurst && styles.captionBurst]}
+                  numberOfLines={1}
+                >
+                  {captionText}
+                </Text>
+                <View style={styles.progressTrack}>
+                  <View
+                    style={[
+                      styles.progressFill,
+                      { width: `${progressRatio * 100}%` },
+                    ]}
+                  />
+                </View>
+              </>
             )}
             {canShowCollapse && (
               <Pressable
                 onPress={onToggleExpand}
                 hitSlop={6}
                 accessibilityRole="button"
-                accessibilityLabel="收起胶片条"
+                accessibilityLabel="收起胶片表"
                 style={({ pressed }) => [
-                  styles.collapseBtn,
+                  styles.collapseBtnVertical,
                   glass && styles.collapseBtnGlass,
                   pressed && { opacity: 0.7 },
                 ]}
               >
-                <Text style={styles.collapseBtnText}>收起 ▴</Text>
+                <Text style={styles.collapseBtnTextVertical} numberOfLines={1}>
+                  ‹ {resolvedCollapseLabel}
+                </Text>
               </Pressable>
             )}
           </View>
         )}
         <ScrollView
+          ref={scrollViewRef}
+          onLayout={handleScrollLayout}
           showsVerticalScrollIndicator={false}
-          style={maxHeight != null ? { maxHeight } : undefined}
+          style={[styles.scrollVertical, maxHeight != null ? { maxHeight } : undefined]}
           contentContainerStyle={styles.column}
         >
           {renderThumbs()}
@@ -255,12 +448,14 @@ export function BurstFilmstrip({
                 pressed && { opacity: 0.7 },
               ]}
             >
-              <Text style={styles.collapseBtnText}>收起 ▴</Text>
+              <Text style={styles.collapseBtnText}>{resolvedCollapseLabel}</Text>
             </Pressable>
           )}
         </View>
       )}
       <ScrollView
+        ref={scrollViewRef}
+        onLayout={handleScrollLayout}
         horizontal
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.row}
@@ -273,19 +468,27 @@ export function BurstFilmstrip({
 
 const styles = StyleSheet.create({
   wrapper: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 10,
     paddingTop: 4,
     paddingBottom: 2,
   },
   wrapperVertical: {
+    width: 62,
     alignItems: 'center',
-    paddingHorizontal: 6,
-    paddingVertical: 6,
+    paddingHorizontal: 4,
+    paddingTop: 6,
+    paddingBottom: 4,
   },
   wrapperGlass: {
     backgroundColor: 'transparent',
-    paddingHorizontal: 8,
-    paddingVertical: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+  wrapperGlassVertical: {
+    backgroundColor: 'transparent',
+    paddingHorizontal: 4,
+    paddingTop: 6,
+    paddingBottom: 4,
   },
   headerRow: {
     flexDirection: 'row',
@@ -293,10 +496,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
     marginBottom: 4,
+    paddingHorizontal: 4,
   },
   headerColumn: {
+    width: '100%',
     alignItems: 'center',
-    gap: 3,
+    gap: 4,
     marginBottom: 5,
   },
   caption: {
@@ -306,19 +511,43 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   captionVertical: {
-    fontSize: 9,
+    fontSize: 9.5,
+    letterSpacing: -0.2,
     textAlign: 'center',
   },
   captionBurst: {
     color: AppTheme.accentWarm,
   },
+  progressTrack: {
+    width: 44,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: 'rgba(255,255,255,0.14)',
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: 1,
+    backgroundColor: AppTheme.accentWarm,
+  },
   collapsedPill: {
     height: 28,
     borderRadius: 14,
     paddingHorizontal: 11,
+    flexDirection: 'row',
+    gap: 5,
     alignItems: 'center',
     justifyContent: 'center',
     alignSelf: 'center',
+  },
+  collapsedPillVertical: {
+    minWidth: 42,
+    borderRadius: 16,
+    paddingHorizontal: 6,
+    paddingVertical: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
   },
   collapsedPillSolid: {
     backgroundColor: 'rgba(14,17,24,0.82)',
@@ -339,10 +568,28 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
+  collapsedTextVertical: {
+    color: AppTheme.textPrimary,
+    fontSize: 9.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  collapsedChevronVertical: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    lineHeight: 11,
+  },
   collapseBtn: {
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 9,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  collapseBtnVertical: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 8,
     backgroundColor: 'rgba(255,255,255,0.08)',
   },
   collapseBtnGlass: {
@@ -353,42 +600,108 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '700',
   },
-  row: {
-    gap: 6,
+  collapseBtnTextVertical: {
+    color: AppTheme.textSecondary,
+    fontSize: 9,
+    fontWeight: '700',
   },
-  column: {
-    gap: 6,
+  scrollVertical: {
+    width: '100%',
+  },
+  row: {
+    paddingHorizontal: HORIZONTAL_PADDING_X,
+    gap: ITEM_GAP,
     alignItems: 'center',
   },
+  column: {
+    paddingTop: VERTICAL_PADDING_TOP,
+    paddingBottom: VERTICAL_PADDING_BOTTOM,
+    gap: ITEM_GAP,
+    alignItems: 'center',
+  },
+  thumbSlot: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  thumbSlotVertical: {
+    width: VERTICAL_SLOT_WIDTH,
+    height: VERTICAL_SLOT_HEIGHT,
+  },
+  thumbSlotHorizontalBurst: {
+    width: HORIZONTAL_BURST_SLOT_WIDTH,
+    height: HORIZONTAL_SLOT_HEIGHT,
+    paddingBottom: 4,
+  },
+  thumbSlotHorizontalNearby: {
+    width: HORIZONTAL_NEARBY_SLOT_WIDTH,
+    height: HORIZONTAL_SLOT_HEIGHT,
+    paddingBottom: 4,
+  },
+  frameIndicatorVertical: {
+    position: 'absolute',
+    left: 0,
+    width: 3,
+    height: 24,
+    borderRadius: 2,
+    backgroundColor: AppTheme.accentWarm,
+    shadowColor: AppTheme.accentWarm,
+    shadowOpacity: 0.7,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 0 },
+  },
+  frameIndicatorHorizontal: {
+    position: 'absolute',
+    bottom: 0,
+    width: 18,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: AppTheme.accentWarm,
+    shadowColor: AppTheme.accentWarm,
+    shadowOpacity: 0.7,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 0 },
+  },
   thumbWrap: {
-    borderRadius: 7,
+    borderRadius: 8,
     overflow: 'hidden',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.1)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.16)',
     backgroundColor: '#111318',
   },
   thumbWrapGlass: {
     backgroundColor: 'transparent',
-    borderColor: 'rgba(255,255,255,0.16)',
+    borderColor: 'rgba(255,255,255,0.2)',
   },
-  thumbBurst: {
+  thumbBurstVertical: {
+    width: 46,
+    height: 46,
+  },
+  thumbNearbyVertical: {
     width: 44,
     height: 44,
   },
-  thumbNearby: {
-    width: 36,
-    height: 36,
+  thumbBurstHorizontal: {
+    width: 44,
+    height: 44,
   },
-  thumbNearbyVertical: {
-    width: 40,
-    height: 40,
+  thumbNearbyHorizontal: {
+    width: 38,
+    height: 38,
   },
   thumbActive: {
     borderColor: AppTheme.accentWarm,
     borderWidth: 2,
+    transform: [{ scale: 1.04 }],
+    shadowColor: AppTheme.accentWarm,
+    shadowOpacity: 0.45,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 0 },
   },
   thumbOutOfDeck: {
-    opacity: 0.62,
+    opacity: 0.56,
+    borderStyle: 'dashed',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.34)',
   },
   thumb: {
     width: '100%',
@@ -396,11 +709,11 @@ const styles = StyleSheet.create({
   },
   videoCorner: {
     position: 'absolute',
-    top: 2,
+    bottom: 2,
     left: 2,
-    backgroundColor: 'rgba(0,0,0,0.68)',
+    backgroundColor: 'rgba(0,0,0,0.72)',
     borderRadius: 3,
-    padding: 1,
+    padding: 1.5,
   },
   decisionDot: {
     position: 'absolute',
@@ -430,9 +743,9 @@ const styles = StyleSheet.create({
   },
   idxBadge: {
     position: 'absolute',
-    bottom: 1,
+    bottom: 1.5,
     right: 2,
-    backgroundColor: 'rgba(0,0,0,0.7)',
+    backgroundColor: 'rgba(0,0,0,0.72)',
     borderRadius: 3,
     paddingHorizontal: 3,
   },

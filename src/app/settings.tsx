@@ -20,6 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { DeviceHandoffModal } from '@/components/handoff/DeviceHandoffModal';
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
+import { DeckHudBlueprintPreview } from '@/components/photo-cull/DeckHudBlueprintPreview';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
@@ -55,15 +56,20 @@ import {
   usePerfMonitorPreferences,
 } from '@/lib/diagnostics/perfMonitorPrefs';
 import {
+  DECK_FILMSTRIP_LANDSCAPE_LABELS,
+  DECK_FILMSTRIP_ORIENTATION_LABELS,
   DECK_HUD_CHROME_LABELS,
   DECK_LAYOUT_PRESET_LABELS,
   DEFAULT_DECK_DISPLAY_CONFIG,
   applyDeckLayoutPreset,
+  countVisibleHudComponents,
   formatDeckDisplaySummary,
   patchDeckDisplayConfig,
   type DeckActionDockMode,
   type DeckDisplayConfig,
+  type DeckFilmstripLandscapePolicy,
   type DeckFilmstripMode,
+  type DeckFilmstripOrientation,
   type DeckHudChromeMode,
   type DeckImageFitMode,
   type DeckStageWidthMode,
@@ -208,6 +214,24 @@ const DECK_FILMSTRIP_OPTIONS: readonly { value: DeckFilmstripMode; label: string
   { value: 'always', label: '始终' },
   { value: 'burst_only', label: '仅连拍' },
   { value: 'hidden', label: '隐藏' },
+];
+
+const DECK_FILMSTRIP_ORIENTATION_OPTIONS: readonly {
+  value: DeckFilmstripOrientation;
+  label: string;
+}[] = [
+  { value: 'auto', label: DECK_FILMSTRIP_ORIENTATION_LABELS.auto },
+  { value: 'vertical', label: DECK_FILMSTRIP_ORIENTATION_LABELS.vertical },
+  { value: 'horizontal', label: DECK_FILMSTRIP_ORIENTATION_LABELS.horizontal },
+];
+
+const DECK_FILMSTRIP_LANDSCAPE_OPTIONS: readonly {
+  value: DeckFilmstripLandscapePolicy;
+  label: string;
+}[] = [
+  { value: 'always_vertical', label: DECK_FILMSTRIP_LANDSCAPE_LABELS.always_vertical },
+  { value: 'slack_auto', label: DECK_FILMSTRIP_LANDSCAPE_LABELS.slack_auto },
+  { value: 'collapsed', label: DECK_FILMSTRIP_LANDSCAPE_LABELS.collapsed },
 ];
 
 const DECK_ACTION_DOCK_OPTIONS: readonly { value: DeckActionDockMode; label: string }[] = [
@@ -1491,7 +1515,10 @@ export default function GlobalSettingsScreen() {
                         ) : null}
                       </View>
                       <Text style={styles.deckSubSummary} numberOfLines={1}>
-                        {formatDeckDisplaySummary(deckDisplay)}
+                        {(() => {
+                          const { visible, total } = countVisibleHudComponents(deckDisplay);
+                          return `${formatDeckDisplaySummary(deckDisplay)} · 已显 ${visible}/${total} 项`;
+                        })()}
                       </Text>
                     </View>
                     <Pressable
@@ -1544,126 +1571,269 @@ export default function GlobalSettingsScreen() {
                     })}
                   </View>
 
+                  <DeckHudBlueprintPreview
+                    config={deckDisplay}
+                    onPatchConfig={(patch) => void handlePatchDeckDisplay(patch)}
+                    compact
+                  />
+
                   {deckDisplayExpanded ? (
                     <View style={styles.deckExpandedBody}>
                       <View style={styles.divider} />
 
-                      <View style={styles.optionGroup}>
-                        <Text style={styles.subLabel}>界面形态</Text>
-                        <View style={styles.pillRow}>
-                          {DECK_HUD_CHROME_OPTIONS.map((item) => {
-                            const active = deckDisplay.hudChromeMode === item.value;
-                            return (
-                              <Pressable
-                                key={item.value}
-                                style={({ pressed }) => [
-                                  styles.compactOptionPill,
-                                  active && styles.optionPillActive,
-                                  pressed && styles.pressed,
-                                ]}
-                                onPress={() =>
-                                  void handlePatchDeckDisplay({ hudChromeMode: item.value })
-                                }
-                                accessibilityRole="button"
-                                accessibilityState={{ selected: active }}
-                              >
-                                <Text
-                                  style={[
-                                    styles.optionPillText,
-                                    active && styles.optionPillTextActive,
-                                  ]}
-                                  numberOfLines={1}
-                                >
-                                  {item.label}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                        <Text style={styles.metaCaption}>
-                          自适应悬浮启用全屏几何预算与原生 Liquid Glass；传统分栏保持独立上下留边布局。
-                        </Text>
-                      </View>
+                      {/* 分组 1：画布与形态 */}
+                      <View style={styles.deckGroupBlock}>
+                        <Text style={styles.deckGroupHeader}>画布与形态</Text>
 
-                      <View style={styles.optionGroup}>
-                        <Text style={styles.subLabel}>图片填充</Text>
-                        <View style={styles.pillRow}>
-                          {DECK_IMAGE_FIT_OPTIONS.map((item) => {
-                            const active = deckDisplay.imageFit === item.value;
-                            return (
-                              <Pressable
-                                key={item.value}
-                                style={({ pressed }) => [
-                                  styles.compactOptionPill,
-                                  active && styles.optionPillActive,
-                                  pressed && styles.pressed,
-                                ]}
-                                onPress={() =>
-                                  void handlePatchDeckDisplay({ imageFit: item.value })
-                                }
-                                accessibilityRole="button"
-                                accessibilityState={{ selected: active }}
-                              >
-                                <Text
-                                  style={[
-                                    styles.optionPillText,
-                                    active && styles.optionPillTextActive,
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>界面形态</Text>
+                          <View style={styles.pillRow}>
+                            {DECK_HUD_CHROME_OPTIONS.map((item) => {
+                              const active = deckDisplay.hudChromeMode === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
                                   ]}
-                                  numberOfLines={1}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({ hudChromeMode: item.value })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
                                 >
-                                  {item.label}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                        {deckDisplay.imageFit === 'cover' ? (
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
                           <Text style={styles.metaCaption}>
-                            边缘可能裁切；追脸验焦时自动回退完整原图。
+                            自适应悬浮启用全屏几何预算与原生 Liquid Glass；传统分栏保持独立上下留边布局。
                           </Text>
-                        ) : deckDisplay.imageFit === 'smart' ? (
-                          <Text style={styles.metaCaption}>
-                            同向且裁切损失 ≤18% 时自动铺满，其余场景保留完整原图。
-                          </Text>
-                        ) : null}
-                      </View>
-
-                      <View style={styles.optionGroup}>
-                        <Text style={styles.subLabel}>画布宽度</Text>
-                        <View style={styles.pillRow}>
-                          {DECK_STAGE_WIDTH_OPTIONS.map((item) => {
-                            const active = deckDisplay.stageWidthMode === item.value;
-                            return (
-                              <Pressable
-                                key={item.value}
-                                style={({ pressed }) => [
-                                  styles.compactOptionPill,
-                                  active && styles.optionPillActive,
-                                  pressed && styles.pressed,
-                                ]}
-                                onPress={() =>
-                                  void handlePatchDeckDisplay({ stageWidthMode: item.value })
-                                }
-                                accessibilityRole="button"
-                                accessibilityState={{ selected: active }}
-                              >
-                                <Text
-                                  style={[
-                                    styles.optionPillText,
-                                    active && styles.optionPillTextActive,
-                                  ]}
-                                  numberOfLines={1}
-                                >
-                                  {item.label}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
                         </View>
+
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>图片填充</Text>
+                          <View style={styles.pillRow}>
+                            {DECK_IMAGE_FIT_OPTIONS.map((item) => {
+                              const active = deckDisplay.imageFit === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({ imageFit: item.value })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                          {deckDisplay.imageFit === 'cover' ? (
+                            <Text style={styles.metaCaption}>
+                              边缘可能裁切；追脸验焦时自动回退完整原图。
+                            </Text>
+                          ) : deckDisplay.imageFit === 'smart' ? (
+                            <Text style={styles.metaCaption}>
+                              同向且裁切损失 ≤18% 时自动铺满，其余场景保留完整原图。
+                            </Text>
+                          ) : null}
+                        </View>
+
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>画布宽度</Text>
+                          <View style={styles.pillRow}>
+                            {DECK_STAGE_WIDTH_OPTIONS.map((item) => {
+                              const active = deckDisplay.stageWidthMode === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({ stageWidthMode: item.value })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+
+                        <SwitchRow
+                          title="浮标半透明叠入画布黑边"
+                          subtitle="留边看图时将操作浮标叠入上下/左右黑边区域"
+                          value={deckDisplay.floatOverlaysInStage}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ floatOverlaysInStage: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="缩放/拖拽时自动淡出 HUD"
+                          subtitle="关闭后放大或拖动画面时浮层保持常显（轻点中央仍可隐藏）"
+                          value={deckDisplay.hudAutoFadeOnInteract}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ hudAutoFadeOnInteract: v })
+                          }
+                        />
                       </View>
 
-                      <View style={[styles.twoColOptions, layout.isCompact && styles.twoColStack]}>
-                        <View style={[styles.optionGroup, !layout.isCompact && styles.flexBtn]}>
+                      <View style={styles.divider} />
+
+                      {/* 分组 2：胶片表与导航 */}
+                      <View style={styles.deckGroupBlock}>
+                        <Text style={styles.deckGroupHeader}>胶片表与导航</Text>
+
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>显示策略</Text>
+                          <View style={styles.pillRow}>
+                            {DECK_FILMSTRIP_OPTIONS.map((item) => {
+                              const active = deckDisplay.filmstripMode === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({ filmstripMode: item.value })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>排列方向</Text>
+                          <View style={styles.pillRowWrap}>
+                            {DECK_FILMSTRIP_ORIENTATION_OPTIONS.map((item) => {
+                              const active = deckDisplay.filmstripOrientation === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({
+                                      filmstripOrientation: item.value,
+                                    })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>横屏展开策略</Text>
+                          <View style={styles.pillRowWrap}>
+                            {DECK_FILMSTRIP_LANDSCAPE_OPTIONS.map((item) => {
+                              const active =
+                                deckDisplay.filmstripLandscapePolicy === item.value;
+                              return (
+                                <Pressable
+                                  key={item.value}
+                                  style={({ pressed }) => [
+                                    styles.compactOptionPill,
+                                    active && styles.optionPillActive,
+                                    pressed && styles.pressed,
+                                  ]}
+                                  onPress={() =>
+                                    void handlePatchDeckDisplay({
+                                      filmstripLandscapePolicy: item.value,
+                                    })
+                                  }
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected: active }}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.optionPillText,
+                                      active && styles.optionPillTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    {item.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                          <Text style={styles.metaCaption}>
+                            横屏默认常驻左侧纵向胶片表，解决横图留白不足时胶片表自动隐藏的问题。
+                          </Text>
+                        </View>
+
+                        <View style={styles.optionGroup}>
                           <Text style={styles.subLabel}>顶栏精简度</Text>
                           <View style={styles.pillRow}>
                             {DECK_TOP_BAR_OPTIONS.map((item) => {
@@ -1697,11 +1867,105 @@ export default function GlobalSettingsScreen() {
                           </View>
                         </View>
 
-                        <View style={[styles.optionGroup, !layout.isCompact && styles.flexBtn]}>
-                          <Text style={styles.subLabel}>邻近胶片条</Text>
+                        <SwitchRow
+                          title="顶部极细进度线"
+                          subtitle="在画布最顶端实时呈现当前审片进度比例"
+                          value={deckDisplay.showProgressLine}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showProgressLine: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="顶部计次胶囊"
+                          subtitle="显示右上角序号与已标张数胶囊（点击打开进度网格）"
+                          value={deckDisplay.showTopProgressChip}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showTopProgressChip: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="手势模式微签"
+                          subtitle="在左上顶栏胶囊内显示当前滑卡手势模式标签"
+                          value={deckDisplay.showTopModeChip}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showTopModeChip: v })
+                          }
+                        />
+                      </View>
+
+                      <View style={styles.divider} />
+
+                      {/* 分组 3：信息与状态浮标 */}
+                      <View style={styles.deckGroupBlock}>
+                        <Text style={styles.deckGroupHeader}>信息与状态浮标</Text>
+
+                        <SwitchRow
+                          title="EXIF 参数条"
+                          subtitle="看图时常驻显示焦段、光圈、快门与 ISO（与下方开关双向同步）"
+                          value={deckDisplay.showExifHud}
+                          onValueChange={(v) => void handleTogglePinnedExif(v)}
+                        />
+                        <SwitchRow
+                          title="文件信息行"
+                          subtitle="在画面下方展示文件名、尺寸与拍摄时间"
+                          value={deckDisplay.showMetaFooter}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showMetaFooter: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="人脸闭眼浮标"
+                          subtitle="端侧验脸命中后提示闭眼与对焦状态"
+                          value={deckDisplay.showFacePill}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showFacePill: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="画布角标"
+                          subtitle="在卡片角落显示实况、RAW、视频与星标角标"
+                          value={deckDisplay.showCardBadges}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showCardBadges: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="缩放/追脸锁徽章"
+                          subtitle="在右上角显示当前倍率锁定或追脸锁状态徽章"
+                          value={deckDisplay.showZoomLockBadge}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showZoomLockBadge: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="接续横幅"
+                          subtitle="存在未完成批次时在顶部展示一键续审提示"
+                          value={deckDisplay.showResumeBanner}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showResumeBanner: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="跨端同步提示"
+                          subtitle="同步或状态变化时显示轻量反馈提示"
+                          value={deckDisplay.showCloudAutoJumpToast}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showCloudAutoJumpToast: v })
+                          }
+                        />
+                      </View>
+
+                      <View style={styles.divider} />
+
+                      {/* 分组 4：操作与交互坞 */}
+                      <View style={styles.deckGroupBlock}>
+                        <Text style={styles.deckGroupHeader}>操作与交互坞</Text>
+
+                        <View style={styles.optionGroup}>
+                          <Text style={styles.subLabel}>操作坞样式</Text>
                           <View style={styles.pillRow}>
-                            {DECK_FILMSTRIP_OPTIONS.map((item) => {
-                              const active = deckDisplay.filmstripMode === item.value;
+                            {DECK_ACTION_DOCK_OPTIONS.map((item) => {
+                              const active = deckDisplay.actionDockMode === item.value;
                               return (
                                 <Pressable
                                   key={item.value}
@@ -1711,7 +1975,7 @@ export default function GlobalSettingsScreen() {
                                     pressed && styles.pressed,
                                   ]}
                                   onPress={() =>
-                                    void handlePatchDeckDisplay({ filmstripMode: item.value })
+                                    void handlePatchDeckDisplay({ actionDockMode: item.value })
                                   }
                                   accessibilityRole="button"
                                   accessibilityState={{ selected: active }}
@@ -1730,103 +1994,24 @@ export default function GlobalSettingsScreen() {
                             })}
                           </View>
                         </View>
+
+                        <SwitchRow
+                          title="悬浮撤回微签"
+                          subtitle="在画布底栏或左下角保留上一步快速撤回胶囊"
+                          value={deckDisplay.showUndoChip}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ showUndoChip: v })
+                          }
+                        />
+                        <SwitchRow
+                          title="默认展开相册快捷坞"
+                          subtitle="进入本机相册整理时默认展开底部相册切换栏"
+                          value={deckDisplay.localAlbumDockDefaultOpen}
+                          onValueChange={(v) =>
+                            void handlePatchDeckDisplay({ localAlbumDockDefaultOpen: v })
+                          }
+                        />
                       </View>
-
-                      <View style={styles.optionGroup}>
-                        <Text style={styles.subLabel}>底部操作栏</Text>
-                        <View style={styles.pillRow}>
-                          {DECK_ACTION_DOCK_OPTIONS.map((item) => {
-                            const active = deckDisplay.actionDockMode === item.value;
-                            return (
-                              <Pressable
-                                key={item.value}
-                                style={({ pressed }) => [
-                                  styles.compactOptionPill,
-                                  active && styles.optionPillActive,
-                                  pressed && styles.pressed,
-                                ]}
-                                onPress={() =>
-                                  void handlePatchDeckDisplay({ actionDockMode: item.value })
-                                }
-                                accessibilityRole="button"
-                                accessibilityState={{ selected: active }}
-                              >
-                                <Text
-                                  style={[
-                                    styles.optionPillText,
-                                    active && styles.optionPillTextActive,
-                                  ]}
-                                  numberOfLines={1}
-                                >
-                                  {item.label}
-                                </Text>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                      </View>
-
-                      <View style={styles.divider} />
-
-                      <SwitchRow
-                        title="浮标半透明叠入画布黑边"
-                        subtitle="留边看图时将操作浮标叠入上下/左右黑边区域"
-                        value={deckDisplay.floatOverlaysInStage}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ floatOverlaysInStage: v })
-                        }
-                      />
-                      <SwitchRow
-                        title="文件信息行"
-                        subtitle="在画面下方展示文件名、尺寸与拍摄时间"
-                        value={deckDisplay.showMetaFooter}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ showMetaFooter: v })
-                        }
-                      />
-                      <SwitchRow
-                        title="人脸闭眼浮标"
-                        subtitle="端侧验脸命中后提示闭眼与对焦状态"
-                        value={deckDisplay.showFacePill}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ showFacePill: v })
-                        }
-                      />
-                      <SwitchRow
-                        title="画布角标"
-                        subtitle="在卡片角落显示实况、RAW、视频与星标角标"
-                        value={deckDisplay.showCardBadges}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ showCardBadges: v })
-                        }
-                      />
-                      <SwitchRow
-                        title="接续横幅"
-                        subtitle="存在未完成批次时在顶部展示一键续审提示"
-                        value={deckDisplay.showResumeBanner}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ showResumeBanner: v })
-                        }
-                      />
-                      <SwitchRow
-                        title="跨端同步提示"
-                        subtitle="同步或状态变化时显示轻量反馈提示"
-                        value={deckDisplay.showCloudAutoJumpToast}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ showCloudAutoJumpToast: v })
-                        }
-                      />
-                      <SwitchRow
-                        title="默认展开相册快捷坞"
-                        subtitle="进入本机相册整理时默认展开底部相册切换栏"
-                        value={deckDisplay.localAlbumDockDefaultOpen}
-                        onValueChange={(v) =>
-                          void handlePatchDeckDisplay({ localAlbumDockDefaultOpen: v })
-                        }
-                      />
-                      <Text style={styles.metaCaption}>
-                        EXIF 参数条与下方「常驻顶部 EXIF 参数条」开关保持实时双向同步。
-                      </Text>
                     </View>
                   ) : null}
                 </View>
@@ -3123,6 +3308,15 @@ const styles = StyleSheet.create({
   },
   deckExpandedBody: {
     gap: 12,
+  },
+  deckGroupBlock: {
+    gap: 10,
+  },
+  deckGroupHeader: {
+    color: AppTheme.accentWarm,
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.4,
   },
   statsPairRow: {
     flexDirection: 'row',

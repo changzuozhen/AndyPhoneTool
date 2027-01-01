@@ -57,7 +57,14 @@ export interface AdaptiveStageInput {
   filmstripManuallyExpanded?: boolean;
   hudVisible?: boolean;
   filmstripMode?: 'always' | 'burst_only' | 'hidden';
+  filmstripOrientation?: 'auto' | 'vertical' | 'horizontal';
+  filmstripLandscapePolicy?: 'always_vertical' | 'slack_auto' | 'collapsed';
   actionDockMode?: 'full' | 'icons_only' | 'hidden';
+  showProgressLine?: boolean;
+  showTopProgressChip?: boolean;
+  showTopModeChip?: boolean;
+  showZoomLockBadge?: boolean;
+  showUndoChip?: boolean;
   showMetaFooter?: boolean;
   showExifHud?: boolean;
   fitMode?: 'contain' | 'cover';
@@ -156,7 +163,12 @@ export function computeAdaptiveStageLayout(
   const isBurst = Boolean(input.isBurst);
   const manuallyExpanded = Boolean(input.filmstripManuallyExpanded);
   const filmstripPref = input.filmstripMode ?? 'always';
+  const filmstripOrientation = input.filmstripOrientation ?? 'auto';
+  const filmstripLandscapePolicy = input.filmstripLandscapePolicy ?? 'always_vertical';
   const actionDockVisible = (input.actionDockMode ?? 'full') !== 'hidden';
+  const showTopProgressChip = input.showTopProgressChip !== false;
+  const showTopModeChip = input.showTopModeChip !== false;
+  const showZoomLockBadge = input.showZoomLockBadge !== false;
   const showMetaFooter = input.showMetaFooter !== false;
   const showExifHud = Boolean(input.showExifHud);
 
@@ -205,11 +217,13 @@ export function computeAdaptiveStageLayout(
 
   // 传统独立分栏模式（docked）
   if (hudChromeMode === 'docked') {
+    const dockedOrient: FilmstripLayoutMode =
+      filmstripOrientation === 'vertical' ? 'vertical_rail' : 'horizontal_bar';
     let dockedFilmstripMode: FilmstripLayoutMode = 'hidden';
     if (filmstripPref === 'always') {
-      dockedFilmstripMode = 'horizontal_bar';
+      dockedFilmstripMode = dockedOrient;
     } else if (filmstripPref === 'burst_only' && (isBurst || manuallyExpanded)) {
-      dockedFilmstripMode = 'horizontal_bar';
+      dockedFilmstripMode = dockedOrient;
     }
 
     return {
@@ -250,34 +264,47 @@ export function computeAdaptiveStageLayout(
   // 法则 2：天然留白预算分配法则（floating）
   const topBarSplit = true;
 
+  const resolvedOrientation: 'horizontal' | 'vertical' =
+    filmstripOrientation === 'vertical'
+      ? 'vertical'
+      : filmstripOrientation === 'horizontal'
+        ? 'horizontal'
+        : dockPlacement === 'right_rail'
+          ? 'vertical'
+          : 'horizontal';
+
   let filmstripMode: FilmstripLayoutMode;
   if (filmstripPref === 'hidden') {
     filmstripMode = 'hidden';
-  } else if (dockPlacement === 'bottom_island') {
-    if (
-      slackY >= FILMSTRIP_BOTTOM_MIN_SLACK_Y &&
-      (filmstripPref !== 'burst_only' || isBurst)
-    ) {
-      filmstripMode = 'horizontal_bar';
-    } else if (isBurst || manuallyExpanded) {
-      filmstripMode = 'horizontal_bar';
+  } else if (resolvedOrientation === 'vertical' && dockPlacement === 'right_rail') {
+    if (isBurst || manuallyExpanded) {
+      filmstripMode = 'vertical_rail';
     } else if (filmstripPref === 'burst_only') {
       filmstripMode = 'hidden';
-    } else {
+    } else if (filmstripLandscapePolicy === 'always_vertical') {
+      filmstripMode = 'vertical_rail';
+    } else if (filmstripLandscapePolicy === 'collapsed') {
       filmstripMode = 'collapsed_chip';
+    } else {
+      filmstripMode =
+        slackX >= FILMSTRIP_LEFT_MIN_SLACK_X ? 'vertical_rail' : 'collapsed_chip';
+    }
+  } else if (resolvedOrientation === 'vertical' && dockPlacement === 'bottom_island') {
+    if (isBurst || manuallyExpanded || filmstripPref === 'always') {
+      filmstripMode = 'vertical_rail';
+    } else {
+      filmstripMode = 'hidden';
     }
   } else {
-    if (
-      slackX >= FILMSTRIP_LEFT_MIN_SLACK_X &&
-      (filmstripPref !== 'burst_only' || isBurst)
-    ) {
-      filmstripMode = 'vertical_rail';
-    } else if (isBurst || manuallyExpanded) {
-      filmstripMode = 'vertical_rail';
+    if (isBurst || manuallyExpanded) {
+      filmstripMode = 'horizontal_bar';
     } else if (filmstripPref === 'burst_only') {
       filmstripMode = 'hidden';
+    } else if (dockPlacement === 'bottom_island') {
+      filmstripMode =
+        slackY >= FILMSTRIP_BOTTOM_MIN_SLACK_Y ? 'horizontal_bar' : 'collapsed_chip';
     } else {
-      filmstripMode = 'collapsed_chip';
+      filmstripMode = 'horizontal_bar';
     }
   }
 
@@ -304,8 +331,13 @@ export function computeAdaptiveStageLayout(
   // 分体顶栏左右胶囊包围盒
   const headerTop = safeTop + TOP_HEADER_MARGIN_TOP;
   const headerBottom = headerTop + TOP_HEADER_HEIGHT;
-  const leftCapW = Math.min(180, Math.max(110, usableW * 0.36));
-  const rightCapW = Math.min(220, Math.max(120, usableW * 0.42));
+  const hasTopStatusChips = showTopProgressChip || showTopModeChip || showZoomLockBadge;
+  const leftCapW = hasTopStatusChips
+    ? Math.min(180, Math.max(110, usableW * 0.36))
+    : Math.min(96, Math.max(64, usableW * 0.22));
+  const rightCapW = hasTopStatusChips
+    ? Math.min(220, Math.max(120, usableW * 0.42))
+    : Math.min(56, Math.max(44, usableW * 0.14));
   const topLeftRect: StageRect = {
     left: safeLeft + 12,
     top: headerTop,
@@ -321,7 +353,8 @@ export function computeAdaptiveStageLayout(
   const overlapsTopHeader =
     safeVW > 0 &&
     safeVH > 0 &&
-    (rectsOverlap(photoRect, topLeftRect) || rectsOverlap(photoRect, topRightRect));
+    (rectsOverlap(photoRect, topLeftRect) ||
+      (hasTopStatusChips && rectsOverlap(photoRect, topRightRect)));
 
   let overlapsBottomDock = false;
   let overlapsRightRail = false;
@@ -366,6 +399,20 @@ export function computeAdaptiveStageLayout(
       overlapsFilmstrip = rectsOverlap(photoRect, stripRect);
       bottomStackTop = Math.min(bottomStackTop, stripTop);
       cursorBottom = stripTop - STACK_GAP;
+    } else if (filmstripMode === 'vertical_rail') {
+      const leftEdgeX = safeLeft + 10;
+      const leftAvailableTop = headerBottom + 8;
+      const maxRailSpace = Math.max(120, cursorBottom - leftAvailableTop);
+      const vRailH = Math.min(420, maxRailSpace);
+      const vRailTop = leftAvailableTop + Math.max(0, (maxRailSpace - vRailH) / 2);
+      const vRailRect: StageRect = {
+        left: leftEdgeX,
+        top: vRailTop,
+        right: leftEdgeX + VERTICAL_FILMSTRIP_WIDTH,
+        bottom: vRailTop + vRailH,
+      };
+      overlapsFilmstrip = rectsOverlap(photoRect, vRailRect);
+      leftStackRight = Math.max(leftStackRight, vRailRect.right);
     }
 
     if (metaMode === 'full') {
@@ -439,6 +486,25 @@ export function computeAdaptiveStageLayout(
       };
       overlapsFilmstrip = rectsOverlap(photoRect, vRailRect);
       leftStackRight = Math.max(leftStackRight, vRailRect.right);
+    } else if (filmstripMode === 'horizontal_bar') {
+      const availWForStrip = Math.max(
+        180,
+        usableW - (actionDockVisible ? RIGHT_RAIL_WIDTH + 24 : 24),
+      );
+      const stripW = Math.min(BOTTOM_ISLAND_MAX_WIDTH, availWForStrip);
+      const stripLeft =
+        safeLeft +
+        (usableW - (actionDockVisible ? RIGHT_RAIL_WIDTH + 16 : 0) - stripW) / 2;
+      const stripTop = leftCompactCursorBottom - HORIZONTAL_FILMSTRIP_HEIGHT;
+      const stripRect: StageRect = {
+        left: stripLeft,
+        top: stripTop,
+        right: stripLeft + stripW,
+        bottom: leftCompactCursorBottom,
+      };
+      overlapsFilmstrip = rectsOverlap(photoRect, stripRect);
+      bottomStackTop = Math.min(bottomStackTop, stripTop);
+      leftCompactCursorBottom = stripTop - STACK_GAP;
     }
 
     // 左侧参数微卡

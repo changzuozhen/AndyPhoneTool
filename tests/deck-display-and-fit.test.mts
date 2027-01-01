@@ -3,7 +3,10 @@ import test from 'node:test';
 
 import {
   applyDeckLayoutPreset,
+  countVisibleHudComponents,
   DECK_DISPLAY_CONFIG_KEY,
+  DECK_FILMSTRIP_LANDSCAPE_LABELS,
+  DECK_FILMSTRIP_ORIENTATION_LABELS,
   DECK_HUD_CHROME_LABELS,
   DECK_LAYOUT_PRESETS,
   DEFAULT_DECK_DISPLAY_CONFIG,
@@ -44,6 +47,18 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     docked: '传统分栏',
   });
 
+  assert.deepEqual(DECK_FILMSTRIP_ORIENTATION_LABELS, {
+    auto: '随方向自动',
+    vertical: '固定纵向',
+    horizontal: '固定横向',
+  });
+
+  assert.deepEqual(DECK_FILMSTRIP_LANDSCAPE_LABELS, {
+    always_vertical: '常驻纵向表',
+    slack_auto: '留白充足展开',
+    collapsed: '默认折叠',
+  });
+
   assert.deepEqual(DECK_LAYOUT_PRESETS.balanced, {
     presetId: 'balanced',
     hudChromeMode: 'floating',
@@ -54,6 +69,14 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     showExifHud: false,
     showMetaFooter: true,
     filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+    showUndoChip: true,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: true,
     actionDockMode: 'full',
@@ -72,6 +95,14 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     showExifHud: false,
     showMetaFooter: false,
     filmstripMode: 'burst_only',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'slack_auto',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: false,
+    showZoomLockBadge: true,
+    showUndoChip: false,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: false,
     actionDockMode: 'icons_only',
@@ -90,6 +121,14 @@ test('DECK_DISPLAY_CONFIG_KEY, presets, and default config match contract', () =
     showExifHud: true,
     showMetaFooter: true,
     filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+    showUndoChip: true,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: true,
     actionDockMode: 'full',
@@ -122,6 +161,14 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
     showExifHud: 1,
     showMetaFooter: 'true',
     filmstripMode: 'never',
+    filmstripOrientation: 'diagonal',
+    filmstripLandscapePolicy: 'floating',
+    showProgressLine: 'yes',
+    showTopProgressChip: 1,
+    showTopModeChip: null,
+    showZoomLockBadge: 'true',
+    showUndoChip: 0,
+    hudAutoFadeOnInteract: 'no',
     showFacePill: null,
     showCardBadges: undefined,
     actionDockMode: 'compact',
@@ -131,10 +178,29 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   });
   assert.deepEqual(partialInvalid, DEFAULT_DECK_DISPLAY_CONFIG);
 
-  // Legacy payloads missing hudChromeMode fall back to default 'floating'
-  const { hudChromeMode: _omitBalanced, ...legacyBalanced } = DECK_LAYOUT_PRESETS.balanced;
+  // Legacy payloads missing hudChromeMode & 8 new fields fall back to defaults
+  const {
+    hudChromeMode: _omitBalanced,
+    filmstripOrientation: _omitOri,
+    filmstripLandscapePolicy: _omitPol,
+    showProgressLine: _omitPl,
+    showTopProgressChip: _omitTpc,
+    showTopModeChip: _omitTmc,
+    showZoomLockBadge: _omitZlb,
+    showUndoChip: _omitUc,
+    hudAutoFadeOnInteract: _omitFade,
+    ...legacyBalanced
+  } = DECK_LAYOUT_PRESETS.balanced;
   const sanitizedLegacyBalanced = sanitizeDeckDisplayConfig(legacyBalanced);
   assert.equal(sanitizedLegacyBalanced.hudChromeMode, 'floating');
+  assert.equal(sanitizedLegacyBalanced.filmstripOrientation, 'auto');
+  assert.equal(sanitizedLegacyBalanced.filmstripLandscapePolicy, 'always_vertical');
+  assert.equal(sanitizedLegacyBalanced.showProgressLine, true);
+  assert.equal(sanitizedLegacyBalanced.showTopProgressChip, true);
+  assert.equal(sanitizedLegacyBalanced.showTopModeChip, true);
+  assert.equal(sanitizedLegacyBalanced.showZoomLockBadge, true);
+  assert.equal(sanitizedLegacyBalanced.showUndoChip, true);
+  assert.equal(sanitizedLegacyBalanced.hudAutoFadeOnInteract, true);
   assert.equal(sanitizedLegacyBalanced.presetId, 'balanced');
 
   const { hudChromeMode: _omitProf, ...legacyProfessional } = DECK_LAYOUT_PRESETS.professional;
@@ -188,6 +254,43 @@ test('sanitizeDeckDisplayConfig, detectDeckLayoutPreset, patchDeckDisplayConfig,
   assert.equal(
     formatDeckDisplaySummary(custom),
     '自定义 · 贴边全宽 · 完整原图',
+  );
+
+  // countVisibleHudComponents tracks 14 items in local mode and 13 in NAS mode
+  assert.deepEqual(countVisibleHudComponents(DECK_LAYOUT_PRESETS.balanced), {
+    visible: 13,
+    total: 14,
+  });
+  assert.deepEqual(
+    countVisibleHudComponents(DECK_LAYOUT_PRESETS.balanced, { isNasMode: true }),
+    { visible: 12, total: 13 },
+  );
+  assert.deepEqual(countVisibleHudComponents(DECK_LAYOUT_PRESETS.immersive), {
+    visible: 7,
+    total: 14,
+  });
+  assert.deepEqual(
+    countVisibleHudComponents(DECK_LAYOUT_PRESETS.immersive, { isNasMode: true }),
+    { visible: 7, total: 13 },
+  );
+  assert.deepEqual(countVisibleHudComponents(DECK_LAYOUT_PRESETS.professional), {
+    visible: 14,
+    total: 14,
+  });
+  assert.deepEqual(
+    countVisibleHudComponents(DECK_LAYOUT_PRESETS.professional, { isNasMode: true }),
+    { visible: 13, total: 13 },
+  );
+  assert.deepEqual(
+    countVisibleHudComponents(
+      patchDeckDisplayConfig(DECK_LAYOUT_PRESETS.balanced, {
+        filmstripMode: 'hidden',
+        actionDockMode: 'hidden',
+        showProgressLine: false,
+      }),
+      { isNasMode: true },
+    ),
+    { visible: 9, total: 13 },
   );
 });
 

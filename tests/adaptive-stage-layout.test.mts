@@ -178,7 +178,8 @@ test('Rule 2 emerging layouts match iPad portrait/landscape, iPhone, 1:1 split, 
   assert.ok(iPadLandPortraitPhoto.exclusions.leftExclusionW > 0);
   assert.ok(iPadLandPortraitPhoto.exclusions.rightExclusionW > 0);
 
-  // iPad landscape + 3:2 landscape photo -> right_rail + slackX = 0 -> collapsed chip
+  // iPad landscape + 3:2 landscape photo -> right_rail + slackX = 0
+  // default filmstripLandscapePolicy='always_vertical' keeps vertical_rail visible with overlapsPhoto.filmstrip=true
   const iPadLandLandscapePhoto = computeAdaptiveStageLayout({
     viewportW: 1194,
     viewportH: 834,
@@ -189,12 +190,15 @@ test('Rule 2 emerging layouts match iPad portrait/landscape, iPhone, 1:1 split, 
   });
   assert.equal(iPadLandLandscapePhoto.dockPlacement, 'right_rail');
   assert.equal(iPadLandLandscapePhoto.slackX, 0);
-  assert.equal(iPadLandLandscapePhoto.filmstripMode, 'collapsed_chip');
+  assert.equal(iPadLandLandscapePhoto.filmstripMode, 'vertical_rail');
+  assert.equal(iPadLandLandscapePhoto.filmstripCollapsed, false);
   assert.equal(iPadLandLandscapePhoto.metaMode, 'compact_chip');
   assert.equal(iPadLandLandscapePhoto.showExifInLeftRail, false);
   assert.equal(iPadLandLandscapePhoto.overlapsPhoto.rightRail, true);
   assert.equal(iPadLandLandscapePhoto.overlapsPhoto.filmstrip, true);
   assert.equal(iPadLandLandscapePhoto.overlapsPhoto.metaFooter, true);
+  assert.ok(iPadLandLandscapePhoto.exclusions.leftExclusionW >= 68 + 14);
+  assert.equal(resolveHudGlassStyle(iPadLandLandscapePhoto.overlapsPhoto.filmstrip), 'clear');
 
   // iPad 1:1 split + 1:1 photo -> bottom_island + collapsed chip
   const splitSquare = computeAdaptiveStageLayout({
@@ -608,4 +612,162 @@ test('zoomMath dynamic exclusion boxes and isTapInCenterSafeZone', () => {
     }),
     { action: 'step', delta: 1, side: 'right' },
   );
+});
+
+test('filmstripLandscapePolicy, filmstripOrientation, docked orientation, and minimal top header chips', () => {
+  // 1) filmstripLandscapePolicy 3 states on landscape full-bleed photo (slackX = 0)
+  const alwaysVert = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20, left: 0, right: 0 },
+    photoW: 6000,
+    photoH: 4000,
+    filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+  });
+  assert.equal(alwaysVert.filmstripMode, 'vertical_rail');
+  assert.equal(alwaysVert.overlapsPhoto.filmstrip, true);
+  assert.ok(alwaysVert.exclusions.leftExclusionW >= 68 + 14);
+  assert.deepEqual(
+    evaluateEdgeTapNavigation({
+      isTop: true,
+      tapX: 40,
+      tapY: 400,
+      viewportW: 1194,
+      viewportH: 834,
+      currentScale: 1,
+      isPinching: false,
+      panMode: 0,
+      canStepPrev: true,
+      canStepNext: true,
+      ...alwaysVert.exclusions,
+    }),
+    { action: 'ignore' },
+  );
+
+  const slackAutoTight = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 6000,
+    photoH: 4000,
+    filmstripMode: 'always',
+    filmstripLandscapePolicy: 'slack_auto',
+  });
+  assert.equal(slackAutoTight.filmstripMode, 'collapsed_chip');
+  assert.equal(slackAutoTight.filmstripCollapsed, true);
+
+  const slackAutoRoomy = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    filmstripMode: 'always',
+    filmstripLandscapePolicy: 'slack_auto',
+  });
+  assert.equal(slackAutoRoomy.filmstripMode, 'vertical_rail');
+  assert.equal(slackAutoRoomy.overlapsPhoto.filmstrip, false);
+
+  const policyCollapsed = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    filmstripMode: 'always',
+    filmstripLandscapePolicy: 'collapsed',
+  });
+  assert.equal(policyCollapsed.filmstripMode, 'collapsed_chip');
+
+  // 2) Forced vertical orientation on portrait bottom_island
+  const portraitForcedVertical = computeAdaptiveStageLayout({
+    viewportW: 390,
+    viewportH: 844,
+    insets: { top: 47, bottom: 34, left: 0, right: 0 },
+    photoW: 4000,
+    photoH: 6000,
+    filmstripMode: 'always',
+    filmstripOrientation: 'vertical',
+  });
+  assert.equal(portraitForcedVertical.dockPlacement, 'bottom_island');
+  assert.equal(portraitForcedVertical.filmstripMode, 'vertical_rail');
+  assert.equal(portraitForcedVertical.overlapsPhoto.filmstrip, true);
+  assert.ok(portraitForcedVertical.exclusions.leftExclusionW >= 68 + 14);
+
+  const portraitBurstOnlyForcedVertical = computeAdaptiveStageLayout({
+    viewportW: 390,
+    viewportH: 844,
+    photoW: 4000,
+    photoH: 6000,
+    filmstripMode: 'burst_only',
+    filmstripOrientation: 'vertical',
+    isBurst: false,
+  });
+  assert.equal(portraitBurstOnlyForcedVertical.filmstripMode, 'hidden');
+
+  // 3) Forced horizontal orientation on landscape right_rail
+  const landscapeForcedHorizontal = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 6000,
+    photoH: 4000,
+    filmstripMode: 'always',
+    filmstripOrientation: 'horizontal',
+  });
+  assert.equal(landscapeForcedHorizontal.dockPlacement, 'right_rail');
+  assert.equal(landscapeForcedHorizontal.filmstripMode, 'horizontal_bar');
+  assert.equal(landscapeForcedHorizontal.overlapsPhoto.filmstrip, true);
+  assert.ok(landscapeForcedHorizontal.exclusions.bottomExclusionH > 0);
+
+  // 4) Docked mode respects filmstripOrientation
+  const dockedVertical = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    photoW: 6000,
+    photoH: 4000,
+    hudChromeMode: 'docked',
+    filmstripMode: 'always',
+    filmstripOrientation: 'vertical',
+  });
+  assert.equal(dockedVertical.filmstripMode, 'vertical_rail');
+
+  const dockedAuto = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    photoW: 6000,
+    photoH: 4000,
+    hudChromeMode: 'docked',
+    filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+  });
+  assert.equal(dockedAuto.filmstripMode, 'horizontal_bar');
+
+  // 5) Hiding all top status chips narrows top header overlap box while keeping left back capsule
+  const noTopChipsNarrowPhoto = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 900,
+    photoH: 834,
+    showTopProgressChip: false,
+    showTopModeChip: false,
+    showZoomLockBadge: false,
+  });
+  // photo spans x=[147, 1047]: wide default left capsule (192) overlaps, minimal (<=108) does NOT!
+  const withTopChipsSamePhoto = computeAdaptiveStageLayout({
+    viewportW: 1194,
+    viewportH: 834,
+    insets: { top: 24, bottom: 20 },
+    photoW: 900,
+    photoH: 834,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+  });
+  assert.equal(withTopChipsSamePhoto.overlapsPhoto.topHeader, true);
+  assert.equal(noTopChipsNarrowPhoto.overlapsPhoto.topHeader, false);
+  assert.ok(noTopChipsNarrowPhoto.exclusions.topExclusionH > 0);
 });

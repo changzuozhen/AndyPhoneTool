@@ -10,6 +10,8 @@ export type ResolvedImageFit = 'contain' | 'cover';
 export type DeckStageWidthMode = 'full' | 'framed';
 export type DeckTopBarMode = 'compact' | 'full';
 export type DeckFilmstripMode = 'always' | 'burst_only' | 'hidden';
+export type DeckFilmstripOrientation = 'auto' | 'vertical' | 'horizontal';
+export type DeckFilmstripLandscapePolicy = 'always_vertical' | 'slack_auto' | 'collapsed';
 export type DeckActionDockMode = 'full' | 'icons_only' | 'hidden';
 export type DeckHudChromeMode = 'floating' | 'docked';
 export type DeckLayoutPresetId = 'immersive' | 'balanced' | 'professional' | 'custom';
@@ -24,6 +26,14 @@ export interface DeckDisplayConfig {
   showExifHud: boolean;
   showMetaFooter: boolean;
   filmstripMode: DeckFilmstripMode;
+  filmstripOrientation: DeckFilmstripOrientation;
+  filmstripLandscapePolicy: DeckFilmstripLandscapePolicy;
+  showProgressLine: boolean;
+  showTopProgressChip: boolean;
+  showTopModeChip: boolean;
+  showZoomLockBadge: boolean;
+  showUndoChip: boolean;
+  hudAutoFadeOnInteract: boolean;
   showFacePill: boolean;
   showCardBadges: boolean;
   actionDockMode: DeckActionDockMode;
@@ -57,6 +67,22 @@ export const DECK_HUD_CHROME_LABELS: Readonly<Record<DeckHudChromeMode, string>>
   docked: '传统分栏',
 };
 
+export const DECK_FILMSTRIP_ORIENTATION_LABELS: Readonly<
+  Record<DeckFilmstripOrientation, string>
+> = {
+  auto: '随方向自动',
+  vertical: '固定纵向',
+  horizontal: '固定横向',
+};
+
+export const DECK_FILMSTRIP_LANDSCAPE_LABELS: Readonly<
+  Record<DeckFilmstripLandscapePolicy, string>
+> = {
+  always_vertical: '常驻纵向表',
+  slack_auto: '留白充足展开',
+  collapsed: '默认折叠',
+};
+
 export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckDisplayConfig>> = {
   balanced: {
     presetId: 'balanced',
@@ -68,6 +94,14 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     showExifHud: false,
     showMetaFooter: true,
     filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+    showUndoChip: true,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: true,
     actionDockMode: 'full',
@@ -85,6 +119,14 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     showExifHud: false,
     showMetaFooter: false,
     filmstripMode: 'burst_only',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'slack_auto',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: false,
+    showZoomLockBadge: true,
+    showUndoChip: false,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: false,
     actionDockMode: 'icons_only',
@@ -102,6 +144,14 @@ export const DECK_LAYOUT_PRESETS: Readonly<Record<NamedDeckLayoutPresetId, DeckD
     showExifHud: true,
     showMetaFooter: true,
     filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+    showUndoChip: true,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: true,
     actionDockMode: 'full',
@@ -135,6 +185,14 @@ function isValidFilmstripMode(value: unknown): value is DeckFilmstripMode {
   return value === 'always' || value === 'burst_only' || value === 'hidden';
 }
 
+function isValidFilmstripOrientation(value: unknown): value is DeckFilmstripOrientation {
+  return value === 'auto' || value === 'vertical' || value === 'horizontal';
+}
+
+function isValidFilmstripLandscapePolicy(value: unknown): value is DeckFilmstripLandscapePolicy {
+  return value === 'always_vertical' || value === 'slack_auto' || value === 'collapsed';
+}
+
 function isValidActionDockMode(value: unknown): value is DeckActionDockMode {
   return value === 'full' || value === 'icons_only' || value === 'hidden';
 }
@@ -156,6 +214,14 @@ function matchesPresetFields(
     cfg.showExifHud === preset.showExifHud &&
     cfg.showMetaFooter === preset.showMetaFooter &&
     cfg.filmstripMode === preset.filmstripMode &&
+    cfg.filmstripOrientation === preset.filmstripOrientation &&
+    cfg.filmstripLandscapePolicy === preset.filmstripLandscapePolicy &&
+    cfg.showProgressLine === preset.showProgressLine &&
+    cfg.showTopProgressChip === preset.showTopProgressChip &&
+    cfg.showTopModeChip === preset.showTopModeChip &&
+    cfg.showZoomLockBadge === preset.showZoomLockBadge &&
+    cfg.showUndoChip === preset.showUndoChip &&
+    cfg.hudAutoFadeOnInteract === preset.hudAutoFadeOnInteract &&
     cfg.showFacePill === preset.showFacePill &&
     cfg.showCardBadges === preset.showCardBadges &&
     cfg.actionDockMode === preset.actionDockMode &&
@@ -224,6 +290,34 @@ export function sanitizeDeckDisplayConfig(raw: unknown): DeckDisplayConfig {
     filmstripMode: isValidFilmstripMode(obj.filmstripMode)
       ? obj.filmstripMode
       : defaults.filmstripMode,
+    filmstripOrientation: isValidFilmstripOrientation(obj.filmstripOrientation)
+      ? obj.filmstripOrientation
+      : defaults.filmstripOrientation,
+    filmstripLandscapePolicy: isValidFilmstripLandscapePolicy(obj.filmstripLandscapePolicy)
+      ? obj.filmstripLandscapePolicy
+      : defaults.filmstripLandscapePolicy,
+    showProgressLine:
+      typeof obj.showProgressLine === 'boolean'
+        ? obj.showProgressLine
+        : defaults.showProgressLine,
+    showTopProgressChip:
+      typeof obj.showTopProgressChip === 'boolean'
+        ? obj.showTopProgressChip
+        : defaults.showTopProgressChip,
+    showTopModeChip:
+      typeof obj.showTopModeChip === 'boolean'
+        ? obj.showTopModeChip
+        : defaults.showTopModeChip,
+    showZoomLockBadge:
+      typeof obj.showZoomLockBadge === 'boolean'
+        ? obj.showZoomLockBadge
+        : defaults.showZoomLockBadge,
+    showUndoChip:
+      typeof obj.showUndoChip === 'boolean' ? obj.showUndoChip : defaults.showUndoChip,
+    hudAutoFadeOnInteract:
+      typeof obj.hudAutoFadeOnInteract === 'boolean'
+        ? obj.hudAutoFadeOnInteract
+        : defaults.hudAutoFadeOnInteract,
     showFacePill:
       typeof obj.showFacePill === 'boolean' ? obj.showFacePill : defaults.showFacePill,
     showCardBadges:
@@ -261,6 +355,39 @@ export function patchDeckDisplayConfig(
     ...current,
     ...patch,
   });
+}
+
+/**
+ * 统计当前配置下处于可见状态的 HUD 组件数量（本地模式共 14 项，NAS 模式不含本地相册栏共 13 项）。
+ */
+export function countVisibleHudComponents(
+  cfg: DeckDisplayConfig,
+  options?: { isNasMode?: boolean },
+): { visible: number; total: number } {
+  const safe = sanitizeDeckDisplayConfig(cfg);
+  const items: boolean[] = [
+    safe.showProgressLine,
+    safe.showTopProgressChip,
+    safe.showTopModeChip,
+    safe.showZoomLockBadge,
+    safe.showUndoChip,
+    safe.showExifHud,
+    safe.showMetaFooter,
+    safe.showFacePill,
+    safe.showCardBadges,
+    safe.showResumeBanner,
+    safe.showCloudAutoJumpToast,
+    safe.filmstripMode !== 'hidden',
+    safe.actionDockMode !== 'hidden',
+  ];
+  if (!options?.isNasMode) {
+    items.push(safe.localAlbumDockDefaultOpen);
+  }
+  let visible = 0;
+  for (const item of items) {
+    if (item) visible += 1;
+  }
+  return { visible, total: items.length };
 }
 
 /**

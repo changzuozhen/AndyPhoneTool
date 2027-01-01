@@ -1,8 +1,9 @@
 /**
  * 滑卡审片台「显示与布局」实时预览配置抽屉：
- * - 使用较轻的半透明遮罩（rgba(0,0,0,0.35)），方便用户调节画布比例、宽度、浮标与工具栏时实时看到背后照片与 HUD 变化；
- * - iPad 宽屏下渲染为底部居中的圆角浮动卡片（maxWidth: 520），手机端为紧凑底部抽屉；
- * - 集中收纳精简顶栏下沉的快捷动作（手势说明、手势模式切换、追脸锁、NAS 云同步状态）。
+ * - 使用较轻的半透明遮罩，方便用户调节画布比例、宽度、浮标与工具栏时实时看到背后照片与 HUD 变化；
+ * - 内嵌可点击交互的「实时布局蓝图」预览台，轻点画框模块即可显隐/循环状态；
+ * - 将全量 HUD 与布局选项重组为清爽 4 大分组：画布与形态、胶片表与导航、信息与状态浮标、操作与交互坞；
+ * - iPad 宽屏下渲染为底部居中的圆角浮动卡片（maxWidth: 540），手机端为紧凑底部抽屉。
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -19,13 +20,23 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppTheme } from '@/constants/theme';
+import { DeckHudBlueprintPreview } from '@/components/photo-cull/DeckHudBlueprintPreview';
 import {
+  AppTheme,
+  DesignTokens,
+  Primitives,
+} from '@/constants/theme';
+import {
+  countVisibleHudComponents,
+  DECK_FILMSTRIP_LANDSCAPE_LABELS,
+  DECK_FILMSTRIP_ORIENTATION_LABELS,
   DECK_HUD_CHROME_LABELS,
   formatDeckDisplaySummary,
   type DeckActionDockMode,
   type DeckDisplayConfig,
+  type DeckFilmstripLandscapePolicy,
   type DeckFilmstripMode,
+  type DeckFilmstripOrientation,
   type DeckHudChromeMode,
   type DeckImageFitMode,
   type DeckLayoutPresetId,
@@ -92,6 +103,18 @@ const FILMSTRIP_OPTIONS: { value: DeckFilmstripMode; label: string }[] = [
   { value: 'hidden', label: '隐藏' },
 ];
 
+const FILMSTRIP_ORIENTATION_OPTIONS: { value: DeckFilmstripOrientation; label: string }[] = [
+  { value: 'auto', label: DECK_FILMSTRIP_ORIENTATION_LABELS.auto },
+  { value: 'vertical', label: DECK_FILMSTRIP_ORIENTATION_LABELS.vertical },
+  { value: 'horizontal', label: DECK_FILMSTRIP_ORIENTATION_LABELS.horizontal },
+];
+
+const FILMSTRIP_LANDSCAPE_OPTIONS: { value: DeckFilmstripLandscapePolicy; label: string }[] = [
+  { value: 'always_vertical', label: DECK_FILMSTRIP_LANDSCAPE_LABELS.always_vertical },
+  { value: 'slack_auto', label: DECK_FILMSTRIP_LANDSCAPE_LABELS.slack_auto },
+  { value: 'collapsed', label: DECK_FILMSTRIP_LANDSCAPE_LABELS.collapsed },
+];
+
 const ACTION_DOCK_OPTIONS: { value: DeckActionDockMode; label: string }[] = [
   { value: 'full', label: '完整图文' },
   { value: 'icons_only', label: '紧凑图标' },
@@ -102,6 +125,33 @@ function triggerSelectionHaptic() {
   if (Platform.OS !== 'web') {
     void Haptics.selectionAsync();
   }
+}
+
+interface SectionHeaderProps {
+  icon: keyof typeof Ionicons.glyphMap;
+  title: string;
+  meta?: string;
+  tone?: 'warm' | 'accent';
+}
+
+function SectionHeader({ icon, title, meta, tone = 'accent' }: SectionHeaderProps) {
+  return (
+    <View style={styles.sectionTitleRow}>
+      <View style={styles.sectionTitleLeft}>
+        <Ionicons
+          name={icon}
+          size={13}
+          color={tone === 'warm' ? AppTheme.accentWarm : AppTheme.accent}
+        />
+        <Text style={styles.sectionTitle}>{title}</Text>
+      </View>
+      {meta ? (
+        <View style={styles.sectionMetaBadge}>
+          <Text style={styles.sectionMetaText}>{meta}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
 }
 
 interface SegmentedRowProps<T extends string> {
@@ -158,12 +208,13 @@ function SegmentedRow<T extends string>({
 
 interface SwitchRowProps {
   label: string;
+  hint?: string;
   value: boolean;
   onValueChange: (next: boolean) => void;
   showDivider?: boolean;
 }
 
-function SwitchRow({ label, value, onValueChange, showDivider = true }: SwitchRowProps) {
+function SwitchRow({ label, hint, value, onValueChange, showDivider = true }: SwitchRowProps) {
   return (
     <Pressable
       onPress={() => {
@@ -175,9 +226,16 @@ function SwitchRow({ label, value, onValueChange, showDivider = true }: SwitchRo
       accessibilityState={{ checked: value }}
       accessibilityLabel={label}
     >
-      <Text style={styles.switchLabel} numberOfLines={1}>
-        {label}
-      </Text>
+      <View style={styles.switchTextWrap}>
+        <Text style={styles.switchLabel} numberOfLines={1}>
+          {label}
+        </Text>
+        {hint ? (
+          <Text style={styles.switchHint} numberOfLines={1}>
+            {hint}
+          </Text>
+        ) : null}
+      </View>
       <Switch
         value={value}
         onValueChange={(next) => {
@@ -185,11 +243,11 @@ function SwitchRow({ label, value, onValueChange, showDivider = true }: SwitchRo
           onValueChange(next);
         }}
         trackColor={{
-          false: 'rgba(255,255,255,0.16)',
-          true: 'rgba(255,179,71,0.72)',
+          false: Primitives.neutral[600],
+          true: Primitives.amber.border,
         }}
-        thumbColor={value ? AppTheme.accentWarm : '#D1D5DB'}
-        ios_backgroundColor="rgba(255,255,255,0.16)"
+        thumbColor={value ? AppTheme.accentWarm : Primitives.neutral[300]}
+        ios_backgroundColor={Primitives.neutral[600]}
         style={Platform.OS === 'ios' ? styles.iosSwitchCompact : undefined}
       />
     </Pressable>
@@ -206,29 +264,29 @@ function resolveCloudSyncVisual(tone: DeckDisplaySheetProps['cloudSyncTone']): {
     case 'error':
       return {
         color: AppTheme.danger,
-        bg: 'rgba(255,107,107,0.14)',
-        border: 'rgba(255,107,107,0.45)',
+        bg: Primitives.red.softBg,
+        border: Primitives.red.border,
         icon: 'cloud-offline-outline',
       };
     case 'pending':
       return {
         color: AppTheme.accentWarm,
-        bg: 'rgba(255,179,71,0.14)',
-        border: 'rgba(255,179,71,0.45)',
+        bg: Primitives.amber.softBg,
+        border: Primitives.amber.border,
         icon: 'cloud-upload-outline',
       };
     case 'busy':
       return {
         color: AppTheme.accent,
-        bg: 'rgba(77,163,255,0.14)',
-        border: 'rgba(77,163,255,0.45)',
+        bg: Primitives.blue.softBg,
+        border: Primitives.blue.border,
         icon: 'sync-outline',
       };
     default:
       return {
         color: AppTheme.success,
-        bg: 'rgba(74,222,128,0.12)',
-        border: 'rgba(74,222,128,0.38)',
+        bg: Primitives.green.softBg,
+        border: Primitives.green.border,
         icon: 'cloud-done-outline',
       };
   }
@@ -253,6 +311,7 @@ export function DeckDisplaySheet({
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
   const summaryText = formatDeckDisplaySummary(config);
+  const hudCounts = countVisibleHudComponents(config, { isNasMode });
   const cloudVisual = resolveCloudSyncVisual(cloudSyncTone);
 
   const imageFitHint =
@@ -261,6 +320,29 @@ export function DeckDisplaySheet({
       : config.imageFit === 'smart'
         ? '同向且裁切 ≤18% 时自动铺满；验脸时自动切回完整原图。'
         : undefined;
+
+  const navVisibleCount = [
+    config.filmstripMode !== 'hidden',
+    config.showProgressLine,
+    config.showTopProgressChip,
+    config.showTopModeChip,
+  ].filter(Boolean).length;
+
+  const overlayVisibleCount = [
+    config.showExifHud,
+    config.showMetaFooter,
+    config.showFacePill,
+    config.showCardBadges,
+    config.showZoomLockBadge,
+    config.showResumeBanner,
+    config.showCloudAutoJumpToast,
+  ].filter(Boolean).length;
+
+  const dockActiveCount =
+    (config.actionDockMode !== 'hidden' ? 1 : 0) +
+    (config.showUndoChip ? 1 : 0) +
+    (!isNasMode && config.localAlbumDockDefaultOpen ? 1 : 0);
+  const dockTotalCount = isNasMode ? 2 : 3;
 
   return (
     <Modal
@@ -296,7 +378,7 @@ export function DeckDisplaySheet({
             <View style={styles.headerTextWrap}>
               <Text style={styles.title}>显示与布局</Text>
               <Text style={styles.subtitle} numberOfLines={2}>
-                {summaryText}
+                {summaryText} · {hudCounts.visible}/{hudCounts.total} 项开启
               </Text>
             </View>
             <Pressable
@@ -322,7 +404,7 @@ export function DeckDisplaySheet({
             showsVerticalScrollIndicator={false}
             bounces={false}
           >
-            {/* 1. 一键预设 */}
+            {/* 一键预设 */}
             <View style={styles.section}>
               <View style={styles.sectionTitleRow}>
                 <Text style={styles.sectionTitle}>一键预设</Text>
@@ -379,7 +461,14 @@ export function DeckDisplaySheet({
               </View>
             </View>
 
-            {/* 2. 快捷工具栏 */}
+            {/* 实时布局蓝图预览台 */}
+            <DeckHudBlueprintPreview
+              config={config}
+              onPatchConfig={onPatchConfig}
+              isNasMode={isNasMode}
+            />
+
+            {/* 快捷工具栏 */}
             <View style={styles.section}>
               <Text style={styles.sectionTitle}>快捷工具栏</Text>
               <View style={styles.quickPillWrap}>
@@ -455,9 +544,14 @@ export function DeckDisplaySheet({
               </View>
             </View>
 
-            {/* 3. 画布显示 */}
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>画布显示</Text>
+            {/* 分组 1：画布与形态 */}
+            <View style={styles.groupCard}>
+              <SectionHeader
+                icon="scan-outline"
+                title="画布与形态"
+                meta={DECK_HUD_CHROME_LABELS[config.hudChromeMode]}
+                tone="warm"
+              />
               <SegmentedRow
                 label="界面形态"
                 value={config.hudChromeMode}
@@ -480,38 +574,91 @@ export function DeckDisplaySheet({
               />
               <View style={styles.switchCard}>
                 <SwitchRow
-                  label="浮标半透明叠入画布黑边"
+                  label="浮标叠入黑边"
+                  hint="半透明浮标可覆盖照片留边区域"
                   value={config.floatOverlaysInStage}
                   onValueChange={(floatOverlaysInStage) =>
                     onPatchConfig({ floatOverlaysInStage })
+                  }
+                />
+                <SwitchRow
+                  label="缩放/拖拽时自动淡出 HUD"
+                  hint="查看焦点细节时临时隐藏四周控件"
+                  value={config.hudAutoFadeOnInteract}
+                  onValueChange={(hudAutoFadeOnInteract) =>
+                    onPatchConfig({ hudAutoFadeOnInteract })
                   }
                   showDivider={false}
                 />
               </View>
             </View>
 
-            {/* 4. 工具栏与信息层 */}
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>工具栏与信息层</Text>
+            {/* 分组 2：胶片表与导航 */}
+            <View style={styles.groupCard}>
+              <SectionHeader
+                icon="film-outline"
+                title="胶片表与导航"
+                meta={`${navVisibleCount}/4 开启`}
+                tone="warm"
+              />
+              <SegmentedRow
+                label="显示策略"
+                value={config.filmstripMode}
+                options={FILMSTRIP_OPTIONS}
+                onSelect={(filmstripMode) => onPatchConfig({ filmstripMode })}
+              />
+              <SegmentedRow
+                label="排列方向"
+                value={config.filmstripOrientation}
+                options={FILMSTRIP_ORIENTATION_OPTIONS}
+                onSelect={(filmstripOrientation) => onPatchConfig({ filmstripOrientation })}
+              />
+              <SegmentedRow
+                label="横屏展开策略"
+                value={config.filmstripLandscapePolicy}
+                options={FILMSTRIP_LANDSCAPE_OPTIONS}
+                onSelect={(filmstripLandscapePolicy) =>
+                  onPatchConfig({ filmstripLandscapePolicy })
+                }
+                hint="横屏且非固定横向时生效，可在上方蓝图切到横屏实时查看。"
+              />
               <SegmentedRow
                 label="顶栏精简度"
                 value={config.topBarMode}
                 options={TOP_BAR_OPTIONS}
                 onSelect={(topBarMode) => onPatchConfig({ topBarMode })}
               />
-              <SegmentedRow
-                label="邻近胶片条"
-                value={config.filmstripMode}
-                options={FILMSTRIP_OPTIONS}
-                onSelect={(filmstripMode) => onPatchConfig({ filmstripMode })}
-              />
-              <SegmentedRow
-                label="底部操作栏"
-                value={config.actionDockMode}
-                options={ACTION_DOCK_OPTIONS}
-                onSelect={(actionDockMode) => onPatchConfig({ actionDockMode })}
-              />
+              <View style={styles.switchCard}>
+                <SwitchRow
+                  label="顶部进度线"
+                  value={config.showProgressLine}
+                  onValueChange={(showProgressLine) => onPatchConfig({ showProgressLine })}
+                />
+                <SwitchRow
+                  label="顶部计次胶囊"
+                  value={config.showTopProgressChip}
+                  onValueChange={(showTopProgressChip) =>
+                    onPatchConfig({ showTopProgressChip })
+                  }
+                />
+                <SwitchRow
+                  label="手势模式微签"
+                  hint="左上角范围与当前手势模式小签"
+                  value={config.showTopModeChip}
+                  onValueChange={(showTopModeChip) => onPatchConfig({ showTopModeChip })}
+                  showDivider={false}
+                />
+              </View>
+            </View>
 
+            {/* 分组 3：信息与状态浮标 */}
+            <View style={styles.groupCard}>
+              <SectionHeader
+                icon="pricetag-outline"
+                title="信息与状态浮标"
+                meta={`${overlayVisibleCount}/7 开启`}
+                tone="accent"
+              />
               <View style={styles.switchCard}>
                 <SwitchRow
                   label="EXIF 参数条"
@@ -519,7 +666,7 @@ export function DeckDisplaySheet({
                   onValueChange={(showExifHud) => onPatchConfig({ showExifHud })}
                 />
                 <SwitchRow
-                  label="文件信息行"
+                  label="文件信息行 / 参数卡"
                   value={config.showMetaFooter}
                   onValueChange={(showMetaFooter) => onPatchConfig({ showMetaFooter })}
                 />
@@ -534,6 +681,13 @@ export function DeckDisplaySheet({
                   onValueChange={(showCardBadges) => onPatchConfig({ showCardBadges })}
                 />
                 <SwitchRow
+                  label="缩放 / 追脸锁徽章"
+                  value={config.showZoomLockBadge}
+                  onValueChange={(showZoomLockBadge) =>
+                    onPatchConfig({ showZoomLockBadge })
+                  }
+                />
+                <SwitchRow
                   label="接续横幅"
                   value={config.showResumeBanner}
                   onValueChange={(showResumeBanner) => onPatchConfig({ showResumeBanner })}
@@ -544,6 +698,31 @@ export function DeckDisplaySheet({
                   onValueChange={(showCloudAutoJumpToast) =>
                     onPatchConfig({ showCloudAutoJumpToast })
                   }
+                  showDivider={false}
+                />
+              </View>
+            </View>
+
+            {/* 分组 4：操作与交互坞 */}
+            <View style={styles.groupCard}>
+              <SectionHeader
+                icon="apps-outline"
+                title="操作与交互坞"
+                meta={`${dockActiveCount}/${dockTotalCount} 开启`}
+                tone="warm"
+              />
+              <SegmentedRow
+                label="操作坞样式"
+                value={config.actionDockMode}
+                options={ACTION_DOCK_OPTIONS}
+                onSelect={(actionDockMode) => onPatchConfig({ actionDockMode })}
+                hint="竖屏渲染为底部水平岛，横屏渲染为右侧纵向拇指轨。"
+              />
+              <View style={styles.switchCard}>
+                <SwitchRow
+                  label="悬浮撤回微签"
+                  value={config.showUndoChip}
+                  onValueChange={(showUndoChip) => onPatchConfig({ showUndoChip })}
                   showDivider={!isNasMode}
                 />
                 {!isNasMode ? (
@@ -568,7 +747,7 @@ export function DeckDisplaySheet({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.35)',
+    backgroundColor: 'rgba(0,0,0,0.38)',
     justifyContent: 'flex-end',
   },
   backdropWide: {
@@ -576,22 +755,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   sheet: {
-    backgroundColor: 'rgba(22,25,34,0.95)',
-    borderColor: 'rgba(255,255,255,0.14)',
+    backgroundColor: DesignTokens.surface.canvas,
+    borderColor: DesignTokens.border.card,
     paddingHorizontal: 16,
     paddingTop: 10,
   },
   sheetPhone: {
     width: '100%',
-    maxHeight: '78%',
+    maxHeight: '84%',
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
     borderTopWidth: 1,
   },
   sheetWide: {
     width: '100%',
-    maxWidth: 520,
-    maxHeight: '72%',
+    maxWidth: 540,
+    maxHeight: '80%',
     borderRadius: 22,
     borderWidth: 1,
   },
@@ -599,7 +778,7 @@ const styles = StyleSheet.create({
     width: 36,
     height: 4,
     borderRadius: 2,
-    backgroundColor: 'rgba(255,255,255,0.22)',
+    backgroundColor: Primitives.neutral[500],
     alignSelf: 'center',
     marginBottom: 10,
   },
@@ -609,15 +788,15 @@ const styles = StyleSheet.create({
     gap: 11,
     paddingBottom: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255,255,255,0.1)',
+    borderBottomColor: DesignTokens.border.subtle,
   },
   headerIconBox: {
     width: 36,
     height: 36,
     borderRadius: 11,
-    backgroundColor: 'rgba(255,179,71,0.14)',
+    backgroundColor: Primitives.amber.softBg,
     borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.42)',
+    borderColor: Primitives.amber.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -635,14 +814,15 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 15,
     marginTop: 2,
+    fontVariant: ['tabular-nums'],
   },
   closeBtn: {
     width: 32,
     height: 32,
     borderRadius: 16,
-    backgroundColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: DesignTokens.surface.elevated,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.14)',
+    borderColor: DesignTokens.border.card,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -651,30 +831,56 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingTop: 14,
-    paddingBottom: 6,
-    gap: 16,
+    paddingBottom: 10,
+    gap: 14,
   },
   section: {
     gap: 9,
+  },
+  groupCard: {
+    gap: 10,
+    padding: 12,
+    borderRadius: DesignTokens.radius.xl,
+    backgroundColor: DesignTokens.surface.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.border.card,
   },
   sectionTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
+  },
+  sectionTitleLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   sectionTitle: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
+    color: AppTheme.textPrimary,
+    fontSize: 12,
     fontWeight: '700',
-    letterSpacing: 0.4,
+    letterSpacing: 0.2,
+  },
+  sectionMetaBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+  },
+  sectionMetaText: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   customBadge: {
     paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 999,
-    backgroundColor: 'rgba(77,163,255,0.14)',
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: DesignTokens.readOnly.badgeAccentBg,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(77,163,255,0.45)',
+    borderColor: Primitives.blue.border,
   },
   customBadgeText: {
     color: AppTheme.accent,
@@ -692,14 +898,14 @@ const styles = StyleSheet.create({
     gap: 3,
     paddingVertical: 10,
     paddingHorizontal: 6,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    borderRadius: DesignTokens.radius.lg,
+    backgroundColor: DesignTokens.surface.card,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
+    borderColor: DesignTokens.border.card,
   },
   presetCardActive: {
-    backgroundColor: 'rgba(255,179,71,0.16)',
-    borderColor: 'rgba(255,179,71,0.68)',
+    backgroundColor: Primitives.amber.softBg,
+    borderColor: Primitives.amber.border,
   },
   presetTitle: {
     color: AppTheme.textPrimary,
@@ -715,7 +921,8 @@ const styles = StyleSheet.create({
     fontSize: 10,
   },
   presetDescActive: {
-    color: 'rgba(255,179,71,0.85)',
+    color: AppTheme.accentWarm,
+    opacity: 0.85,
   },
   quickPillWrap: {
     flexDirection: 'row',
@@ -728,10 +935,10 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 11,
     paddingVertical: 7,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: DesignTokens.surface.elevated,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    borderColor: DesignTokens.border.interactive,
   },
   quickPillPressed: {
     opacity: 0.72,
@@ -746,11 +953,11 @@ const styles = StyleSheet.create({
   },
   fieldLabel: {
     color: AppTheme.textPrimary,
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '600',
   },
   fieldHint: {
-    color: AppTheme.textSecondary,
+    color: AppTheme.textTertiary,
     fontSize: 11,
     lineHeight: 15,
   },
@@ -758,10 +965,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 4,
     padding: 3,
-    borderRadius: 11,
-    backgroundColor: 'rgba(0,0,0,0.3)',
+    borderRadius: DesignTokens.radius.md,
+    backgroundColor: DesignTokens.surface.recessed,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
+    borderColor: DesignTokens.border.card,
   },
   segmentItem: {
     flex: 1,
@@ -769,19 +976,19 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
   },
   segmentItemActive: {
     backgroundColor: AppTheme.surfaceElevated,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.55)',
+    borderColor: Primitives.amber.border,
   },
   segmentItemPressed: {
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    backgroundColor: DesignTokens.surface.pressed,
   },
   segmentText: {
     color: AppTheme.textSecondary,
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '600',
   },
   segmentTextActive: {
@@ -789,10 +996,10 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   switchCard: {
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,255,255,0.04)',
+    borderRadius: DesignTokens.radius.lg,
+    backgroundColor: DesignTokens.surface.recessed,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
+    borderColor: DesignTokens.border.subtle,
     paddingHorizontal: 12,
   },
   switchRow: {
@@ -801,16 +1008,26 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     minHeight: 44,
     gap: 12,
+    paddingVertical: 4,
   },
   switchRowDivider: {
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255,255,255,0.08)',
+    borderBottomColor: DesignTokens.border.subtle,
+  },
+  switchTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
   },
   switchLabel: {
-    flex: 1,
     color: AppTheme.textPrimary,
     fontSize: 13,
     fontWeight: '500',
+  },
+  switchHint: {
+    color: AppTheme.textTertiary,
+    fontSize: 10.5,
+    lineHeight: 14,
   },
   iosSwitchCompact: {
     transform: [{ scaleX: 0.86 }, { scaleY: 0.86 }],

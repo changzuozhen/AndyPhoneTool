@@ -589,3 +589,47 @@ v3 将主审片台（`src/app/tools/photo-cull.tsx`）与连续核对舞台（`s
 - **分体玻璃顶栏**：左上胶囊承载关闭与范围标题，右上胶囊组（`LiquidGlassContainer`）承载进度计次与「自动下一张 / 留本张」开关；
 - **法则 1 锚点改标坞**：横宽屏（`right_rail`）在右侧渲染 `56pt` 垂直玻璃操作轨（上下翻页 + 一键改标）并在左下角放置紧凑信息/撤销/主舞台胶囊；竖/方屏（`bottom_island`）在底部居中渲染限宽 `520pt` 玻璃操作岛；各表面均按 `stageLayout.overlapsPhoto` 自动切换 `'regular' | 'clear'`；
 - **同构手势与退避**：使用 `isTapInExclusionZone` / `isTapInEdgeZone` / `isTapInCenterSafeZone` 处理边缘 `0ms` 翻图与中央单击切换 HUD，缩放/拖拽期间外层 HUD 容器按 `120ms` 自动淡出退避。
+
+---
+
+## 13. v4：暗房纵向胶片表、全量组件显隐矩阵与实时布局蓝图
+
+v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显隐粒度偏粗以及设置抽屉缺少所见即所得反馈的问题，完成几何策略、`BurstFilmstrip`、配置模型与交互蓝图四项协同升级。
+
+### 13.1 横屏纵向胶片表默认常驻与方向策略
+
+- **`filmstripLandscapePolicy`（三态）**：横屏 `right_rail` 态下默认改为 **`'always_vertical'`（常驻纵向表）**，即使横图导致左右留白 `slackX < 96` 仍保持左侧纵向胶片表常驻，并如实计算 `overlapsPhoto.filmstrip` 驱动玻璃透明档切换；其余两态为 `'slack_auto'`（留白充足展开，不足折叠为微胶囊）与 `'collapsed'`（默认折叠）。
+- **`filmstripOrientation`（三态）**：支持 `'auto'`（随方向自动：横屏纵向 / 竖屏横向）、`'vertical'`（固定纵向，保护 `leftExclusionW`）与 `'horizontal'`（固定横向，保护 `bottomExclusionH` 并避开右侧拇指轨）。
+- **排除热区与顶栏收窄**：`adaptiveStageLayout.ts` 在 `vertical_rail` 时按 `safeLeft + 10 + VERTICAL_FILMSTRIP_WIDTH + 6`（`safeLeft + 84`）计算 `leftExclusionW`；`docked` 模式亦尊重 `filmstripOrientation === 'vertical'`；当 `showTopProgressChip`、`showTopModeChip`、`showZoomLockBadge` 全关时收窄顶栏交叠盒并保留左上最小返回胶囊 `topExclusionH`。
+
+### 13.2 `BurstFilmstrip` 暗房升级与一键收折覆盖态
+
+- **双轴窗口容量**：非连拍邻近胶片窗口扩展为**纵向 25 帧**（半径 12、`54×50` 槽位）与**横向 15 帧**（半径 7），覆盖连续快筛与连拍比对上下文。
+- **自动居中平滑滚动**：挂载或换向/重展开首帧无动画直达当前帧防跳跃，切图时通过 `requestAnimationFrame` + `scrollTo` 平滑将激活帧居中。
+- **片门琥珀指示条与微进度线**：新增 `showFrameIndicator`（默认 `true`），在当前激活帧绘制琥珀金片门指示条；并配微进度线直观反映当前批次进度比例。
+- **一键收折覆盖态**：主审片台以三态 `filmstripUserOverride: 'auto' | 'expanded' | 'collapsed'` 接管用户临时收折（切换布局策略或离开牌桌时自动重置 `'auto'`）。收折后纵向模式以精致侧边拉手贴附左缘并释放 `leftExclusionW`，让左缘立刻恢复 `0ms` 边缘翻页；点击拉手随时展开。
+
+### 13.3 `DeckDisplayConfig` 8 个新字段与双端同步
+
+`src/lib/photo-cull/deckDisplayModel.ts` 向后兼容新增以下 8 个字段（旧存档缺失字段统一回退默认值），并同步更新三大内置预设（`balanced` / `immersive` / `professional`）、`matchesPresetFields` 与 `sanitizeDeckDisplayConfig`：
+
+| 字段 | 类型 | 默认值（`balanced`） | 预设差异与说明 |
+| --- | --- | --- | --- |
+| `filmstripOrientation` | `'auto' \| 'vertical' \| 'horizontal'` | `'auto'` | 控制胶片表排列方向 |
+| `filmstripLandscapePolicy` | `'always_vertical' \| 'slack_auto' \| 'collapsed'` | `'always_vertical'` | `immersive` 为 `'slack_auto'`；控制横屏展开策略 |
+| `showProgressLine` | `boolean` | `true` | 顶部极细进度线显隐 |
+| `showTopProgressChip` | `boolean` | `true` | 右上计次胶囊显隐（点击打开进度网格） |
+| `showTopModeChip` | `boolean` | `true` | `immersive` 为 `false`；左上胶囊内手势模式微签显隐 |
+| `showZoomLockBadge` | `boolean` | `true` | 右上缩放/追脸锁徽章显隐 |
+| `showUndoChip` | `boolean` | `true` | `immersive` 为 `false`；悬浮撤回微签显隐 |
+| `hudAutoFadeOnInteract` | `boolean` | `true` | 控制缩放/拖拽时是否自动淡出 HUD（关闭后保持常显，轻点中央仍可手动隐藏） |
+
+- **可见计数**：新增纯函数 `countVisibleHudComponents(cfg, { isNasMode })`（本地模式 14 项 / NAS 模式不含本机相册快捷坞共 13 项），预设计数为 `balanced` 13/14、`immersive` 7/14、`professional` 14/14。
+- **跨端同步**：`src/lib/photo-cull/nasCullSync.ts` 已同步扩充 `DEFAULT_SYNC_DECK_DISPLAY`、`DECK_PRESET_TEMPLATES`、`sanitizeDeckDisplayForSync` 与模板匹配逻辑，保证多设备间新字段无损同步与旧分片兼容回退。
+
+### 13.4 交互式 `DeckHudBlueprintPreview` 实时蓝图预览台
+
+- **组件与定位**：新建 `src/components/photo-cull/DeckHudBlueprintPreview.tsx`（导出 `DeckHudBlueprintPreview` 与 `DeckHudBlueprintPreviewProps`），纯 `View` / `StyleSheet` 绘制抽象山影天光构图与取景十字线（零图片/SVG 依赖，全部色值引用 `AppTheme` / `DesignTokens` / `Primitives`）。
+- **双向实时预览**：顶栏提供 `[ 竖屏 | 横屏 ]` 切换胶囊与 `已显 X/Y 项` 徽章，实时映射 `hudChromeMode`、`stageWidthMode`、`imageFit`、`topBarMode`、`filmstripOrientation`、`filmstripLandscapePolicy` 与 `hudAutoFadeOnInteract`。
+- **点按直控显隐**：12 个真实 HUD 模块（顶部进度线、左上范围/模式小签、右上计次胶囊、右上锁徽章、续审浮条、纵/横胶片表、画布角标、人脸闭眼浮标、EXIF 参数微条、文件信息条、撤回微签、主控坞）均映射为可点击轮廓，带 `Haptics.selectionAsync()` 触觉与底部即时状态回显（胶片表循环 `always → burst_only → hidden`，主控坞循环 `full → icons_only → hidden`）。
+- **统一入口**：`DeckDisplaySheet` 与 `src/app/settings.tsx`（「审片显示与布局」卡预设行下方，`compact` 模式，折叠态亦直接可见可点）均已嵌入同一预览台；两处细项统一按「画布与形态 / 胶片表与导航 / 信息与状态浮标 / 操作与交互坞」4 大分组呈现，且两处 EXIF 参数条开关保持实时双向同步。

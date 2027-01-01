@@ -7,7 +7,9 @@
 import type {
   DeckActionDockMode,
   DeckDisplayConfig,
+  DeckFilmstripLandscapePolicy,
   DeckFilmstripMode,
+  DeckFilmstripOrientation,
   DeckHudChromeMode,
   DeckImageFitMode,
   DeckLayoutPresetId,
@@ -200,6 +202,14 @@ const DEFAULT_SYNC_DECK_DISPLAY: DeckDisplayConfig = {
   showExifHud: false,
   showMetaFooter: true,
   filmstripMode: 'always',
+  filmstripOrientation: 'auto',
+  filmstripLandscapePolicy: 'always_vertical',
+  showProgressLine: true,
+  showTopProgressChip: true,
+  showTopModeChip: true,
+  showZoomLockBadge: true,
+  showUndoChip: true,
+  hudAutoFadeOnInteract: true,
   showFacePill: true,
   showCardBadges: true,
   actionDockMode: 'full',
@@ -220,6 +230,14 @@ const DECK_PRESET_TEMPLATES: Readonly<
     showExifHud: false,
     showMetaFooter: true,
     filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+    showUndoChip: true,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: true,
     actionDockMode: 'full',
@@ -236,6 +254,14 @@ const DECK_PRESET_TEMPLATES: Readonly<
     showExifHud: false,
     showMetaFooter: false,
     filmstripMode: 'burst_only',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'slack_auto',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: false,
+    showZoomLockBadge: true,
+    showUndoChip: false,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: false,
     actionDockMode: 'icons_only',
@@ -252,6 +278,14 @@ const DECK_PRESET_TEMPLATES: Readonly<
     showExifHud: true,
     showMetaFooter: true,
     filmstripMode: 'always',
+    filmstripOrientation: 'auto',
+    filmstripLandscapePolicy: 'always_vertical',
+    showProgressLine: true,
+    showTopProgressChip: true,
+    showTopModeChip: true,
+    showZoomLockBadge: true,
+    showUndoChip: true,
+    hudAutoFadeOnInteract: true,
     showFacePill: true,
     showCardBadges: true,
     actionDockMode: 'full',
@@ -668,6 +702,18 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
     obj.filmstripMode === 'hidden'
       ? obj.filmstripMode
       : defaults.filmstripMode;
+  const filmstripOrientation: DeckFilmstripOrientation =
+    obj.filmstripOrientation === 'auto' ||
+    obj.filmstripOrientation === 'vertical' ||
+    obj.filmstripOrientation === 'horizontal'
+      ? obj.filmstripOrientation
+      : defaults.filmstripOrientation;
+  const filmstripLandscapePolicy: DeckFilmstripLandscapePolicy =
+    obj.filmstripLandscapePolicy === 'always_vertical' ||
+    obj.filmstripLandscapePolicy === 'slack_auto' ||
+    obj.filmstripLandscapePolicy === 'collapsed'
+      ? obj.filmstripLandscapePolicy
+      : defaults.filmstripLandscapePolicy;
   const actionDockMode: DeckActionDockMode =
     obj.actionDockMode === 'full' ||
     obj.actionDockMode === 'icons_only' ||
@@ -694,6 +740,30 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
     showMetaFooter:
       typeof obj.showMetaFooter === 'boolean' ? obj.showMetaFooter : defaults.showMetaFooter,
     filmstripMode,
+    filmstripOrientation,
+    filmstripLandscapePolicy,
+    showProgressLine:
+      typeof obj.showProgressLine === 'boolean'
+        ? obj.showProgressLine
+        : defaults.showProgressLine,
+    showTopProgressChip:
+      typeof obj.showTopProgressChip === 'boolean'
+        ? obj.showTopProgressChip
+        : defaults.showTopProgressChip,
+    showTopModeChip:
+      typeof obj.showTopModeChip === 'boolean'
+        ? obj.showTopModeChip
+        : defaults.showTopModeChip,
+    showZoomLockBadge:
+      typeof obj.showZoomLockBadge === 'boolean'
+        ? obj.showZoomLockBadge
+        : defaults.showZoomLockBadge,
+    showUndoChip:
+      typeof obj.showUndoChip === 'boolean' ? obj.showUndoChip : defaults.showUndoChip,
+    hudAutoFadeOnInteract:
+      typeof obj.hudAutoFadeOnInteract === 'boolean'
+        ? obj.hudAutoFadeOnInteract
+        : defaults.hudAutoFadeOnInteract,
     showFacePill:
       typeof obj.showFacePill === 'boolean' ? obj.showFacePill : defaults.showFacePill,
     showCardBadges:
@@ -725,6 +795,14 @@ function sanitizeDeckDisplayForSync(raw: unknown): DeckDisplayConfig | null {
       fields.showExifHud === tpl.showExifHud &&
       fields.showMetaFooter === tpl.showMetaFooter &&
       fields.filmstripMode === tpl.filmstripMode &&
+      fields.filmstripOrientation === tpl.filmstripOrientation &&
+      fields.filmstripLandscapePolicy === tpl.filmstripLandscapePolicy &&
+      fields.showProgressLine === tpl.showProgressLine &&
+      fields.showTopProgressChip === tpl.showTopProgressChip &&
+      fields.showTopModeChip === tpl.showTopModeChip &&
+      fields.showZoomLockBadge === tpl.showZoomLockBadge &&
+      fields.showUndoChip === tpl.showUndoChip &&
+      fields.hudAutoFadeOnInteract === tpl.hudAutoFadeOnInteract &&
       fields.showFacePill === tpl.showFacePill &&
       fields.showCardBadges === tpl.showCardBadges &&
       fields.actionDockMode === tpl.actionDockMode &&

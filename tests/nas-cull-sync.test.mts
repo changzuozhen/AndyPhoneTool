@@ -918,9 +918,32 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
     secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.hudChromeMode,
     'floating',
   );
+  assert.equal(
+    secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.filmstripLandscapePolicy,
+    'slack_auto',
+  );
+  assert.equal(
+    secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.showTopModeChip,
+    false,
+  );
+  assert.equal(
+    secondPhoneMerged.preferences.deckDisplayByFormFactor?.phone?.value.showUndoChip,
+    false,
+  );
 
-  // 3) Legacy payload missing hudChromeMode defaults to 'floating', while explicit 'docked' preserves 'professional'
-  const { hudChromeMode: _omitProfHud, ...legacyProf } = DECK_LAYOUT_PRESETS.professional;
+  // 3) Legacy payload missing hudChromeMode & 8 new fields defaults cleanly, while explicit 'docked' preserves 'professional'
+  const {
+    hudChromeMode: _omitProfHud,
+    filmstripOrientation: _omitOri,
+    filmstripLandscapePolicy: _omitPol,
+    showProgressLine: _omitPl,
+    showTopProgressChip: _omitTpc,
+    showTopModeChip: _omitTmc,
+    showZoomLockBadge: _omitZlb,
+    showUndoChip: _omitUc,
+    hudAutoFadeOnInteract: _omitFade,
+    ...legacyProf
+  } = DECK_LAYOUT_PRESETS.professional;
   const legacyParsed = parseNasDeviceSyncShard({
     schemaVersion: 1,
     deviceId: 'legacy-ipad',
@@ -940,16 +963,23 @@ test('versioned preferences LWW syncs global/tool configs while isolating phone 
       },
     },
   });
-  assert.equal(
-    legacyParsed?.preferences?.deckDisplayByFormFactor?.tablet?.value.hudChromeMode,
-    'floating',
-  );
-  assert.equal(
-    legacyParsed?.preferences?.deckDisplayByFormFactor?.tablet?.value.presetId,
-    'custom',
-  );
+  const legacyTablet = legacyParsed?.preferences?.deckDisplayByFormFactor?.tablet?.value;
+  assert.equal(legacyTablet?.hudChromeMode, 'floating');
+  assert.equal(legacyTablet?.filmstripOrientation, 'auto');
+  assert.equal(legacyTablet?.filmstripLandscapePolicy, 'always_vertical');
+  assert.equal(legacyTablet?.showProgressLine, true);
+  assert.equal(legacyTablet?.showTopProgressChip, true);
+  assert.equal(legacyTablet?.showTopModeChip, true);
+  assert.equal(legacyTablet?.showZoomLockBadge, true);
+  assert.equal(legacyTablet?.showUndoChip, true);
+  assert.equal(legacyTablet?.hudAutoFadeOnInteract, true);
+  assert.equal(legacyTablet?.presetId, 'custom');
   assert.equal(
     ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.hudChromeMode,
     'docked',
+  );
+  assert.equal(
+    ipadMerged.preferences.deckDisplayByFormFactor?.tablet?.value.presetId,
+    'professional',
   );
 });

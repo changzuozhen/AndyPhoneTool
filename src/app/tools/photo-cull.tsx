@@ -213,8 +213,6 @@ import {
 import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
 import {
   computeAdaptiveStageLayout,
-  FILMSTRIP_BOTTOM_MIN_SLACK_Y,
-  FILMSTRIP_LEFT_MIN_SLACK_X,
   RIGHT_RAIL_WIDTH,
 } from '@/lib/photo-cull/adaptiveStageLayout';
 import {
@@ -534,7 +532,9 @@ export default function PhotoCullScreen() {
   );
   const [hudVisible, setHudVisible] = useState(true);
   const [hudEvading, setHudEvading] = useState(false);
-  const [filmstripManuallyExpanded, setFilmstripManuallyExpanded] = useState(false);
+  const [filmstripUserOverride, setFilmstripUserOverride] = useState<
+    'auto' | 'expanded' | 'collapsed'
+  >('auto');
   const guideModalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
@@ -755,6 +755,7 @@ export default function PhotoCullScreen() {
   const dragY = useSharedValue(0);
   const zoomSV = useSharedValue(1);
   const hudVisibleSV = useSharedValue(1);
+  const hudAutoFadeSV = useSharedValue(deckDisplay.hudAutoFadeOnInteract ? 1 : 0);
   const hudEvadingSV = useSharedValue(0);
   const hudOpacitySV = useSharedValue(1);
   const leftEdgeFlashOpacity = useSharedValue(0);
@@ -788,8 +789,26 @@ export default function PhotoCullScreen() {
     hudVisibleSV.value = hudVisible ? 1 : 0;
   }, [hudVisible, hudVisibleSV]);
 
+  useEffect(() => {
+    hudAutoFadeSV.value = deckDisplay.hudAutoFadeOnInteract ? 1 : 0;
+    if (!deckDisplay.hudAutoFadeOnInteract) {
+      hudEvadingSV.value = 0;
+      setHudEvading(false);
+    }
+  }, [deckDisplay.hudAutoFadeOnInteract, hudAutoFadeSV, hudEvadingSV]);
+
+  useEffect(() => {
+    setFilmstripUserOverride('auto');
+  }, [
+    deckDisplay.filmstripMode,
+    deckDisplay.filmstripOrientation,
+    deckDisplay.filmstripLandscapePolicy,
+  ]);
+
   useAnimatedReaction(
-    () => zoomSV.value > 1.05 || Math.abs(dragX.value) > 18 || Math.abs(dragY.value) > 18,
+    () =>
+      hudAutoFadeSV.value > 0.5 &&
+      (zoomSV.value > 1.05 || Math.abs(dragX.value) > 18 || Math.abs(dragY.value) > 18),
     (evading, prev) => {
       const nextNum = evading ? 1 : 0;
       if (hudEvadingSV.value !== nextNum) {
@@ -799,7 +818,7 @@ export default function PhotoCullScreen() {
         }
       }
     },
-    [dragX, dragY, hudEvadingSV, zoomSV],
+    [dragX, dragY, hudAutoFadeSV, hudEvadingSV, zoomSV],
   );
 
   useAnimatedReaction(
@@ -824,7 +843,7 @@ export default function PhotoCullScreen() {
     if (viewMode !== 'deck' || deckDisplay.hudChromeMode === 'docked') {
       setHudVisible(true);
       setHudEvading(false);
-      setFilmstripManuallyExpanded(false);
+      setFilmstripUserOverride('auto');
       zoomSV.value = 1;
       hudVisibleSV.value = 1;
       hudEvadingSV.value = 0;
@@ -6625,11 +6644,13 @@ export default function PhotoCullScreen() {
           : 'ok';
     const hasPendingOrErrorCloudSync =
       isNasMode && (cloudSyncBusy || cloudSyncFailedCount > 0 || nasPendingCount > 0);
-    const showTopBarModeChip = deckDisplay.topBarMode === 'full';
+    const showTopBarModeChip =
+      deckDisplay.topBarMode === 'full' && deckDisplay.showTopModeChip;
     const showTopBarCloudSyncPill =
       isNasMode && (deckDisplay.topBarMode === 'full' || hasPendingOrErrorCloudSync);
     const showTopBarZoomLockPill =
-      deckDisplay.topBarMode === 'full' || deckState.zoomLocked;
+      (deckDisplay.topBarMode === 'full' || deckState.zoomLocked) &&
+      deckDisplay.showZoomLockBadge;
 
     const showResumeBanner = Boolean(resumedBannerText) && deckDisplay.showResumeBanner;
     const showCloudAutoJumpBanner =
@@ -6644,7 +6665,10 @@ export default function PhotoCullScreen() {
       : 0;
     const bottomOverlayInset = showFloatingExifHud ? 38 : 0;
     const showFloatingUndoPill =
-      Boolean(currentAsset) && !deckDisplay.showMetaFooter && Boolean(lastHistoryEntry);
+      Boolean(currentAsset) &&
+      !deckDisplay.showMetaFooter &&
+      Boolean(lastHistoryEntry) &&
+      deckDisplay.showUndoChip;
     const showDockHiddenPill =
       Boolean(currentAsset) && deckDisplay.actionDockMode === 'hidden';
     const floatingCornerBottom = showFloatingExifHud ? 46 : 12;
@@ -6839,25 +6863,30 @@ export default function PhotoCullScreen() {
         photoW: currentAsset?.width ?? 0,
         photoH: currentAsset?.height ?? 0,
         isBurst: currentBurstCount >= 2,
-        filmstripManuallyExpanded,
+        filmstripManuallyExpanded: filmstripUserOverride === 'expanded',
         hudVisible,
         filmstripMode: deckDisplay.filmstripMode,
+        filmstripOrientation: deckDisplay.filmstripOrientation,
+        filmstripLandscapePolicy: deckDisplay.filmstripLandscapePolicy,
         actionDockMode: deckDisplay.actionDockMode,
+        showProgressLine: deckDisplay.showProgressLine,
+        showTopProgressChip: deckDisplay.showTopProgressChip,
+        showTopModeChip: deckDisplay.showTopModeChip,
+        showZoomLockBadge: deckDisplay.showZoomLockBadge,
+        showUndoChip: deckDisplay.showUndoChip,
         showMetaFooter: deckDisplay.showMetaFooter,
         showExifHud: deckDisplay.showExifHud,
         fitMode: floatingCurrentFit,
         hudChromeMode: deckDisplay.hudChromeMode,
       });
 
-      const activeExclusions =
-        hudVisible && !hudEvading
-          ? adaptiveLayout.exclusions
-          : {
-              topExclusionH: 0,
-              bottomExclusionH: 0,
-              leftExclusionW: 0,
-              rightExclusionW: 0,
-            };
+      const userCollapsedFilmstrip =
+        filmstripUserOverride === 'collapsed' &&
+        deckDisplay.filmstripMode !== 'hidden' &&
+        hasFilmstripItems;
+      const effectiveFilmstripMode = userCollapsedFilmstrip
+        ? 'collapsed_chip'
+        : adaptiveLayout.filmstripMode;
 
       const isRightRail = adaptiveLayout.dockPlacement === 'right_rail';
       const showBottomIsland =
@@ -6867,21 +6896,40 @@ export default function PhotoCullScreen() {
       const showHorizontalFilmstrip =
         Boolean(currentAsset) &&
         hasFilmstripItems &&
-        adaptiveLayout.filmstripMode === 'horizontal_bar';
+        effectiveFilmstripMode === 'horizontal_bar';
       const showVerticalFilmstrip =
         Boolean(currentAsset) &&
         hasFilmstripItems &&
-        adaptiveLayout.filmstripMode === 'vertical_rail';
+        effectiveFilmstripMode === 'vertical_rail';
       const showCollapsedFilmstripChip =
         Boolean(currentAsset) &&
         hasFilmstripItems &&
-        adaptiveLayout.filmstripMode === 'collapsed_chip';
+        effectiveFilmstripMode === 'collapsed_chip';
       const showFullMetaBar =
         Boolean(currentAsset) && adaptiveLayout.metaMode === 'full';
       const showLeftMetaCard =
         Boolean(currentAsset) && adaptiveLayout.metaMode === 'left_card';
       const showCompactMetaChip =
         Boolean(currentAsset) && adaptiveLayout.metaMode === 'compact_chip';
+
+      const activeExclusions =
+        hudVisible && !hudEvading
+          ? userCollapsedFilmstrip && adaptiveLayout.filmstripMode === 'vertical_rail'
+            ? {
+                ...adaptiveLayout.exclusions,
+                leftExclusionW: showLeftMetaCard ? Math.round(insets.left + 142) : 0,
+                bottomExclusionH: Math.max(
+                  adaptiveLayout.exclusions.bottomExclusionH,
+                  Math.round(insets.bottom + (showLeftMetaCard ? 0 : 42)),
+                ),
+              }
+            : adaptiveLayout.exclusions
+          : {
+              topExclusionH: 0,
+              bottomExclusionH: 0,
+              leftExclusionW: 0,
+              rightExclusionW: 0,
+            };
 
       const idxLabel =
         windowStartOffset > 0
@@ -6893,7 +6941,11 @@ export default function PhotoCullScreen() {
           : formatAssetMetaLine(currentAsset)
         : '';
 
-      const compactRowShowsUndo = Boolean(lastHistoryEntry) && !showFullMetaBar && !showLeftMetaCard;
+      const compactRowShowsUndo =
+        Boolean(lastHistoryEntry) &&
+        deckDisplay.showUndoChip &&
+        !showFullMetaBar &&
+        !showLeftMetaCard;
       const showBottomCompactRow =
         !isRightRail &&
         Boolean(currentAsset) &&
@@ -6983,8 +7035,11 @@ export default function PhotoCullScreen() {
           </LiquidGlassSurface>
         ) : null;
 
-      const renderCollapsedFilmstripPill = () =>
-        currentAsset ? (
+      const renderCollapsedFilmstripPill = () => {
+        if (!currentAsset) return null;
+        const collapsedVertical =
+          isRightRail || deckDisplay.filmstripOrientation === 'vertical';
+        return (
           <LiquidGlassSurface
             overlapsPhoto={adaptiveLayout.overlapsPhoto.filmstrip}
             borderRadius={999}
@@ -7001,12 +7056,14 @@ export default function PhotoCullScreen() {
               sessionSkippedIds={deckState.sessionSkippedIds}
               showNearbyFallback={deckDisplay.filmstripMode === 'always'}
               onSelectAsset={handleFilmstripSelect}
+              orientation={collapsedVertical ? 'vertical' : 'horizontal'}
               collapsed
               glass
-              onToggleExpand={() => setFilmstripManuallyExpanded((v) => !v)}
+              onToggleExpand={() => setFilmstripUserOverride('expanded')}
             />
           </LiquidGlassSurface>
-        ) : null;
+        );
+      };
 
       const renderRailToolBtn = (
         key: string,
@@ -7239,17 +7296,19 @@ export default function PhotoCullScreen() {
             style={[StyleSheet.absoluteFill, styles.floatingHudLayer, hudAnimatedStyle]}
           >
             {/* 顶部极细进度线 */}
-            <View
-              pointerEvents="none"
-              style={[styles.floatingProgressTrack, { top: insets.top }]}
-            >
+            {deckDisplay.showProgressLine && (
               <View
-                style={[
-                  styles.slimProgressFill,
-                  { width: `${Math.min(100, progressDisplay.progressRatio * 100)}%` },
-                ]}
-              />
-            </View>
+                pointerEvents="none"
+                style={[styles.floatingProgressTrack, { top: insets.top }]}
+              >
+                <View
+                  style={[
+                    styles.slimProgressFill,
+                    { width: `${Math.min(100, progressDisplay.progressRatio * 100)}%` },
+                  ]}
+                />
+              </View>
+            )}
 
             {/* 法则 2：顶部栏分体（左上合一胶囊 + 右上胶囊组，彻底敞开中央视野） */}
             <View
@@ -7371,34 +7430,36 @@ export default function PhotoCullScreen() {
                     </Pressable>
                   </LiquidGlassSurface>
                 )}
-                <LiquidGlassSurface
-                  overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
-                  borderRadius={999}
-                  animateStyle
-                  style={styles.floatingTopPillGlass}
-                >
-                  <Pressable
-                    onPress={() => {
-                      if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                      setProgressGridOpen(true);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
-                    style={({ pressed }) => [
-                      styles.floatingProgressBtn,
-                      pressed && { opacity: 0.72 },
-                    ]}
+                {deckDisplay.showTopProgressChip && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={999}
+                    animateStyle
+                    style={styles.floatingTopPillGlass}
                   >
-                    <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
-                    <Text style={styles.deckProgressChipText} numberOfLines={1}>
-                      {progressDisplay.chipLabel}
-                    </Text>
-                    <View style={styles.deckProgressChipSep} />
-                    <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
-                      已标 {currentAnnotatedCount}
-                    </Text>
-                  </Pressable>
-                </LiquidGlassSurface>
+                    <Pressable
+                      onPress={() => {
+                        if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                        setProgressGridOpen(true);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
+                      style={({ pressed }) => [
+                        styles.floatingProgressBtn,
+                        pressed && { opacity: 0.72 },
+                      ]}
+                    >
+                      <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
+                      <Text style={styles.deckProgressChipText} numberOfLines={1}>
+                        {progressDisplay.chipLabel}
+                      </Text>
+                      <View style={styles.deckProgressChipSep} />
+                      <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
+                        已标 {currentAnnotatedCount}
+                      </Text>
+                    </Pressable>
+                  </LiquidGlassSurface>
+                )}
                 <LiquidGlassSurface
                   overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
                   borderRadius={999}
@@ -7555,7 +7616,7 @@ export default function PhotoCullScreen() {
               </View>
             )}
 
-            {/* right_rail 模式：左侧垂直胶片列 */}
+            {/* 左侧垂直胶片列（横屏默认常驻纵向表，或用户强制固定纵向） */}
             {showVerticalFilmstrip && currentAsset && (
               <View
                 pointerEvents="box-none"
@@ -7564,7 +7625,9 @@ export default function PhotoCullScreen() {
                   {
                     left: insets.left + 10,
                     top: insets.top + 60,
-                    bottom: insets.bottom + (showLeftMetaCard ? 124 : 16),
+                    bottom:
+                      insets.bottom +
+                      (showLeftMetaCard ? 124 : showRightRailCompactRow ? 46 : 16),
                   },
                 ]}
               >
@@ -7586,12 +7649,16 @@ export default function PhotoCullScreen() {
                     onSelectAsset={handleFilmstripSelect}
                     orientation="vertical"
                     glass
-                    maxHeight={Math.max(180, vpH - insets.top - insets.bottom - 140)}
-                    showCollapseAction={
-                      filmstripManuallyExpanded &&
-                      adaptiveLayout.slackX < FILMSTRIP_LEFT_MIN_SLACK_X
-                    }
-                    onToggleExpand={() => setFilmstripManuallyExpanded((v) => !v)}
+                    maxHeight={Math.max(
+                      150,
+                      vpH -
+                        insets.top -
+                        insets.bottom -
+                        (showLeftMetaCard ? 190 : showRightRailCompactRow ? 112 : 82),
+                    )}
+                    showCollapseAction={true}
+                    collapseLabel="收起"
+                    onToggleExpand={() => setFilmstripUserOverride('collapsed')}
                   />
                 </LiquidGlassSurface>
               </View>
@@ -7642,7 +7709,7 @@ export default function PhotoCullScreen() {
                         : floatingExifSummary || '暂无 EXIF'}
                     </Text>
                   )}
-                  {lastHistoryEntry && (
+                  {lastHistoryEntry && deckDisplay.showUndoChip && (
                     <Pressable
                       onPress={handleUndo}
                       hitSlop={4}
@@ -7668,7 +7735,15 @@ export default function PhotoCullScreen() {
                   styles.floatingBottomLeftCompactRow,
                   {
                     left: insets.left + 10,
-                    bottom: insets.bottom + 8,
+                    bottom:
+                      insets.bottom +
+                      (showLeftMetaCard
+                        ? adaptiveLayout.showExifInLeftRail
+                          ? 136
+                          : 112
+                        : showHorizontalFilmstrip
+                          ? 78
+                          : 8),
                     maxWidth: Math.max(200, vpW - insets.left - insets.right - RIGHT_RAIL_WIDTH - 36),
                   },
                 ]}
@@ -7830,6 +7905,65 @@ export default function PhotoCullScreen() {
               </View>
             )}
 
+            {/* right_rail 模式强制横向胶片条：底部居中并避开右轨按钮 */}
+            {isRightRail && showHorizontalFilmstrip && currentAsset && (
+              <View
+                pointerEvents="box-none"
+                style={[
+                  styles.floatingBottomStack,
+                  {
+                    bottom: insets.bottom + 8,
+                    left: insets.left + (showLeftMetaCard ? 150 : 12),
+                    right: insets.right + RIGHT_RAIL_WIDTH + 18,
+                  },
+                ]}
+              >
+                <View
+                  pointerEvents="box-none"
+                  style={[
+                    styles.floatingBottomStackInner,
+                    {
+                      maxWidth: Math.min(
+                        520,
+                        Math.max(
+                          180,
+                          vpW -
+                            insets.left -
+                            insets.right -
+                            RIGHT_RAIL_WIDTH -
+                            (showLeftMetaCard ? 174 : 36),
+                        ),
+                      ),
+                    },
+                  ]}
+                >
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.filmstrip}
+                    borderRadius={18}
+                    animateStyle
+                    style={styles.floatingFilmstripGlass}
+                  >
+                    <BurstFilmstrip
+                      currentAsset={mapAssetUri(currentAsset)}
+                      allAssets={allAssets.map(mapAssetUri)}
+                      deckAssets={deckState.assets.map(mapAssetUri)}
+                      currentIndex={deckState.currentIndex}
+                      reviewedIds={deckState.reviewedIds}
+                      pendingMutations={deckState.pendingMutations}
+                      sessionSkippedIds={deckState.sessionSkippedIds}
+                      showNearbyFallback={deckDisplay.filmstripMode === 'always'}
+                      onSelectAsset={handleFilmstripSelect}
+                      orientation="horizontal"
+                      glass
+                      showCollapseAction={true}
+                      collapseLabel="收起"
+                      onToggleExpand={() => setFilmstripUserOverride('collapsed')}
+                    />
+                  </LiquidGlassSurface>
+                </View>
+              </View>
+            )}
+
             {/* bottom_island 模式：水平胶片条 / 元数据条 / 紧凑微胶囊行 */}
             {!isRightRail &&
               currentAsset &&
@@ -7895,7 +8029,7 @@ export default function PhotoCullScreen() {
                               />
                             </View>
                           </Pressable>
-                          {lastHistoryEntry && (
+                          {lastHistoryEntry && deckDisplay.showUndoChip && (
                             <Animated.View style={undoPillAnimStyle}>
                               <Pressable
                                 onPress={handleUndo}
@@ -7946,11 +8080,9 @@ export default function PhotoCullScreen() {
                           onSelectAsset={handleFilmstripSelect}
                           orientation="horizontal"
                           glass
-                          showCollapseAction={
-                            filmstripManuallyExpanded &&
-                            adaptiveLayout.slackY < FILMSTRIP_BOTTOM_MIN_SLACK_Y
-                          }
-                          onToggleExpand={() => setFilmstripManuallyExpanded((v) => !v)}
+                          showCollapseAction={true}
+                          collapseLabel="收起"
+                          onToggleExpand={() => setFilmstripUserOverride('collapsed')}
                         />
                       </LiquidGlassSurface>
                     )}
@@ -8447,24 +8579,26 @@ export default function PhotoCullScreen() {
                 </Text>
               </Pressable>
             )}
-            <Pressable
-              onPress={() => {
-                if (Platform.OS !== 'web') void Haptics.selectionAsync();
-                setProgressGridOpen(true);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
-              style={styles.deckProgressChip}
-            >
-              <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
-              <Text style={styles.deckProgressChipText} numberOfLines={1}>
-                {progressDisplay.chipLabel}
-              </Text>
-              <View style={styles.deckProgressChipSep} />
-              <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
-                已标 {currentAnnotatedCount}
-              </Text>
-            </Pressable>
+            {deckDisplay.showTopProgressChip && (
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                  setProgressGridOpen(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
+                style={styles.deckProgressChip}
+              >
+                <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
+                <Text style={styles.deckProgressChipText} numberOfLines={1}>
+                  {progressDisplay.chipLabel}
+                </Text>
+                <View style={styles.deckProgressChipSep} />
+                <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
+                  已标 {currentAnnotatedCount}
+                </Text>
+              </Pressable>
+            )}
             {showTopBarZoomLockPill && (
               <Pressable
                 onPress={handleCycleZoomLock}
@@ -8513,21 +8647,41 @@ export default function PhotoCullScreen() {
           </View>
         </View>
 
-        <View style={styles.slimProgressTrack}>
-          <View
-            style={[
-              styles.slimProgressFill,
-              { width: `${Math.min(100, progressDisplay.progressRatio * 100)}%` },
-            ]}
-          />
-        </View>
+        {deckDisplay.showProgressLine && (
+          <View style={styles.slimProgressTrack}>
+            <View
+              style={[
+                styles.slimProgressFill,
+                { width: `${Math.min(100, progressDisplay.progressRatio * 100)}%` },
+              ]}
+            />
+          </View>
+        )}
 
         {!floatOverlays && resumeBannerElement}
         {!floatOverlays && cloudAutoJumpBannerElement}
 
         {/* 最大化暗房摄影画布 */}
-        <View
-          onLayout={(e) => {
+        <View style={styles.dockedStageRow}>
+          {currentAsset &&
+            deckDisplay.filmstripMode !== 'hidden' &&
+            deckDisplay.filmstripOrientation === 'vertical' && (
+              <BurstFilmstrip
+                currentAsset={mapAssetUri(currentAsset)}
+                allAssets={allAssets.map(mapAssetUri)}
+                deckAssets={deckState.assets.map(mapAssetUri)}
+                currentIndex={deckState.currentIndex}
+                reviewedIds={deckState.reviewedIds}
+                pendingMutations={deckState.pendingMutations}
+                sessionSkippedIds={deckState.sessionSkippedIds}
+                showNearbyFallback={deckDisplay.filmstripMode === 'always'}
+                onSelectAsset={handleFilmstripSelect}
+                orientation="vertical"
+                maxHeight={Math.max(150, stageLayout.height - 12)}
+              />
+            )}
+          <View
+            onLayout={(e) => {
             const { width, height } = e.nativeEvent.layout;
             if (width > 0 && height > 0) {
               setStageLayout((prev) =>
@@ -8836,6 +8990,7 @@ export default function PhotoCullScreen() {
               )}
             </View>
           )}
+          </View>
         </View>
 
         {showExternalExifHud && currentAsset && (
@@ -8877,7 +9032,7 @@ export default function PhotoCullScreen() {
               </View>
             </Pressable>
 
-            {lastHistoryEntry && (
+            {lastHistoryEntry && deckDisplay.showUndoChip && (
               <Animated.View style={undoPillAnimStyle}>
                 <Pressable
                   onPress={handleUndo}
@@ -8905,19 +9060,21 @@ export default function PhotoCullScreen() {
         )}
 
         {/* Phoom 底部进度缩略图胶片条（连拍优选 / 邻近时间线，直观显示每张标注进度） */}
-        {currentAsset && deckDisplay.filmstripMode !== 'hidden' && (
-          <BurstFilmstrip
-            currentAsset={mapAssetUri(currentAsset)}
-            allAssets={allAssets.map(mapAssetUri)}
-            deckAssets={deckState.assets.map(mapAssetUri)}
-            currentIndex={deckState.currentIndex}
-            reviewedIds={deckState.reviewedIds}
-            pendingMutations={deckState.pendingMutations}
-            sessionSkippedIds={deckState.sessionSkippedIds}
-            showNearbyFallback={deckDisplay.filmstripMode === 'always'}
-            onSelectAsset={handleFilmstripSelect}
-          />
-        )}
+        {currentAsset &&
+          deckDisplay.filmstripMode !== 'hidden' &&
+          deckDisplay.filmstripOrientation !== 'vertical' && (
+            <BurstFilmstrip
+              currentAsset={mapAssetUri(currentAsset)}
+              allAssets={allAssets.map(mapAssetUri)}
+              deckAssets={deckState.assets.map(mapAssetUri)}
+              currentIndex={deckState.currentIndex}
+              reviewedIds={deckState.reviewedIds}
+              pendingMutations={deckState.pendingMutations}
+              sessionSkippedIds={deckState.sessionSkippedIds}
+              showNearbyFallback={deckDisplay.filmstripMode === 'always'}
+              onSelectAsset={handleFilmstripSelect}
+            />
+          )}
 
         {/* 单层高可达拇指主控舱（NAS 去重并突出 4★ 优选 + 左下「暂离」；本机保留可折叠自定义相册） */}
         {currentAsset && deckDisplay.actionDockMode !== 'hidden' && (
@@ -12272,6 +12429,7 @@ const styles = StyleSheet.create({
   },
   slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
   slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
+  dockedStageRow: { flex: 1, flexDirection: 'row' },
   deckStage: { flex: 1, marginHorizontal: 0, marginTop: 6, marginBottom: 0 },
   deckStageFull: { marginTop: 0 },
   floatingTopBannerStack: {
