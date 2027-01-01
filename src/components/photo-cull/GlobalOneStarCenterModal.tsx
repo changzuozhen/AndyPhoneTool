@@ -103,6 +103,7 @@ export interface GlobalOneStarCenterModalProps {
   pendingMutations: Record<string, PendingMutation>;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   onRequestThumbs: (assets: CullAsset[]) => void;
+  onRequestPreview?: (assets: CullAsset[]) => void;
   onFotoSidRefreshed?: (sid: string) => void;
   onOtpRequired?: (message: string) => void;
   onOpenNasLogin: () => void;
@@ -125,6 +126,7 @@ export function GlobalOneStarCenterModal({
   pendingMutations,
   mapAssetUri,
   onRequestThumbs,
+  onRequestPreview,
   onFotoSidRefreshed,
   onOtpRequired,
   onOpenNasLogin,
@@ -809,6 +811,17 @@ export function GlobalOneStarCenterModal({
     },
     [handleDirectRetag],
   );
+
+  // 打开大图核对时按需拉取当前及相邻条目的 size=xl 高清预览
+  useEffect(() => {
+    if (!visible || !previewAssetId || !onRequestPreview) return;
+    const idx = auditEntries.findIndex((e) => e.assetId === previewAssetId);
+    if (idx < 0) return;
+    const targets: CullAsset[] = [auditEntries[idx].asset];
+    if (idx > 0) targets.push(auditEntries[idx - 1].asset);
+    if (idx + 1 < auditEntries.length) targets.push(auditEntries[idx + 1].asset);
+    onRequestPreview(targets);
+  }, [auditEntries, onRequestPreview, previewAssetId, visible]);
 
   const hasAnyError = Boolean(personalStatus.error || sharedStatus.error);
   const notConnected = !fotoSid || !nasCfg.host.trim();

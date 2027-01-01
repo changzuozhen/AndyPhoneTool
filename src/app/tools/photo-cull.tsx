@@ -6305,6 +6305,13 @@ export default function PhotoCullScreen() {
     [resolveThumbBatch],
   );
 
+  const handleGlobalOneStarPreviews = useCallback(
+    (targets: CullAsset[]) => {
+      void resolveThumbBatch(targets, 'preview');
+    },
+    [resolveThumbBatch],
+  );
+
   const defaultDupScanScope = useMemo<DuplicateScanScope>(() => {
     const effectiveBrowseMode: NasBrowseMode = activePreset ? 'folder' : nasBrowseMode;
     const effectiveSpace: SynologyPhotosSpace = activePreset?.space ?? nasSpace;
@@ -6350,6 +6357,7 @@ export default function PhotoCullScreen() {
       defaultScope={defaultDupScanScope}
       mapAssetUri={mapAssetUri}
       onRequestThumbs={handleGlobalOneStarThumbs}
+      onRequestPreview={handleGlobalOneStarPreviews}
       onFotoSidRefreshed={(sid) => setFotoSid(sid)}
       onOpenNasLogin={openNasModal}
       onMarkedOneStarAssets={handleDupMarkedOneStarAssets}
@@ -6372,6 +6380,7 @@ export default function PhotoCullScreen() {
       pendingMutations={activeSourcePending}
       mapAssetUri={mapAssetUri}
       onRequestThumbs={handleGlobalOneStarThumbs}
+      onRequestPreview={handleGlobalOneStarPreviews}
       onFotoSidRefreshed={(sid) => setFotoSid(sid)}
       onOtpRequired={(msg) => enterNasOtpStep(msg)}
       onOpenNasLogin={openNasModal}

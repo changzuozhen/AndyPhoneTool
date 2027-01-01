@@ -23,6 +23,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   ActionButton,
+  FilterPill,
   InfoBadge,
   NoticeBanner,
   SegmentedControl,
@@ -59,6 +60,7 @@ import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
 type ModalStage = 'main' | 'confirm_mark' | 'done' | 'preview';
 type ActiveTab = 'pairs' | 'manual';
+type ManualFilter = 'all' | 'undecided' | 'already_one_star';
 
 export interface NasDuplicateCleanupModalProps {
   visible: boolean;
@@ -68,6 +70,7 @@ export interface NasDuplicateCleanupModalProps {
   defaultScope: DuplicateScanScope;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   onRequestThumbs?: (assets: CullAsset[]) => void;
+  onRequestPreview?: (assets: CullAsset[]) => void;
   onFotoSidRefreshed?: (sid: string) => void;
   onOpenNasLogin: () => void;
   onMarkedOneStarAssets?: (itemIds: number[]) => void;
@@ -108,6 +111,7 @@ export function NasDuplicateCleanupModal({
   defaultScope,
   mapAssetUri,
   onRequestThumbs,
+  onRequestPreview,
   onFotoSidRefreshed,
   onOpenNasLogin,
   onMarkedOneStarAssets,
@@ -118,6 +122,7 @@ export function NasDuplicateCleanupModal({
   const insets = useSafeAreaInsets();
   const [stage, setStage] = useState<ModalStage>('main');
   const [activeTab, setActiveTab] = useState<ActiveTab>('pairs');
+  const [manualFilter, setManualFilter] = useState<ManualFilter>('all');
   const [scopeChoice, setScopeChoice] = useState<'current' | 'personal_all'>('current');
   const [scanning, setScanning] = useState(false);
   const [scanProgressMsg, setScanProgressMsg] = useState('');
@@ -170,6 +175,79 @@ export function NasDuplicateCleanupModal({
     return computeDuplicatePlanTotals(plan);
   }, [plan]);
 
+  // 识别待人工组中「一侧已标 1★ 淘汰、另一侧非 1★ 且无高危星级冲突」的组，避免用户重复逐组核对
+  const manualGroupsSplit = useMemo(() => {
+    const manualList = plan?.needsManual ?? [];
+    const alreadyOneStarGroupKeys = new Set<string>();
+    const undecidedItems: typeof manualList = [];
+    const alreadyOneStarItems: typeof manualList = [];
+    const targetByKey = new Map<string, MarkOneStarTarget>();
+
+    for (const item of manualList) {
+      const hasDangerConflict =
+        item.reason.includes('保留侧已标 1★') || item.reason.includes('星级更高');
+      const oneStarMembers = item.group.members.filter((m) => m.rating === 1);
+      const nonOneStarMembers = item.group.members.filter((m) => m.rating !== 1);
+      const isAlreadyMarkedOneSide =
+        !item.override &&
+        !hasDangerConflict &&
+        oneStarMembers.length > 0 &&
+        nonOneStarMembers.length > 0;
+
+      if (isAlreadyMarkedOneSide) {
+        alreadyOneStarGroupKeys.add(item.group.groupKey);
+        alreadyOneStarItems.push(item);
+        for (const m of oneStarMembers) {
+          const k = `${m.space}:${m.id}`;
+          if (targetByKey.has(k)) continue;
+          targetByKey.set(k, {
+            space: m.space,
+            itemId: m.id,
+            groupKey: item.group.groupKey,
+            filename: m.filename,
+            folderId: m.folderId,
+            folderPath: m.folderPath,
+            filesize: Math.max(0, m.filesize || 0),
+            prevRating: m.rating,
+            isFromAutoPref: false,
+            member: m,
+          });
+        }
+      } else {
+        undecidedItems.push(item);
+      }
+    }
+
+    const alreadyOneStarTargets = [...targetByKey.values()];
+    const alreadyOneStarBytes = alreadyOneStarTargets.reduce(
+      (acc, t) => acc + Math.max(0, t.filesize || 0),
+      0,
+    );
+    return {
+      alreadyOneStarGroupKeys,
+      undecidedItems,
+      alreadyOneStarItems,
+      alreadyOneStarTargets,
+      alreadyOneStarBytes,
+    };
+  }, [plan]);
+
+  const visibleManualItems = useMemo(() => {
+    if (manualFilter === 'undecided') return manualGroupsSplit.undecidedItems;
+    if (manualFilter === 'already_one_star') return manualGroupsSplit.alreadyOneStarItems;
+    return plan?.needsManual ?? [];
+  }, [manualFilter, manualGroupsSplit, plan]);
+
+  const handleGoCleanupAlreadyOneStar = useCallback(() => {
+    if (manualGroupsSplit.alreadyOneStarTargets.length === 0) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    }
+    const assets = buildNasCleanupAssetsFromMembers(manualGroupsSplit.alreadyOneStarTargets);
+    onClose();
+    onProceedToStageTwoCleanup(assets);
+  }, [manualGroupsSplit.alreadyOneStarTargets, onClose, onProceedToStageTwoCleanup]);
+
   const handleStartScan = useCallback(async (overrideScope?: DuplicateScanScope) => {
     if (!nasCfg.host.trim() || !fotoSid) {
       onOpenNasLogin();
@@ -213,6 +291,7 @@ export function NasDuplicateCleanupModal({
       setPrefs(buildEmptyDuplicatePreferences());
       setExpandedPairs({});
       setActiveTab(res.analysis.folderPairSuggestions.length > 0 ? 'pairs' : 'manual');
+      setManualFilter('all');
     } catch (err) {
       setScanError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -237,12 +316,18 @@ export function NasDuplicateCleanupModal({
     }
   }, [defaultScope, fotoSid, handleStartScan, nasCfg.host, scanResult, visible]);
 
+  // 打开大图预览时按需拉取 size=xl 高清预览图（而非沿用模糊小缩略图）
+  useEffect(() => {
+    if (!visible || stage !== 'preview' || !previewMember || !onRequestPreview) return;
+    onRequestPreview([memberToThumbAsset(previewMember)]);
+  }, [onRequestPreview, previewMember, stage, visible]);
+
   // 为当前展示的待人工核对与展开的目录样本预热缩略图（兼容自签 TLS 缓存）
   useEffect(() => {
     if (!visible || !onRequestThumbs || !plan) return;
     const assets: CullAsset[] = [];
     if (activeTab === 'manual') {
-      for (const item of plan.needsManual.slice(0, 12)) {
+      for (const item of visibleManualItems.slice(0, 12)) {
         for (const m of item.group.members.slice(0, 4)) {
           assets.push(memberToThumbAsset(m));
         }
@@ -260,7 +345,7 @@ export function NasDuplicateCleanupModal({
     if (assets.length > 0) {
       onRequestThumbs(assets);
     }
-  }, [activeTab, analysis, expandedPairs, onRequestThumbs, plan, visible]);
+  }, [activeTab, analysis, expandedPairs, onRequestThumbs, plan, visible, visibleManualItems]);
 
   const handleCancelScan = useCallback(() => {
     abortRef.current.aborted = true;
@@ -477,24 +562,56 @@ export function NasDuplicateCleanupModal({
           ) : null}
         </View>
 
-        {/* Stage: 大图预览 */}
-        {stage === 'preview' && previewMember ? (
-          <View style={styles.previewWrap}>
-            <View style={styles.previewImgBox}>
-              {renderThumbnail(previewMember, styles.previewImg)}
+        {/* Stage: 大图预览（按需加载 size=xl 高清图，缩略图作占位） */}
+        {stage === 'preview' && previewMember ? (() => {
+          const mappedPreview = mapAssetUri(memberToThumbAsset(previewMember));
+          const thumbUri = mappedPreview.thumbUri || '';
+          const xlUri = mappedPreview.previewUri || mappedPreview.uri;
+          const isXlCached = Boolean(mappedPreview.previewUri?.startsWith('file://'));
+          return (
+            <View style={styles.previewWrap}>
+              <View style={styles.previewImgBox}>
+                <Image
+                  source={{ uri: xlUri }}
+                  placeholder={thumbUri ? { uri: thumbUri } : undefined}
+                  placeholderContentFit="contain"
+                  style={styles.previewImg}
+                  contentFit="contain"
+                  transition={160}
+                  cachePolicy={resolveImageViewCachePolicy(xlUri)}
+                />
+                <View style={styles.previewQualityBadge}>
+                  {!isXlCached && nasCfg.scheme === 'https' ? (
+                    <ActivityIndicator size="small" color={AppTheme.accentWarm} />
+                  ) : (
+                    <Ionicons
+                      name={isXlCached ? 'checkmark-circle' : 'image-outline'}
+                      size={13}
+                      color={isXlCached ? AppTheme.success : AppTheme.accentWarm}
+                    />
+                  )}
+                  <Text style={styles.previewQualityText}>
+                    {isXlCached
+                      ? '高清预览 (XL)'
+                      : nasCfg.scheme === 'https'
+                        ? '正在加载高清预览 (XL)…'
+                        : '预览 (XL)'}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.previewMetaCard}>
+                <Text style={styles.previewFilename}>{previewMember.filename}</Text>
+                <Text style={styles.previewPath}>{previewMember.folderPath}</Text>
+                <Text style={styles.previewMetaLine}>
+                  {`#${previewMember.id} · ${previewMember.width}×${previewMember.height} · ${formatBytes(previewMember.filesize)} · ${formatNasStarLabel(previewMember.rating)}`}
+                </Text>
+                <Text style={styles.previewMetaLine}>
+                  {`拍摄 ${formatAssetDateTime(previewMember.time * 1000)} · 写入 ${formatMtimeShort(previewMember.mtimeSec)}`}
+                </Text>
+              </View>
             </View>
-            <View style={styles.previewMetaCard}>
-              <Text style={styles.previewFilename}>{previewMember.filename}</Text>
-              <Text style={styles.previewPath}>{previewMember.folderPath}</Text>
-              <Text style={styles.previewMetaLine}>
-                {`#${previewMember.id} · ${previewMember.width}×${previewMember.height} · ${formatBytes(previewMember.filesize)} · ${formatNasStarLabel(previewMember.rating)}`}
-              </Text>
-              <Text style={styles.previewMetaLine}>
-                {`拍摄 ${formatAssetDateTime(previewMember.time * 1000)} · 写入 ${formatMtimeShort(previewMember.mtimeSec)}`}
-              </Text>
-            </View>
-          </View>
-        ) : null}
+          );
+        })() : null}
 
         {/* Stage: 确认标记 1★ */}
         {stage === 'confirm_mark' && totals ? (
@@ -1122,10 +1239,61 @@ export function NasDuplicateCleanupModal({
                         />
                       ) : null}
 
-                      {(plan?.needsManual ?? []).map((item) => {
+                      {manualGroupsSplit.alreadyOneStarItems.length > 0 ? (
+                        <NoticeBanner
+                          tone="accent"
+                          icon="trash-bin-outline"
+                          title={`其中 ${manualGroupsSplit.alreadyOneStarItems.length} 组已标过 1★ 淘汰（${formatCompactSize(manualGroupsSplit.alreadyOneStarBytes)}）`}
+                          message="同分辨率且体积差极小（多为写入星标/EXIF 元数据所致），无需逐组重新人工核对，可直接去阶段二确认删除。"
+                          actionLabel={`去清理 (${manualGroupsSplit.alreadyOneStarTargets.length})`}
+                          onPress={handleGoCleanupAlreadyOneStar}
+                        />
+                      ) : null}
+
+                      {(plan?.needsManual.length ?? 0) > 0 ? (
+                        <>
+                          <ScrollView
+                            horizontal
+                            showsHorizontalScrollIndicator={false}
+                            contentContainerStyle={styles.quickChipsRow}
+                          >
+                            <FilterPill
+                              label={`待决策 (${manualGroupsSplit.undecidedItems.length})`}
+                              selected={manualFilter === 'undecided'}
+                              onPress={() => setManualFilter('undecided')}
+                            />
+                            {manualGroupsSplit.alreadyOneStarItems.length > 0 ? (
+                              <FilterPill
+                                label={`已标 1★ (${manualGroupsSplit.alreadyOneStarItems.length})`}
+                                selected={manualFilter === 'already_one_star'}
+                                onPress={() => setManualFilter('already_one_star')}
+                              />
+                            ) : null}
+                            <FilterPill
+                              label={`全部 (${plan?.needsManual.length ?? 0})`}
+                              selected={manualFilter === 'all'}
+                              onPress={() => setManualFilter('all')}
+                            />
+                          </ScrollView>
+                          <Text style={styles.manualLegendText}>
+                            操作说明：点卡片底部按钮切换「保留 ↔ 标 1★ 淘汰」。阶段一只写星标不删原片，确认后再进阶段二回收站/删除。
+                          </Text>
+                        </>
+                      ) : null}
+
+                      {visibleManualItems.map((item) => {
                         const { group } = item;
                         const keepSet = new Set(item.effectiveKeepIds);
                         const trashSet = new Set(item.effectiveTrashIds);
+                        const isAlreadyOneSide = manualGroupsSplit.alreadyOneStarGroupKeys.has(
+                          group.groupKey,
+                        );
+                        const sizes = group.members.map((mm) => mm.filesize).filter((s) => s > 0);
+                        const tinyMetaDiff =
+                          sizes.length >= 2 &&
+                          Math.max(...sizes) > 0 &&
+                          Math.max(...sizes) - Math.min(...sizes) <= 256 * 1024 &&
+                          (Math.max(...sizes) - Math.min(...sizes)) / Math.max(...sizes) <= 0.01;
 
                         return (
                           <View key={group.groupKey} style={styles.manualCard}>
@@ -1137,11 +1305,18 @@ export function NasDuplicateCleanupModal({
                                 <Text
                                   style={[
                                     styles.manualReason,
-                                    item.reasonTone === 'danger' && { color: AppTheme.danger },
-                                    item.reasonTone === 'warm' && { color: AppTheme.accentWarm },
+                                    isAlreadyOneSide
+                                      ? { color: AppTheme.accent }
+                                      : item.reasonTone === 'danger'
+                                        ? { color: AppTheme.danger }
+                                        : item.reasonTone === 'warm'
+                                          ? { color: AppTheme.accentWarm }
+                                          : null,
                                   ]}
                                 >
-                                  {item.reason}
+                                  {isAlreadyOneSide
+                                    ? '一侧已标 1★ 淘汰 · 无需重选，可直接去清理中心删除'
+                                    : item.reason}
                                 </Text>
                               </View>
                               <Pressable
@@ -1167,19 +1342,26 @@ export function NasDuplicateCleanupModal({
                                   }
                                 />
                               ))}
+                              {tinyMetaDiff ? (
+                                <InfoBadge label="差异<1% · 疑为元数据" tone="accent" />
+                              ) : null}
                             </View>
 
                             <View style={styles.manualMembersGrid}>
                               {group.members.map((m) => {
                                 const isTrash = trashSet.has(m.id);
                                 const isOnlyKeeper = keepSet.has(m.id) && keepSet.size <= 1;
+                                const isNasAlreadyOne = !isTrash && m.rating === 1;
                                 return (
                                   <View
                                     key={m.id}
                                     style={[
                                       styles.memberCard,
                                       isTrash && styles.memberCardTrash,
-                                      !isTrash && styles.memberCardKeep,
+                                      !isTrash &&
+                                        (isNasAlreadyOne
+                                          ? styles.memberCardOneStar
+                                          : styles.memberCardKeep),
                                     ]}
                                   >
                                     <Pressable
@@ -1218,26 +1400,44 @@ export function NasDuplicateCleanupModal({
                                         styles.memberToggleBtn,
                                         isTrash
                                           ? styles.memberToggleBtnTrash
-                                          : styles.memberToggleBtnKeep,
+                                          : isNasAlreadyOne
+                                            ? styles.memberToggleBtnOneStar
+                                            : styles.memberToggleBtnKeep,
                                         isOnlyKeeper && { opacity: 0.65 },
                                       ]}
                                     >
                                       <Ionicons
-                                        name={isTrash ? 'flag' : 'checkmark-circle'}
+                                        name={
+                                          isTrash
+                                            ? 'flag'
+                                            : isNasAlreadyOne
+                                              ? 'trash-outline'
+                                              : 'checkmark-circle'
+                                        }
                                         size={13}
-                                        color={isTrash ? '#FFFFFF' : AppTheme.success}
+                                        color={
+                                          isTrash
+                                            ? '#FFFFFF'
+                                            : isNasAlreadyOne
+                                              ? AppTheme.accentWarm
+                                              : AppTheme.success
+                                        }
                                       />
                                       <Text
                                         style={[
                                           styles.memberToggleText,
                                           isTrash && { color: '#FFFFFF' },
+                                          isNasAlreadyOne && { color: AppTheme.accentWarm },
                                         ]}
+                                        numberOfLines={1}
                                       >
                                         {isTrash
-                                          ? '标 1★ 清理'
+                                          ? '将标 1★ 淘汰'
                                           : isOnlyKeeper
-                                            ? '保留（至少1份）'
-                                            : '保留'}
+                                            ? '保留（至少留1份）'
+                                            : isNasAlreadyOne
+                                              ? '已是1★ · 纳入清理'
+                                              : '保留（点此标1★）'}
                                       </Text>
                                     </Pressable>
                                   </View>
@@ -1258,18 +1458,38 @@ export function NasDuplicateCleanupModal({
               <View style={[styles.stickyFooter, { paddingBottom: Math.max(12, insets.bottom) }]}>
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text style={styles.footerTitle}>
-                    {`待标 1★ 清理 ${totals.totalTrashCount} 份 · 预计释放 ${formatCompactSize(totals.totalTrashBytes) || '0 B'}`}
+                    {totals.totalTrashCount > 0
+                      ? `待标 1★ 清理 ${totals.totalTrashCount} 份 · 预计释放 ${formatCompactSize(totals.totalTrashBytes) || '0 B'}`
+                      : manualGroupsSplit.alreadyOneStarTargets.length > 0
+                        ? `已有 ${manualGroupsSplit.alreadyOneStarTargets.length} 份 1★ 淘汰 · 约 ${formatCompactSize(manualGroupsSplit.alreadyOneStarBytes)}`
+                        : '尚未选中待标 1★ 的副本'}
                   </Text>
                   <Text style={styles.footerSub} numberOfLines={1}>
-                    {`目录偏好 ${totals.autoTrashCount} 份 · 人工 ${totals.manualSelectedTrashCount} 份 · 未处理 ${totals.unresolvedManualCount} 组`}
+                    {`目录偏好 ${totals.autoTrashCount} 份 · 人工 ${totals.manualSelectedTrashCount} 份 · 未处理 ${manualGroupsSplit.undecidedItems.length} 组`}
                   </Text>
                 </View>
-                <ActionButton
-                  label={totals.totalTrashCount > 0 ? `标 1★ (${totals.totalTrashCount})` : '请先选择偏好'}
-                  variant={totals.totalTrashCount > 0 ? 'destructive' : 'outline'}
-                  disabled={totals.totalTrashCount === 0 || scanning}
-                  onPress={() => setStage('confirm_mark')}
-                />
+                {totals.totalTrashCount > 0 ? (
+                  <ActionButton
+                    label={`下一步：标 1★ (${totals.totalTrashCount})`}
+                    variant="destructive"
+                    disabled={scanning}
+                    onPress={() => setStage('confirm_mark')}
+                  />
+                ) : manualGroupsSplit.alreadyOneStarTargets.length > 0 ? (
+                  <ActionButton
+                    label={`去清理已标 1★ (${manualGroupsSplit.alreadyOneStarTargets.length})`}
+                    variant="warm"
+                    disabled={scanning}
+                    onPress={handleGoCleanupAlreadyOneStar}
+                  />
+                ) : (
+                  <ActionButton
+                    label="先点选要清理的副本"
+                    variant="outline"
+                    disabled
+                    onPress={() => {}}
+                  />
+                )}
               </View>
             ) : null}
           </>
@@ -1574,8 +1794,17 @@ const styles = StyleSheet.create({
     padding: 8,
     gap: 4,
   },
+  manualLegendText: {
+    fontSize: 11,
+    color: AppTheme.textSecondary,
+    lineHeight: 16,
+    paddingHorizontal: 2,
+  },
   memberCardKeep: {
     borderColor: AppTheme.success,
+  },
+  memberCardOneStar: {
+    borderColor: 'rgba(255,179,71,0.58)',
   },
   memberCardTrash: {
     borderColor: AppTheme.danger,
@@ -1614,6 +1843,10 @@ const styles = StyleSheet.create({
   memberToggleBtnKeep: {
     borderColor: AppTheme.success,
     backgroundColor: 'rgba(52, 211, 153, 0.12)',
+  },
+  memberToggleBtnOneStar: {
+    borderColor: 'rgba(255, 179, 71, 0.55)',
+    backgroundColor: 'rgba(255, 179, 71, 0.12)',
   },
   memberToggleBtnTrash: {
     borderColor: AppTheme.danger,
@@ -1712,6 +1945,25 @@ const styles = StyleSheet.create({
     borderRadius: DesignTokens.radius.lg,
     overflow: 'hidden',
     backgroundColor: '#000',
+  },
+  previewQualityBadge: {
+    position: 'absolute',
+    top: 10,
+    left: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: 'rgba(9,11,16,0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+  },
+  previewQualityText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: AppTheme.textPrimary,
   },
   previewImg: {
     width: '100%',
