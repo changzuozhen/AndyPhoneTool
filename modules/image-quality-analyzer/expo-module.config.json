@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "apple"],
+  "apple": {
+    "modules": ["ImageQualityAnalyzerModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.imagequalityanalyzer.ImageQualityAnalyzerModule"]
+  }
+}
