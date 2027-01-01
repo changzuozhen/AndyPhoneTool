@@ -59,10 +59,12 @@ export function createCli(): Command {
     .command('run-android')
     .description('Dev Build 真机 Android（相机/闪光灯完整支持）')
     .option('--no-debug-icon', '跳过诊断调试图标注入')
+    .option('--primary-debug-icon', '强制将默认主图标槽位也覆盖为调试图标（AppIconDial 仍保持独立）')
     .option('--icon-note <text>', '自定义调试图标第 2 行备注')
-    .action(async (opts: { debugIcon?: boolean; iconNote?: string }) =>
+    .action(async (opts: { debugIcon?: boolean; primaryDebugIcon?: boolean; iconNote?: string }) =>
       devRunAndroid({
         noDebugIcon: opts.debugIcon === false,
+        primaryDebugIcon: Boolean(opts.primaryDebugIcon),
         iconNote: opts.iconNote,
       }),
     );
@@ -73,18 +75,21 @@ export function createCli(): Command {
     .option('--simulator', '强制使用模拟器')
     .option('-d, --device <name>', '指定设备安装（如 "Andy iPhone13"）')
     .option('--no-debug-icon', '跳过诊断调试图标注入')
+    .option('--primary-debug-icon', '强制将默认主图标槽位也覆盖为调试图标（AppIconDial 仍保持独立）')
     .option('--icon-note <text>', '自定义调试图标第 2 行备注')
     .action(
       async (opts: {
         simulator?: boolean;
         device?: string;
         debugIcon?: boolean;
+        primaryDebugIcon?: boolean;
         iconNote?: string;
       }) =>
         devRunIos({
           simulator: opts.simulator,
           device: opts.device,
           noDebugIcon: opts.debugIcon === false,
+          primaryDebugIcon: Boolean(opts.primaryDebugIcon),
           iconNote: opts.iconNote,
         }),
     );
@@ -120,17 +125,19 @@ export function createCli(): Command {
     .description('Android 构建')
     .argument('<variant>', 'debug | release')
     .option('--no-debug-icon', '跳过诊断调试图标注入')
+    .option('--primary-debug-icon', '强制将默认主图标槽位也覆盖为调试图标（AppIconDial 仍保持独立）')
     .option('--icon-note <text>', '自定义调试图标第 2 行备注')
     .action(
       async (
         variant: string,
-        opts: { debugIcon?: boolean; iconNote?: string },
+        opts: { debugIcon?: boolean; primaryDebugIcon?: boolean; iconNote?: string },
       ) => {
         if (variant !== 'debug' && variant !== 'release') {
           throw new Error('variant 必须是 debug 或 release');
         }
         await buildAndroid(variant, {
           noDebugIcon: opts.debugIcon === false,
+          primaryDebugIcon: Boolean(opts.primaryDebugIcon),
           iconNote: opts.iconNote,
         });
       },
@@ -144,6 +151,7 @@ export function createCli(): Command {
     .option('-d, --device <name>', '指定设备安装')
     .option('-y, --yes', '跳过确认提示')
     .option('--no-debug-icon', '跳过诊断调试图标注入')
+    .option('--primary-debug-icon', '强制将默认主图标槽位也覆盖为调试图标（AppIconDial 仍保持独立）')
     .option('--icon-note <text>', '自定义调试图标第 2 行备注')
     .action(
       async (
@@ -153,6 +161,7 @@ export function createCli(): Command {
           device?: string;
           yes?: boolean;
           debugIcon?: boolean;
+          primaryDebugIcon?: boolean;
           iconNote?: string;
         },
       ) => {
@@ -164,6 +173,7 @@ export function createCli(): Command {
           device: opts.device,
           yes: opts.yes,
           noDebugIcon: opts.debugIcon === false,
+          primaryDebugIcon: Boolean(opts.primaryDebugIcon),
           iconNote: opts.iconNote,
         });
       },

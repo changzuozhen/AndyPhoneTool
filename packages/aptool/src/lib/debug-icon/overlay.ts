@@ -43,6 +43,8 @@ const GENERATED_ADAPTIVE_XML =
   '    <monochrome android:drawable="@mipmap/aptool_debug_monochrome"/>\n' +
   '</adaptive-icon>\n';
 
+export type DebugIconTargetMode = 'auto' | 'alternate-debug' | 'primary';
+
 export type PlanEntry = {
   /** Repo-relative POSIX path under ios/ or android/ */
   path: string;
@@ -57,6 +59,7 @@ export type IconPlan = {
   schemaVersion: 1;
   repo: string;
   platform: DebugIconPlatform;
+  targetMode?: 'alternate-debug' | 'primary';
   metadata: DebugIconMetadata;
   entries: PlanEntry[];
   planHash: string;
@@ -337,56 +340,96 @@ function parseIosAppIconNames(pbxprojText: string): string[] {
   return [...names].sort();
 }
 
-function collectIosPlanEntries(root: string, entries: Map<string, PlanEntry>): void {
+function findSingleIosProject(root: string): {
+  iosDir: string;
+  projectName: string;
+  pbxPath: string;
+  pbxText: string;
+} {
   const iosDir = join(root, 'ios');
   if (!existsSync(iosDir)) {
     throw new Error('MISSING_IOS_DIR: ios/');
   }
-
   const xcodeProjs = readdirSync(iosDir)
     .filter((name) => name.endsWith('.xcodeproj') && name !== 'Pods.xcodeproj')
     .sort();
   if (xcodeProjs.length !== 1) {
     throw new Error(`AMBIGUOUS_IOS_PROJECT: found ${xcodeProjs.length} .xcodeproj directories`);
   }
-
   const projectName = xcodeProjs[0]!.replace(/\.xcodeproj$/, '');
   const pbxPath = join(iosDir, xcodeProjs[0]!, 'project.pbxproj');
   if (!existsSync(pbxPath)) {
     throw new Error(`MISSING_IOS_PBXPROJ: ${toPosixRelative(root, pbxPath)}`);
   }
+  return { iosDir, projectName, pbxPath, pbxText: readFileSync(pbxPath, 'utf8') };
+}
 
-  const pbxText = readFileSync(pbxPath, 'utf8');
-  const iconNames = parseIosAppIconNames(pbxText);
-  if (iconNames.length !== 1) {
-    throw new Error(`UNSUPPORTED_IOS_ICON_SELECTION: ${iconNames.join(', ') || 'none'}`);
-  }
-  const iconName = iconNames[0]!;
-
-  // Support Icon Composer (.icon) single-image artwork if used in the future
-  const composerRefMatch = new RegExp(
-    `\\bpath\\s*=\\s*"?(${projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[A-Za-z0-9_-]+\\.icon)"?\\s*;`,
-  ).exec(pbxText);
-  if (composerRefMatch) {
-    const bundleDir = join(iosDir, composerRefMatch[1]!);
-    const iconJsonPath = join(bundleDir, 'icon.json');
-    if (existsSync(iconJsonPath)) {
-      const parsed = JSON.parse(readFileSync(iconJsonPath, 'utf8')) as {
-        groups?: Array<{ layers?: Array<{ 'image-name'?: string }> }>;
-      };
-      const imageName = parsed.groups?.[0]?.layers?.[0]?.['image-name'];
-      if (imageName && /^[A-Za-z0-9_-]+\.png$/.test(imageName)) {
-        const artworkPath = join(bundleDir, 'Assets', imageName);
-        if (!existsSync(artworkPath)) {
-          throw new Error(`MISSING_IOS_COMPOSER_ARTWORK: ${toPosixRelative(root, artworkPath)}`);
-        }
-        addPlanEntry(root, entries, artworkPath, { size: 1024, kind: 'legacy' });
-        return;
-      }
-      throw new Error('UNSUPPORTED_IOS_COMPOSER_LAYERS');
+function parseIosAlternateAppIconNames(pbxprojText: string): string[] {
+  const names = new Set<string>();
+  const re = /ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES\s*=\s*(?:"([^"]*)"|([^;\n]+))\s*;/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(pbxprojText)) !== null) {
+    const raw = (match[1] ?? match[2] ?? '').trim();
+    for (const token of raw.split(/\s+/)) {
+      if (token) names.add(token);
     }
   }
+  return [...names].sort();
+}
 
+export function hasMultiThemeAlternateDebugSlot(
+  root: string,
+  platform: DebugIconPlatform,
+): boolean {
+  const realRoot = realpathSync(root);
+  if (platform === 'android') {
+    return existsSync(
+      join(realRoot, 'android', 'app', 'src', 'main', 'res', 'mipmap-anydpi-v26', 'ic_launcher_debug.xml'),
+    );
+  }
+  try {
+    const { iosDir, projectName, pbxText } = findSingleIosProject(realRoot);
+    const alternateNames = parseIosAlternateAppIconNames(pbxText);
+    if (!alternateNames.includes('AppIconDebug')) {
+      return false;
+    }
+    return existsSync(
+      join(iosDir, projectName, 'Images.xcassets', 'AppIconDebug.appiconset', 'Contents.json'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function collectAndroidAlternateDebugEntries(root: string, entries: Map<string, PlanEntry>): void {
+  const resDir = join(root, 'android', 'app', 'src', 'main', 'res');
+  if (!existsSync(resDir)) {
+    throw new Error('MISSING_ANDROID_RES: android/app/src/main/res');
+  }
+  const layers: Array<{ file: string; kind: RenderOutputKind; baseSize: number }> = [
+    { file: 'ic_launcher_debug.png', kind: 'legacy', baseSize: 48 },
+    { file: 'ic_launcher_debug_background.png', kind: 'adaptive-background', baseSize: 108 },
+    { file: 'ic_launcher_debug_foreground.png', kind: 'adaptive-foreground', baseSize: 108 },
+    { file: 'ic_launcher_debug_monochrome.png', kind: 'adaptive-monochrome', baseSize: 108 },
+  ];
+  for (const density of ANDROID_DENSITIES) {
+    const targetDir = join(resDir, `mipmap-${density.name}`);
+    for (const layer of layers) {
+      addPlanEntry(root, entries, join(targetDir, layer.file), {
+        size: Math.round(layer.baseSize * density.factor),
+        kind: layer.kind,
+      });
+    }
+  }
+}
+
+function collectIosAppIconSetEntries(
+  root: string,
+  iosDir: string,
+  projectName: string,
+  iconName: string,
+  entries: Map<string, PlanEntry>,
+): void {
   const contentsPath = join(
     iosDir,
     projectName,
@@ -432,18 +475,75 @@ function collectIosPlanEntries(root: string, entries: Map<string, PlanEntry>): v
   }
 }
 
+function collectIosPlanEntries(
+  root: string,
+  entries: Map<string, PlanEntry>,
+  targetMode: 'alternate-debug' | 'primary',
+): void {
+  const { iosDir, projectName, pbxText } = findSingleIosProject(root);
+
+  if (targetMode === 'alternate-debug') {
+    collectIosAppIconSetEntries(root, iosDir, projectName, 'AppIconDebug', entries);
+    return;
+  }
+
+  const iconNames = parseIosAppIconNames(pbxText);
+  if (iconNames.length !== 1) {
+    throw new Error(`UNSUPPORTED_IOS_ICON_SELECTION: ${iconNames.join(', ') || 'none'}`);
+  }
+  const iconName = iconNames[0]!;
+
+  // Support Icon Composer (.icon) single-image artwork if used in the future
+  const composerRefMatch = new RegExp(
+    `\\bpath\\s*=\\s*"?(${projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[A-Za-z0-9_-]+\\.icon)"?\\s*;`,
+  ).exec(pbxText);
+  if (composerRefMatch) {
+    const bundleDir = join(iosDir, composerRefMatch[1]!);
+    const iconJsonPath = join(bundleDir, 'icon.json');
+    if (existsSync(iconJsonPath)) {
+      const parsed = JSON.parse(readFileSync(iconJsonPath, 'utf8')) as {
+        groups?: Array<{ layers?: Array<{ 'image-name'?: string }> }>;
+      };
+      const imageName = parsed.groups?.[0]?.layers?.[0]?.['image-name'];
+      if (imageName && /^[A-Za-z0-9_-]+\.png$/.test(imageName)) {
+        const artworkPath = join(bundleDir, 'Assets', imageName);
+        if (!existsSync(artworkPath)) {
+          throw new Error(`MISSING_IOS_COMPOSER_ARTWORK: ${toPosixRelative(root, artworkPath)}`);
+        }
+        addPlanEntry(root, entries, artworkPath, { size: 1024, kind: 'legacy' });
+        return;
+      }
+      throw new Error('UNSUPPORTED_IOS_COMPOSER_LAYERS');
+    }
+  }
+
+  collectIosAppIconSetEntries(root, iosDir, projectName, iconName, entries);
+}
+
 export function planPlatformDebugIcon(
   root: string,
   platform: DebugIconPlatform,
   metadata: DebugIconMetadata,
+  options?: { targetMode?: DebugIconTargetMode },
 ): IconPlan {
   const realRoot = realpathSync(root);
+  const requestedMode: DebugIconTargetMode = options?.targetMode ?? 'auto';
+  const resolvedMode: 'alternate-debug' | 'primary' =
+    requestedMode === 'auto'
+      ? hasMultiThemeAlternateDebugSlot(realRoot, platform)
+        ? 'alternate-debug'
+        : 'primary'
+      : requestedMode;
   const entries = new Map<string, PlanEntry>();
 
   if (platform === 'android') {
-    collectAndroidPlanEntries(realRoot, entries);
+    if (resolvedMode === 'alternate-debug') {
+      collectAndroidAlternateDebugEntries(realRoot, entries);
+    } else {
+      collectAndroidPlanEntries(realRoot, entries);
+    }
   } else {
-    collectIosPlanEntries(realRoot, entries);
+    collectIosPlanEntries(realRoot, entries, resolvedMode);
   }
 
   if (entries.size === 0) {
@@ -457,6 +557,7 @@ export function planPlatformDebugIcon(
     schemaVersion: 1 as const,
     repo: realRoot,
     platform,
+    targetMode: resolvedMode,
     metadata,
     entries: orderedEntries,
   };
@@ -723,6 +824,7 @@ export async function withGuardedDebugIcon<T>(
     platform: DebugIconPlatform;
     metadata: DebugIconMetadata;
     disabled?: boolean;
+    targetMode?: DebugIconTargetMode;
   },
   fn: () => Promise<T>,
 ): Promise<T> {
@@ -732,7 +834,15 @@ export async function withGuardedDebugIcon<T>(
   }
 
   restorePendingIconSessions(options.root, { platform: options.platform });
-  const plan = planPlatformDebugIcon(options.root, options.platform, options.metadata);
+  const plan = planPlatformDebugIcon(options.root, options.platform, options.metadata, {
+    targetMode: options.targetMode,
+  });
+  if (plan.targetMode === 'alternate-debug') {
+    const slotLabel = options.platform === 'ios' ? 'AppIconDebug' : 'ic_launcher_debug';
+    console.log(
+      `ℹ️  检测到多主题图标槽位：保留默认品牌主图标不被覆盖，调试图标仅写入 ${slotLabel}。`,
+    );
+  }
   const { sessionDir } = applyDebugIconPlan(plan);
 
   let cleaned = false;

@@ -247,7 +247,7 @@ export function AppIconSettingsCard({ buildProvenance, onFeedback }: Props) {
                       },
                     ]}
                   >
-                    {prefs.debugInfoMode ? 'AppIconDebug' : selectedMeta.nativeIconName ?? '默认主图标'}
+                    {prefs.debugInfoMode ? 'AppIconDebug' : selectedMeta.nativeIconName}
                   </Text>
                 </View>
               </View>

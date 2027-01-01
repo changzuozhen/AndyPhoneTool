@@ -7,8 +7,9 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class AppIconSwitcherModule : Module() {
-  private val iconAliasMap: LinkedHashMap<String?, String> = linkedMapOf(
-    null to ".MainActivityAliasDial",
+  private val defaultIconName = "AppIconDial"
+  private val iconAliasMap: LinkedHashMap<String, String> = linkedMapOf(
+    "AppIconDial" to ".MainActivityAliasDial",
     "AppIconPrism" to ".MainActivityAliasPrism",
     "AppIconMultitool" to ".MainActivityAliasMultitool",
     "AppIconDeck" to ".MainActivityAliasDeck",
@@ -35,7 +36,7 @@ class AppIconSwitcherModule : Module() {
           "error" to "React context unavailable",
         )
 
-      val normalized = iconName?.takeIf { it.isNotEmpty() }
+      val normalized = iconName?.takeIf { it.isNotEmpty() } ?: defaultIconName
       if (!iconAliasMap.containsKey(normalized)) {
         return@AsyncFunction mapOf(
           "ok" to false,

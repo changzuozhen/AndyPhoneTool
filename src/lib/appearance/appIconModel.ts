@@ -11,7 +11,7 @@ export const DEBUG_NATIVE_ICON_NAME = 'AppIconDebug' as const;
 export type AppIconThemeId = 'dial' | 'multitool' | 'deck' | 'prism';
 
 export type BrandNativeIconName =
-  | null
+  | 'AppIconDial'
   | 'AppIconMultitool'
   | 'AppIconDeck'
   | 'AppIconPrism';
@@ -36,7 +36,7 @@ export const APP_ICON_THEMES: readonly AppIconThemeMeta[] = [
     title: '方案 E · 精密表盘旋钮',
     shortTitle: '精密表盘',
     subtitle: '深空金属旋钮与蓝宝石刻度',
-    nativeIconName: null,
+    nativeIconName: 'AppIconDial',
     accentColor: '#4DA3FF',
     isDefault: true,
   },
@@ -77,6 +77,7 @@ const THEME_BY_ID: Record<AppIconThemeId, AppIconThemeMeta> = {
 };
 
 const NATIVE_NAME_TO_THEME_ID: Record<string, AppIconThemeId> = {
+  AppIconDial: 'dial',
   AppIconMultitool: 'multitool',
   AppIconDeck: 'deck',
   AppIconPrism: 'prism',
@@ -107,9 +108,33 @@ export function resolveTargetNativeIconName(prefs: AppIconPreferences): NativeAp
   return getAppIconThemeMeta(prefs.selectedTheme).nativeIconName;
 }
 
+export interface NativeIconReconcileOptions {
+  primaryIconIsDebug?: boolean;
+}
+
+export function isNativeIconMatchingTarget(
+  currentNativeIconName: string | null | undefined,
+  targetIconName: NativeAppIconName,
+  options?: NativeIconReconcileOptions,
+): boolean {
+  const current = currentNativeIconName?.trim() || null;
+  if (current === targetIconName) {
+    return true;
+  }
+  if (
+    current === null &&
+    targetIconName === 'AppIconDial' &&
+    options?.primaryIconIsDebug !== true
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function inferPrefsFromNativeIconName(
   iconName: string | null | undefined,
   fallbackTheme: AppIconThemeId = 'dial',
+  options?: NativeIconReconcileOptions,
 ): AppIconPreferences {
   const safeFallback: AppIconThemeId = isAppIconThemeId(fallbackTheme) ? fallbackTheme : 'dial';
   if (iconName === DEBUG_NATIVE_ICON_NAME) {
@@ -119,6 +144,12 @@ export function inferPrefsFromNativeIconName(
     };
   }
   if (iconName === null || iconName === undefined || iconName.trim() === '') {
+    if (options?.primaryIconIsDebug === true) {
+      return {
+        selectedTheme: safeFallback,
+        debugInfoMode: true,
+      };
+    }
     return {
       selectedTheme: 'dial',
       debugInfoMode: false,

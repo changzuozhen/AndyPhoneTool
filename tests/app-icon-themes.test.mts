@@ -10,6 +10,7 @@ import {
   getAppIconThemeMeta,
   inferPrefsFromNativeIconName,
   isAppIconThemeId,
+  isNativeIconMatchingTarget,
   normalizeAppIconPreferences,
   parseAppIconPreferences,
   resolveTargetNativeIconName,
@@ -35,7 +36,13 @@ test('APP_ICON_THEMES and storage key match exact native contract', () => {
       isDefault: Boolean(t.isDefault),
     })),
     [
-      { id: 'dial', code: 'E', nativeIconName: null, accentColor: '#4DA3FF', isDefault: true },
+      {
+        id: 'dial',
+        code: 'E',
+        nativeIconName: 'AppIconDial',
+        accentColor: '#4DA3FF',
+        isDefault: true,
+      },
       {
         id: 'multitool',
         code: 'D',
@@ -79,7 +86,7 @@ test('isAppIconThemeId and getAppIconThemeMeta validate safely with default fall
 test('resolveTargetNativeIconName maps brand themes and prioritizes debug mode', () => {
   assert.equal(
     resolveTargetNativeIconName({ selectedTheme: 'dial', debugInfoMode: false }),
-    null,
+    'AppIconDial',
   );
   assert.equal(
     resolveTargetNativeIconName({ selectedTheme: 'multitool', debugInfoMode: false }),
@@ -107,6 +114,14 @@ test('inferPrefsFromNativeIconName reconciles native state and preserves fallbac
     selectedTheme: 'dial',
     debugInfoMode: false,
   });
+  assert.deepEqual(inferPrefsFromNativeIconName(null, 'prism', { primaryIconIsDebug: true }), {
+    selectedTheme: 'prism',
+    debugInfoMode: true,
+  });
+  assert.deepEqual(inferPrefsFromNativeIconName('AppIconDial', 'prism'), {
+    selectedTheme: 'dial',
+    debugInfoMode: false,
+  });
   assert.deepEqual(inferPrefsFromNativeIconName('', 'deck'), {
     selectedTheme: 'dial',
     debugInfoMode: false,
@@ -131,6 +146,13 @@ test('inferPrefsFromNativeIconName reconciles native state and preserves fallbac
     selectedTheme: 'multitool',
     debugInfoMode: false,
   });
+
+  // isNativeIconMatchingTarget avoids redundant alerts on clean primary while allowing recovery from primary debug override
+  assert.equal(isNativeIconMatchingTarget(null, 'AppIconDial'), true);
+  assert.equal(isNativeIconMatchingTarget(null, 'AppIconDial', { primaryIconIsDebug: true }), false);
+  assert.equal(isNativeIconMatchingTarget('AppIconDial', 'AppIconDial', { primaryIconIsDebug: true }), true);
+  assert.equal(isNativeIconMatchingTarget('AppIconDebug', 'AppIconDial'), false);
+  assert.equal(isNativeIconMatchingTarget('AppIconDebug', 'AppIconDebug'), true);
 });
 
 test('parse, normalize, and serialize handle corrupt payloads cleanly', () => {

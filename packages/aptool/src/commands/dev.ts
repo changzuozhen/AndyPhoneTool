@@ -34,6 +34,7 @@ import {
 
 export type DebugIconBuildOptions = {
   noDebugIcon?: boolean;
+  primaryDebugIcon?: boolean;
   iconNote?: string;
 };
 
@@ -225,6 +226,9 @@ export async function devRunAndroid(options?: DebugIconBuildOptions): Promise<vo
     metroPort: 8081,
     note: options?.iconNote,
   });
+  if (options?.primaryDebugIcon && !options?.noDebugIcon) {
+    metadata.primaryIconIsDebug = true;
+  }
   writeBuildProvenanceFile(root, metadata);
   if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
     printIconBanner('Android Debug', metadata.lines);
@@ -245,6 +249,7 @@ export async function devRunAndroid(options?: DebugIconBuildOptions): Promise<vo
       platform: 'android',
       metadata,
       disabled: options?.noDebugIcon,
+      targetMode: options?.primaryDebugIcon ? 'primary' : 'auto',
     },
     async () => {
       await runWithSteps({
@@ -307,6 +312,9 @@ export async function devRunIos(
     metroPort: Number(metroEnv.RCT_METRO_PORT || '8081'),
     note: options?.iconNote,
   });
+  if (options?.primaryDebugIcon && !options?.noDebugIcon) {
+    metadata.primaryIconIsDebug = true;
+  }
   writeBuildProvenanceFile(root, metadata);
   if (!target.isSimulator) {
     const deviceUdid = extractDeviceUdidFromExpoArgs(target.expoArgs);
@@ -333,6 +341,7 @@ export async function devRunIos(
         platform: 'ios',
         metadata,
         disabled: options?.noDebugIcon,
+        targetMode: options?.primaryDebugIcon ? 'primary' : 'auto',
       },
       async () => {
         await runWithSteps({
@@ -386,6 +395,9 @@ export async function buildAndroid(
     metroPort: 8081,
     note: options?.iconNote,
   });
+  if (options?.primaryDebugIcon && !options?.noDebugIcon) {
+    metadata.primaryIconIsDebug = true;
+  }
   writeBuildProvenanceFile(root, metadata);
   if (!options?.noDebugIcon && process.env.APTOOL_NO_DEBUG_ICON?.trim() !== '1') {
     printIconBanner(`Android ${variant}`, metadata.lines);
@@ -406,6 +418,7 @@ export async function buildAndroid(
       platform: 'android',
       metadata,
       disabled: options?.noDebugIcon,
+      targetMode: options?.primaryDebugIcon ? 'primary' : 'auto',
     },
     async () => {
       await runWithSteps({
@@ -477,6 +490,9 @@ export async function buildIos(
     metroPort: Number(metroEnv.RCT_METRO_PORT || '8081'),
     note: options?.iconNote,
   });
+  if (options?.primaryDebugIcon && !options?.noDebugIcon) {
+    metadata.primaryIconIsDebug = true;
+  }
   writeBuildProvenanceFile(root, metadata);
   if (!target.isSimulator) {
     const deviceUdid = extractDeviceUdidFromExpoArgs(target.expoArgs);
@@ -503,6 +519,7 @@ export async function buildIos(
         platform: 'ios',
         metadata,
         disabled: options?.noDebugIcon,
+        targetMode: options?.primaryDebugIcon ? 'primary' : 'auto',
       },
       async () => {
         await runWithSteps({

@@ -513,3 +513,84 @@ test('BuildProvenance: App 内解析、首页胶囊文案与诊断报告 IP 脱�
   );
   assert.match(plainReport, /http:\/\/192\.168\.31\.42:8081/);
 });
+
+test('DebugIcon multi-theme isolation: auto targets AppIconDebug / ic_launcher_debug without clobbering brand primary icons', () => {
+  const root = initFixtureRepo();
+  try {
+    // Enable iOS multi-theme alternate slots (including AppIconDial + AppIconDebug)
+    const pbxPath = join(root, 'ios/AndyPhoneTool.xcodeproj/project.pbxproj');
+    writeFileSync(
+      pbxPath,
+      [
+        'ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;',
+        'ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;',
+        'ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIconDial AppIconPrism AppIconMultitool AppIconDeck AppIconDebug";',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const iosDebugSet = join(root, 'ios/AndyPhoneTool/Images.xcassets/AppIconDebug.appiconset');
+    const iosDialSet = join(root, 'ios/AndyPhoneTool/Images.xcassets/AppIconDial.appiconset');
+    mkdirSync(iosDebugSet, { recursive: true });
+    mkdirSync(iosDialSet, { recursive: true });
+    const contentsJson = JSON.stringify({
+      images: [{ filename: 'App-Icon-1024x1024@1x.png', idiom: 'universal', platform: 'ios', size: '1024x1024' }],
+    });
+    writeFileSync(join(iosDebugSet, 'Contents.json'), contentsJson, 'utf8');
+    writeFileSync(join(iosDebugSet, 'App-Icon-1024x1024@1x.png'), Buffer.from('orig-debug'));
+    writeFileSync(join(iosDialSet, 'Contents.json'), contentsJson, 'utf8');
+    writeFileSync(join(iosDialSet, 'App-Icon-1024x1024@1x.png'), Buffer.from('orig-dial'));
+
+    // Enable Android multi-theme debug slot
+    const androidXmlDir = join(root, 'android/app/src/main/res/mipmap-anydpi-v26');
+    mkdirSync(androidXmlDir, { recursive: true });
+    writeFileSync(join(androidXmlDir, 'ic_launcher_debug.xml'), '<adaptive-icon/>', 'utf8');
+
+    const meta = collectDebugIconMetadata({
+      root,
+      platform: 'ios',
+      variant: 'debug',
+      target: 'device',
+      metroHost: '192.168.1.20',
+      metroPort: 8081,
+      gitStateOverride: {
+        branch: 'main',
+        commit: '1234567890abcdef1234567890abcdef12345678',
+        dirtyCount: 0,
+        ahead: 0,
+        behind: 0,
+        worktreeTag: null,
+      },
+    });
+
+    assert.equal(debugIcon.hasMultiThemeAlternateDebugSlot(root, 'ios'), true);
+    assert.equal(debugIcon.hasMultiThemeAlternateDebugSlot(root, 'android'), true);
+
+    const iosAutoPlan = planPlatformDebugIcon(root, 'ios', meta);
+    assert.equal(iosAutoPlan.targetMode, 'alternate-debug');
+    assert.deepEqual(
+      iosAutoPlan.entries.map((e) => e.path),
+      ['ios/AndyPhoneTool/Images.xcassets/AppIconDebug.appiconset/App-Icon-1024x1024@1x.png'],
+    );
+
+    const iosPrimaryPlan = planPlatformDebugIcon(root, 'ios', meta, { targetMode: 'primary' });
+    assert.equal(iosPrimaryPlan.targetMode, 'primary');
+    assert.ok(
+      iosPrimaryPlan.entries.every((e) => e.path.includes('/AppIcon.appiconset/')),
+      'explicit primary mode must only target AppIcon.appiconset',
+    );
+
+    const androidAutoPlan = planPlatformDebugIcon(root, 'android', {
+      ...meta,
+      platform: 'android',
+    });
+    assert.equal(androidAutoPlan.targetMode, 'alternate-debug');
+    assert.equal(androidAutoPlan.entries.length, 20);
+    assert.ok(
+      androidAutoPlan.entries.every((e) => e.path.includes('ic_launcher_debug')),
+      'Android auto mode must only target ic_launcher_debug* resources',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

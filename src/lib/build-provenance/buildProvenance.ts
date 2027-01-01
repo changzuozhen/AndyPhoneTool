@@ -35,6 +35,7 @@ export type AppBuildProvenance = {
   bodyLines: [string, string, string, string, string];
   lines: [string, string, string, string, string, string, string];
   noteHighlighted: boolean;
+  primaryIconIsDebug?: boolean;
 };
 
 function isNonEmptyString(value: unknown): value is string {
@@ -135,6 +136,7 @@ function sanitizeCandidate(raw: unknown): AppBuildProvenance | null {
     bodyLines,
     lines: [headerLines[0], headerLines[1], ...bodyLines],
     noteHighlighted: Boolean(obj.noteHighlighted) || isNonEmptyString(obj.note),
+    ...(obj.primaryIconIsDebug === true ? { primaryIconIsDebug: true } : {}),
   };
 }
 

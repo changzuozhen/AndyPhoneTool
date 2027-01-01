@@ -3,10 +3,13 @@ import AppIconSwitcher from 'app-icon-switcher';
 import { useEffect, useState } from 'react';
 import { Image, Platform, type ImageSourcePropType } from 'react-native';
 
+import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
+
 import {
   APP_ICON_PREFS_STORAGE_KEY,
   DEFAULT_APP_ICON_PREFS,
   inferPrefsFromNativeIconName,
+  isNativeIconMatchingTarget,
   normalizeAppIconPreferences,
   parseAppIconPreferences,
   resolveTargetNativeIconName,
@@ -120,8 +123,11 @@ export async function loadAppIconPreferences(): Promise<AppIconPreferences> {
 
     let resolved = stored;
     const nativeState = getSafeCurrentNativeIconName();
+    const primaryIconIsDebug = Boolean(getRuntimeBuildProvenance()?.primaryIconIsDebug);
     if (nativeState.ok) {
-      const reconciled = inferPrefsFromNativeIconName(nativeState.name, stored.selectedTheme);
+      const reconciled = inferPrefsFromNativeIconName(nativeState.name, stored.selectedTheme, {
+        primaryIconIsDebug,
+      });
       if (
         reconciled.selectedTheme !== stored.selectedTheme ||
         reconciled.debugInfoMode !== stored.debugInfoMode
@@ -187,7 +193,11 @@ export async function saveAndApplyAppIconPreferences(
 
   const targetIconName = resolveTargetNativeIconName(next);
   const currentNative = getSafeCurrentNativeIconName();
-  if (currentNative.ok && currentNative.name === targetIconName) {
+  const primaryIconIsDebug = Boolean(getRuntimeBuildProvenance()?.primaryIconIsDebug);
+  if (
+    currentNative.ok &&
+    isNativeIconMatchingTarget(currentNative.name, targetIconName, { primaryIconIsDebug })
+  ) {
     return {
       prefs: { ...next },
       nativeApplied: true,

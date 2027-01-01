@@ -47,6 +47,8 @@ export type DebugIconMetadata = {
   lines: [string, string, string, string, string, string, string];
   /** Highlight flag for the custom note / line 2 */
   noteHighlighted: boolean;
+  /** True only when the primary home-screen icon slot itself was overwritten with debug provenance */
+  primaryIconIsDebug?: boolean;
 };
 
 export type CollectMetadataOptions = {

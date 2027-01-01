@@ -1,9 +1,10 @@
 /**
  * Expo Config Plugin：
- * 1. iOS：将品牌主题备选图标（Prism / Multitool / Deck）与构建溯源调试图标（AppIconDebug）
+ * 1. iOS：将 4 套品牌主题备选图标（Dial / Prism / Multitool / Deck）与构建溯源调试图标（AppIconDebug）
  *    写入 Images.xcassets/*.appiconset，并在 Xcode target 的 Debug/Release 配置中启用
  *    ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS 与 ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES
  *    （由 Xcode actool 自动向编译后 Info.plist 写入 alternate icon 条目，避免手工冲突）。
+ *    这样即使主图标 AppIcon 被覆盖为调试图标，AppIconDial 仍保持为独立的方案 E 干净槽位。
  * 2. Android：生成 5 套自适应图标（Dial 默认启用，Prism / Multitool / Deck / Debug），
  *    在 AndroidManifest.xml 中将 MAIN/LAUNCHER intent-filter 迁移至 5 个 <activity-alias>，
  *    同时保留 .MainActivity 上的 VIEW deep-link intent-filter，保证重复 prebuild 幂等。
@@ -25,7 +26,7 @@ const BRAND_THEMES = [
   {
     id: 'dial',
     assetBase: 'dial',
-    iosName: null,
+    iosName: 'AppIconDial',
     androidAlias: '.MainActivityAliasDial',
     androidIcon: 'ic_launcher_dial',
     defaultEnabled: true,
