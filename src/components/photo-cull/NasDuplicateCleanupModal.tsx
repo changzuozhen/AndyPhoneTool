@@ -124,6 +124,10 @@ export function NasDuplicateCleanupModal({
   const [scanLoaded, setScanLoaded] = useState(0);
   const [scanTotal, setScanTotal] = useState<number | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{
+    tone: 'accent' | 'warm' | 'success';
+    message: string;
+  } | null>(null);
   const [scanResult, setScanResult] = useState<RunDuplicateScanResult | null>(null);
   const [prefs, setPrefs] = useState<DuplicateCleanupPreferences>(() =>
     buildEmptyDuplicatePreferences(),
@@ -175,6 +179,7 @@ export function NasDuplicateCleanupModal({
     abortRef.current = { aborted: false };
     setScanning(true);
     setScanError(null);
+    setActionNotice(null);
     setScanProgressMsg('正在连接 NAS 准备扫描…');
     setScanLoaded(0);
     setScanTotal(null);
@@ -732,60 +737,157 @@ export function NasDuplicateCleanupModal({
                   {/* Tab 1: 目录差异与去重建议 */}
                   {activeTab === 'pairs' ? (
                     <View style={styles.listStack}>
-                      {analysis.folderPairSuggestions.length > 0 ? (
-                        <ScrollView
-                          horizontal
-                          showsHorizontalScrollIndicator={false}
-                          contentContainerStyle={styles.quickChipsRow}
-                        >
-                          <Pressable
-                            onPress={() =>
-                              setPrefs((prev) =>
-                                applyAllPairSuggestions(prev, analysis.folderPairSuggestions),
-                              )
-                            }
-                            style={styles.quickChipPrimary}
-                          >
-                            <Ionicons name="sparkles" size={13} color="#090D14" />
-                            <Text style={styles.quickChipPrimaryText}>全部采用建议</Text>
-                          </Pressable>
-                          <Pressable
-                            onPress={() =>
-                              setPrefs((prev) =>
-                                applyPreferredRoleCleanup(
-                                  prev,
-                                  analysis.folderPairSuggestions,
-                                  'mobile_ipad',
-                                ),
-                              )
-                            }
-                            style={styles.quickChip}
-                          >
-                            <Text style={styles.quickChipText}>优先清理 iPad 备份</Text>
-                          </Pressable>
-                          <Pressable
-                            onPress={() =>
-                              setPrefs((prev) =>
-                                applyKeepRoleProtection(
-                                  prev,
-                                  analysis.folderPairSuggestions,
-                                  'camera',
-                                ),
-                              )
-                            }
-                            style={styles.quickChip}
-                          >
-                            <Ionicons name="shield-outline" size={13} color={AppTheme.success} />
-                            <Text style={styles.quickChipText}>保护 /相机 主目录</Text>
-                          </Pressable>
-                          <Pressable
-                            onPress={() => setPrefs(buildEmptyDuplicatePreferences())}
-                            style={styles.quickChip}
-                          >
-                            <Text style={styles.quickChipText}>清空偏好</Text>
-                          </Pressable>
-                        </ScrollView>
-                      ) : (
+                      {actionNotice ? (
+                        <NoticeBanner tone={actionNotice.tone} message={actionNotice.message} />
+                      ) : null}
+                      {analysis.folderPairSuggestions.length > 0 ? (() => {
+                        const applicableExactCount = analysis.folderPairSuggestions.filter(
+                          (s) =>
+                            s.exactGroupCount > 0 &&
+                            Boolean(s.suggestedCleanFolderId && s.suggestedKeepFolderId),
+                        ).length;
+                        const hasIpadExact = analysis.folderPairSuggestions.some(
+                          (s) =>
+                            s.exactGroupCount > 0 &&
+                            ((s.folderA.role === 'mobile_ipad' && s.folderB.role !== 'mobile_ipad') ||
+                              (s.folderB.role === 'mobile_ipad' && s.folderA.role !== 'mobile_ipad')),
+                        );
+                        return (
+                          <>
+                            {applicableExactCount === 0 ? (
+                              <NoticeBanner
+                                tone="warm"
+                                icon="eye-outline"
+                                message={`当前没有可自动处理的精确重复组，以下 ${analysis.folderPairSuggestions.length} 对目录均仅含大小或分辨率差异项，请前往「待人工核对」确认后再标 1★。`}
+                                actionLabel={`查看 ${plan?.needsManual.length ?? 0} 组`}
+                                onPress={() => setActiveTab('manual')}
+                              />
+                            ) : null}
+                            <ScrollView
+                              horizontal
+                              showsHorizontalScrollIndicator={false}
+                              contentContainerStyle={styles.quickChipsRow}
+                            >
+                              <Pressable
+                                accessibilityState={{ disabled: applicableExactCount === 0 }}
+                                onPress={() => {
+                                  if (applicableExactCount === 0) {
+                                    if (Platform.OS !== 'web') {
+                                      void Haptics.notificationAsync(
+                                        Haptics.NotificationFeedbackType.Warning,
+                                      ).catch(() => {});
+                                    }
+                                    setActionNotice({
+                                      tone: 'warm',
+                                      message:
+                                        '当前无精确重复组可自动应用，请点击上方卡片或切换至「待人工核对」逐组确认。',
+                                    });
+                                    return;
+                                  }
+                                  if (Platform.OS !== 'web') {
+                                    void Haptics.selectionAsync().catch(() => {});
+                                  }
+                                  const nextPrefs = applyAllPairSuggestions(
+                                    prefs,
+                                    analysis.folderPairSuggestions,
+                                  );
+                                  setPrefs(nextPrefs);
+                                  const appliedCount = Object.values(nextPrefs.pairChoiceByKey).filter(
+                                    (c) => c && c !== 'skip',
+                                  ).length;
+                                  setActionNotice(
+                                    appliedCount > 0
+                                      ? {
+                                          tone: 'success',
+                                          message: `已应用建议（当前 ${appliedCount} 对目录已设定清理方向）`,
+                                        }
+                                      : {
+                                          tone: 'warm',
+                                          message: '目标清理目录均已被保护锁定，未自动应用。',
+                                        },
+                                  );
+                                }}
+                                style={[
+                                  styles.quickChipPrimary,
+                                  applicableExactCount === 0 && { opacity: 0.42 },
+                                ]}
+                              >
+                                <Ionicons name="sparkles" size={13} color="#090D14" />
+                                <Text style={styles.quickChipPrimaryText}>
+                                  {applicableExactCount > 0
+                                    ? `全部采用建议 (${applicableExactCount})`
+                                    : '全部采用建议'}
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                accessibilityState={{ disabled: !hasIpadExact }}
+                                onPress={() => {
+                                  if (!hasIpadExact) {
+                                    if (Platform.OS !== 'web') {
+                                      void Haptics.notificationAsync(
+                                        Haptics.NotificationFeedbackType.Warning,
+                                      ).catch(() => {});
+                                    }
+                                    setActionNotice({
+                                      tone: 'warm',
+                                      message: '当前无 iPad 备份相关的精确重复组可自动标记。',
+                                    });
+                                    return;
+                                  }
+                                  if (Platform.OS !== 'web') {
+                                    void Haptics.selectionAsync().catch(() => {});
+                                  }
+                                  setPrefs((prev) =>
+                                    applyPreferredRoleCleanup(
+                                      prev,
+                                      analysis.folderPairSuggestions,
+                                      'mobile_ipad',
+                                    ),
+                                  );
+                                  setActionNotice({
+                                    tone: 'success',
+                                    message: '已为包含 iPad 备份的精确重复组设置优先清理方向。',
+                                  });
+                                }}
+                                style={[styles.quickChip, !hasIpadExact && { opacity: 0.42 }]}
+                              >
+                                <Text style={styles.quickChipText}>优先清理 iPad 备份</Text>
+                              </Pressable>
+                              <Pressable
+                                onPress={() => {
+                                  if (Platform.OS !== 'web') {
+                                    void Haptics.selectionAsync().catch(() => {});
+                                  }
+                                  setPrefs((prev) =>
+                                    applyKeepRoleProtection(
+                                      prev,
+                                      analysis.folderPairSuggestions,
+                                      'camera',
+                                    ),
+                                  );
+                                  setActionNotice({
+                                    tone: 'accent',
+                                    message: '已锁定 /相机 主目录为保护保留状态。',
+                                  });
+                                }}
+                                style={styles.quickChip}
+                              >
+                                <Ionicons name="shield-outline" size={13} color={AppTheme.success} />
+                                <Text style={styles.quickChipText}>保护 /相机 主目录</Text>
+                              </Pressable>
+                              <Pressable
+                                onPress={() => {
+                                  setPrefs(buildEmptyDuplicatePreferences());
+                                  setActionNotice(null);
+                                }}
+                                style={styles.quickChip}
+                              >
+                                <Text style={styles.quickChipText}>清空偏好</Text>
+                              </Pressable>
+                            </ScrollView>
+                          </>
+                        );
+                      })() : (
                         <NoticeBanner
                           tone="success"
                           icon="checkmark-circle-outline"

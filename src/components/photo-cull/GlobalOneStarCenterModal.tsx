@@ -140,6 +140,7 @@ export function GlobalOneStarCenterModal({
   const [spaceTab, setSpaceTab] = useState<SpaceTab>('all');
   const [includeProtected, setIncludeProtected] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [resolvingPaths, setResolvingPaths] = useState(false);
   const [expandingStatus, setExpandingStatus] = useState<{
     done: number;
     total: number;
@@ -263,6 +264,7 @@ export function GlobalOneStarCenterModal({
     seedRawBySpaceFolderRef.current.clear();
 
     setLoading(true);
+    setResolvingPaths(false);
     setExpandingStatus(null);
     setInlineNotice(null);
     setPersonalStatus({ ...EMPTY_SPACE_STATUS, loading: true });
@@ -327,6 +329,8 @@ export function GlobalOneStarCenterModal({
 
       setAssets(merged);
       setSpaceByAssetId(nextSpaceMap);
+      // 列表主查询已返回，立即停止顶栏转圈；后续目录路径解析与副文件回查在后台轻量提示进行
+      setLoading(false);
       onSummaryUpdate?.({ groupCount: merged.length, updatedAt: Date.now() });
       if (merged.length > 0) {
         onRequestThumbs(merged.slice(0, 48));
@@ -359,6 +363,9 @@ export function GlobalOneStarCenterModal({
           .filter((id): id is number => typeof id === 'number' && id > 0),
       );
 
+      if (personalFolderIds.size > 0 || sharedFolderIds.size > 0) {
+        setResolvingPaths(true);
+      }
       const [personalPaths, sharedPaths] = await Promise.all([
         resolveNasFolderPathsMap(nasCfg, latestSid, 'personal', personalFolderIds),
         resolveNasFolderPathsMap(nasCfg, latestSid, 'shared', sharedFolderIds),
@@ -369,8 +376,7 @@ export function GlobalOneStarCenterModal({
       for (const [id, path] of personalPaths.entries()) combinedPaths.set(`personal:${id}`, path);
       for (const [id, path] of sharedPaths.entries()) combinedPaths.set(`shared:${id}`, path);
       setFolderPathBySpaceAndId(combinedPaths);
-
-      setLoading(false);
+      setResolvingPaths(false);
 
       // 后台按 folder_id 回查同词干全部成员及各自星级（最多 2 并发，每目录只拉一次）
       const folderSeeds = new Map<
@@ -444,6 +450,7 @@ export function GlobalOneStarCenterModal({
     } finally {
       if (epoch === fetchEpochRef.current) {
         setLoading(false);
+        setResolvingPaths(false);
       }
     }
   }, [
@@ -1004,7 +1011,14 @@ export function GlobalOneStarCenterModal({
                   </View>
                 ) : null}
 
-                {expandingStatus ? (
+                {resolvingPaths ? (
+                  <View style={styles.expandingRow}>
+                    <ActivityIndicator size="small" color={AppTheme.accent} />
+                    <Text style={styles.expandingText}>
+                      正在后台解析目录路径…
+                    </Text>
+                  </View>
+                ) : expandingStatus ? (
                   <View style={styles.expandingRow}>
                     <ActivityIndicator size="small" color={AppTheme.accent} />
                     <Text style={styles.expandingText}>
