@@ -20,7 +20,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-private const val MIN_FACE_AREA_RATIO = 0.0015
+private const val MIN_FACE_AREA_RATIO = 0.0005
 private const val MIN_FACE_SHORT_SIDE_PX = 28.0
 private const val BLINK_MIN_FACE_SHORT_SIDE_PX = 42.0
 private const val BLINK_MAX_ABS_YAW_DEG = 45.0
@@ -34,7 +34,7 @@ class VisionFaceDetectorModule : Module() {
       .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
       .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
       .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-      .setMinFaceSize(0.05f)
+      .setMinFaceSize(0.03f)
       .build()
     FaceDetection.getClient(options)
   }
@@ -44,7 +44,7 @@ class VisionFaceDetectorModule : Module() {
       .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
       .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
       .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-      .setMinFaceSize(0.05f)
+      .setMinFaceSize(0.03f)
       .build()
     FaceDetection.getClient(options)
   }
@@ -68,13 +68,13 @@ class VisionFaceDetectorModule : Module() {
 
       val rawTarget = fileUri?.takeIf { it.isNotBlank() } ?: localIdentifier?.takeIf { it.isNotBlank() }
       if (rawTarget == null) {
-        promise.resolve(emptyResult(assetId, 0, 0, startedAt, precision))
+        promise.resolve(emptyResult(assetId, 0, 0, startedAt, precision, failed = true))
         return@AsyncFunction
       }
 
       val bitmap = loadOrientedBitmap(rawTarget, effectiveMaxDim)
       if (bitmap == null) {
-        promise.resolve(emptyResult(assetId, 0, 0, startedAt, precision))
+        promise.resolve(emptyResult(assetId, 0, 0, startedAt, precision, failed = true))
         return@AsyncFunction
       }
 
@@ -99,7 +99,7 @@ class VisionFaceDetectorModule : Module() {
           )
         }
         .addOnFailureListener {
-          promise.resolve(emptyResult(assetId, imgW, imgH, startedAt, precision))
+          promise.resolve(emptyResult(assetId, imgW, imgH, startedAt, precision, failed = true))
         }
     }
   }
@@ -110,9 +110,10 @@ class VisionFaceDetectorModule : Module() {
     height: Int,
     startedAtNs: Long,
     precision: String = "full",
+    failed: Boolean = false,
   ): Map<String, Any> {
     val elapsedMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).toInt().coerceAtLeast(0)
-    return mapOf(
+    val result = mutableMapOf<String, Any>(
       "assetId" to assetId,
       "imageWidth" to width,
       "imageHeight" to height,
@@ -120,6 +121,10 @@ class VisionFaceDetectorModule : Module() {
       "durationMs" to elapsedMs,
       "precision" to precision,
     )
+    if (failed) {
+      result["failed"] = true
+    }
+    return result
   }
 
   private fun openStream(rawUri: String): InputStream? {

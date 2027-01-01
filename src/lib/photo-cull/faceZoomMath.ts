@@ -4,7 +4,7 @@
  */
 import type { DetectedFace, NormalizedRect } from './types';
 
-export const FACE_MIN_AREA_RATIO = 0.0015;
+export const FACE_MIN_AREA_RATIO = 0.0005;
 export const FACE_MIN_SHORT_SIDE_PX = 28;
 export const BLINK_MIN_FACE_SHORT_SIDE_PX = 42;
 export const BLINK_MAX_ABS_YAW_DEG = 45;

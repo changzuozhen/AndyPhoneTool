@@ -104,6 +104,11 @@ import {
 import { loadDemoAssets, getDemoFaceDetectionResult } from '../src/lib/photo-cull/demoProvider.ts';
 import { FaceDetectionLruQueue } from '../src/lib/photo-cull/faceDetectionQueue.ts';
 import {
+  FACE_INDEX_SCHEMA_VERSION,
+  parseAndPrunePersistedFaceIndex,
+  sanitizeFaceResultForPersistence,
+} from '../src/lib/photo-cull/faceIndexPolicy.ts';
+import {
   ANDROID_OPEN_PROB_BLINK_THRESHOLD,
   computeDeRotatedEyeAspectRatio,
   computeFaceFocusTransform,
@@ -2251,13 +2256,13 @@ test('PhotoCull P5a-①..④: Vision 坐标翻转、从左到右排序、自适�
   assert.ok(Math.abs(flippedEye.x - 0.42) < 1e-6);
   assert.ok(Math.abs(flippedEye.y - 0.28) < 1e-6);
 
-  // ② 噪点过滤（<0.15% 面积或短边 <28px）与严格从左到右排序（|Δx|<0.04 按 centerY 破平局）
+  // ② 噪点过滤（<0.05% 面积或短边 <28px）与严格从左到右排序（|Δx|<0.04 按 centerY 破平局）
   const sortedFaces = normalizeAndSortDetectedFaces(
     [
-      // 远景路人噪点（面积 < 0.0015）
+      // 远景路人噪点（面积 0.0004 < 0.0005 且短边 20px < 28px）
       {
-        box: { x: 0.1, y: 0.1, width: 0.03, height: 0.03 },
-        center: { x: 0.115, y: 0.115 },
+        box: { x: 0.1, y: 0.1, width: 0.02, height: 0.02 },
+        center: { x: 0.11, y: 0.11 },
         blinkSuspected: false,
         confidence: 0.9,
       },
@@ -2298,6 +2303,31 @@ test('PhotoCull P5a-①..④: Vision 坐标翻转、从左到右排序、自适�
     sortedFaces.map((f) => `${f.index}:${f.center.x}:${f.center.y}`),
     ['1:0.18:0.33', '2:0.44:0.26', '3:0.45:0.63', '4:0.8:0.31'],
   );
+
+  // ②b 全身照小脸保留（853×1280，area ≈ 0.00099，shortSide ≈ 32.9px）与微小噪点拦截（area ≈ 0.0003，shortSide ≈ 16px）
+  const portraitFaces = normalizeAndSortDetectedFaces(
+    [
+      {
+        // 853 * 0.03857 ≈ 32.9px, 1280 * 0.0257 ≈ 32.9px, area ≈ 0.00099
+        box: { x: 0.533, y: 0.413, width: 0.03857, height: 0.0257 },
+        center: { x: 0.5523, y: 0.42585 },
+        blinkSuspected: false,
+        confidence: 0.72,
+      },
+      {
+        // 853 * 0.01876 ≈ 16px, 1280 * 0.016 ≈ 20.5px, area ≈ 0.00030
+        box: { x: 0.1, y: 0.1, width: 0.01876, height: 0.016 },
+        center: { x: 0.109, y: 0.108 },
+        blinkSuspected: false,
+        confidence: 0.5,
+      },
+    ],
+    853,
+    1280,
+  );
+  assert.equal(portraitFaces.length, 1);
+  assert.equal(portraitFaces[0]?.index, 1);
+  assert.ok(Math.abs((portraitFaces[0]?.center.x ?? 0) - 0.5523) < 1e-4);
 
   // ③ 自适应眼部聚焦变换（[2.0x, 4.8x] 且经贴边钳制绝不露黑底）
   const edgeFace: DetectedFace = {
@@ -3130,4 +3160,62 @@ test('PhotoCull P6: 断点续审书签隔离/三级定位、最近范围置顶�
     }).faceTrackLocked,
     true,
   );
+});
+
+test('faceIndexPolicy rejects failed or zero-dimension results and discards stale v1 cache', () => {
+  assert.equal(FACE_INDEX_SCHEMA_VERSION, 2);
+
+  assert.equal(
+    sanitizeFaceResultForPersistence(
+      { assetId: 'syno:1', imageWidth: 0, imageHeight: 1280, faces: [], durationMs: 12, precision: 'full' },
+      '1:853x1280:100',
+      1000,
+    ),
+    null,
+  );
+  assert.equal(
+    sanitizeFaceResultForPersistence(
+      { assetId: 'syno:2', imageWidth: 853, imageHeight: 0, faces: [], durationMs: 12, precision: 'full' },
+      '1:853x1280:100',
+      1000,
+    ),
+    null,
+  );
+  assert.equal(
+    sanitizeFaceResultForPersistence(
+      {
+        assetId: 'syno:3',
+        imageWidth: 853,
+        imageHeight: 1280,
+        faces: [],
+        durationMs: 12,
+        precision: 'full',
+        failed: true,
+      },
+      '1:853x1280:100',
+      1000,
+    ),
+    null,
+  );
+
+  const staleV1Payload = JSON.stringify({
+    version: 1,
+    updatedAt: 1000,
+    entries: {
+      'syno:stale': {
+        assetId: 'syno:stale',
+        fingerprint: '1:853x1280:100',
+        imageWidth: 853,
+        imageHeight: 1280,
+        faces: [],
+        durationMs: 18,
+        updatedAt: 1000,
+      },
+    },
+  });
+  assert.deepEqual(parseAndPrunePersistedFaceIndex(staleV1Payload, { nowMs: 2000 }), {
+    entries: {},
+    corrupt: true,
+    prunedCount: 0,
+  });
 });

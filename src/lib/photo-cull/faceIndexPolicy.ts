@@ -7,7 +7,7 @@ import type { DetectedFace, FaceDetectionResult } from './types';
 
 export const FACE_DETECT_CACHE_DIR_NAME = 'face-detect-cache';
 export const FACE_DETECT_CACHE_FILE_NAME = 'face-index-v1.json';
-export const FACE_INDEX_SCHEMA_VERSION = 1;
+export const FACE_INDEX_SCHEMA_VERSION = 2;
 export const FACE_INDEX_MAX_ENTRIES = 2000;
 export const FACE_INDEX_MAX_BYTES = Math.round(1.5 * 1024 * 1024);
 export const FACE_INDEX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -190,9 +190,17 @@ export function sanitizeFaceResultForPersistence(
   nowMs = Date.now(),
 ): PersistedFaceIndexEntry | null {
   if (result.precision === 'coarse') return null;
+  if (result.failed === true) return null;
   const assetId = typeof result.assetId === 'string' ? result.assetId.trim() : '';
   if (!assetId || assetId.startsWith('demo-')) return null;
-  if (!isFiniteNumber(result.imageWidth) || !isFiniteNumber(result.imageHeight)) return null;
+  if (
+    !isFiniteNumber(result.imageWidth) ||
+    !isFiniteNumber(result.imageHeight) ||
+    result.imageWidth <= 0 ||
+    result.imageHeight <= 0
+  ) {
+    return null;
+  }
   if (!Array.isArray(result.faces)) return null;
 
   const faces: DetectedFace[] = [];

@@ -6,7 +6,7 @@ import Photos
 import UIKit
 import Vision
 
-private let kMinFaceAreaRatio: Double = 0.0015
+private let kMinFaceAreaRatio: Double = 0.0005
 private let kMinFaceShortSidePx: Double = 28.0
 private let kBlinkMinFaceShortSidePx: Double = 42.0
 private let kBlinkMaxAbsYawDeg: Double = 45.0
@@ -264,6 +264,7 @@ public final class VisionFaceDetectorModule: Module {
             "faces": [],
             "durationMs": max(0, elapsedMs),
             "precision": precision,
+            "failed": true,
           ])
           return
         }
@@ -294,6 +295,7 @@ public final class VisionFaceDetectorModule: Module {
             "faces": [],
             "durationMs": max(0, elapsedMs),
             "precision": precision,
+            "failed": true,
           ])
           return
         }

@@ -47,6 +47,8 @@ const safeVisionFaceDetector = {
         imageHeight,
         faces: normalizeAndSortDetectedFaces(raw.faces, imageWidth, imageHeight),
         durationMs: Number(raw.durationMs) || 0,
+        precision: raw.precision,
+        failed: raw.failed === true ? true : undefined,
       };
     } catch {
       return null;
