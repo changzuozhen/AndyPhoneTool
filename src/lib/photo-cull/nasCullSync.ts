@@ -527,6 +527,9 @@ export function sanitizeCameraPresetForSync(raw: unknown): SyncableCameraPreset 
   const updatedAt = toOptionalFiniteNonNegInt(p.updatedAt);
   const deletedAt = toOptionalFiniteNonNegInt(p.deletedAt);
 
+  const cleanTimeAnchorId =
+    typeof p.timeAnchorId === 'string' && p.timeAnchorId.trim() ? p.timeAnchorId.trim() : null;
+
   return {
     id: p.id.trim(),
     name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : normalizedPath,
@@ -536,6 +539,7 @@ export function sanitizeCameraPresetForSync(raw: unknown): SyncableCameraPreset 
     defaultFilter:
       p.defaultFilter && VALID_NAS_FILTERS.has(p.defaultFilter) ? p.defaultFilter : 'unrated',
     starOnlyGuard: Boolean(p.starOnlyGuard),
+    ...(cleanTimeAnchorId ? { timeAnchorId: cleanTimeAnchorId } : {}),
     ...(p.pinned ? { pinned: true } : {}),
     ...(updatedAt !== undefined ? { updatedAt } : {}),
     ...(deletedAt !== undefined ? { deletedAt } : {}),

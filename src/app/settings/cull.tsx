@@ -1,9 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { DeckHudBlueprintPreview } from '@/components/photo-cull/DeckHudBlueprintPreview';
+import { TimeAnchorModal } from '@/components/photo-cull/TimeAnchorModal';
 import { SectionHeader } from '@/components/SectionHeader';
 import {
   SettingsSubPageShell,
@@ -12,7 +13,25 @@ import {
   settingsSharedStyles as styles,
   useSettingsFeedback,
 } from '@/components/settings/SettingsSectionPrimitives';
-import { AppTheme } from '@/constants/theme';
+import { AppTheme, Primitives } from '@/constants/theme';
+import {
+  DEFAULT_TIME_ANCHOR_CONFIG,
+  TIME_ANCHOR_OVER_YEAR_LABELS,
+  computeCalendarElapsed,
+  deleteTimeAnchor,
+  formatAnchorDateTimeDisplay,
+  formatTimeAnchorDetail,
+  upsertTimeAnchor,
+  type TimeAnchor,
+  type TimeAnchorConfig,
+  type TimeAnchorOverYearMode,
+} from '@/lib/photo-cull/timeAnchorModel';
+import {
+  loadTimeAnchorConfig,
+  patchTimeAnchorConfig,
+  saveTimeAnchorConfig,
+  subscribeTimeAnchorConfig,
+} from '@/lib/settings/timeAnchorStorage';
 import {
   DECK_FILMSTRIP_LANDSCAPE_LABELS,
   DECK_FILMSTRIP_ORIENTATION_LABELS,
@@ -139,6 +158,13 @@ export default function SettingsCullScreen() {
   );
   const deckDisplayRef = useRef<DeckDisplayConfig>(DEFAULT_DECK_DISPLAY_CONFIG);
   const [deckDisplayExpanded, setDeckDisplayExpanded] = useState(false);
+  const [timeAnchorConfig, setTimeAnchorConfig] = useState<TimeAnchorConfig>(
+    DEFAULT_TIME_ANCHOR_CONFIG,
+  );
+  const [anchorModalState, setAnchorModalState] = useState<{
+    open: boolean;
+    editing: TimeAnchor | null;
+  }>({ open: false, editing: null });
 
   const applyDeckDisplayState = useCallback((next: DeckDisplayConfig) => {
     deckDisplayRef.current = next;
@@ -146,13 +172,15 @@ export default function SettingsCullScreen() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [cullUi, nextDeckDisplay] = await Promise.all([
+    const [cullUi, nextDeckDisplay, nextAnchorCfg] = await Promise.all([
       loadGlobalPhotoCullUiPrefs().catch(() => null),
       loadDeckDisplayConfig().catch(() => null),
+      loadTimeAnchorConfig().catch(() => null),
     ]);
     if (!isMountedRef.current) return;
     if (cullUi) setPhotoCullUi(cullUi);
     if (nextDeckDisplay) applyDeckDisplayState(nextDeckDisplay);
+    if (nextAnchorCfg) setTimeAnchorConfig(nextAnchorCfg);
   }, [applyDeckDisplayState, isMountedRef]);
 
   useEffect(() => {
@@ -162,9 +190,13 @@ export default function SettingsCullScreen() {
     const unsubDeck = subscribeDeckDisplayConfig((next) => {
       if (isMountedRef.current) applyDeckDisplayState(next);
     });
+    const unsubAnchors = subscribeTimeAnchorConfig((next) => {
+      if (isMountedRef.current) setTimeAnchorConfig(next);
+    });
     return () => {
       unsubCull();
       unsubDeck();
+      unsubAnchors();
     };
   }, [applyDeckDisplayState, isMountedRef]);
 
@@ -262,6 +294,58 @@ export default function SettingsCullScreen() {
     }
     showBanner('success', '已重置手势与验脸引导，下次进入相册整理时将重新展示');
   }, [haptic, isMountedRef, showBanner]);
+
+  const handleSaveTimeAnchor = useCallback(
+    async (draft: Omit<TimeAnchor, 'id' | 'updatedAt'> & { id?: string }) => {
+      try {
+        const { config: next } = upsertTimeAnchor(timeAnchorConfig, draft);
+        const saved = await saveTimeAnchorConfig(next);
+        if (isMountedRef.current) {
+          setTimeAnchorConfig(saved);
+          setAnchorModalState({ open: false, editing: null });
+        }
+        showBanner('success', draft.id ? '已更新时间基准' : '已添加时间基准');
+      } catch {
+        showBanner('danger', '保存时间基准失败');
+      }
+    },
+    [isMountedRef, showBanner, timeAnchorConfig],
+  );
+
+  const handleDeleteTimeAnchor = useCallback(
+    async (anchorId: string) => {
+      try {
+        const next = deleteTimeAnchor(timeAnchorConfig, anchorId);
+        const saved = await saveTimeAnchorConfig(next);
+        if (isMountedRef.current) {
+          setTimeAnchorConfig(saved);
+          setAnchorModalState({ open: false, editing: null });
+        }
+        showBanner('success', '已删除时间基准');
+      } catch {
+        showBanner('danger', '删除时间基准失败');
+      }
+    },
+    [isMountedRef, showBanner, timeAnchorConfig],
+  );
+
+  const handleChangeOverYearMode = useCallback(
+    async (overYearMode: TimeAnchorOverYearMode) => {
+      haptic('selection');
+      setTimeAnchorConfig((prev) => ({ ...prev, overYearMode }));
+      try {
+        const saved = await patchTimeAnchorConfig({ overYearMode });
+        if (isMountedRef.current) setTimeAnchorConfig(saved);
+        showBanner(
+          'success',
+          `满 1 岁后格式已切换为「${TIME_ANCHOR_OVER_YEAR_LABELS[overYearMode]}」`,
+        );
+      } catch {
+        showBanner('danger', '保存显示格式失败');
+      }
+    },
+    [haptic, isMountedRef, showBanner],
+  );
 
   return (
     <SettingsSubPageShell
@@ -931,6 +1015,185 @@ export default function SettingsCullScreen() {
           </Pressable>
         </View>
       </View>
+
+      <View style={styles.section}>
+        <SectionHeader title="时间基准（宝宝月龄 / 纪念日）" />
+        <View style={styles.card}>
+          <Text style={styles.metaCaption}>
+            在相机评审预设中绑定基准后，进入对应目录会在审片台底栏行首与横屏左卡自动显示相对月/天/时；所有数据仅保存在本机。
+          </Text>
+
+          <View style={styles.optionGroup}>
+            <Text style={styles.subLabel}>满 1 岁后显示格式</Text>
+            <View style={styles.pillRow}>
+              {(
+                [
+                  {
+                    value: 'years_months_days',
+                    label: TIME_ANCHOR_OVER_YEAR_LABELS.years_months_days,
+                    hint: '如 1岁2月 12天',
+                  },
+                  {
+                    value: 'total_months_days',
+                    label: TIME_ANCHOR_OVER_YEAR_LABELS.total_months_days,
+                    hint: '如 14月12天 5时',
+                  },
+                ] as const
+              ).map((item) => {
+                const active = timeAnchorConfig.overYearMode === item.value;
+                return (
+                  <Pressable
+                    key={item.value}
+                    style={({ pressed }) => [
+                      styles.wideOptionPill,
+                      active && styles.optionPillActive,
+                      pressed && styles.pressed,
+                    ]}
+                    onPress={() => void handleChangeOverYearMode(item.value)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text
+                      style={[
+                        styles.optionPillText,
+                        active && styles.optionPillTextActive,
+                      ]}
+                    >
+                      {item.label}
+                    </Text>
+                    <Text style={styles.optionPillHint}>{item.hint}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={styles.divider} />
+
+          {timeAnchorConfig.anchors.length > 0 ? (
+            <View style={anchorStyles.list}>
+              {timeAnchorConfig.anchors.map((anchor) => {
+                const dateMeta = formatAnchorDateTimeDisplay(anchor);
+                const elapsed = computeCalendarElapsed(Date.now(), anchor);
+                const summary = elapsed
+                  ? formatTimeAnchorDetail(elapsed, anchor, timeAnchorConfig.overYearMode).headline
+                  : dateMeta.fullDisplay;
+                return (
+                  <Pressable
+                    key={anchor.id}
+                    onPress={() => {
+                      haptic('selection');
+                      setAnchorModalState({ open: true, editing: anchor });
+                    }}
+                    style={({ pressed }) => [anchorStyles.row, pressed && styles.pressed]}
+                  >
+                    <View style={anchorStyles.emojiBox}>
+                      <Text style={anchorStyles.emojiText}>{anchor.emoji}</Text>
+                    </View>
+                    <View style={anchorStyles.textCol}>
+                      <Text style={anchorStyles.title} numberOfLines={1}>
+                        {anchor.label}
+                      </Text>
+                      <Text style={anchorStyles.sub} numberOfLines={1}>
+                        {dateMeta.fullDisplay}
+                      </Text>
+                      <Text style={anchorStyles.live} numberOfLines={1}>
+                        此刻 · {summary}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : (
+            <Text style={anchorStyles.emptyHint}>
+              暂无时间基准。点击下方按钮添加（例如宝宝出生时间、领养日或纪念日）。
+            </Text>
+          )}
+
+          <Pressable
+            style={({ pressed }) => [styles.secondaryBtn, anchorStyles.addBtn, pressed && styles.pressed]}
+            onPress={() => {
+              haptic('selection');
+              setAnchorModalState({ open: true, editing: null });
+            }}
+          >
+            <Ionicons name="add-circle-outline" size={17} color={AppTheme.accentWarm} />
+            <Text style={[styles.secondaryBtnText, { color: AppTheme.accentWarm }]}>
+              添加时间基准
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      <TimeAnchorModal
+        visible={anchorModalState.open}
+        editingAnchor={anchorModalState.editing}
+        overYearMode={timeAnchorConfig.overYearMode}
+        onSave={(draft) => void handleSaveTimeAnchor(draft)}
+        onDelete={(id) => void handleDeleteTimeAnchor(id)}
+        onClose={() => setAnchorModalState({ open: false, editing: null })}
+      />
     </SettingsSubPageShell>
   );
 }
+
+const anchorStyles = StyleSheet.create({
+  list: {
+    gap: 8,
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 10,
+    borderRadius: 12,
+    backgroundColor: AppTheme.background,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: AppTheme.border,
+  },
+  emojiBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: Primitives.amber.softBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Primitives.amber.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emojiText: {
+    fontSize: 18,
+  },
+  textCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  title: {
+    color: AppTheme.textPrimary,
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  sub: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  live: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  emptyHint: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  addBtn: {
+    borderColor: Primitives.amber.border,
+    backgroundColor: Primitives.amber.softBg,
+  },
+});

@@ -88,6 +88,7 @@ import {
   PinnedExifHudStrip,
 } from '@/components/photo-cull/PhotoInfoOverlay';
 import { QuickTagDock } from '@/components/photo-cull/QuickTagDock';
+import { TimeAnchorBadge } from '@/components/photo-cull/TimeAnchorBadge';
 import {
   SwipeDeckCard,
   type LockedViewportSnapshot,
@@ -245,6 +246,18 @@ import {
   type DeckDisplayConfig,
   type DeckLayoutPresetId,
 } from '@/lib/photo-cull/deckDisplayModel';
+import {
+  DEFAULT_TIME_ANCHOR_CONFIG,
+  computeCalendarElapsed,
+  resolveEffectiveTimeAnchor,
+  type TimeAnchorConfig,
+  type TimeAnchorOverYearMode,
+} from '@/lib/photo-cull/timeAnchorModel';
+import {
+  loadTimeAnchorConfig,
+  patchTimeAnchorConfig,
+  subscribeTimeAnchorConfig,
+} from '@/lib/settings/timeAnchorStorage';
 import {
   loadDeckDisplayConfig,
   loadGlobalPhotoCullUiPrefs,
@@ -586,6 +599,9 @@ export default function PhotoCullScreen() {
   const [cameraPresets, setCameraPresets] = useState<CameraReviewPreset[]>([]);
   const [cameraPresetTombstones, setCameraPresetTombstones] = useState<CameraReviewPreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [timeAnchorConfig, setTimeAnchorConfig] = useState<TimeAnchorConfig>(
+    DEFAULT_TIME_ANCHOR_CONFIG,
+  );
   const [nasSpace, setNasSpace] = useState<SynologyPhotosSpace>('shared');
   const [nasBrowseMode, setNasBrowseMode] = useState<NasBrowseMode>('timeline');
   const [nasSelectedFolder, setNasSelectedFolder] = useState<{ id?: number; path: string } | null>(
@@ -1018,6 +1034,12 @@ export default function PhotoCullScreen() {
         setPinnedExifHud(cfg.showExifHud);
       })
       .catch(() => {});
+    void loadTimeAnchorConfig()
+      .then((cfg) => {
+        if (!mounted) return;
+        setTimeAnchorConfig(cfg);
+      })
+      .catch(() => {});
     return () => {
       mounted = false;
       unsubPolicy();
@@ -1091,6 +1113,9 @@ export default function PhotoCullScreen() {
     const unsubCapsules = subscribePhotoCullCapsules((incoming) => {
       setLocalCapsules(incoming);
     });
+    const unsubTimeAnchors = subscribeTimeAnchorConfig((incoming) => {
+      setTimeAnchorConfig(incoming);
+    });
     const unsubNasAuth = subscribeNasAuthChanges(() => {
       void getStoredSid('Foto')
         .then((nextSid) => {
@@ -1122,6 +1147,7 @@ export default function PhotoCullScreen() {
       unsubUiPrefs();
       unsubDeckDisplay();
       unsubCapsules();
+      unsubTimeAnchors();
       unsubNasAuth();
     };
   }, [applyGlobalUiPrefsIfChanged]);
@@ -1144,6 +1170,11 @@ export default function PhotoCullScreen() {
               pinnedExifHudRef.current = cfg.showExifHud;
               setPinnedExifHud(cfg.showExifHud);
             }
+          })
+          .catch(() => {});
+        void loadTimeAnchorConfig()
+          .then((cfg) => {
+            setTimeAnchorConfig(cfg);
           })
           .catch(() => {});
       }
@@ -1339,6 +1370,31 @@ export default function PhotoCullScreen() {
   );
   const activePresetRef = useRef(activePreset);
   activePresetRef.current = activePreset;
+  const activeTimeAnchor = useMemo(
+    () => resolveEffectiveTimeAnchor(timeAnchorConfig, activePreset?.timeAnchorId),
+    [activePreset?.timeAnchorId, timeAnchorConfig],
+  );
+  const presetTimeAnchorLabel = useMemo(() => {
+    if (!activePreset?.timeAnchorId) return null;
+    const found = timeAnchorConfig.anchors.find((a) => a.id === activePreset.timeAnchorId);
+    return found ? `${found.emoji} ${found.label}` : null;
+  }, [activePreset?.timeAnchorId, timeAnchorConfig.anchors]);
+  const timeAnchorConfigRef = useRef<TimeAnchorConfig>(timeAnchorConfig);
+  timeAnchorConfigRef.current = timeAnchorConfig;
+  const handleToggleTimeAnchorDisplayMode = useCallback(() => {
+    const nextMode: TimeAnchorConfig['displayMode'] =
+      timeAnchorConfigRef.current.displayMode === 'compact' ? 'cumulative' : 'compact';
+    setTimeAnchorConfig((prev) => ({ ...prev, displayMode: nextMode }));
+    void patchTimeAnchorConfig({ displayMode: nextMode }).catch(() => {});
+  }, []);
+  const handleChangeTimeAnchorOverride = useCallback((overrideId: string | null) => {
+    setTimeAnchorConfig((prev) => ({ ...prev, activeAnchorIdOverride: overrideId }));
+    void patchTimeAnchorConfig({ activeAnchorIdOverride: overrideId }).catch(() => {});
+  }, []);
+  const handleChangeTimeAnchorOverYearMode = useCallback((overYearMode: TimeAnchorOverYearMode) => {
+    setTimeAnchorConfig((prev) => ({ ...prev, overYearMode }));
+    void patchTimeAnchorConfig({ overYearMode }).catch(() => {});
+  }, []);
   const nasBrowseModeRef = useRef(nasBrowseMode);
   nasBrowseModeRef.current = nasBrowseMode;
   const nasSelectedFolderRef = useRef(nasSelectedFolder);
@@ -7118,6 +7174,8 @@ export default function PhotoCullScreen() {
       loading={photoInfoLoading}
       hudPinned={pinnedExifHud}
       onToggleHudPin={handleTogglePinnedExifHud}
+      timeAnchor={activeTimeAnchor}
+      timeAnchorOverYearMode={timeAnchorConfig.overYearMode}
       onClose={handleClosePhotoInfo}
     />
   );
@@ -8572,6 +8630,10 @@ export default function PhotoCullScreen() {
               : undefined
           }
           onOpenGestureGuide={handleOpenGestureGuideFromSheet}
+          timeAnchorConfig={timeAnchorConfig}
+          presetTimeAnchorLabel={presetTimeAnchorLabel}
+          onChangeTimeAnchorOverride={handleChangeTimeAnchorOverride}
+          onChangeTimeAnchorOverYearMode={handleChangeTimeAnchorOverYearMode}
           isNasMode={isNasMode}
         />
 
@@ -8858,6 +8920,15 @@ export default function PhotoCullScreen() {
           ? `${currentAsset.groupStem} · ${formatAssetMetaLine(currentAsset)}`
           : formatAssetMetaLine(currentAsset)
         : '';
+      const currentTimeAnchorElapsed =
+        currentAsset && activeTimeAnchor
+          ? computeCalendarElapsed(
+              activePhotoMetadata?.assetId === currentAsset.id
+                ? activePhotoMetadata.captureTime.timestampMs || currentAsset.createdAt
+                : currentAsset.createdAt,
+              activeTimeAnchor,
+            )
+          : null;
 
       const compactRowShowsUndo =
         Boolean(lastHistoryEntry) &&
@@ -9636,6 +9707,16 @@ export default function PhotoCullScreen() {
                   animateStyle
                   style={styles.floatingLeftMetaCardGlass}
                 >
+                  {activeTimeAnchor && currentTimeAnchorElapsed ? (
+                    <TimeAnchorBadge
+                      anchor={activeTimeAnchor}
+                      elapsed={currentTimeAnchorElapsed}
+                      overYearMode={timeAnchorConfig.overYearMode}
+                      displayMode={timeAnchorConfig.displayMode}
+                      variant="card"
+                      onToggleDisplayMode={handleToggleTimeAnchorDisplayMode}
+                    />
+                  ) : null}
                   <Pressable
                     onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
                     accessibilityRole="button"
@@ -9692,9 +9773,8 @@ export default function PhotoCullScreen() {
                     bottom:
                       insets.bottom +
                       (showLeftMetaCard
-                        ? adaptiveLayout.showExifInLeftRail
-                          ? 136
-                          : 112
+                        ? (adaptiveLayout.showExifInLeftRail ? 136 : 112) +
+                          (currentTimeAnchorElapsed ? 38 : 0)
                         : showHorizontalFilmstrip
                           ? 78
                           : 8),
@@ -9974,6 +10054,16 @@ export default function PhotoCullScreen() {
                     {showBottomCompactRow && (
                       <View pointerEvents="box-none" style={styles.floatingCompactRow}>
                         {showCollapsedFilmstripChip && renderCollapsedFilmstripPill()}
+                        {showCompactMetaChip && activeTimeAnchor && currentTimeAnchorElapsed ? (
+                          <TimeAnchorBadge
+                            anchor={activeTimeAnchor}
+                            elapsed={currentTimeAnchorElapsed}
+                            overYearMode={timeAnchorConfig.overYearMode}
+                            displayMode={timeAnchorConfig.displayMode}
+                            variant="compact"
+                            onToggleDisplayMode={handleToggleTimeAnchorDisplayMode}
+                          />
+                        ) : null}
                         {showCompactMetaChip && renderCompactMetaChip()}
                         {compactRowShowsUndo && renderCompactUndoChip()}
                       </View>
@@ -9987,6 +10077,16 @@ export default function PhotoCullScreen() {
                         style={styles.floatingMetaFullGlass}
                       >
                         <View style={styles.floatingMetaFullRow}>
+                          {activeTimeAnchor && currentTimeAnchorElapsed ? (
+                            <TimeAnchorBadge
+                              anchor={activeTimeAnchor}
+                              elapsed={currentTimeAnchorElapsed}
+                              overYearMode={timeAnchorConfig.overYearMode}
+                              displayMode={timeAnchorConfig.displayMode}
+                              variant="default"
+                              onToggleDisplayMode={handleToggleTimeAnchorDisplayMode}
+                            />
+                          ) : null}
                           <Pressable
                             onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
                             hitSlop={4}
@@ -11398,6 +11498,27 @@ export default function PhotoCullScreen() {
         {/* 固定 42pt 画布状态底栏（StageFooterBar）：左侧元数据 + 右侧 >=46pt 防误触撤回胶囊 */}
         {currentAsset && deckDisplay.showMetaFooter && (
           <View style={styles.stageFooterBar}>
+            {activeTimeAnchor
+              ? (() => {
+                  const dockedElapsed = computeCalendarElapsed(
+                    activePhotoMetadata?.assetId === currentAsset.id
+                      ? activePhotoMetadata.captureTime.timestampMs || currentAsset.createdAt
+                      : currentAsset.createdAt,
+                    activeTimeAnchor,
+                  );
+                  if (!dockedElapsed) return null;
+                  return (
+                    <TimeAnchorBadge
+                      anchor={activeTimeAnchor}
+                      elapsed={dockedElapsed}
+                      overYearMode={timeAnchorConfig.overYearMode}
+                      displayMode={timeAnchorConfig.displayMode}
+                      variant="default"
+                      onToggleDisplayMode={handleToggleTimeAnchorDisplayMode}
+                    />
+                  );
+                })()
+              : null}
             <Pressable
               onPress={() => handleOpenPhotoInfoFromDeck(currentAsset)}
               hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
@@ -11964,6 +12085,10 @@ export default function PhotoCullScreen() {
               : undefined
           }
           onOpenGestureGuide={handleOpenGestureGuideFromSheet}
+          timeAnchorConfig={timeAnchorConfig}
+          presetTimeAnchorLabel={presetTimeAnchorLabel}
+          onChangeTimeAnchorOverride={handleChangeTimeAnchorOverride}
+          onChangeTimeAnchorOverYearMode={handleChangeTimeAnchorOverYearMode}
           isNasMode={isNasMode}
         />
 
@@ -13223,6 +13348,14 @@ export default function PhotoCullScreen() {
                               {preset.space === 'shared' ? '共享' : '个人'} · {preset.folderPath}
                               {preset.enableStemGrouping ? ' · 成组' : ''}
                               {preset.starOnlyGuard ? ' · 仅标星保护' : ''}
+                              {preset.timeAnchorId
+                                ? (() => {
+                                    const bound = timeAnchorConfig.anchors.find(
+                                      (a) => a.id === preset.timeAnchorId,
+                                    );
+                                    return bound ? ` · ${bound.emoji}${bound.label}` : '';
+                                  })()
+                                : ''}
                             </Text>
                           </View>
                         </Pressable>
@@ -14338,6 +14471,7 @@ export default function PhotoCullScreen() {
         visible={presetModalState.open}
         editingPreset={presetModalState.editing}
         initialDraft={presetModalState.initialDraft}
+        timeAnchors={timeAnchorConfig.anchors}
         onSave={handleSavePreset}
         onDelete={handleDeletePreset}
         onOpenFolderTree={(targetSpace) => {

@@ -30,6 +30,7 @@ import type {
   NasRatingFilter,
   SynologyPhotosSpace,
 } from '@/lib/photo-cull/types';
+import type { TimeAnchor } from '@/lib/photo-cull/timeAnchorModel';
 
 const PRESET_ACCESSORY_IDS = {
   name: 'photo-cull-preset-name-kb',
@@ -47,6 +48,7 @@ interface Props {
   onSave: (draft: Omit<CameraReviewPreset, 'id'> & { id?: string }) => void;
   onDelete?: (presetId: string) => void;
   onOpenFolderTree?: (currentSpace: SynologyPhotosSpace) => void;
+  timeAnchors?: readonly TimeAnchor[];
   onClose: () => void;
 }
 
@@ -57,6 +59,7 @@ export function CameraPresetModal({
   onSave,
   onDelete,
   onOpenFolderTree,
+  timeAnchors = [],
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
@@ -66,6 +69,7 @@ export function CameraPresetModal({
   const [enableStemGrouping, setEnableStemGrouping] = useState(true);
   const [defaultFilter, setDefaultFilter] = useState<NasRatingFilter>('unrated');
   const [starOnlyGuard, setStarOnlyGuard] = useState(true);
+  const [timeAnchorId, setTimeAnchorId] = useState<string | null>(null);
   const [pinned, setPinned] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -83,6 +87,7 @@ export function CameraPresetModal({
       setEnableStemGrouping(editingPreset.enableStemGrouping);
       setDefaultFilter(editingPreset.defaultFilter);
       setStarOnlyGuard(editingPreset.starOnlyGuard);
+      setTimeAnchorId(editingPreset.timeAnchorId ?? null);
       setPinned(Boolean(editingPreset.pinned));
     } else {
       setName(initialDraft?.name ?? '微单收件箱');
@@ -91,6 +96,7 @@ export function CameraPresetModal({
       setEnableStemGrouping(true);
       setDefaultFilter('unrated');
       setStarOnlyGuard(true);
+      setTimeAnchorId(null);
       setPinned(false);
     }
   }, [editingPreset, initialDraft, visible]);
@@ -116,6 +122,7 @@ export function CameraPresetModal({
       enableStemGrouping,
       defaultFilter,
       starOnlyGuard,
+      timeAnchorId: timeAnchorId ?? null,
       pinned,
     });
   };
@@ -271,6 +278,48 @@ export function CameraPresetModal({
                   </View>
                 </View>
 
+                <View style={styles.fieldGroup}>
+                  <Text style={styles.label}>关联时间基准（自动显示月龄 / 纪念日）</Text>
+                  {timeAnchors.length > 0 ? (
+                    <View style={styles.anchorWrap}>
+                      <Pressable
+                        onPress={() => setTimeAnchorId(null)}
+                        style={[styles.anchorChip, !timeAnchorId && styles.anchorChipActive]}
+                      >
+                        <Text
+                          style={[
+                            styles.anchorChipText,
+                            !timeAnchorId && styles.anchorChipTextActive,
+                          ]}
+                        >
+                          不绑定
+                        </Text>
+                      </Pressable>
+                      {timeAnchors.map((anchor) => {
+                        const active = timeAnchorId === anchor.id;
+                        return (
+                          <Pressable
+                            key={anchor.id}
+                            onPress={() => setTimeAnchorId(anchor.id)}
+                            style={[styles.anchorChip, active && styles.anchorChipActive]}
+                          >
+                            <Text
+                              style={[styles.anchorChipText, active && styles.anchorChipTextActive]}
+                              numberOfLines={1}
+                            >
+                              {anchor.emoji} {anchor.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : (
+                    <Text style={styles.anchorHint}>
+                      暂无时间基准，可在「设置 → 相册与审片」中添加后回到此处绑定。
+                    </Text>
+                  )}
+                </View>
+
                 <View style={styles.switchBox}>
                   <View style={styles.switchRow}>
                     <View style={styles.switchTextCol}>
@@ -415,6 +464,27 @@ const styles = StyleSheet.create({
   },
   segBtnActive: { backgroundColor: AppTheme.accentWarm, borderColor: AppTheme.accentWarm },
   segText: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700' },
+  anchorWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  anchorChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+  },
+  anchorChipActive: {
+    borderColor: AppTheme.accentWarm,
+    backgroundColor: 'rgba(255,179,71,0.16)',
+  },
+  anchorChipText: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700' },
+  anchorChipTextActive: { color: AppTheme.accentWarm },
+  anchorHint: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+    paddingHorizontal: 2,
+  },
   switchBox: {
     backgroundColor: AppTheme.background,
     borderRadius: 12,

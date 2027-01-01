@@ -142,6 +142,7 @@ export interface CameraReviewPreset {
   enableStemGrouping: boolean;
   defaultFilter: NasRatingFilter;
   starOnlyGuard: boolean;
+  timeAnchorId?: string | null;
   pinned?: boolean;
   updatedAt?: number;
   deletedAt?: number;

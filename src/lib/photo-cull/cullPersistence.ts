@@ -362,6 +362,8 @@ export function sanitizeCameraPresetTombstones(raw: unknown): CameraReviewPreset
     const updatedAt = toOptionalNonNegInt(p.updatedAt) ?? 0;
     if (!deletedAt || deletedAt <= 0 || deletedAt < updatedAt) continue;
     const normalizedPath = normalizePresetFolderPath(p.folderPath);
+    const cleanTimeAnchorId =
+      typeof p.timeAnchorId === 'string' && p.timeAnchorId.trim() ? p.timeAnchorId.trim() : null;
     const clean: CameraReviewPreset = {
       id: p.id.trim(),
       name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : normalizedPath,
@@ -371,6 +373,7 @@ export function sanitizeCameraPresetTombstones(raw: unknown): CameraReviewPreset
       defaultFilter:
         p.defaultFilter && VALID_NAS_FILTERS.has(p.defaultFilter) ? p.defaultFilter : 'unrated',
       starOnlyGuard: Boolean(p.starOnlyGuard),
+      ...(cleanTimeAnchorId ? { timeAnchorId: cleanTimeAnchorId } : {}),
       ...(p.pinned ? { pinned: true } : {}),
       updatedAt,
       deletedAt,
@@ -665,6 +668,10 @@ export function upsertCameraPreset(
   const targetId = draft.id && draft.id.trim() ? draft.id.trim() : nowId ?? `preset-${nowTs}`;
   const prev = existing.find((p) => p.id === targetId);
   const stampedTs = Math.max(nowTs, (prev?.updatedAt ?? 0) + 1);
+  const cleanTimeAnchorId =
+    typeof draft.timeAnchorId === 'string' && draft.timeAnchorId.trim()
+      ? draft.timeAnchorId.trim()
+      : null;
   const item: CameraReviewPreset = {
     id: targetId,
     name: cleanName,
@@ -673,6 +680,7 @@ export function upsertCameraPreset(
     enableStemGrouping: draft.enableStemGrouping,
     defaultFilter: draft.defaultFilter,
     starOnlyGuard: draft.starOnlyGuard,
+    ...(cleanTimeAnchorId ? { timeAnchorId: cleanTimeAnchorId } : {}),
     pinned: Boolean(draft.pinned),
     updatedAt: stampedTs,
   };
@@ -900,6 +908,8 @@ function sanitizeCameraPresets(raw: unknown): CameraReviewPreset[] {
       continue;
     }
     const normalizedPath = normalizePresetFolderPath(p.folderPath);
+    const cleanTimeAnchorId =
+      typeof p.timeAnchorId === 'string' && p.timeAnchorId.trim() ? p.timeAnchorId.trim() : null;
     result.push({
       id: p.id.trim(),
       name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : normalizedPath,
@@ -909,6 +919,7 @@ function sanitizeCameraPresets(raw: unknown): CameraReviewPreset[] {
       defaultFilter:
         p.defaultFilter && VALID_NAS_FILTERS.has(p.defaultFilter) ? p.defaultFilter : 'unrated',
       starOnlyGuard: Boolean(p.starOnlyGuard),
+      ...(cleanTimeAnchorId ? { timeAnchorId: cleanTimeAnchorId } : {}),
       ...(p.pinned ? { pinned: true } : {}),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
     });

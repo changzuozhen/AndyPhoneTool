@@ -23,8 +23,15 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppTheme } from '@/constants/theme';
+import { AppTheme, Primitives } from '@/constants/theme';
 import type { NormalizedPhotoMetadata } from '@/lib/photo-cull/photoMetadata';
+import {
+  computeCalendarElapsed,
+  formatAnchorDateTimeDisplay,
+  formatTimeAnchorDetail,
+  type TimeAnchor,
+  type TimeAnchorOverYearMode,
+} from '@/lib/photo-cull/timeAnchorModel';
 import type { CullAsset } from '@/lib/photo-cull/types';
 
 export interface PhotoInfoOverlayProps {
@@ -34,6 +41,8 @@ export interface PhotoInfoOverlayProps {
   loading?: boolean;
   hudPinned?: boolean;
   onToggleHudPin?: () => void;
+  timeAnchor?: TimeAnchor | null;
+  timeAnchorOverYearMode?: TimeAnchorOverYearMode;
   onClose: () => void;
 }
 
@@ -96,6 +105,8 @@ export function PhotoInfoOverlay({
   loading = false,
   hudPinned = false,
   onToggleHudPin,
+  timeAnchor = null,
+  timeAnchorOverYearMode = 'years_months_days',
   onClose,
 }: PhotoInfoOverlayProps) {
   const insets = useSafeAreaInsets();
@@ -359,6 +370,38 @@ export function PhotoInfoOverlay({
                   ) : null}
                 </View>
                 <Text style={styles.timeRelative}>{meta.captureTime.relativeDisplay}</Text>
+                {timeAnchor ? (() => {
+                  const elapsed = computeCalendarElapsed(
+                    meta.captureTime.timestampMs || asset.createdAt,
+                    timeAnchor,
+                  );
+                  if (!elapsed) return null;
+                  const detail = formatTimeAnchorDetail(
+                    elapsed,
+                    timeAnchor,
+                    timeAnchorOverYearMode,
+                  );
+                  const anchorDisplay = formatAnchorDateTimeDisplay(timeAnchor);
+                  return (
+                    <View
+                      style={[
+                        styles.anchorDetailBox,
+                        elapsed.isBefore && styles.anchorDetailBoxBefore,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.anchorDetailHeadline,
+                          elapsed.isBefore && { color: AppTheme.accent },
+                        ]}
+                      >
+                        {detail.headline}
+                      </Text>
+                      <Text style={styles.anchorDetailMeta}>{detail.metaLine}</Text>
+                      <Text style={styles.anchorDetailRef}>基准：{anchorDisplay.fullDisplay}</Text>
+                    </View>
+                  );
+                })() : null}
               </View>
             )}
 
@@ -884,6 +927,37 @@ const styles = StyleSheet.create({
   timeRelative: {
     color: AppTheme.textSecondary,
     fontSize: 11,
+  },
+  anchorDetailBox: {
+    marginTop: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: Primitives.amber.softBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Primitives.amber.border,
+    gap: 2,
+  },
+  anchorDetailBoxBefore: {
+    backgroundColor: Primitives.blue.softBg,
+    borderColor: Primitives.blue.subtleBorder,
+  },
+  anchorDetailHeadline: {
+    color: AppTheme.accentWarm,
+    fontSize: 12.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  anchorDetailMeta: {
+    color: AppTheme.textPrimary,
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  anchorDetailRef: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontFamily: MONO_FONT,
+    fontVariant: ['tabular-nums'],
   },
   placeText: {
     color: AppTheme.textPrimary,
