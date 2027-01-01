@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "apple"],
+  "apple": {
+    "modules": ["PerfHudOverlayModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.perfhudoverlay.PerfHudOverlayModule"]
+  }
+}

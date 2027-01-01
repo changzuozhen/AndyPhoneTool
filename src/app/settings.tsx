@@ -25,6 +25,7 @@ import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppIconSettingsCard } from '@/components/settings/AppIconSettingsCard';
+import { PerfHudSettingsCard } from '@/components/settings/PerfHudSettingsCard';
 import { InteractiveRow } from '@/components/ui';
 import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
@@ -2379,6 +2380,10 @@ export default function GlobalSettingsScreen() {
                     </View>
                   </View>
                 ) : null}
+
+                <View style={styles.divider} />
+
+                <PerfHudSettingsCard />
 
                 <View style={styles.divider} />
 

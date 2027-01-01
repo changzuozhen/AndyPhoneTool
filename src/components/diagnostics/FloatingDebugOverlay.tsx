@@ -56,6 +56,15 @@ import {
 } from '@/lib/diagnostics/perfMonitorPrefs';
 import { countEnabledPerfMonitors } from '@/lib/diagnostics/perfMonitorModel';
 import {
+  PERF_HUD_PRESETS,
+  detectActivePerfHudPreset,
+} from '@/lib/diagnostics/perfHudModel';
+import {
+  applyPerfHudPresetSelection,
+  updatePerfHudPreferences,
+  usePerfHudPreferences,
+} from '@/lib/diagnostics/perfHudPrefs';
+import {
   getLiveDebugBridgeState,
   subscribeLiveDebugBridge,
 } from '@/lib/diagnostics/liveDebugClient';
@@ -106,6 +115,8 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const prefs = useFloatingDebugPreferences();
   const perfPrefs = usePerfMonitorPreferences();
+  const hudPrefs = usePerfHudPreferences();
+  const activeHudPreset = detectActivePerfHudPreset(hudPrefs);
   const enabledPerfCount = countEnabledPerfMonitors(perfPrefs);
   const provenance = useMemo(() => getRuntimeBuildProvenance(), []);
 
@@ -738,6 +749,65 @@ export function FloatingDebugOverlay({ hostScope = 'root' }: FloatingDebugOverla
                         {enabledPerfCount > 0 ? `全关 (${enabledPerfCount}/3)` : '全开监控'}
                       </Text>
                     </Pressable>
+                  </ScrollView>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.chipRow}
+                  >
+                    <Pressable
+                      onPress={() => void updatePerfHudPreferences({ enabled: !hudPrefs.enabled })}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: hudPrefs.enabled }}
+                      style={({ pressed }) => [
+                        styles.chip,
+                        hudPrefs.enabled && styles.chipActive,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Text style={[styles.chipText, hudPrefs.enabled && styles.chipTextActive]}>
+                        性能HUD {hudPrefs.enabled ? '开' : '关'}
+                      </Text>
+                    </Pressable>
+                    {hudPrefs.enabled ? (
+                      <Pressable
+                        onPress={() => void updatePerfHudPreferences({ passThrough: !hudPrefs.passThrough })}
+                        hitSlop={4}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: hudPrefs.passThrough }}
+                        style={({ pressed }) => [
+                          styles.chip,
+                          hudPrefs.passThrough && styles.chipActive,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={[styles.chipText, hudPrefs.passThrough && styles.chipTextActive]}>
+                          穿透 {hudPrefs.passThrough ? '开' : '关'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {PERF_HUD_PRESETS.map((preset) => {
+                      const active = hudPrefs.enabled && activeHudPreset === preset.id;
+                      return (
+                        <Pressable
+                          key={preset.id}
+                          onPress={() => void applyPerfHudPresetSelection(preset.id, { autoEnable: true })}
+                          hitSlop={4}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          style={({ pressed }) => [
+                            styles.chip,
+                            active && styles.chipActive,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                            {preset.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
                   </ScrollView>
                 </View>
 

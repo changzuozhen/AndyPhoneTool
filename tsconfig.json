@@ -23,6 +23,9 @@
       ],
       "app-icon-switcher": [
         "./modules/app-icon-switcher/index.ts"
+      ],
+      "perf-hud-overlay": [
+        "./modules/perf-hud-overlay/index.ts"
       ]
     }
   },

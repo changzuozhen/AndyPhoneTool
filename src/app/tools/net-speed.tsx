@@ -628,6 +628,27 @@ export default function NetSpeedToolScreen() {
             />
           </View>
         ) : null}
+
+        <Pressable
+          onPress={() => router.push('/settings' as Href)}
+          accessibilityRole="button"
+          accessibilityLabel="打开应用内性能 HUD 设置"
+          style={({ pressed }) => [
+            styles.switchRow,
+            { paddingTop: 10 },
+            pressed && styles.pressed,
+          ]}
+        >
+          <View style={styles.switchTextWrap}>
+            <Text style={[styles.switchTitle, { color: AppTheme.accent }]}>
+              需要更灵活的「应用内性能 HUD」？
+            </Text>
+            <Text style={styles.switchSubtitle}>
+              不受 PiP 尺寸限制，可配置微胶囊/审片细条/双行看板、FPS/掉帧/CPU/内存/网速与手势穿透 → 前往全局设置
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={16} color={AppTheme.accent} />
+        </Pressable>
       </View>
     </View>
   );

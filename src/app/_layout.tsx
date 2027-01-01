@@ -19,6 +19,15 @@ import {
 } from '@/lib/diagnostics/appLogger';
 import { hydratePerfMonitorPreferences } from '@/lib/diagnostics/perfMonitorPrefs';
 import {
+  applyPerfHudPresetSelection,
+  getPerfHudConfigSync,
+  getPerfHudSnapshotSync,
+  hydratePerfHudPreferences,
+  setPerfHudContextLabel,
+  updatePerfHudPreferences,
+} from '@/lib/diagnostics/perfHudPrefs';
+import { PERF_HUD_PRESETS, type PerfHudPresetId } from '@/lib/diagnostics/perfHudModel';
+import {
   flushPendingGlobalNasPushOnBackground,
   initGlobalNasAutoSyncRuntime,
   triggerGlobalNasAutoPullCheck,
@@ -72,16 +81,55 @@ function AppDiagnosticsObserver() {
     startMailboxPollingIfEligible();
     void loadStorageCachePolicy();
     void hydratePerfMonitorPreferences();
+    void hydratePerfHudPreferences();
     const disposeAutoSync = initGlobalNasAutoSyncRuntime();
+    const disposeHudSnapshot = appDebugRegistry.registerSnapshotProvider(
+      'perfHud',
+      () => ({
+        config: getPerfHudConfigSync(),
+        latest: getPerfHudSnapshotSync(),
+      }),
+      '应用内性能 HUD',
+    );
+    const disposeHudToggle = appDebugRegistry.registerAction({
+      name: 'perfHud.toggle',
+      label: '开关应用内性能 HUD',
+      description: '启停原生透传性能监控浮窗（支持 args.enabled 指定）',
+      group: 'diag',
+      run: async (args) => {
+        const cur = getPerfHudConfigSync();
+        const enabled =
+          typeof args?.enabled === 'boolean' ? args.enabled : !cur.enabled;
+        const next = await updatePerfHudPreferences({ enabled });
+        return { enabled: next.enabled, layout: next.layout, theme: next.theme };
+      },
+    });
+    const disposeHudPreset = appDebugRegistry.registerAction({
+      name: 'perfHud.preset',
+      label: '切换性能 HUD 预设',
+      description: '套用审片细条 / 随身微胶囊 / 渲染哨兵 / 隐形帧率标',
+      group: 'diag',
+      run: async (args) => {
+        const raw = typeof args?.preset === 'string' ? args.preset : 'cull_strip';
+        const matched = PERF_HUD_PRESETS.find((item) => item.id === raw);
+        const id: PerfHudPresetId = matched ? matched.id : 'cull_strip';
+        const next = await applyPerfHudPresetSelection(id, { autoEnable: true });
+        return { preset: id, enabled: next.enabled, layout: next.layout, theme: next.theme };
+      },
+    });
     void triggerGlobalNasAutoPullCheck('app_startup');
     return () => {
       stopMailboxPolling();
       disposeAutoSync();
+      disposeHudSnapshot();
+      disposeHudToggle();
+      disposeHudPreset();
     };
   }, []);
 
   useEffect(() => {
     updateDebugAppContext({ pathname });
+    setPerfHudContextLabel(pathname);
     const now = Date.now();
     const prev = prevPathRef.current;
     if (prev !== pathname) {
