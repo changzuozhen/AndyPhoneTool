@@ -18,6 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { PrimaryButton } from '@/components/PrimaryButton';
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   listNasPersonalAlbums,
   listNasPhotoFolders,
@@ -67,6 +68,7 @@ export function NasScopeBrowserModal({
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
   const [tab, setTab] = useState<'folder' | 'album'>(initialTab);
   const [browseSpace, setBrowseSpace] = useState<SynologyPhotosSpace>(space);
   const [breadcrumbs, setBreadcrumbs] = useState<NasBreadcrumbNode[]>([ROOT_CRUMB]);
@@ -161,13 +163,15 @@ export function NasScopeBrowserModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <View style={[styles.backdrop, layout.isWide && styles.backdropWide]}>
         <View
           style={[
             styles.sheet,
+            layout.isWide && styles.sheetWide,
             {
+              marginBottom: layout.isWide ? Math.max(insets.bottom, 16) : 0,
               paddingTop: 16,
-              paddingBottom: Math.max(insets.bottom + 14, 18),
+              paddingBottom: layout.isWide ? 18 : Math.max(insets.bottom + 14, 18),
             },
           ]}
         >
@@ -433,6 +437,9 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.76)',
     justifyContent: 'flex-end',
   },
+  backdropWide: {
+    paddingHorizontal: 16,
+  },
   sheet: {
     backgroundColor: AppTheme.surface,
     borderTopLeftRadius: 22,
@@ -442,6 +449,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     maxHeight: '84%',
     gap: 10,
+  },
+  sheetWide: {
+    width: '100%',
+    maxWidth: 640,
+    alignSelf: 'center',
+    borderRadius: 24,
   },
   header: {
     flexDirection: 'row',

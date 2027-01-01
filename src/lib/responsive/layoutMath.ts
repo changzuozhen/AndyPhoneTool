@@ -90,7 +90,9 @@ export function computeResponsiveMetrics(input: {
   const homeGridColumns: 1 | 2 | 3 = isExpanded ? 3 : isMedium ? 2 : 1;
   const dashboardColumns: 1 | 2 = isWide ? 2 : 1;
   const photoReviewColumns: 3 | 5 | 6 = isExpanded ? 6 : isMedium ? 5 : 3;
-  const photoStageMaxWidth = isWide ? Math.min(width - 48, 560) : width;
+  const photoStageMaxWidth = isWide
+    ? Math.min(width - 48, isLandscape ? 820 : 680)
+    : width;
   const modalMaxWidth = isWide ? 560 : Math.min(Math.max(280, width - 32), 480);
 
   return {

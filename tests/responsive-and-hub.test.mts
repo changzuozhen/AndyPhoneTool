@@ -63,6 +63,7 @@ test('layoutMath: 断点、形态、网格列数与徽标覆盖典型视口', ()
   assert.equal(ipadPortrait.dashboardColumns, 2);
   assert.equal(ipadPortrait.photoReviewColumns, 5);
   assert.equal(ipadPortrait.contentMaxWidth, 820);
+  assert.equal(ipadPortrait.photoStageMaxWidth, 680);
   assert.equal(
     getFormFactorBadgeLabel(ipadForm, ipadPortrait.breakpoint),
     '平板 · 分屏适配',
@@ -80,10 +81,49 @@ test('layoutMath: 断点、形态、网格列数与徽标覆盖典型视口', ()
   assert.equal(ipadLandscape.homeGridColumns, 3);
   assert.equal(ipadLandscape.photoReviewColumns, 6);
   assert.equal(ipadLandscape.contentMaxWidth, 1180);
+  assert.equal(ipadLandscape.photoStageMaxWidth, 820);
   assert.equal(
     getFormFactorBadgeLabel(ipadForm, ipadLandscape.breakpoint),
     '平板 · 宽屏适配',
   );
+
+  // iPad Pro 11" 竖屏 834x1194
+  const ipad11Portrait = computeResponsiveMetrics({
+    width: 834,
+    height: 1194,
+    formFactor: ipadForm,
+  });
+  assert.equal(ipad11Portrait.breakpoint, 'medium');
+  assert.equal(ipad11Portrait.isLandscape, false);
+  assert.equal(ipad11Portrait.dashboardColumns, 2);
+  assert.equal(ipad11Portrait.photoStageMaxWidth, 680);
+  assert.equal(ipad11Portrait.modalMaxWidth, 560);
+
+  // iPad Pro 11" 横屏 1194x834
+  const ipad11Landscape = computeResponsiveMetrics({
+    width: 1194,
+    height: 834,
+    formFactor: ipadForm,
+  });
+  assert.equal(ipad11Landscape.breakpoint, 'expanded');
+  assert.equal(ipad11Landscape.isLandscape, true);
+  assert.equal(ipad11Landscape.dashboardColumns, 2);
+  assert.equal(ipad11Landscape.photoStageMaxWidth, 820);
+  assert.equal(ipad11Landscape.contentMaxWidth, 1194);
+  assert.equal(ipad11Landscape.modalMaxWidth, 560);
+
+  // iPad Split View 窄分屏 400x1194
+  const ipadSplitCompact = computeResponsiveMetrics({
+    width: 400,
+    height: 1194,
+    formFactor: ipadForm,
+  });
+  assert.equal(ipadSplitCompact.breakpoint, 'compact');
+  assert.equal(ipadSplitCompact.isCompact, true);
+  assert.equal(ipadSplitCompact.isWide, false);
+  assert.equal(ipadSplitCompact.dashboardColumns, 1);
+  assert.equal(ipadSplitCompact.homeGridColumns, 1);
+  assert.equal(ipadSplitCompact.photoStageMaxWidth, 400);
 
   // Mac 桌面窗口 1440x900
   const macForm = resolveRuntimeFormFactor({

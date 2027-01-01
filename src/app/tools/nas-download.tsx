@@ -16,6 +16,7 @@ import {
   AppState,
   Keyboard,
   KeyboardAvoidingView,
+  type LayoutChangeEvent,
   Modal,
   Platform,
   Pressable,
@@ -157,6 +158,7 @@ export default function NasDownloadScreen() {
   const logoutBusyRef = useRef(false);
   const [tasks, setTasks] = useState<DownloadTaskItem[]>(() => loadDemoDownloadTasks());
   const [filter, setFilter] = useState<DownloadFilterKey>('all');
+  const [taskListWidth, setTaskListWidth] = useState(0);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -1147,6 +1149,21 @@ export default function NasDownloadScreen() {
     }
   };
 
+  const handleTaskListLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.floor(event.nativeEvent.layout.width);
+    setTaskListWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+  }, []);
+
+  const fallbackTaskListWidth = Math.max(
+    0,
+    Math.min(layout.width - AppLayout.screenPaddingX * 2, 1080),
+  );
+  const effectiveTaskListWidth =
+    taskListWidth > 0 ? taskListWidth : fallbackTaskListWidth;
+  const expandedTaskCardWidth = layout.isExpanded
+    ? Math.max(0, Math.floor((effectiveTaskListWidth - 12) / 2))
+    : undefined;
+
   return (
     <View style={styles.root}>
       <Stack.Screen options={{ headerShown: false }} />
@@ -1308,14 +1325,22 @@ export default function NasDownloadScreen() {
 
         <SectionHeader title={`任务列表 (${visibleTasks.length})`} />
 
-        <View style={[styles.taskList, layout.isExpanded && styles.taskGridExpanded]}>
+        <View
+          style={[styles.taskList, layout.isExpanded && styles.taskGridExpanded]}
+          onLayout={handleTaskListLayout}
+        >
         {visibleTasks.map((task) => {
           const meta = STATUS_META[task.status] ?? { label: task.status, color: AppTheme.textSecondary };
           const isPaused = task.status === 'paused';
           return (
             <View
               key={task.id}
-              style={[styles.taskCard, layout.isExpanded && styles.taskCardExpanded]}
+              style={[
+                styles.taskCard,
+                expandedTaskCardWidth !== undefined && expandedTaskCardWidth > 0
+                  ? { width: expandedTaskCardWidth }
+                  : undefined,
+              ]}
             >
               <View style={styles.taskTop}>
                 <View style={[styles.statusDot, { backgroundColor: meta.color }]} />
@@ -1918,7 +1943,12 @@ export default function NasDownloadScreen() {
         onRequestClose={() => setFolderModalOpen(false)}
       >
         <View style={styles.folderModalBackdrop}>
-          <View style={[styles.folderModalCard, { maxHeight: '72%' }]}>
+          <View
+            style={[
+              styles.folderModalCard,
+              { maxHeight: '72%', maxWidth: layout.modalMaxWidth },
+            ]}
+          >
             <Text style={styles.modalTitle}>选择 NAS 目标目录</Text>
             {folderStack.length > 0 && (
               <Text style={styles.modalHint}>
@@ -2128,7 +2158,6 @@ const styles = StyleSheet.create({
   taskGridExpanded: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    justifyContent: 'space-between',
     gap: 12,
   },
   taskCard: {
@@ -2138,9 +2167,6 @@ const styles = StyleSheet.create({
     borderColor: AppTheme.border,
     padding: 14,
     gap: 8,
-  },
-  taskCardExpanded: {
-    width: '49%',
   },
   taskTop: {
     flexDirection: 'row',
@@ -2450,6 +2476,8 @@ const styles = StyleSheet.create({
     padding: 20,
   },
   folderModalCard: {
+    width: '100%',
+    alignSelf: 'center',
     backgroundColor: AppTheme.surface,
     borderRadius: 18,
     borderWidth: 1,

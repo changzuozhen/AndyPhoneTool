@@ -18,6 +18,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { formatBytes } from '@/lib/synology/formEncoding';
 
 interface Props {
@@ -52,6 +53,7 @@ export function DeckExitConfirmSheet({
   onCancel,
 }: Props) {
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
 
   return (
     <Modal
@@ -62,7 +64,7 @@ export function DeckExitConfirmSheet({
         if (!submitting) onCancel();
       }}
     >
-      <View style={styles.backdrop}>
+      <View style={[styles.backdrop, layout.isWide && styles.backdropWide]}>
         <Pressable
           style={StyleSheet.absoluteFill}
           onPress={() => {
@@ -73,8 +75,10 @@ export function DeckExitConfirmSheet({
         <View
           style={[
             styles.sheet,
+            layout.isWide && styles.sheetWide,
             {
-              paddingBottom: Math.max(insets.bottom + 14, 20),
+              marginBottom: layout.isWide ? Math.max(insets.bottom, 16) : 0,
+              paddingBottom: layout.isWide ? 18 : Math.max(insets.bottom + 14, 20),
             },
           ]}
         >
@@ -218,6 +222,9 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.72)',
     justifyContent: 'flex-end',
   },
+  backdropWide: {
+    paddingHorizontal: 16,
+  },
   sheet: {
     backgroundColor: AppTheme.surface,
     borderTopLeftRadius: 22,
@@ -227,6 +234,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 10,
     gap: 14,
+  },
+  sheetWide: {
+    width: '100%',
+    maxWidth: 640,
+    alignSelf: 'center',
+    borderRadius: 24,
+    borderWidth: 1,
   },
   handle: {
     width: 38,

@@ -580,6 +580,7 @@ export default function DeviceInfoScreen() {
             }
             ratio={memRatio}
             barColor={AppTheme.accent}
+            expanded={layout.isExpanded}
           />
           <DashTile
             title="内部存储"
@@ -593,6 +594,7 @@ export default function DeviceInfoScreen() {
             }
             ratio={diskRatio}
             barColor={AppTheme.accentWarm}
+            expanded={layout.isExpanded}
           />
           <DashTile
             title="电池与散热"
@@ -604,6 +606,7 @@ export default function DeviceInfoScreen() {
             }${powerWatts != null ? ` · ${powerWatts}W` : ''}`}
             ratio={batteryPercent != null ? batteryPercent / 100 : null}
             barColor={getToneColor(thermal.tone)}
+            expanded={layout.isExpanded}
           />
           <DashTile
             title="显示与帧率"
@@ -619,6 +622,7 @@ export default function DeviceInfoScreen() {
                 : null
             }
             barColor={AppTheme.success}
+            expanded={layout.isExpanded}
           />
         </View>
 
@@ -1232,15 +1236,17 @@ function DashTile({
   secondary,
   ratio,
   barColor,
+  expanded,
 }: {
   title: string;
   primary: string;
   secondary: string;
   ratio: number | null;
   barColor: string;
+  expanded?: boolean;
 }) {
   return (
-    <View style={styles.dashTile}>
+    <View style={[styles.dashTile, expanded && styles.dashTileExpanded]}>
       <Text style={styles.dashTitle}>{title}</Text>
       <Text style={styles.dashPrimary} numberOfLines={1}>
         {primary}
@@ -1412,6 +1418,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AppTheme.border,
     gap: 5,
+  },
+  dashTileExpanded: {
+    width: undefined,
+    flex: 1,
+    flexBasis: 0,
+    flexShrink: 1,
+    minWidth: 0,
   },
   dashTitle: {
     color: AppTheme.textSecondary,

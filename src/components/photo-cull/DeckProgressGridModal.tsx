@@ -1,6 +1,6 @@
 /**
  * 全屏暗房缩略图进度定位弹窗：
- * - 支持 4 列虚拟化小缩略图网格（固定行高 + 精确 getItemLayout + 节流可见行按需拉取）；
+ * - 支持响应式 4/6/8 列虚拟化小缩略图网格（固定行高 + 精确 getItemLayout + 节流可见行按需拉取）；
  * - 支持分段百分比快捷跳转（首张 / 20% / 40% / 60% / 80% / 末尾）与精确输入张数定位；
  * - 支持按「全部 / 未审 / 已标星·已审 / 连拍·组」筛选，以及一键返回跳转前位置 / 回首张；
  * - NAS 模式下在顶栏展示轻量云同步状态胶囊（已上云 / 同步中 / 待同步 / 待重试）。
@@ -26,6 +26,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
 import {
   buildProgressGridItemsAndRows,
@@ -85,7 +86,6 @@ export interface DeckProgressGridModalProps {
   onClose: () => void;
 }
 
-const NUM_COLUMNS = 4;
 const GRID_PADDING_X = 8;
 const CELL_GAP = 4;
 const ROW_BOTTOM_GAP = 6;
@@ -337,6 +337,9 @@ export function DeckProgressGridModal({
 }: DeckProgressGridModalProps): React.JSX.Element {
   const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
+  const layout = useResponsiveLayout();
+  const numColumns = layout.isExpanded ? 8 : layout.isWide ? 6 : 4;
+  const effectiveWidth = Math.min(windowWidth, layout.contentMaxWidth);
 
   const [filter, setFilter] = useState<ProgressGridFilterId>('all');
   const [jumpInput, setJumpInput] = useState('');
@@ -382,9 +385,9 @@ export function DeckProgressGridModal({
   }, []);
 
   const cellSize = useMemo(() => {
-    const availableWidth = Math.max(240, windowWidth - GRID_PADDING_X * 2);
-    return Math.floor((availableWidth - CELL_GAP * (NUM_COLUMNS - 1)) / NUM_COLUMNS);
-  }, [windowWidth]);
+    const availableWidth = Math.max(240, effectiveWidth - GRID_PADDING_X * 2);
+    return Math.floor((availableWidth - CELL_GAP * (numColumns - 1)) / numColumns);
+  }, [effectiveWidth, numColumns]);
   const rowHeight = cellSize + ROW_BOTTOM_GAP;
 
   const breakdown = useMemo(
@@ -512,9 +515,9 @@ export function DeckProgressGridModal({
         reviewedIds,
         pendingMutations,
         filter,
-        numColumns: NUM_COLUMNS,
+        numColumns,
       }),
-    [assets, currentIndex, windowStartOffset, reviewedIds, pendingMutations, filter],
+    [assets, currentIndex, windowStartOffset, reviewedIds, pendingMutations, filter, numColumns],
   );
 
   const quickSegments = useMemo(
@@ -886,6 +889,12 @@ export function DeckProgressGridModal({
           },
         ]}
       >
+        <View
+          style={[
+            styles.contentFrame,
+            layout.isWide && { maxWidth: layout.contentMaxWidth },
+          ]}
+        >
         {/* Top Header */}
         <View style={styles.header}>
           <View style={styles.headerLeft}>
@@ -1151,9 +1160,10 @@ export function DeckProgressGridModal({
           </View>
         </View>
 
-        {/* Virtualized 4-Column Thumbnail Grid */}
+        {/* Virtualized Responsive Thumbnail Grid */}
         <View style={styles.gridContainer}>
           <FlatList
+            key={`progress-grid-${numColumns}`}
             ref={flatListRef}
             data={gridModel.rows}
             keyExtractor={(row) => row.key}
@@ -1185,6 +1195,7 @@ export function DeckProgressGridModal({
             </View>
           ) : null}
         </View>
+        </View>
       </View>
     </Modal>
   );
@@ -1194,6 +1205,11 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: AppTheme.background,
+  },
+  contentFrame: {
+    flex: 1,
+    width: '100%',
+    alignSelf: 'center',
   },
 
   header: {

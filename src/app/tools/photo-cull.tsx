@@ -54,6 +54,7 @@ import {
 } from '@/components/NasLoginStatusCards';
 import { NasPasswordInput } from '@/components/NasPasswordInput';
 import { PrimaryButton } from '@/components/PrimaryButton';
+import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
@@ -6442,7 +6443,7 @@ export default function PhotoCullScreen() {
           }
         />
 
-        <View style={styles.reviewTopMeta}>
+        <ResponsiveContainer style={styles.reviewTopMeta}>
           {isNasMode ? (
             <Text style={styles.reviewFreedHeadline}>
               待同步星标 <Text style={{ color: AppTheme.accentWarm }}>{pendingItems.length} 张</Text>
@@ -6459,40 +6460,42 @@ export default function PhotoCullScreen() {
           <Text style={styles.reviewSubHint}>
             {multiSelectMode ? '点选缩略图批量撤回' : '点击查看大图 · 长按进入多选'}
           </Text>
-        </View>
+        </ResponsiveContainer>
 
         {/* Phoom 分段筛选 Tab */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.reviewTabsRow}
-          style={styles.reviewTabsScroll}
-        >
-          {activeReviewTabs.map((tab) => {
-            const active = reviewTab === tab.id;
-            const count = reviewTabCounts[tab.id];
-            return (
-              <Pressable
-                key={tab.id}
-                onPress={() => {
-                  setReviewTab(tab.id);
-                  setSelectedReviewIds({});
-                }}
-                style={[styles.reviewTabPill, active && styles.reviewTabPillActive]}
-              >
-                <Text style={[styles.reviewTabLabel, active && styles.reviewTabLabelActive]}>
-                  {tab.label}
-                </Text>
-                <Text style={[styles.reviewTabCount, active && styles.reviewTabCountActive]}>
-                  {count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+        <ResponsiveContainer>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.reviewTabsRow}
+            style={styles.reviewTabsScroll}
+          >
+            {activeReviewTabs.map((tab) => {
+              const active = reviewTab === tab.id;
+              const count = reviewTabCounts[tab.id];
+              return (
+                <Pressable
+                  key={tab.id}
+                  onPress={() => {
+                    setReviewTab(tab.id);
+                    setSelectedReviewIds({});
+                  }}
+                  style={[styles.reviewTabPill, active && styles.reviewTabPillActive]}
+                >
+                  <Text style={[styles.reviewTabLabel, active && styles.reviewTabLabelActive]}>
+                    {tab.label}
+                  </Text>
+                  <Text style={[styles.reviewTabCount, active && styles.reviewTabCountActive]}>
+                    {count}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </ResponsiveContainer>
 
         {(commitNotice || errorMsg || (isNasMode && postCommitStarBatchDone)) && (
-          <View style={{ paddingHorizontal: 14, paddingBottom: 6, gap: 6 }}>
+          <ResponsiveContainer style={styles.reviewBannersInner}>
             {commitNotice && (
               <View style={styles.successBanner}>
                 <Ionicons name="checkmark-circle" size={15} color={AppTheme.success} />
@@ -6551,7 +6554,7 @@ export default function PhotoCullScreen() {
                 )}
               </View>
             )}
-          </View>
+          </ResponsiveContainer>
         )}
 
         <FlatList
@@ -6664,6 +6667,7 @@ export default function PhotoCullScreen() {
 
         {(undoCount > 0 || pendingItems.length > 0 || remainingDeckCount > 0) && (
           <View style={styles.reviewFooter}>
+            <ResponsiveContainer style={styles.reviewFooterInner}>
             {multiSelectMode ? (
               <View style={styles.batchBar}>
                 <Pressable
@@ -6757,6 +6761,7 @@ export default function PhotoCullScreen() {
                 )}
               </>
             )}
+            </ResponsiveContainer>
           </View>
         )}
 
@@ -6876,6 +6881,10 @@ export default function PhotoCullScreen() {
           { paddingBottom: Math.max(insets.bottom + 94, 112) },
         ]}
       >
+        <ResponsiveContainer
+          maxWidth={Math.min(layout.contentMaxWidth, 980)}
+          style={styles.homeScrollInner}
+        >
         {/* 数据源切换条 */}
         <View style={styles.sourceBar}>
           {[
@@ -7816,6 +7825,7 @@ export default function PhotoCullScreen() {
               <Text style={styles.resetText}>重置本机已审记录</Text>
             </Pressable>
           ))}
+        </ResponsiveContainer>
       </ScrollView>
 
       {/* 整理台首页底部常驻拇指浮岛：左一键同步草稿 / 右一键续审或开评 */}
@@ -7825,6 +7835,10 @@ export default function PhotoCullScreen() {
           { paddingBottom: Math.max(insets.bottom + 6, 14) },
         ]}
       >
+        <ResponsiveContainer
+          maxWidth={Math.min(layout.contentMaxWidth, 980)}
+          style={styles.stickyResumeInner}
+        >
         {pendingItems.length > 0 && (
           <Pressable
             onPress={() => {
@@ -7904,6 +7918,7 @@ export default function PhotoCullScreen() {
                     : '当前范围暂无待审照片'}
           </Text>
         </Pressable>
+        </ResponsiveContainer>
       </View>
 
       {/* 群晖相册配置弹窗（严格保留 KeyboardAvoidingView + ScrollView + 1:1 唯一 KeyboardDoneAccessory） */}
@@ -7929,7 +7944,7 @@ export default function PhotoCullScreen() {
               ]}
               pointerEvents="box-none"
             >
-              <View style={styles.modalCard}>
+              <View style={[styles.modalCard, { maxWidth: layout.modalMaxWidth }]}>
                 <View style={styles.modalHeader}>
                   <Text style={styles.modalTitle}>连接群晖 Synology Photos</Text>
                   <View style={styles.modalHeaderActions}>
@@ -8427,7 +8442,8 @@ export default function PhotoCullScreen() {
 
 const styles = StyleSheet.create({
   rootDark: { flex: 1, backgroundColor: '#090B10' },
-  homeScroll: { paddingHorizontal: AppLayout.screenPaddingX, paddingTop: 10, gap: 14 },
+  homeScroll: { paddingHorizontal: AppLayout.screenPaddingX, paddingTop: 10 },
+  homeScrollInner: { gap: 14 },
 
   slimIconBtn: {
     width: 34,
@@ -8550,14 +8566,16 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   stickyResumeBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
     paddingHorizontal: 14,
     paddingTop: 10,
     backgroundColor: 'rgba(11, 13, 18, 0.96)',
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: 'rgba(255,255,255,0.12)',
+  },
+  stickyResumeInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   stickySyncBtn: {
     minHeight: 46,
@@ -9474,6 +9492,7 @@ const styles = StyleSheet.create({
   selectModeText: { color: AppTheme.accentWarm, fontSize: 12, fontWeight: '800' },
 
   reviewTabsScroll: { flexGrow: 0 },
+  reviewBannersInner: { paddingHorizontal: 14, paddingBottom: 6, gap: 6 },
   reviewTabsRow: { paddingHorizontal: 14, paddingBottom: 10, gap: 6 },
   reviewTabPill: {
     flexDirection: 'row',
@@ -9552,10 +9571,12 @@ const styles = StyleSheet.create({
 
   reviewFooter: {
     padding: 14,
-    gap: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: 'rgba(255,255,255,0.1)',
     backgroundColor: '#11141B',
+  },
+  reviewFooterInner: {
+    gap: 10,
   },
   reviewUndoBanner: {
     paddingHorizontal: 12,
@@ -9611,7 +9632,6 @@ const styles = StyleSheet.create({
     maxHeight: '100%',
     flexShrink: 1,
     width: '100%',
-    maxWidth: 480,
     alignSelf: 'center',
   },
   modalHeader: {

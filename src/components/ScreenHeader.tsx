@@ -35,16 +35,20 @@ export function ScreenHeader({
         { paddingTop: insets.top + 8 },
       ]}
     >
-      <View
-        style={[
-          styles.inner,
-          resolvedMaxWidth !== undefined && {
-            maxWidth: resolvedMaxWidth,
-            alignSelf: 'center',
-          },
-          isOverlay ? styles.innerOverlay : styles.innerDefault,
-        ]}
-      >
+        <View
+          style={[
+            styles.inner,
+            resolvedMaxWidth !== undefined && {
+              maxWidth: resolvedMaxWidth,
+              alignSelf: 'center',
+            },
+            {
+              paddingLeft: Math.max(12, insets.left),
+              paddingRight: Math.max(12, insets.right),
+            },
+            isOverlay ? styles.innerOverlay : styles.innerDefault,
+          ]}
+        >
         <View style={styles.leftSlot}>
           <Pressable
             style={({ pressed }) => [

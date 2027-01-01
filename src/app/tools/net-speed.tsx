@@ -313,6 +313,333 @@ export default function NetSpeedToolScreen() {
   const dlDisplay = formatSpeedByUnit(sample.downloadBps, config.unitMode);
   const ulDisplay = formatSpeedByUnit(sample.uploadBps, config.unitMode);
   const linkLabel = getLinkTypeLabel((sample.linkType ?? 'unknown') as OverlayLinkType);
+  const isTwoColumn = layout.dashboardColumns >= 2;
+
+  const liveCard = (
+    <View style={styles.card}>
+      <View style={styles.cardTopBar}>
+        <View style={styles.linkBadge}>
+          <View
+            style={[
+              styles.linkDot,
+              {
+                backgroundColor: state.supported
+                  ? series.isIdle
+                    ? AppTheme.textSecondary
+                    : AppTheme.success
+                  : AppTheme.danger,
+              },
+            ]}
+          />
+          <Text style={styles.linkBadgeText}>
+            {linkLabel}
+            {sample.interfaceName ? ` · ${sample.interfaceName}` : ''}
+          </Text>
+        </View>
+        <Pressable style={styles.resetButton} onPress={handleResetStats}>
+          <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
+          <Text style={styles.resetButtonText}>清零统计</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.speedMetricsRow}>
+        <View style={styles.speedMetricBlock}>
+          <Text style={styles.speedMetricLabel}>下行 ↓</Text>
+          <View style={styles.speedValueRow}>
+            <Text style={[styles.speedBigNumber, { color: AppTheme.success }]}>
+              {dlDisplay.value}
+            </Text>
+            <Text style={styles.speedUnitText}>{dlDisplay.unit}</Text>
+          </View>
+        </View>
+
+        <View style={styles.speedDivider} />
+
+        <View style={styles.speedMetricBlock}>
+          <Text style={styles.speedMetricLabel}>上行 ↑</Text>
+          <View style={styles.speedValueRow}>
+            <Text style={[styles.speedBigNumber, { color: AppTheme.accent }]}>
+              {ulDisplay.value}
+            </Text>
+            <Text style={styles.speedUnitText}>{ulDisplay.unit}</Text>
+          </View>
+        </View>
+      </View>
+
+      {/* 双轨 60 点微波形 */}
+      <View style={styles.sparklineBox}>
+        <View style={styles.sparklineHeader}>
+          <Text style={styles.sparklineCaption}>近 {Math.max(1, history.length)} 点趋势</Text>
+          <Text style={styles.sparklineCaption}>
+            满格 {formatSpeedByUnit(series.maxScaleBps, config.unitMode).text}
+          </Text>
+        </View>
+        <View style={styles.sparklineBars}>
+          {Array.from({ length: 48 }).map((_, idx) => {
+            const offset = series.downloadRatios.length - 48 + idx;
+            const dlRatio = offset >= 0 ? series.downloadRatios[offset] : 0;
+            const ulRatio = offset >= 0 ? series.uploadRatios[offset] : 0;
+            return (
+              <View key={idx} style={styles.sparkBarCol}>
+                <View
+                  style={[
+                    styles.sparkBarDl,
+                    { height: Math.max(2, Math.round(dlRatio * 44)) },
+                  ]}
+                />
+                <View
+                  style={[
+                    styles.sparkBarUl,
+                    { height: Math.max(2, Math.round(ulRatio * 20)) },
+                  ]}
+                />
+              </View>
+            );
+          })}
+        </View>
+      </View>
+
+      <View style={styles.statsFooter}>
+        <Text style={styles.statsFooterText}>
+          峰值 ↓ {formatSpeedByUnit(sample.peakDownloadBps ?? series.peakDownloadBps, config.unitMode).text} · ↑{' '}
+          {formatSpeedByUnit(sample.peakUploadBps ?? series.peakUploadBps, config.unitMode).text}
+        </Text>
+        <Text style={styles.statsFooterText}>
+          累计 ↓ {formatTrafficTotal(sample.sessionRxBytes ?? 0)} · ↑{' '}
+          {formatTrafficTotal(sample.sessionTxBytes ?? 0)}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const controlSection = (
+    <View style={styles.section}>
+      <SectionHeader title="悬浮窗控制" />
+      <View style={styles.card}>
+        <StatusRow
+          label="原生模块"
+          value={state.supported ? '已就绪' : '当前平台未编译 / Web 预览'}
+          active={state.supported}
+        />
+        <StatusRow
+          label="系统权限"
+          value={state.hasPermission ? '已授权' : '未授权'}
+          active={state.hasPermission}
+        />
+        <StatusRow
+          label="悬浮窗状态"
+          value={state.running ? '运行中' : '已停止'}
+          active={state.running}
+        />
+      </View>
+
+      {state.supported && !state.hasPermission ? (
+        <View style={styles.guideCard}>
+          <Text style={styles.guideTitle}>需要授权</Text>
+          <Text style={styles.guideText}>{getPermissionGuide()}</Text>
+        </View>
+      ) : null}
+
+      {state.supported && !state.hasPermission ? (
+        <PrimaryButton
+          label={
+            Platform.OS === 'android'
+              ? '前往授权「显示在其他应用上层」'
+              : '检查画中画可用性'
+          }
+          onPress={handleRequestPermission}
+          disabled={busy}
+        />
+      ) : null}
+
+      {state.supported ? (
+        !state.running ? (
+          <PrimaryButton
+            label="开启网速悬浮窗"
+            onPress={handleToggle}
+            disabled={!state.hasPermission || busy}
+          />
+        ) : (
+          <PrimaryButton
+            label="停止网速悬浮窗"
+            onPress={handleToggle}
+            disabled={busy}
+            variant="stop"
+          />
+        )
+      ) : null}
+      {error ? <Text style={styles.errorText}>{error}</Text> : null}
+    </View>
+  );
+
+  const appearanceSection = (
+    <View style={styles.section}>
+      <SectionHeader title="浮窗外观与行为定制" />
+      <View style={styles.card}>
+        <Text style={styles.groupLabel}>悬浮窗形态（Android 支持双击浮窗循环切换）</Text>
+        <View style={styles.optionRow}>
+          {STYLE_OPTIONS.map((item) => {
+            const selected = config.style === item.id;
+            return (
+              <Pressable
+                key={item.id}
+                style={[styles.optionChip, selected && styles.optionChipActive]}
+                onPress={() => handlePatchConfig({ style: item.id })}>
+                <Text
+                  style={[
+                    styles.optionChipTitle,
+                    selected && styles.optionChipTitleActive,
+                  ]}>
+                  {item.label}
+                </Text>
+                <Text style={styles.optionChipDesc}>{item.desc}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <View style={styles.inlineConfigRow}>
+          <Text style={styles.groupLabel}>采样周期</Text>
+          <View style={styles.segmentGroup}>
+            {INTERVAL_OPTIONS.map((ms) => {
+              const selected = config.intervalMs === ms;
+              return (
+                <Pressable
+                  key={ms}
+                  style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
+                  onPress={() => handlePatchConfig({ intervalMs: ms })}>
+                  <Text
+                    style={[
+                      styles.segmentText,
+                      selected && styles.segmentTextActive,
+                    ]}>
+                    {ms / 1000}s
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View style={styles.inlineConfigRow}>
+          <Text style={styles.groupLabel}>速率单位</Text>
+          <View style={styles.segmentGroup}>
+            {(['byte', 'bit'] as const).map((unit) => {
+              const selected = config.unitMode === unit;
+              return (
+                <Pressable
+                  key={unit}
+                  style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
+                  onPress={() => handlePatchConfig({ unitMode: unit })}>
+                  <Text
+                    style={[
+                      styles.segmentText,
+                      selected && styles.segmentTextActive,
+                    ]}>
+                    {unit === 'byte' ? 'MB/s' : 'Mbps'}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        <View style={styles.switchRow}>
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>闲时半透明降噪</Text>
+            <Text style={styles.switchSubtitle}>
+              连续 4 次采样低于 1 KB/s 自动淡化存在感
+            </Text>
+          </View>
+          <Switch
+            value={config.idleFade}
+            onValueChange={(value) => handlePatchConfig({ idleFade: value })}
+            trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+          />
+        </View>
+
+        {Platform.OS !== 'ios' ? (
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextWrap}>
+              <Text style={styles.switchTitle}>松手贴边磁吸</Text>
+              <Text style={styles.switchSubtitle}>
+                拖动松手后自动吸附到屏幕左右安全边距
+              </Text>
+            </View>
+            <Switch
+              value={config.edgeSnap}
+              onValueChange={(value) => handlePatchConfig({ edgeSnap: value })}
+              trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+            />
+          </View>
+        ) : null}
+
+        {Platform.OS !== 'android' ? (
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextWrap}>
+              <Text style={styles.switchTitle}>后台音频混音共存（iOS）</Text>
+              <Text style={styles.switchSubtitle}>
+                开启画中画时不暂停音乐、播客或视频声音
+              </Text>
+            </View>
+            <Switch
+              value={config.mixAudio}
+              onValueChange={(value) => handlePatchConfig({ mixAudio: value })}
+              trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
+            />
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+
+  const probeSection = (
+    <View style={styles.section}>
+      <SectionHeader title="网络延迟与抖动诊断" />
+      <View style={styles.card}>
+        <View style={styles.probeHeader}>
+          <Text style={[styles.switchSubtitle, styles.probeHeaderText]}>
+            按当前连接测算多次 HTTP RTT 平均延迟与抖动
+          </Text>
+          <Pressable
+            style={[styles.probeBtn, probing && styles.probeBtnDisabled]}
+            disabled={probing}
+            onPress={handleProbeLatency}>
+            {probing ? (
+              <ActivityIndicator size="small" color={AppTheme.textPrimary} />
+            ) : (
+              <Text style={styles.probeBtnText}>
+                {probeResults.length > 0 ? '重新测速' : '立即测速'}
+              </Text>
+            )}
+          </Pressable>
+        </View>
+
+        {probeResults.map((item) => (
+          <View key={item.id} style={styles.probeRow}>
+            <View style={styles.probeLabelCol}>
+              <Text style={styles.probeLabel}>{item.label}</Text>
+              <Text style={styles.probeUrl} numberOfLines={1}>
+                {item.url}
+              </Text>
+            </View>
+            <View style={styles.probeMetricCol}>
+              <Text
+                style={[
+                  styles.probeRtt,
+                  { color: getGradeColor(item.grade) },
+                ]}>
+                {item.ok && item.rttMs != null ? `${item.rttMs} ms` : item.gradeLabel}
+              </Text>
+              <Text style={styles.probeJitter}>
+                {item.ok ? `抖动 ±${item.jitterMs} ms · ${item.gradeLabel}` : item.error}
+              </Text>
+            </View>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
 
   if (loading) {
     return (
@@ -348,7 +675,7 @@ export default function NetSpeedToolScreen() {
         ]}
         showsVerticalScrollIndicator={false}>
         <ResponsiveContainer
-          maxWidth={980}
+          maxWidth={1120}
           style={[styles.responsiveBody, layout.isWide && styles.responsiveBodyWide]}>
         <HeroBlock
           icon={
@@ -367,327 +694,25 @@ export default function NetSpeedToolScreen() {
           </View>
         ) : null}
 
-        {/* 实时采样与 60 点双轨波形看板 */}
-        <View style={styles.card}>
-          <View style={styles.cardTopBar}>
-            <View style={styles.linkBadge}>
-              <View
-                style={[
-                  styles.linkDot,
-                  {
-                    backgroundColor: state.supported
-                      ? series.isIdle
-                        ? AppTheme.textSecondary
-                        : AppTheme.success
-                      : AppTheme.danger,
-                  },
-                ]}
-              />
-              <Text style={styles.linkBadgeText}>
-                {linkLabel}
-                {sample.interfaceName ? ` · ${sample.interfaceName}` : ''}
-              </Text>
+        {isTwoColumn ? (
+          <View style={styles.dashboardColumns}>
+            <View style={styles.dashboardCol}>
+              {liveCard}
+              {probeSection}
             </View>
-            <Pressable style={styles.resetButton} onPress={handleResetStats}>
-              <Ionicons name="refresh-outline" size={14} color={AppTheme.textSecondary} />
-              <Text style={styles.resetButtonText}>清零统计</Text>
-            </Pressable>
-          </View>
-
-          <View style={styles.speedMetricsRow}>
-            <View style={styles.speedMetricBlock}>
-              <Text style={styles.speedMetricLabel}>下行 ↓</Text>
-              <View style={styles.speedValueRow}>
-                <Text style={[styles.speedBigNumber, { color: AppTheme.success }]}>
-                  {dlDisplay.value}
-                </Text>
-                <Text style={styles.speedUnitText}>{dlDisplay.unit}</Text>
-              </View>
-            </View>
-
-            <View style={styles.speedDivider} />
-
-            <View style={styles.speedMetricBlock}>
-              <Text style={styles.speedMetricLabel}>上行 ↑</Text>
-              <View style={styles.speedValueRow}>
-                <Text style={[styles.speedBigNumber, { color: AppTheme.accent }]}>
-                  {ulDisplay.value}
-                </Text>
-                <Text style={styles.speedUnitText}>{ulDisplay.unit}</Text>
-              </View>
+            <View style={styles.dashboardCol}>
+              {controlSection}
+              {appearanceSection}
             </View>
           </View>
-
-          {/* 双轨 60 点微波形 */}
-          <View style={styles.sparklineBox}>
-            <View style={styles.sparklineHeader}>
-              <Text style={styles.sparklineCaption}>近 {Math.max(1, history.length)} 点趋势</Text>
-              <Text style={styles.sparklineCaption}>
-                满格 {formatSpeedByUnit(series.maxScaleBps, config.unitMode).text}
-              </Text>
-            </View>
-            <View style={styles.sparklineBars}>
-              {Array.from({ length: 48 }).map((_, idx) => {
-                const offset = series.downloadRatios.length - 48 + idx;
-                const dlRatio = offset >= 0 ? series.downloadRatios[offset] : 0;
-                const ulRatio = offset >= 0 ? series.uploadRatios[offset] : 0;
-                return (
-                  <View key={idx} style={styles.sparkBarCol}>
-                    <View
-                      style={[
-                        styles.sparkBarDl,
-                        { height: Math.max(2, Math.round(dlRatio * 44)) },
-                      ]}
-                    />
-                    <View
-                      style={[
-                        styles.sparkBarUl,
-                        { height: Math.max(2, Math.round(ulRatio * 20)) },
-                      ]}
-                    />
-                  </View>
-                );
-              })}
-            </View>
-          </View>
-
-          <View style={styles.statsFooter}>
-            <Text style={styles.statsFooterText}>
-              峰值 ↓ {formatSpeedByUnit(sample.peakDownloadBps ?? series.peakDownloadBps, config.unitMode).text} · ↑{' '}
-              {formatSpeedByUnit(sample.peakUploadBps ?? series.peakUploadBps, config.unitMode).text}
-            </Text>
-            <Text style={styles.statsFooterText}>
-              累计 ↓ {formatTrafficTotal(sample.sessionRxBytes ?? 0)} · ↑{' '}
-              {formatTrafficTotal(sample.sessionTxBytes ?? 0)}
-            </Text>
-          </View>
-        </View>
-
-        {/* 系统悬浮窗状态与控制 */}
-        <View style={styles.section}>
-          <SectionHeader title="悬浮窗控制" />
-          <View style={styles.card}>
-            <StatusRow
-              label="原生模块"
-              value={state.supported ? '已就绪' : '当前平台未编译 / Web 预览'}
-              active={state.supported}
-            />
-            <StatusRow
-              label="系统权限"
-              value={state.hasPermission ? '已授权' : '未授权'}
-              active={state.hasPermission}
-            />
-            <StatusRow
-              label="悬浮窗状态"
-              value={state.running ? '运行中' : '已停止'}
-              active={state.running}
-            />
-          </View>
-
-          {state.supported && !state.hasPermission ? (
-            <View style={styles.guideCard}>
-              <Text style={styles.guideTitle}>需要授权</Text>
-              <Text style={styles.guideText}>{getPermissionGuide()}</Text>
-            </View>
-          ) : null}
-
-          {state.supported && !state.hasPermission ? (
-            <PrimaryButton
-              label={
-                Platform.OS === 'android'
-                  ? '前往授权「显示在其他应用上层」'
-                  : '检查画中画可用性'
-              }
-              onPress={handleRequestPermission}
-              disabled={busy}
-            />
-          ) : null}
-
-          {state.supported ? (
-            !state.running ? (
-              <PrimaryButton
-                label="开启网速悬浮窗"
-                onPress={handleToggle}
-                disabled={!state.hasPermission || busy}
-              />
-            ) : (
-              <PrimaryButton
-                label="停止网速悬浮窗"
-                onPress={handleToggle}
-                disabled={busy}
-                variant="stop"
-              />
-            )
-          ) : null}
-          {error ? <Text style={styles.errorText}>{error}</Text> : null}
-        </View>
-
-        {/* 外观与行为定制 */}
-        <View style={styles.section}>
-          <SectionHeader title="浮窗外观与行为定制" />
-          <View style={styles.card}>
-            <Text style={styles.groupLabel}>悬浮窗形态（Android 支持双击浮窗循环切换）</Text>
-            <View style={styles.optionRow}>
-              {STYLE_OPTIONS.map((item) => {
-                const selected = config.style === item.id;
-                return (
-                  <Pressable
-                    key={item.id}
-                    style={[styles.optionChip, selected && styles.optionChipActive]}
-                    onPress={() => handlePatchConfig({ style: item.id })}>
-                    <Text
-                      style={[
-                        styles.optionChipTitle,
-                        selected && styles.optionChipTitleActive,
-                      ]}>
-                      {item.label}
-                    </Text>
-                    <Text style={styles.optionChipDesc}>{item.desc}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            <View style={styles.inlineConfigRow}>
-              <Text style={styles.groupLabel}>采样周期</Text>
-              <View style={styles.segmentGroup}>
-                {INTERVAL_OPTIONS.map((ms) => {
-                  const selected = config.intervalMs === ms;
-                  return (
-                    <Pressable
-                      key={ms}
-                      style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
-                      onPress={() => handlePatchConfig({ intervalMs: ms })}>
-                      <Text
-                        style={[
-                          styles.segmentText,
-                          selected && styles.segmentTextActive,
-                        ]}>
-                        {ms / 1000}s
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-
-            <View style={styles.inlineConfigRow}>
-              <Text style={styles.groupLabel}>速率单位</Text>
-              <View style={styles.segmentGroup}>
-                {(['byte', 'bit'] as const).map((unit) => {
-                  const selected = config.unitMode === unit;
-                  return (
-                    <Pressable
-                      key={unit}
-                      style={[styles.segmentBtn, selected && styles.segmentBtnActive]}
-                      onPress={() => handlePatchConfig({ unitMode: unit })}>
-                      <Text
-                        style={[
-                          styles.segmentText,
-                          selected && styles.segmentTextActive,
-                        ]}>
-                        {unit === 'byte' ? 'MB/s' : 'Mbps'}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-
-            <View style={styles.switchRow}>
-              <View style={styles.switchTextWrap}>
-                <Text style={styles.switchTitle}>闲时半透明降噪</Text>
-                <Text style={styles.switchSubtitle}>
-                  连续 4 次采样低于 1 KB/s 自动淡化存在感
-                </Text>
-              </View>
-              <Switch
-                value={config.idleFade}
-                onValueChange={(value) => handlePatchConfig({ idleFade: value })}
-                trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
-              />
-            </View>
-
-            {Platform.OS !== 'ios' ? (
-              <View style={styles.switchRow}>
-                <View style={styles.switchTextWrap}>
-                  <Text style={styles.switchTitle}>松手贴边磁吸</Text>
-                  <Text style={styles.switchSubtitle}>
-                    拖动松手后自动吸附到屏幕左右安全边距
-                  </Text>
-                </View>
-                <Switch
-                  value={config.edgeSnap}
-                  onValueChange={(value) => handlePatchConfig({ edgeSnap: value })}
-                  trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
-                />
-              </View>
-            ) : null}
-
-            {Platform.OS !== 'android' ? (
-              <View style={styles.switchRow}>
-                <View style={styles.switchTextWrap}>
-                  <Text style={styles.switchTitle}>后台音频混音共存（iOS）</Text>
-                  <Text style={styles.switchSubtitle}>
-                    开启画中画时不暂停音乐、播客或视频声音
-                  </Text>
-                </View>
-                <Switch
-                  value={config.mixAudio}
-                  onValueChange={(value) => handlePatchConfig({ mixAudio: value })}
-                  trackColor={{ false: AppTheme.border, true: AppTheme.accent }}
-                />
-              </View>
-            ) : null}
-          </View>
-        </View>
-
-        {/* 多节点网络延迟与抖动探测 */}
-        <View style={styles.section}>
-          <SectionHeader title="网络延迟与抖动诊断" />
-          <View style={styles.card}>
-            <View style={styles.probeHeader}>
-              <Text style={styles.switchSubtitle}>
-                按当前连接测算多次 HTTP RTT 平均延迟与抖动
-              </Text>
-              <Pressable
-                style={[styles.probeBtn, probing && styles.probeBtnDisabled]}
-                disabled={probing}
-                onPress={handleProbeLatency}>
-                {probing ? (
-                  <ActivityIndicator size="small" color={AppTheme.textPrimary} />
-                ) : (
-                  <Text style={styles.probeBtnText}>
-                    {probeResults.length > 0 ? '重新测速' : '立即测速'}
-                  </Text>
-                )}
-              </Pressable>
-            </View>
-
-            {probeResults.map((item) => (
-              <View key={item.id} style={styles.probeRow}>
-                <View style={styles.probeLabelCol}>
-                  <Text style={styles.probeLabel}>{item.label}</Text>
-                  <Text style={styles.probeUrl} numberOfLines={1}>
-                    {item.url}
-                  </Text>
-                </View>
-                <View style={styles.probeMetricCol}>
-                  <Text
-                    style={[
-                      styles.probeRtt,
-                      { color: getGradeColor(item.grade) },
-                    ]}>
-                    {item.ok && item.rttMs != null ? `${item.rttMs} ms` : item.gradeLabel}
-                  </Text>
-                  <Text style={styles.probeJitter}>
-                    {item.ok ? `抖动 ±${item.jitterMs} ms · ${item.gradeLabel}` : item.error}
-                  </Text>
-                </View>
-              </View>
-            ))}
-          </View>
-        </View>
+        ) : (
+          <>
+            {liveCard}
+            {controlSection}
+            {appearanceSection}
+            {probeSection}
+          </>
+        )}
 
         <Text style={styles.note}>{getPlatformHint(state.running)}</Text>
         </ResponsiveContainer>
@@ -719,6 +744,16 @@ const styles = StyleSheet.create({
   responsiveBodyWide: {
     gap: 22,
     paddingTop: 4,
+  },
+  dashboardColumns: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 18,
+  },
+  dashboardCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 18,
   },
   desktopHintCard: {
     flexDirection: 'row',
@@ -983,6 +1018,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
+  },
+  probeHeaderText: {
+    flex: 1,
+    minWidth: 0,
   },
   probeBtn: {
     paddingHorizontal: 14,

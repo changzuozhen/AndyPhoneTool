@@ -20,6 +20,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
   buildNasCleanupManifest,
   canConfirmNasCleanup,
@@ -52,6 +53,7 @@ export function NasOneStarCleanupModal({
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
+  const layout = useResponsiveLayout();
   const [selectedMap, setSelectedMap] = useState<Record<string, boolean>>({});
   const [recycleAcknowledged, setRecycleAcknowledged] = useState(false);
 
@@ -116,13 +118,15 @@ export function NasOneStarCleanupModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <View style={[styles.backdrop, layout.isWide && styles.backdropWide]}>
         <View
           style={[
             styles.sheet,
+            layout.isWide && styles.sheetWide,
             {
-              paddingTop: Math.max(insets.top + 8, 16),
-              paddingBottom: Math.max(insets.bottom + 14, 18),
+              marginBottom: layout.isWide ? Math.max(insets.bottom, 16) : 0,
+              paddingTop: layout.isWide ? 18 : Math.max(insets.top + 8, 16),
+              paddingBottom: layout.isWide ? 18 : Math.max(insets.bottom + 14, 18),
             },
           ]}
         >
@@ -379,6 +383,9 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.82)',
     justifyContent: 'flex-end',
   },
+  backdropWide: {
+    paddingHorizontal: 16,
+  },
   sheet: {
     backgroundColor: AppTheme.surface,
     borderTopLeftRadius: 22,
@@ -388,6 +395,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     maxHeight: '90%',
     gap: 10,
+  },
+  sheetWide: {
+    width: '100%',
+    maxWidth: 640,
+    alignSelf: 'center',
+    borderRadius: 24,
   },
   header: {
     flexDirection: 'row',

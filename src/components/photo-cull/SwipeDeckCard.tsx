@@ -29,6 +29,7 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { AppTheme } from '@/constants/theme';
+import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { formatDurationSec, type AssetReviewBadge } from '@/lib/photo-cull/cullEngine';
 import {
   computeFaceFocusTransform,
@@ -142,9 +143,10 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
     },
     ref,
   ) => {
-    const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-    const effectiveCardWidth = Math.min(screenWidth, 560);
-    const horizontalThreshold = Math.max(76, effectiveCardWidth * 0.24);
+    const { height: screenHeight } = useWindowDimensions();
+    const layout = useResponsiveLayout();
+    const effectiveCardWidth = layout.photoStageMaxWidth;
+    const horizontalThreshold = Math.min(168, Math.max(76, effectiveCardWidth * 0.24));
     const isPhoomUp = gestureMode === 'phoom_up';
     const isPrevRole = deckRole === 'prev';
 
@@ -1235,6 +1237,19 @@ export const SwipeDeckCard = React.forwardRef<SwipeDeckCardHandle, Props>(
               if (width > 0 && height > 0) {
                 viewportW.value = width;
                 viewportH.value = height;
+                if (scaleSV.value > 1.02) {
+                  const clamped = clampZoomPan(
+                    panX.value,
+                    panY.value,
+                    scaleSV.value,
+                    width,
+                    height,
+                    imgW.value,
+                    imgH.value,
+                  );
+                  panX.value = clamped.panX;
+                  panY.value = clamped.panY;
+                }
                 setViewportSize((prev) =>
                   Math.abs(prev.w - width) > 0.5 || Math.abs(prev.h - height) > 0.5
                     ? { w: width, h: height }

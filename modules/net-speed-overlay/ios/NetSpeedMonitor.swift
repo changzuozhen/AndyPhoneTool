@@ -114,8 +114,10 @@ final class OverlayConfigStore {
 
 final class NetSpeedMonitor {
   private let lock = NSLock()
-  private var lastEnRxBytes: UInt64?
-  private var lastEnTxBytes: UInt64?
+  private var lastWifiRxBytes: UInt64?
+  private var lastWifiTxBytes: UInt64?
+  private var lastEthRxBytes: UInt64?
+  private var lastEthTxBytes: UInt64?
   private var lastPdpRxBytes: UInt64?
   private var lastPdpTxBytes: UInt64?
   private var lastSampleAt: TimeInterval?
@@ -146,14 +148,18 @@ final class NetSpeedMonitor {
     let snapshot = readInterfaceBytes()
 
     guard
-      let lastEnRx = lastEnRxBytes,
-      let lastEnTx = lastEnTxBytes,
+      let lastWifiRx = lastWifiRxBytes,
+      let lastWifiTx = lastWifiTxBytes,
+      let lastEthRx = lastEthRxBytes,
+      let lastEthTx = lastEthTxBytes,
       let lastPdpRx = lastPdpRxBytes,
       let lastPdpTx = lastPdpTxBytes,
       let lastSampleAt
     else {
-      lastEnRxBytes = snapshot.enRx
-      lastEnTxBytes = snapshot.enTx
+      lastWifiRxBytes = snapshot.wifiRx
+      lastWifiTxBytes = snapshot.wifiTx
+      lastEthRxBytes = snapshot.ethRx
+      lastEthTxBytes = snapshot.ethTx
       lastPdpRxBytes = snapshot.pdpRx
       lastPdpTxBytes = snapshot.pdpTx
       self.lastSampleAt = now
@@ -171,27 +177,33 @@ final class NetSpeedMonitor {
     }
 
     let elapsed = max(now - lastSampleAt, 0.001)
-    let enRxDelta = snapshot.enRx >= lastEnRx ? (snapshot.enRx - lastEnRx) : 0
-    let enTxDelta = snapshot.enTx >= lastEnTx ? (snapshot.enTx - lastEnTx) : 0
+    let wifiRxDelta = snapshot.wifiRx >= lastWifiRx ? (snapshot.wifiRx - lastWifiRx) : 0
+    let wifiTxDelta = snapshot.wifiTx >= lastWifiTx ? (snapshot.wifiTx - lastWifiTx) : 0
+    let ethRxDelta = snapshot.ethRx >= lastEthRx ? (snapshot.ethRx - lastEthRx) : 0
+    let ethTxDelta = snapshot.ethTx >= lastEthTx ? (snapshot.ethTx - lastEthTx) : 0
     let pdpRxDelta = snapshot.pdpRx >= lastPdpRx ? (snapshot.pdpRx - lastPdpRx) : 0
     let pdpTxDelta = snapshot.pdpTx >= lastPdpTx ? (snapshot.pdpTx - lastPdpTx) : 0
 
-    let totalRxDelta = enRxDelta &+ pdpRxDelta
-    let totalTxDelta = enTxDelta &+ pdpTxDelta
+    let totalRxDelta = wifiRxDelta &+ ethRxDelta &+ pdpRxDelta
+    let totalTxDelta = wifiTxDelta &+ ethTxDelta &+ pdpTxDelta
 
     let downloadBps = Int64(Double(totalRxDelta) / elapsed)
     let uploadBps = Int64(Double(totalTxDelta) / elapsed)
 
-    let enActivity = enRxDelta &+ enTxDelta
+    let wifiActivity = wifiRxDelta &+ wifiTxDelta
+    let ethActivity = ethRxDelta &+ ethTxDelta
     let pdpActivity = pdpRxDelta &+ pdpTxDelta
     let activeLinkType: String
     let activeIface: String
-    if pdpActivity > enActivity {
+    if pdpActivity > wifiActivity && pdpActivity > ethActivity {
       activeLinkType = "cellular"
       activeIface = snapshot.firstPdpIface.isEmpty ? "pdp_ip0" : snapshot.firstPdpIface
-    } else if enActivity > 0 {
+    } else if ethActivity > wifiActivity {
+      activeLinkType = "ethernet"
+      activeIface = snapshot.firstEthIface.isEmpty ? "en1" : snapshot.firstEthIface
+    } else if wifiActivity > 0 {
       activeLinkType = "wifi"
-      activeIface = snapshot.firstEnIface.isEmpty ? "en0" : snapshot.firstEnIface
+      activeIface = snapshot.firstWifiIface.isEmpty ? "en0" : snapshot.firstWifiIface
     } else {
       activeLinkType = snapshot.defaultLinkType
       activeIface = snapshot.defaultIfaceName
@@ -202,8 +214,10 @@ final class NetSpeedMonitor {
     if downloadBps > peakDownload { peakDownload = downloadBps }
     if uploadBps > peakUpload { peakUpload = uploadBps }
 
-    lastEnRxBytes = snapshot.enRx
-    lastEnTxBytes = snapshot.enTx
+    lastWifiRxBytes = snapshot.wifiRx
+    lastWifiTxBytes = snapshot.wifiTx
+    lastEthRxBytes = snapshot.ethRx
+    lastEthTxBytes = snapshot.ethTx
     lastPdpRxBytes = snapshot.pdpRx
     lastPdpTxBytes = snapshot.pdpTx
     self.lastSampleAt = now
@@ -253,11 +267,14 @@ final class NetSpeedMonitor {
   }
 
   private struct InterfaceSnapshot {
-    let enRx: UInt64
-    let enTx: UInt64
+    let wifiRx: UInt64
+    let wifiTx: UInt64
+    let ethRx: UInt64
+    let ethTx: UInt64
     let pdpRx: UInt64
     let pdpTx: UInt64
-    let firstEnIface: String
+    let firstWifiIface: String
+    let firstEthIface: String
     let firstPdpIface: String
     let defaultLinkType: String
     let defaultIfaceName: String
@@ -267,21 +284,25 @@ final class NetSpeedMonitor {
     var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPointer) == 0, let firstAddress = ifaddrPointer else {
       return InterfaceSnapshot(
-        enRx: 0, enTx: 0, pdpRx: 0, pdpTx: 0,
-        firstEnIface: "", firstPdpIface: "",
+        wifiRx: 0, wifiTx: 0, ethRx: 0, ethTx: 0, pdpRx: 0, pdpTx: 0,
+        firstWifiIface: "", firstEthIface: "", firstPdpIface: "",
         defaultLinkType: "unknown", defaultIfaceName: ""
       )
     }
 
     defer { freeifaddrs(ifaddrPointer) }
 
-    var enRx: UInt64 = 0
-    var enTx: UInt64 = 0
+    var wifiRx: UInt64 = 0
+    var wifiTx: UInt64 = 0
+    var ethRx: UInt64 = 0
+    var ethTx: UInt64 = 0
     var pdpRx: UInt64 = 0
     var pdpTx: UInt64 = 0
-    var firstEnIface = ""
+    var firstWifiIface = ""
+    var firstEthIface = ""
     var firstPdpIface = ""
-    var enUpWithAddr = false
+    var wifiUpWithAddr = false
+    var ethUpWithAddr = false
     var pdpUpWithAddr = false
     var seenLink = Set<String>()
     var pointer: UnsafeMutablePointer<ifaddrs>? = firstAddress
@@ -296,11 +317,16 @@ final class NetSpeedMonitor {
         let family = addr.pointee.sa_family
         if family == UInt8(AF_LINK), interface.ifa_data != nil, !seenLink.contains(name) {
           let data = interface.ifa_data!.assumingMemoryBound(to: if_data.self).pointee
-          if name.hasPrefix("en") {
-            enRx &+= UInt64(data.ifi_ibytes)
-            enTx &+= UInt64(data.ifi_obytes)
-            if firstEnIface.isEmpty || name == "en0" {
-              firstEnIface = name
+          if name == "en0" {
+            wifiRx &+= UInt64(data.ifi_ibytes)
+            wifiTx &+= UInt64(data.ifi_obytes)
+            firstWifiIface = name
+            seenLink.insert(name)
+          } else if name.hasPrefix("en") {
+            ethRx &+= UInt64(data.ifi_ibytes)
+            ethTx &+= UInt64(data.ifi_obytes)
+            if firstEthIface.isEmpty || name < firstEthIface {
+              firstEthIface = name
             }
             seenLink.insert(name)
           } else if name.hasPrefix("pdp_ip") {
@@ -312,7 +338,8 @@ final class NetSpeedMonitor {
             seenLink.insert(name)
           }
         } else if isUp && (family == UInt8(AF_INET) || family == UInt8(AF_INET6)) {
-          if name == "en0" { enUpWithAddr = true }
+          if name == "en0" { wifiUpWithAddr = true }
+          else if name.hasPrefix("en") { ethUpWithAddr = true }
           else if name.hasPrefix("pdp_ip") { pdpUpWithAddr = true }
         }
       }
@@ -322,15 +349,21 @@ final class NetSpeedMonitor {
 
     let defaultLinkType: String
     let defaultIface: String
-    if enUpWithAddr {
+    if wifiUpWithAddr {
       defaultLinkType = "wifi"
-      defaultIface = firstEnIface.isEmpty ? "en0" : firstEnIface
+      defaultIface = firstWifiIface.isEmpty ? "en0" : firstWifiIface
+    } else if ethUpWithAddr {
+      defaultLinkType = "ethernet"
+      defaultIface = firstEthIface.isEmpty ? "en1" : firstEthIface
     } else if pdpUpWithAddr {
       defaultLinkType = "cellular"
       defaultIface = firstPdpIface.isEmpty ? "pdp_ip0" : firstPdpIface
-    } else if !firstEnIface.isEmpty {
+    } else if !firstWifiIface.isEmpty {
       defaultLinkType = "wifi"
-      defaultIface = firstEnIface
+      defaultIface = firstWifiIface
+    } else if !firstEthIface.isEmpty {
+      defaultLinkType = "ethernet"
+      defaultIface = firstEthIface
     } else if !firstPdpIface.isEmpty {
       defaultLinkType = "cellular"
       defaultIface = firstPdpIface
@@ -340,11 +373,14 @@ final class NetSpeedMonitor {
     }
 
     return InterfaceSnapshot(
-      enRx: enRx,
-      enTx: enTx,
+      wifiRx: wifiRx,
+      wifiTx: wifiTx,
+      ethRx: ethRx,
+      ethTx: ethTx,
       pdpRx: pdpRx,
       pdpTx: pdpTx,
-      firstEnIface: firstEnIface,
+      firstWifiIface: firstWifiIface,
+      firstEthIface: firstEthIface,
       firstPdpIface: firstPdpIface,
       defaultLinkType: defaultLinkType,
       defaultIfaceName: defaultIface

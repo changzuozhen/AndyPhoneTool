@@ -806,6 +806,7 @@ export default function StorageCenterScreen() {
                     primary={formatBytesHuman(derived.totalLocalBytes)}
                     sub={`沙盒 ${formatBytesHuman(snapshot.totalAppSandboxBytes)} · 键值 ${formatBytesHuman(snapshot.asyncStorageTotalBytes)} · 钥匙串 ${formatBytesHuman(snapshot.keychainTotalBytes)}`}
                     accentColor={AppTheme.textPrimary}
+                    expanded={layout.isExpanded}
                   />
                   <MetricTile
                     label="其中图片缓存"
@@ -814,12 +815,14 @@ export default function StorageCenterScreen() {
                     accentColor={derived.quotaColor}
                     barRatio={Math.min(1, derived.quotaRatio)}
                     barColor={derived.quotaColor}
+                    expanded={layout.isExpanded}
                   />
                   <MetricTile
                     label="可安全释放 L1"
                     primary={formatBytesHuman(snapshot.reclaimableL1Bytes)}
                     sub={`含 L2 可释放 ${formatBytesHuman(snapshot.reclaimableL2Bytes)}`}
                     accentColor={AppTheme.success}
+                    expanded={layout.isExpanded}
                   />
                   <MetricTile
                     label="本机剩余 / 总磁盘"
@@ -844,6 +847,7 @@ export default function StorageCenterScreen() {
                         ? AppTheme.danger
                         : AppTheme.accentWarm
                     }
+                    expanded={layout.isExpanded}
                   />
                 </View>
 
@@ -1397,6 +1401,7 @@ function MetricTile({
   accentColor,
   barRatio,
   barColor,
+  expanded,
 }: {
   label: string;
   primary: string;
@@ -1404,9 +1409,10 @@ function MetricTile({
   accentColor: string;
   barRatio?: number | null;
   barColor?: string;
+  expanded?: boolean;
 }) {
   return (
-    <View style={styles.metricTile}>
+    <View style={[styles.metricTile, expanded && styles.metricTileExpanded]}>
       <Text style={styles.metricLabel}>{label}</Text>
       <Text style={[styles.metricPrimary, { color: accentColor }]} numberOfLines={1}>
         {primary}
@@ -2210,6 +2216,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AppTheme.border,
     gap: 5,
+  },
+  metricTileExpanded: {
+    width: undefined,
+    flex: 1,
+    flexBasis: 0,
+    flexShrink: 1,
+    minWidth: 0,
   },
   metricLabel: {
     color: AppTheme.textSecondary,

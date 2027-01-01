@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import UIKit
+import os
 
 enum NetSpeedPiPError: LocalizedError {
   case unsupported
@@ -25,6 +26,10 @@ enum NetSpeedPiPError: LocalizedError {
 final class NetSpeedPiPSession: NSObject {
   static let shared = NetSpeedPiPSession()
 
+  private let logger = Logger(
+    subsystem: Bundle.main.bundleIdentifier ?? "AndyPhoneTool",
+    category: "NetSpeedPiP"
+  )
   private let monitor = NetSpeedMonitor()
   private let renderer = SpeedFrameRenderer()
 
@@ -132,6 +137,8 @@ final class NetSpeedPiPSession: NSObject {
       }
       if previous.style != updated.style, let view = displayView {
         view.bounds = CGRect(origin: .zero, size: SpeedFrameRenderer.frameSize(for: updated.style))
+        flushDisplayLayer(view.sampleBufferDisplayLayer)
+        pipController?.invalidatePlaybackState()
       }
       if previous.intervalMs != updated.intervalMs {
         restartTimers(intervalSeconds: Double(updated.intervalMs) / 1000.0)
@@ -325,6 +332,14 @@ final class NetSpeedPiPSession: NSObject {
     lastFrameAt = Date()
   }
 
+  private func flushDisplayLayer(_ displayLayer: AVSampleBufferDisplayLayer) {
+    if #available(iOS 17.0, *) {
+      displayLayer.sampleBufferRenderer.flush()
+    } else {
+      displayLayer.flush()
+    }
+  }
+
   private func cleanupSession(resetActive: Bool) {
     pipPossibleObservation = nil
     startTimeoutWorkItem?.cancel()
@@ -344,10 +359,26 @@ final class NetSpeedPiPSession: NSObject {
   }
 
   private static func keyWindow() -> UIWindow? {
-    UIApplication.shared.connectedScenes
+    let foregroundScenes = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
+      .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+
+    if let activeKey = foregroundScenes
+      .filter({ $0.activationState == .foregroundActive })
       .flatMap(\.windows)
-      .first(where: \.isKeyWindow)
+      .first(where: \.isKeyWindow) {
+      return activeKey
+    }
+
+    if let anyForegroundKey = foregroundScenes
+      .flatMap(\.windows)
+      .first(where: \.isKeyWindow) {
+      return anyForegroundKey
+    }
+
+    return foregroundScenes
+      .flatMap(\.windows)
+      .first(where: { !$0.isHidden && $0.windowLevel == .normal })
   }
 }
 
@@ -372,7 +403,10 @@ extension NetSpeedPiPSession: AVPictureInPictureSampleBufferPlaybackDelegate {
   func pictureInPictureController(
     _ pictureInPictureController: AVPictureInPictureController,
     didTransitionToRenderSize newRenderSize: CMVideoDimensions
-  ) {}
+  ) {
+    let style = OverlayConfigStore.shared.getConfig().style
+    logger.info("PiP render size changed: \(newRenderSize.width)x\(newRenderSize.height) (style=\(style, privacy: .public))")
+  }
 
   func pictureInPictureController(
     _ pictureInPictureController: AVPictureInPictureController,
