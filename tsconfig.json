@@ -18,6 +18,9 @@
       "vision-face-detector": [
         "./modules/vision-face-detector/index.ts"
       ],
+      "image-quality-analyzer": [
+        "./modules/image-quality-analyzer/index.ts"
+      ],
       "lan-handoff": [
         "./modules/lan-handoff/index.ts"
       ],
