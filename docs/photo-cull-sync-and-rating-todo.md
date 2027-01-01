@@ -81,3 +81,28 @@
   4. **跨设备同步缺陷彻底坐实**：`iPad 真机` 已在 `11:13:54Z` 更新至 `#49`，模拟器依然停留在 `#40` 并在切到 `demo` 后上传 `lastNasSession: null`；同时确认 3 份分片的 `pendingRatingCount: 10` 全为 `clearedAt` 墓碑（`active=0`）。
   5. **下一步可直接按第三节定案方案修复 `BUG-SYNC-1~4` 与 `BUG-RATE-1~4`**（包含补齐 `2★` 展示与筛选、将 `pendingMutations` 展示限定在当前范围）。
 
+---
+
+## 五、修复落地、校验与设备安装收口（2027-01-01）
+
+- **提交记录**：
+  - 修复提交：`74830a9`（`fix(photo-cull): 修复跨设备评审范围自动同步与星级照片完整加载（含 2★ 独立展示）`，13 个文件，`+2287/-171` 行）。
+  - 随后主分支继续演进至 `aa9d221`（另一会话合入 `38a33e6` / `6573b53` / `a17eda3` / `efd03b9` / `aa9d221`）。
+- **`BUG-SYNC-1~4` 落地要点**：
+  - `PhotoCullPrefs` 新增并持久化 `lastSessionUpdatedAt` / `lastNasSession`；`NasDeviceSyncShard` 新增独立 `lastNasSessionUpdatedAt`，切 `demo` / 本机不再清空 `lastNasSession`。
+  - 合并远端分片时按独立时间戳对比，并恢复本机已存共享相册口令（同步分片本身仍剥离口令，缺失口令时给出提示）。
+  - 移除 `lastSession` 持久化 effect 每次水合/改偏好刷 `Date.now()` 的逻辑；新增 `markLocalNasSessionChanged`，在空间/筛选/预设/最近范围/目录与相册选择时显式落盘并 `1.5s` 防抖 push。
+  - `applyPulledCloudSyncResult` 在整理台自动跟随并调用 `refreshSource('synology', ...)`（缺失口令时提示），在滑卡台/复查页改弹轻量「跟随切换」条；新增 `25s` 前台轻量定时拉取（依赖 `mtime` 短路）。
+- **`BUG-RATE-1~4` 落地要点**：
+  - `cullEngine.ts` 新增 `buildSynologyFilteredItemParams`（目录传 `folder=[id]`、相册严格返回 `null` 防越界）与 `shouldFallbackFromSynologyRatingFilter`（`103/104/120` 降级回 `Browse.Item.list`）。
+  - `nasPhotosProvider.ts` 支持 `ratingValues` 透传（时间线/目录 `unrated` 走 `[0]`、`one_star` 走 `[1]`）、`fetchNasRatingCountsByStar`（并行查 `1★–5★` 精确计数）、`scanNasAlbumAnnotatedAssets`（相册专用 `Browse.Item.list(limit=500)` 可取消全量扫描）。
+  - 复查页「全部已标」补齐 `onEndReached` 与底部「加载更多」按钮，切星级 Tab 时直查对应星级，相册扫描带进度条与「取消 / 重新扫描」。
+  - `PendingMutation` 落盘附带 `space` / `folderId` / `albumId` / `scopeKey`，`buildAllAnnotatedEntries` 增加 `scopePendingFilter` 隔离，空 `uri` 缩略图显示「远端待同步」占位。
+  - 拆分独立 `star_2` / `star2` / `2★ 待定`（琥珀色徽标，存在 `2★` 或当前选中时动态显示）。
+- **校验与真机安装记录**：
+  - `npm run verify`（root + `@andyphonetool/aptool` `tsc --noEmit` 与 `217/217` 单测）全部通过，0 失败；diff 隐私扫描通过。
+  - `74830a9` 离线 Release 包已成功覆盖安装至两台在线真机：`Andy iPhone13`（iPhone 13 Pro Max）与 `changzuozhen的iPad`（iPad Pro 11-inch）。
+  - 当时 `AndyPhoneTool-iPad-Verify` 模拟器因外部终端正在占用 DerivedData `build.db` 编译而未重复触发构建。
+- **后续待办（可选收口）**：
+  - 可在模拟器/真机上复核 `74830a9`（及当前 `aa9d221`）的真实 DSM 跨设备切换跟随与 `2★` / 全量星级加载表现。
+

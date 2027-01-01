@@ -705,3 +705,9 @@ v4 针对横屏审片时横图留白不足导致胶片表被隐藏、组件显�
   3. **最少保留 1 份 + 目录保护**：单组人工覆盖强制至少保留 1 份副本，支持 `protectedFolderIds` 保护目录跳过及相机预设 `starOnlyGuard`（`isStarOnlyGuard`）护栏。
 - **两阶段安全流程与无嵌套 Modal 交接**：工作台在单一原生 `Modal` 内按 `main` / `confirm_mark` / `done` / `preview` 状态切换，执行阶段**仅将多余副本标为 `1★ 淘汰`**（不直接删除原文件）；跳转时先 `onClose()` 关闭自身，再调用 `onProceedToStageTwoCleanup` 交接至 `NasOneStarCleanupModal`（或经 `onOpenGlobalOneStarCenter` 进入全局清理中心）二次确认删除，避免 iOS 嵌套 Modal 叠放异常。
 - **目录绝对路径拼接修复**：新增 `normalizeFolderJoinPath(parentPath, childName)` 归一化 Synology `Browse.Folder.list` 返回的 `child.name`（部分 DSM 7.2 / Photos 1.9 部署已返回完整绝对路径，直接拼接会产生 `//MobileBackup//MobileBackup/...` 双前缀），并已复用于 `src/lib/photo-cull/nasPhotosProvider.ts` 与 `src/lib/diagnostics/nasDupAuditRunner.ts`。
+
+---
+
+## 相关实测与收口文档
+
+- 跨设备评审范围自动同步与星级照片完整加载（含 `2★` 独立展示）的实测结论、修复要点与设备安装记录，见 [photo-cull-sync-and-rating-todo.md](photo-cull-sync-and-rating-todo.md)（对应提交 `74830a9`）。
