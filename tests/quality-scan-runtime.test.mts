@@ -7,6 +7,7 @@ import {
   buildSubjectQualityRegions,
   computeResumeOffset,
   computeScanConcurrency,
+  createIdleQualityScanProgress,
   estimateNasScanBytes,
   estimateScanEtaMs,
   expandQualityRegion,
@@ -150,4 +151,31 @@ test('人脸框 1.3x 外扩并严格 clamp 至 [0, 1]', () => {
   );
   assert.equal(failedFallback.length, 1);
   assert.ok(failedFallback[0].width > 0.24 && failedFallback[0].width <= 1);
+});
+
+test('qualityScanPlan 兼容任意扩展 totalCount（如 5422 / 12000）与全相册规划', () => {
+  const batches5422 = planQualityScanBatches(5422, 0, 500);
+  assert.equal(batches5422.length, 11);
+  assert.deepEqual(batches5422[0], { batchIndex: 0, offset: 0, count: 500, endOffset: 500 });
+  assert.deepEqual(batches5422[10], { batchIndex: 10, offset: 5000, count: 422, endOffset: 5422 });
+
+  const resumedBatches = planQualityScanBatches(5422, 2715, 200);
+  assert.equal(resumedBatches[0].offset, 2715);
+  assert.equal(resumedBatches[resumedBatches.length - 1].endOffset, 5422);
+  assert.equal(
+    resumedBatches.reduce((sum, b) => sum + b.count, 0),
+    5422 - 2715,
+  );
+
+  const allSingle = planQualityScanBatches(12_000, 0, 'all');
+  assert.deepEqual(allSingle, [{ batchIndex: 0, offset: 0, count: 12_000, endOffset: 12_000 }]);
+
+  assert.equal(computeResumeOffset(5422, 2715), 2715);
+  assert.equal(isQualityScanCheckpointResumable(2715, 5422), true);
+  assert.equal(estimateNasScanBytes(5422), 5422 * DEFAULT_NAS_XL_PREVIEW_BYTES);
+
+  const idle = createIdleQualityScanProgress(5422, estimateNasScanBytes(5422 - 2715), 2715);
+  assert.equal(idle.totalCount, 5422);
+  assert.equal(idle.currentOffset, 2715);
+  assert.equal(idle.scannedCount, 2715);
 });

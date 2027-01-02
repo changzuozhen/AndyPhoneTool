@@ -145,7 +145,7 @@ export function isQualityScanCheckpointResumable(
 }
 
 /**
- * 生成从 `startOffset` 开始的扫描批次计划。
+ * 生成从 `startOffset` 开始的扫描批次计划，兼容任意扩展 `totalCount`（如 200 / 500 / 全相册数千张）。
  */
 export function planQualityScanBatches(
   totalCount: number,
@@ -173,7 +173,10 @@ export function planQualityScanBatches(
     ];
   }
 
-  const chunkSize = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : 100));
+  const chunkSize =
+    typeof batchSize === 'number' && Number.isFinite(batchSize) && batchSize > 0
+      ? Math.max(1, Math.floor(batchSize))
+      : 100;
   const batches: QualityScanBatchPlan[] = [];
   let offset = safeStart;
   let batchIndex = 0;

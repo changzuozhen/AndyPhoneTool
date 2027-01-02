@@ -516,6 +516,82 @@ test('resolveComparisonReference covers burst, 10-min non-burst window, and no-r
   assert.equal(resolveComparisonReference(nFar, assets, qIndex, {}), null);
 });
 
+test('resolveComparisonReference filters rejected/blurry suspects across ±10min window and sets referenceIsAlsoSuspect', () => {
+  const baseTs = 1_700_000_000_000;
+  const target = makeAsset({ id: 'target', createdAt: baseTs });
+  const rejectedNear = makeAsset({ id: 'rej-near', createdAt: baseTs - 30_000 });
+  const blurryNear = makeAsset({ id: 'blur-near', createdAt: baseTs + 30_000 });
+  const mildSuspectSharper = makeAsset({ id: 'mild-sharp', createdAt: baseTs + 90_000 });
+  const dismissedSuspect = makeAsset({ id: 'dismissed-near', createdAt: baseTs - 90_000 });
+  const normalFarther = makeAsset({ id: 'normal-farther', createdAt: baseTs + 4 * 60_000 });
+
+  const qIndex: Record<string, QualityAnalysisResult> = {
+    target: makeQuality({ assetId: 'target', globalSharpness: 50 }),
+    'rej-near': makeQuality({ assetId: 'rej-near', globalSharpness: 200 }),
+    'blur-near': makeQuality({ assetId: 'blur-near', globalSharpness: 54 }), // <= 50 * 1.1 = 55 -> filtered!
+    'mild-sharp': makeQuality({ assetId: 'mild-sharp', globalSharpness: 70 }), // > 55, still mild blur (< 80)
+    'dismissed-near': makeQuality({ assetId: 'dismissed-near', globalSharpness: 52 }),
+    'normal-farther': makeQuality({ assetId: 'normal-farther', globalSharpness: 180 }),
+  };
+
+  // 1) Normal neighbor farther in ±10m beats closer rejected & closer blurry suspect & >1.1x mild suspect
+  const refWithNormal = resolveComparisonReference(
+    target,
+    [target, rejectedNear, blurryNear, mildSuspectSharper, normalFarther],
+    qIndex,
+    {},
+    { rejectedAssetIds: new Set(['rej-near']) },
+  );
+  assert.ok(refWithNormal);
+  assert.equal(refWithNormal.referenceAsset.id, 'normal-farther');
+  assert.equal(refWithNormal.referenceIsAlsoSuspect, false);
+  assert.deepEqual(
+    refWithNormal.candidateAssets.map((c) => c.id),
+    ['normal-farther', 'mild-sharp'],
+  );
+
+  // 2) Only >1.1x mild suspect survives -> fallback with referenceIsAlsoSuspect: true
+  const refMildFallback = resolveComparisonReference(
+    target,
+    [target, rejectedNear, blurryNear, mildSuspectSharper],
+    qIndex,
+    {},
+    { rejectedAssetIds: new Set(['rej-near']) },
+  );
+  assert.ok(refMildFallback);
+  assert.equal(refMildFallback.referenceAsset.id, 'mild-sharp');
+  assert.equal(refMildFallback.referenceIsAlsoSuspect, true);
+
+  // 3) All neighbors rejected or <=1.1x blurry suspect -> returns null
+  const refNone = resolveComparisonReference(
+    target,
+    [target, rejectedNear, blurryNear],
+    qIndex,
+    {},
+    { rejectedAssetIds: new Set(['rej-near']) },
+  );
+  assert.equal(refNone, null);
+
+  // 4) falsePositiveIds treats dismissed suspect as normal usable photo (not filtered by <=1.1x)
+  const refWithDismissed = resolveComparisonReference(
+    target,
+    [target, blurryNear, dismissedSuspect, mildSuspectSharper],
+    qIndex,
+    {},
+    {
+      falsePositiveIds: new Set(['dismissed-near']),
+      assessmentsById: {
+        'blur-near': { assetId: 'blur-near', reasons: ['blur'], confidence: 'medium', summaryText: '失焦' },
+        'mild-sharp': { assetId: 'mild-sharp', reasons: ['blur'], confidence: 'medium', summaryText: '失焦' },
+        'dismissed-near': { assetId: 'dismissed-near', reasons: ['blur'], confidence: 'medium', summaryText: '失焦' },
+      },
+    },
+  );
+  assert.ok(refWithDismissed);
+  assert.equal(refWithDismissed.referenceAsset.id, 'dismissed-near');
+  assert.equal(refWithDismissed.referenceIsAlsoSuspect, false);
+});
+
 test('compare mode computes enginesAgree and computeCompareAgreementRate summarizes accurately', () => {
   const a1 = makeAsset({ id: 'c1' });
   const a2 = makeAsset({ id: 'c2' });

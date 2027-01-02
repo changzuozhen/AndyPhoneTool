@@ -71,6 +71,13 @@ export interface ComparisonReferenceResult {
   nextCandidate: CullAsset | null;
   candidateAssets: CullAsset[];
   reasonText: string;
+  referenceIsAlsoSuspect?: boolean;
+}
+
+export interface ResolveComparisonReferenceOptions {
+  rejectedAssetIds?: ReadonlySet<string>;
+  falsePositiveIds?: ReadonlySet<string>;
+  assessmentsById?: Readonly<Record<string, QualityAssessment | undefined>>;
 }
 
 export interface CompareAgreementSummary {
@@ -652,15 +659,47 @@ function scoreSingleAssetForComparison(
   return 0.5;
 }
 
+function isCandidateActiveSuspect(
+  item: CullAsset,
+  qualityIndex: Readonly<Record<string, QualityMetricsInput | undefined>>,
+  faceIndex: Readonly<Record<string, FaceDetectionResult | undefined>>,
+  options?: ResolveComparisonReferenceOptions,
+): boolean {
+  if (options?.falsePositiveIds?.has(item.id)) {
+    return false;
+  }
+  const existing = options?.assessmentsById?.[item.id];
+  if (existing !== undefined) {
+    return existing.reasons.length > 0 && existing.confidence !== null;
+  }
+  const qEntry = qualityIndex[item.id];
+  if (qEntry) {
+    const evaluated = evaluateAssetQuality(
+      item,
+      qEntry,
+      faceIndex[item.id] ?? null,
+      null,
+      'system',
+    );
+    return evaluated.reasons.length > 0 && evaluated.confidence !== null;
+  }
+  return false;
+}
+
 export function resolveComparisonReference(
   asset: CullAsset,
   assets: readonly CullAsset[],
   qualityIndex: Readonly<Record<string, QualityMetricsInput | undefined>>,
   faceIndex: Readonly<Record<string, FaceDetectionResult | undefined>> = {},
+  options?: ResolveComparisonReferenceOptions,
 ): ComparisonReferenceResult | null {
+  const rejectedAssetIds = options?.rejectedAssetIds;
+
   if (asset.burstGroupId) {
     const groupMembers = assets.filter((item) => item.burstGroupId === asset.burstGroupId);
-    const peers = groupMembers.filter((item) => item.id !== asset.id);
+    const peers = groupMembers.filter(
+      (item) => item.id !== asset.id && !rejectedAssetIds?.has(item.id),
+    );
     if (peers.length === 0) return null;
 
     const rankings = computeBurstGroupRankings(groupMembers, qualityIndex, faceIndex);
@@ -680,6 +719,23 @@ export function resolveComparisonReference(
     const referenceAsset = orderedPeers[0];
     if (!referenceAsset) return null;
 
+    let referenceIsAlsoSuspect = false;
+    if (!options?.falsePositiveIds?.has(referenceAsset.id)) {
+      const existing = options?.assessmentsById?.[referenceAsset.id];
+      if (existing !== undefined) {
+        referenceIsAlsoSuspect = existing.reasons.length > 0 && existing.confidence !== null;
+      } else if (qualityIndex[referenceAsset.id]) {
+        const evaluated = evaluateAssetQuality(
+          referenceAsset,
+          qualityIndex[referenceAsset.id],
+          faceIndex[referenceAsset.id] ?? null,
+          ranking ?? null,
+          'system',
+        );
+        referenceIsAlsoSuspect = evaluated.reasons.length > 0 && evaluated.confidence !== null;
+      }
+    }
+
     return {
       mode: 'burst_best',
       referenceAsset,
@@ -687,67 +743,112 @@ export function resolveComparisonReference(
       nextCandidate: orderedPeers.length > 2 ? orderedPeers[orderedPeers.length - 1] : null,
       candidateAssets: orderedPeers,
       reasonText: '连拍组内最佳参照',
+      referenceIsAlsoSuspect,
     };
   }
+
+  const assetSubjectSharpness = getSubjectSharpness(qualityIndex[asset.id]);
+  const candidates: Array<{
+    item: CullAsset;
+    delta: number;
+    absDelta: number;
+    isActiveSuspect: boolean;
+    rankScore: number;
+  }> = [];
+
+  for (const item of assets) {
+    if (item.id === asset.id) continue;
+    if (item.burstGroupId) continue;
+    if (item.mediaType !== 'photo') continue;
+    if (rejectedAssetIds?.has(item.id)) continue;
+
+    const delta = item.createdAt - asset.createdAt;
+    const absDelta = Math.abs(delta);
+    if (absDelta > QUALITY_NON_BURST_ADJACENT_WINDOW_MS) continue;
+
+    const isActiveSuspect = isCandidateActiveSuspect(item, qualityIndex, faceIndex, options);
+    const itemSubjectSharpness = getSubjectSharpness(qualityIndex[item.id]);
+
+    // 防“拿更糊废片当参照”硬规则：本身也是未排除疑点且清晰度 <= 1.1x 当前图时剔除
+    if (
+      isActiveSuspect &&
+      assetSubjectSharpness !== null &&
+      itemSubjectSharpness !== null &&
+      itemSubjectSharpness <= assetSubjectSharpness * 1.1
+    ) {
+      continue;
+    }
+
+    const qualityScore = scoreSingleAssetForComparison(item, qualityIndex, faceIndex);
+    const proximityBonus = 1 - absDelta / QUALITY_NON_BURST_ADJACENT_WINDOW_MS;
+    const rankScore = qualityScore * 0.85 + proximityBonus * 0.15;
+
+    candidates.push({
+      item,
+      delta,
+      absDelta,
+      isActiveSuspect,
+      rankScore,
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  // 排序优先级：1) 正常清晰/已排除疑点邻居 > 2) 虽有轻度疑点但 >1.1x 当前清晰度的邻居
+  candidates.sort((a, b) => {
+    if (a.isActiveSuspect !== b.isActiveSuspect) {
+      return a.isActiveSuspect ? 1 : -1;
+    }
+    if (b.rankScore !== a.rankScore) {
+      return b.rankScore - a.rankScore;
+    }
+    if (a.absDelta !== b.absDelta) {
+      return a.absDelta - b.absDelta;
+    }
+    return a.item.id.localeCompare(b.item.id);
+  });
+
+  const best = candidates[0];
+  const referenceAsset = best.item;
+  const referenceIsAlsoSuspect = best.isActiveSuspect;
 
   let prevCandidate: CullAsset | null = null;
   let prevGap = Number.POSITIVE_INFINITY;
   let nextCandidate: CullAsset | null = null;
   let nextGap = Number.POSITIVE_INFINITY;
 
-  for (const item of assets) {
-    if (item.id === asset.id) continue;
-    if (item.burstGroupId) continue;
-    if (item.mediaType !== 'photo') continue;
-
-    const delta = item.createdAt - asset.createdAt;
-    const absDelta = Math.abs(delta);
-    if (absDelta > QUALITY_NON_BURST_ADJACENT_WINDOW_MS) continue;
-
-    if (delta < 0) {
-      if (absDelta < prevGap) {
-        prevGap = absDelta;
-        prevCandidate = item;
+  for (const c of candidates) {
+    if (c.delta < 0) {
+      if (c.absDelta < prevGap) {
+        prevGap = c.absDelta;
+        prevCandidate = c.item;
       }
-    } else if (delta > 0) {
-      if (absDelta < nextGap) {
-        nextGap = absDelta;
-        nextCandidate = item;
+    } else if (c.delta > 0) {
+      if (c.absDelta < nextGap) {
+        nextGap = c.absDelta;
+        nextCandidate = c.item;
       }
     } else {
-      // 同一时间戳按 id 稳定分流到前/后候选槽
-      if (item.id < asset.id && !prevCandidate) {
+      if (c.item.id < asset.id && !prevCandidate) {
         prevGap = 0;
-        prevCandidate = item;
+        prevCandidate = c.item;
       } else if (!nextCandidate) {
         nextGap = 0;
-        nextCandidate = item;
+        nextCandidate = c.item;
       }
     }
   }
-
-  if (!prevCandidate && !nextCandidate) return null;
-
-  let referenceAsset: CullAsset;
-  if (prevCandidate && nextCandidate) {
-    const prevScore = scoreSingleAssetForComparison(prevCandidate, qualityIndex, faceIndex);
-    const nextScore = scoreSingleAssetForComparison(nextCandidate, qualityIndex, faceIndex);
-    referenceAsset = nextScore >= prevScore ? nextCandidate : prevCandidate;
-  } else {
-    referenceAsset = (prevCandidate ?? nextCandidate)!;
-  }
-
-  const candidateAssets: CullAsset[] = [];
-  if (prevCandidate) candidateAssets.push(prevCandidate);
-  if (nextCandidate) candidateAssets.push(nextCandidate);
 
   return {
     mode: 'adjacent_non_burst',
     referenceAsset,
     prevCandidate,
     nextCandidate,
-    candidateAssets,
-    reasonText: '前后 10 分钟相邻非连拍照片',
+    candidateAssets: candidates.map((c) => c.item),
+    reasonText: referenceIsAlsoSuspect
+      ? '前后 10 分钟相邻参照（略偏糊）'
+      : '前后 10 分钟相邻非连拍照片',
+    referenceIsAlsoSuspect,
   };
 }
 
