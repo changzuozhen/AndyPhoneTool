@@ -113,9 +113,13 @@ npm run tool -- ai               # iOS Dev Build 真机调试
 npm run package:local            # 选择平台及 debug/release 后构建
 npm run tool -- env setup-cn     # 修复国内镜像配置
 npm run tool -- shell status     # 检查 zsh 注入状态
+npm run tool -- ss               # 查看 8 槽位并行协作状态（slot status）
+npm run tool -- sa -b feat/foo --intent "任务简述" --scope "src/foo"  # 借槽位（slot acquire）
+npm run tool -- sl --ship        # 隐私门禁 + 单线落主线并归还（slot land）
+npm run tool -- sp               # 主仓合并搭车安装全部在线真机（slot ship）
 ```
 
-详见 [`docs/aptool-cli.md`](docs/aptool-cli.md)。
+详见 [`docs/aptool-cli.md`](docs/aptool-cli.md) 与多会话并行协作指南 [`docs/multi-session-collab.md`](docs/multi-session-collab.md)。
 
 ### 国内网络
 
@@ -167,6 +171,7 @@ docs/
   development-china.md            # 国内镜像与网络配置
   aptool-cli.md                   # aptool 使用与 diag 桥接示例
   aptool-design.md                # aptool CLI 设计规格
+  multi-session-collab.md         # 多会话 8 槽位并行协作规范与机制
   photo-cull-design.md            # 相册滑卡整理交互与架构设计规格
   net-speed-overlay-plan.md       # 网速悬浮窗设计与实现方案
   responsive-and-hub-design.md    # 平板 / Mac 适配与可扩展工具 Hub 设计

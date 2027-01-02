@@ -23,6 +23,14 @@ import {
 } from './commands/dev.js';
 import { iconApply, iconPreview, iconRestore, iconStatus } from './commands/icon.js';
 import { shellInstall, shellStatus, shellUninstall } from './commands/shell.js';
+import {
+  slotAcquire,
+  slotLand,
+  slotRelease,
+  slotShip,
+  slotStatus,
+  slotUpdate,
+} from './commands/slot.js';
 import { printHelp, printList } from './interactive/app.js';
 import type {
   DebugIconPlatform,
@@ -404,6 +412,180 @@ export function createCli(): Command {
     .command('package')
     .description('交互选择平台和 debug/release，一键本地构建')
     .action(async () => promptBuildMenu());
+
+  const parsePositiveIntOption = (value: string | undefined, optionName: string): number | undefined => {
+    if (value === undefined) return undefined;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new Error(`${optionName} 必须是正整数`);
+    }
+    return parsed;
+  };
+
+  const slot = program.command('slot').description('多会话 8 槽位并行开发、重叠雷达与主线单线合入');
+
+  slot
+    .command('status')
+    .description('查看全部槽位占用、分支状态与文件重叠雷达')
+    .option('--max-slots <n>', '最大槽位数（正整数）')
+    .option('--json', '输出结构化 JSON')
+    .action(async (opts: { maxSlots?: string; json?: boolean }) =>
+      slotStatus({
+        maxSlots: parsePositiveIntOption(opts.maxSlots, '--max-slots'),
+        json: opts.json,
+      }),
+    );
+
+  slot
+    .command('acquire')
+    .description('申请并初始化一个隔离并行槽位 worktree')
+    .requiredOption('-b, --branch <name>', '分支名')
+    .option('--intent <text>', '当前会话意图说明')
+    .option('--scope <paths>', '预期改动路径（逗号分隔）')
+    .option('--slot <slotId>', '指定槽位 ID')
+    .option('--max-slots <n>', '最大槽位数（正整数）')
+    .option('--reopen', '允许复用已有分支并重开槽位')
+    .option('--no-bootstrap', '跳过依赖/环境 bootstrap')
+    .option('--strict-overlap', '检测到重叠路径时拒绝申请')
+    .option('--offline', '离线模式，跳过远端同步')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (opts: {
+        branch: string;
+        intent?: string;
+        scope?: string;
+        slot?: string;
+        maxSlots?: string;
+        reopen?: boolean;
+        bootstrap?: boolean;
+        strictOverlap?: boolean;
+        offline?: boolean;
+        json?: boolean;
+      }) => {
+        const branch = opts.branch.trim();
+        if (!branch) {
+          throw new Error('--branch 不能为空');
+        }
+        await slotAcquire({
+          branch,
+          intent: opts.intent,
+          scope: opts.scope,
+          slot: opts.slot,
+          maxSlots: parsePositiveIntOption(opts.maxSlots, '--max-slots'),
+          reopen: opts.reopen,
+          bootstrap: opts.bootstrap,
+          strictOverlap: opts.strictOverlap,
+          offline: opts.offline,
+          json: opts.json,
+        });
+      },
+    );
+
+  slot
+    .command('update')
+    .description('更新当前或指定槽位的意图与改动范围')
+    .option('--slot <slotId>', '指定槽位 ID')
+    .option('--intent <text>', '更新后的意图说明')
+    .option('--scope <paths>', '更新后的改动路径（逗号分隔）')
+    .option('--json', '输出结构化 JSON')
+    .action(async (opts: { slot?: string; intent?: string; scope?: string; json?: boolean }) =>
+      slotUpdate({
+        slot: opts.slot,
+        intent: opts.intent,
+        scope: opts.scope,
+        json: opts.json,
+      }),
+    );
+
+  slot
+    .command('release')
+    .description('释放当前或指定槽位 worktree')
+    .option('--slot <slotId>', '指定槽位 ID')
+    .option('--delete-branch', '释放后一并删除本地分支')
+    .option('--offline', '离线模式，跳过远端检查')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (opts: {
+        slot?: string;
+        deleteBranch?: boolean;
+        offline?: boolean;
+        json?: boolean;
+      }) =>
+        slotRelease({
+          slot: opts.slot,
+          deleteBranch: opts.deleteBranch,
+          offline: opts.offline,
+          json: opts.json,
+        }),
+    );
+
+  slot
+    .command('land')
+    .description('校验并单线合入槽位改动至主线（可选自动发包）')
+    .option('--slot <slotId>', '指定槽位 ID')
+    .option('--ship', '合入后立即触发主线发包/安装')
+    .option('--docs-only', '纯文档改动，按 docs-only 流程合入')
+    .option('--remote <name>', '指定 Git remote 名称')
+    .option('--github-user <login>', '指定推送使用的 GitHub 登录名')
+    .option('--skip-verify', '跳过 verify 校验')
+    .option('--skip-privacy-check', '跳过隐私安全扫描')
+    .option('--wait-timeout <ms>', '等待合入锁超时毫秒数')
+    .option('--icon-note <text>', '自定义调试图标第 2 行备注')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (opts: {
+        slot?: string;
+        ship?: boolean;
+        docsOnly?: boolean;
+        remote?: string;
+        githubUser?: string;
+        skipVerify?: boolean;
+        skipPrivacyCheck?: boolean;
+        waitTimeout?: string;
+        iconNote?: string;
+        json?: boolean;
+      }) =>
+        slotLand({
+          slot: opts.slot,
+          ship: opts.ship,
+          docsOnly: opts.docsOnly,
+          remote: opts.remote,
+          githubUser: opts.githubUser,
+          skipVerify: opts.skipVerify,
+          skipPrivacyCheck: opts.skipPrivacyCheck,
+          waitTimeoutMs: parsePositiveIntOption(opts.waitTimeout, '--wait-timeout'),
+          iconNote: opts.iconNote,
+          json: opts.json,
+        }),
+    );
+
+  slot
+    .command('ship')
+    .description('从主线最新提交构建并安装 Release 包到已连接真机')
+    .option('--min-commit <oid>', '要求主线包含的最小提交 OID')
+    .option('-y, --yes', '跳过确认提示')
+    .option('--icon-note <text>', '自定义调试图标第 2 行备注')
+    .option('--dry-run', '仅预览目标设备与构建计划')
+    .option('--wait-timeout <ms>', '等待发包锁超时毫秒数')
+    .option('--json', '输出结构化 JSON')
+    .action(
+      async (opts: {
+        minCommit?: string;
+        yes?: boolean;
+        iconNote?: string;
+        dryRun?: boolean;
+        waitTimeout?: string;
+        json?: boolean;
+      }) =>
+        slotShip({
+          minCommit: opts.minCommit,
+          yes: opts.yes,
+          iconNote: opts.iconNote,
+          dryRun: opts.dryRun,
+          waitTimeoutMs: parsePositiveIntOption(opts.waitTimeout, '--wait-timeout'),
+          json: opts.json,
+        }),
+    );
 
   const env = program.command('env').description('环境配置');
 

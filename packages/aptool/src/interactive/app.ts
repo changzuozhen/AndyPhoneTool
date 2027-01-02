@@ -7,6 +7,7 @@ import { promptDiagMenu } from '../commands/diag.js';
 import { envSetupCn, promptBuildMenu, promptDevMenu } from '../commands/dev.js';
 import { promptIconMenu } from '../commands/icon.js';
 import { shellInstall, shellStatus, shellUninstall } from '../commands/shell.js';
+import { promptSlotMenu } from '../commands/slot.js';
 import { loadLastRun, saveLastRun, formatLastRunHint } from '../lib/history.js';
 
 function printStatusBar(ctx: ProjectContext, breadcrumb: string): void {
@@ -39,6 +40,7 @@ export async function runInteractive(ctx: ProjectContext): Promise<void> {
       { value: 'build' as const, label: '构建安装包', hint: 'Android / iOS debug & release' },
       { value: 'icon' as const, label: '调试图标与构建溯源', hint: 'aptool icon preview / apply / restore' },
       { value: 'diag' as const, label: '真机诊断桥接', hint: 'aptool diag pull / snapshot / tail' },
+      { value: 'slot' as const, label: '并行协作槽位', hint: 'aptool slot status / acquire / land / ship' },
       { value: 'env' as const, label: '环境配置', hint: 'aptool env setup-cn' },
       { value: 'shell' as const, label: 'Shell 集成', hint: 'aptool shell install' },
       { value: 'help' as const, label: '查看命令列表', hint: 'aptool list' },
@@ -80,6 +82,10 @@ export async function runInteractive(ctx: ProjectContext): Promise<void> {
       case 'diag':
         printStatusBar(ctx, '首页 › 真机诊断桥接');
         await promptDiagMenu();
+        break;
+      case 'slot':
+        printStatusBar(ctx, '首页 › 并行协作槽位');
+        await promptSlotMenu();
         break;
       case 'env': {
         const ok = await p.confirm({ message: '配置国内 npm 镜像与环境变量？' });

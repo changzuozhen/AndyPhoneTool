@@ -9,6 +9,10 @@ export const shortcuts = {
   dg: 'diag pull',
   dgs: 'diag snapshot',
   dgt: 'diag tail',
+  ss: 'slot status',
+  sa: 'slot acquire',
+  sl: 'slot land',
+  sp: 'slot ship',
   pkg: 'package',
   rr: 'repeat',
 } as const;

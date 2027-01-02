@@ -53,18 +53,21 @@ packages/aptool/
     commands/
       dev.ts
       build.ts
+      slot.ts
       env.ts
       shell.ts
     interactive/
       app.ts              # 交互主循环
       status-bar.ts       # 全局配置面板
     lib/
+      collab/             # 8 槽位热复用、重叠雷达、互斥锁、land/ship
       terminal.ts         # clear / setTitle / withLongTask
       project.ts          # 根目录检测、android/ios、registry
       executor.ts         # 子进程顺序执行（直通 stdio）
 docs/
   aptool-design.md        # 本文件
   aptool-cli.md           # 使用与扩展
+  multi-session-collab.md # 多会话并行协作规范与机制
 ```
 
 ## 命令注册表
@@ -80,6 +83,12 @@ docs/
 | `build android release` | prebuild + assembleRelease | 是 |
 | `build ios debug` | run:ios Debug | 是 |
 | `build ios release` | run:ios Release | 是 |
+| `slot status` | 查看主仓、8 槽位三态、租约与锁 | 否 |
+| `slot acquire` | 借用/复用隔离槽位并执行重叠雷达 | 否 |
+| `slot update` | 更新槽位租约意图与作用域 | 否 |
+| `slot release` | 归还干净且无未推送提交的槽位 | 否 |
+| `slot land` | 隐私门禁 + 单线 `rebase`/校验 + Fast-Forward 推 `main` 并归还 | 是 |
+| `slot ship` | `release.lock` 单队列合并搭车构建安装至在线真机 | 是 |
 | `env setup-cn` | 国内镜像配置 | 否 |
 | `shell install` | 注入 zsh function | 否 |
 | `shell uninstall` | 移除 zsh 标记块 | 否 |
@@ -97,6 +106,10 @@ docs/
 | `ai` | `dev run-ios` |
 | `bbd` | `build android debug` |
 | `bar` | `build android release` |
+| `ss` | `slot status` |
+| `sa` | `slot acquire` |
+| `sl` | `slot land` |
+| `sp` | `slot ship` |
 
 ## zsh 注入（最小侵入）
 
@@ -141,6 +154,8 @@ aptool() { node "/abs/path/AndyPhoneTool/packages/aptool/dist/index.js" "$@"; }
 4. 失败：`setTitle('✗ aptool: ...')` + 保留错误输出
 
 ## 扩展方式
+
+多会话并行协作的完整架构（主仓锚点、8 槽位热复用池、APFS CoW 克隆、重叠雷达、`land.lock` / `release.lock`）见 [`multi-session-collab.md`](multi-session-collab.md)。
 
 1. 在 `config/registry.ts` 注册命令元数据
 2. 在 `commands/` 实现 handler

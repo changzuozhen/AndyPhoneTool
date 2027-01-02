@@ -45,6 +45,7 @@ aptool adr
 | `build ios debug\|release` | iOS 构建（需 Xcode，自动注入调试图标） |
 | `icon preview\|apply\|restore\|status` | 调试 App Icon 预览图生成、原生工程注入与恢复 |
 | `diag pull\|snapshot\|mark\|diff\|actions\|exec\|tail` | 真机零点击日志拉取、状态快照与远程调试指令桥接 |
+| `slot status\|acquire\|update\|release\|land\|ship` | 多会话 8 槽位并行开发、重叠雷达、单线落主线与真机合并搭车 |
 | `package` | 交互选择平台及 debug/release 后构建 |
 | `env setup-cn` | 国内镜像配置 |
 | `shell install\|uninstall\|status` | zsh 集成 |
@@ -65,6 +66,10 @@ aptool adr
 | `dg` | `diag pull` |
 | `dgs` | `diag snapshot` |
 | `dgt` | `diag tail` |
+| `ss` | `slot status` |
+| `sa` | `slot acquire` |
+| `sl` | `slot land` |
+| `sp` | `slot ship` |
 | `pkg` | `package` |
 | `rr` | `repeat` |
 
@@ -184,3 +189,18 @@ aptool dev run-ios --icon-note "修键盘"                # 构建时覆盖第 2
 - `APTOOL_ICON_BRANCH_LABEL`：覆盖第 3 行分支标签
 - `APTOOL_ICON_MASK_IP=1`：图标上脱敏 Metro IPv4 后两段（如 `M:192.168.*.*`）
 - `APTOOL_ICON_RENDERER=fallback`：强制使用内置纯 Node PNG 渲染器
+
+### 多会话并行协作（`aptool slot`）
+
+多个会话或 `/swarm` 并行开发时，主仓 `<repo>` 保持常驻 clean `main`，所有改动通过 `<repo>-worktrees/` 下默认上限 **8 个**热槽（`slot-1..slot-8`）隔离执行，完整架构、三态判定、重叠雷达与锁机制见 [`multi-session-collab.md`](multi-session-collab.md)：
+
+```bash
+aptool slot status                                                                 # 快捷码: ss
+aptool slot acquire -b feat/topic --intent "简述任务" --scope "src/foo,docs/bar"   # 快捷码: sa
+aptool slot update --intent "补充说明" --scope "src/foo,src/baz"
+aptool slot release --slot slot-1                                                  # 归还干净且无未推送提交的槽位
+aptool slot land --ship                                                            # 快捷码: sl（可加 --docs-only）
+aptool slot ship                                                                   # 快捷码: sp（合并搭车装全部在线真机）
+```
+
+无参数进入交互模式时，首页亦提供 **并行协作槽位** 菜单入口（位于 `diag` 之后、`env` 之前）。
