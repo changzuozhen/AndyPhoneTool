@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# AndyPhoneTool 受管 Git pre-commit 门禁：
+# 1. 默认拦截在主工作区（Anchor 只读锚点）直接 git commit，引导走 aptool slot 8 槽位工作流；
+# 2. 对暂存区执行违禁文件名与新增行隐私快扫 + 极速架构门禁（check-arch-health.mjs）。
+set -euo pipefail
+
+TOP_LEVEL="$(git rev-parse --show-toplevel)"
+GIT_DIR_REAL="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+GIT_COMMON_REAL="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+
+if [[ "$GIT_DIR_REAL" == "$GIT_COMMON_REAL" && "${APTOOL_ALLOW_ANCHOR_COMMIT:-0}" != "1" ]]; then
+  cat >&2 <<'EOF'
+[pre-commit:blocked] 禁止在主工作区（Anchor 只读锚点）直接执行 git commit！
+请通过 8 槽位隔离工作流推进改动：
+  1. npm run tool -- slot acquire --branch <type>/<topic> --intent "<简述>" --scope "<路径>"
+  2. 进入分配的 <repo>-worktrees/... 槽位目录完成编码、校验与 git commit
+  3. npm run tool -- slot land [--ship | --docs-only]
+（确需紧急维护覆盖时可显式传入 APTOOL_ALLOW_ANCHOR_COMMIT=1 git commit ...）
+EOF
+  exit 1
+fi
+
+# 暂存区新增行敏感特征快扫（捕获未落盘进受管目录或未追踪路径的意外暂存）
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [[ -n "$STAGED_FILES" ]]; then
+  while IFS= read -r file; do
+    [[ -z "$file" ]] && continue
+    lower_base="$(basename "$file" | tr '[:upper:]' '[:lower:]')"
+    case "$lower_base" in
+      .env.local|.env.*.local|claude.local.md|*.local.md|*.local.mdc|*.p12|*.p8|*.mobileprovision|*.jks|*.pem)
+        echo "[pre-commit:blocked] 严禁暂存敏感或本地私有文件: $file" >&2
+        exit 1
+        ;;
+    esac
+    case "$file" in
+      ios/*|android/*|modules/*/android/build/*|modules/*/ios/build/*)
+        echo "[pre-commit:blocked] 严禁暂存原生生成目录产物: $file" >&2
+        exit 1
+        ;;
+    esac
+  done <<< "$STAGED_FILES"
+
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const { execFileSync } = require("node:child_process");
+      const diff = execFileSync("git", ["diff", "--cached", "-U0"], { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
+      const usersKey = ["Users", "home"].join("|");
+      const rules = [
+        {
+          id: "host-user-path",
+          re: new RegExp(`(?<![A-Za-z0-9._-])\\/(?:${usersKey})\\/(?!(?:\\.\\.\\.|<[^>]+>|username|yourname|user|example|Photos|Drive)(?:\\/|$|\\b))[A-Za-z0-9][A-Za-z0-9._-]{1,}(?=\\/|$|\\b)`),
+        },
+        {
+          id: "apple-dev-team",
+          re: new RegExp(`\\b${["DEVELOPMENT", "TEAM"].join("_")}\\s*[:=]\\s*(?:[\x27"][A-Za-z0-9_-]{4,}[\x27"]|[A-Z0-9]{10}\\b)`),
+        },
+        {
+          id: "private-key",
+          re: new RegExp(`BEGIN\\s+(?:[A-Z0-9]+\\s+)*${["PRIVATE", "KEY"].join(" ")}`),
+        },
+        {
+          id: "github-token",
+          re: new RegExp(`\\b(?:${"ghp" + "_"}|${"github_pat" + "_"})[A-Za-z0-9_]{8,}`),
+        },
+        {
+          id: "nas-sid",
+          re: new RegExp(`\\b${"_" + "sid"}\\s*[:=]\\s*[\x27"]?(?!\\[REDACTED\\]|<redacted>)[A-Za-z0-9._-]{6,}`),
+        },
+      ];
+      let curFile = "";
+      for (const line of diff.split(/\r?\n/)) {
+        if (line.startsWith("+++ ")) {
+          const t = line.slice(4).trim();
+          curFile = t === "/dev/null" ? "" : t.replace(/^b\//, "");
+          continue;
+        }
+        if (!line.startsWith("+") || line.startsWith("+++") || !curFile) continue;
+        const text = line.slice(1);
+        for (const r of rules) {
+          if (r.re.test(text)) {
+            console.error(`[pre-commit:blocked] 暂存区隐私快扫命中 (${r.id}) -> ${curFile}`);
+            process.exit(1);
+          }
+        }
+      }
+    '
+  fi
+fi
+
+if command -v node >/dev/null 2>&1 && [[ -f "$TOP_LEVEL/scripts/check-arch-health.mjs" ]]; then
+  node "$TOP_LEVEL/scripts/check-arch-health.mjs" --staged --quiet-warnings
+fi

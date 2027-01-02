@@ -191,7 +191,10 @@ test('buildDuplicateScanAnalysis generates folder pair suggestions, excludes RAW
 
   const cleanupAssets = buildNasCleanupAssetsFromMembers(totals.toMarkOneStar);
   assert.equal(cleanupAssets.length, 2);
-  assert.deepEqual(cleanupAssets.map((a) => a.synologyItemIds?.[0]).sort((a, b) => a - b), [169794, 213218]);
+  assert.deepEqual(
+    cleanupAssets.map((a) => a.synologyItemIds?.[0]).sort((a, b) => (a ?? 0) - (b ?? 0)),
+    [169794, 213218],
+  );
 });
 
 test('rating conflict forces manual review when target clean side has higher rating', () => {

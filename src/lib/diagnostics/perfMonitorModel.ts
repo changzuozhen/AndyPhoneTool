@@ -4,7 +4,9 @@
  * 仅在用户主动排查问题时按需开启，正常使用期间零额外后台开销。
  */
 
-export const PERF_MONITOR_PREFS_KEY = 'andyphonetool:perf-monitor:v1';
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
+
+export const PERF_MONITOR_PREFS_KEY = ASYNC_STORAGE_KEYS.PERF_MONITOR_PREFS;
 
 export type TelemetryPollingIntervalMs = 5000 | 10000;
 export type SensorSampleIntervalMs = 100 | 300;

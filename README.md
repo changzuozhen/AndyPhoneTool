@@ -137,6 +137,20 @@ npm run tool -- sp               # 主仓合并搭车安装全部在线真机（
 
 详见 [`docs/aptool-cli.md`](docs/aptool-cli.md) 与多会话并行协作指南 [`docs/multi-session-collab.md`](docs/multi-session-collab.md)。
 
+### 代码校验与架构门禁
+
+```bash
+npm run verify      # 完整校验：typecheck（含 tsconfig.test.json）+ check:arch + 全量单测
+npm run typecheck   # 主仓 + 全部 tests/*.test.mts + @andyphonetool/aptool 类型检查
+npm run check:arch  # 四合一零依赖架构护栏（行数棘轮 / 存储键 SSOT / BFS 可达性 / 静态隐私）
+npm test            # Node 原生 TS 单测（root "type": "module"，零模块告警）
+npm run aptool:build
+```
+
+仓库内置受管 Git Hooks（`scripts/git-hooks/pre-commit` 与 `pre-push`），在执行 `npm run setup`、`npm install`（`prepare`）或 `aptool slot` 初始化时会自动挂载 `core.hooksPath`：
+- 在主仓 Anchor 直接 `git commit` / `git push` 会被拦截并引导使用 `aptool slot` 隔离槽位流程（紧急逃生阀：`APTOOL_ALLOW_ANCHOR_COMMIT=1` / `APTOOL_ALLOW_ANCHOR_PUSH=1`）。
+- 在隔离槽位内提交会自动对暂存区执行隐私快扫与 `scripts/check-arch-health.mjs` 架构门禁校验。
+
 ### 国内网络
 
 项目已配置 [npmmirror](https://npmmirror.com) 镜像，详见 [`docs/development-china.md`](docs/development-china.md)。

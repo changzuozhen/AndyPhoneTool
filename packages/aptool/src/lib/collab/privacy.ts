@@ -51,6 +51,17 @@ function buildContentRules(): ContentRule[] {
     });
   }
 
+  // Generic host user directory guard (allows placeholders like /Users/... or /Users/<user> and relative paths like src/features/home/index.ts)
+  const usersPrefix = ['Users', 'home'].join('|');
+  const genericHomeRegex = new RegExp(
+    `(?<![A-Za-z0-9._-])\\/(?:${usersPrefix})\\/(?!(?:\\.\\.\\.|<[^>]+>|username|yourname|user|example|Photos|Drive)(?:\\/|$|\\b))[A-Za-z0-9][A-Za-z0-9._-]{1,}(?=\\/|$|\\b)`,
+  );
+  rules.push({
+    rule: 'generic-home-path',
+    regex: genericHomeRegex,
+    describe: () => '检测到疑似真实宿主用户目录绝对路径（请改用 <repo> 或 /Users/<user> 占位符）',
+  });
+
   // Construct rule tokens dynamically so this scanner source does not self-trigger
   const devTeamKey = ['DEVELOPMENT', 'TEAM'].join('_');
   const devTeamRegex = new RegExp(`\\b${devTeamKey}\\s*[:=]\\s*['"]?[A-Za-z0-9_-]{2,}`);

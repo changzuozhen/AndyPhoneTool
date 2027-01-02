@@ -3,6 +3,7 @@
  * 所有归一化坐标严格采用左上角原点 `[0, 1]`。
  */
 import type { DetectedFace, NormalizedRect } from './types';
+import { clampZoomPan, computeFittedImageSize } from './zoomMath.ts';
 
 export const FACE_MIN_AREA_RATIO = 0.0005;
 export const FACE_MIN_SHORT_SIDE_PX = 28;
@@ -29,60 +30,6 @@ function clampLocal(value: number, min: number, max: number): number {
   'worklet';
   if (min > max) return min;
   return Math.min(max, Math.max(min, value));
-}
-
-/**
- * 与 `zoomMath.ts#computeFittedImageSize` 保持完全一致。
- * 因本仓未启用 `allowImportingTsExtensions`（`TS5097`）且 `node --test` 原生 ESM 不支持无扩展名相对运行时导入，
- * 本文件维持零相对运行时导入以同时兼容 `tsc --noEmit`、`node --test`、Metro 与 Reanimated worklet。
- */
-function computeFittedSizeLocal(
-  viewportW: number,
-  viewportH: number,
-  imageW: number,
-  imageH: number,
-  fitMode: 'contain' | 'cover' = 'contain',
-): { fitW: number; fitH: number } {
-  'worklet';
-  const safeVW = viewportW > 0 ? viewportW : 1;
-  const safeVH = viewportH > 0 ? viewportH : 1;
-  if (imageW <= 0 || imageH <= 0) {
-    return { fitW: safeVW, fitH: safeVH };
-  }
-  const sx = safeVW / imageW;
-  const sy = safeVH / imageH;
-  const factor = fitMode === 'cover' ? Math.max(sx, sy) : Math.min(sx, sy);
-  return { fitW: imageW * factor, fitH: imageH * factor };
-}
-
-/**
- * 与 `zoomMath.ts#clampZoomPan` 保持完全一致。
- */
-function clampPanLocal(
-  panX: number,
-  panY: number,
-  scale: number,
-  viewportW: number,
-  viewportH: number,
-  imageW: number,
-  imageH: number,
-  fitMode: 'contain' | 'cover' = 'contain',
-): { panX: number; panY: number } {
-  'worklet';
-  if (fitMode === 'cover') {
-    if (scale < 1) {
-      return { panX: 0, panY: 0 };
-    }
-  } else if (scale <= 1.001) {
-    return { panX: 0, panY: 0 };
-  }
-  const { fitW, fitH } = computeFittedSizeLocal(viewportW, viewportH, imageW, imageH, fitMode);
-  const maxPanX = Math.max(0, (fitW * scale - viewportW) / 2);
-  const maxPanY = Math.max(0, (fitH * scale - viewportH) / 2);
-  return {
-    panX: clampLocal(panX, -maxPanX, maxPanX),
-    panY: clampLocal(panY, -maxPanY, maxPanY),
-  };
 }
 
 /**
@@ -297,7 +244,7 @@ export function computeFaceFocusTransform(params: {
   const fitMode = params.fitMode ?? 'contain';
   const vw = params.viewportW > 0 ? params.viewportW : 1;
   const vh = params.viewportH > 0 ? params.viewportH : 1;
-  const { fitW, fitH } = computeFittedSizeLocal(vw, vh, params.imageW, params.imageH, fitMode);
+  const { fitW, fitH } = computeFittedImageSize(vw, vh, params.imageW, params.imageH, fitMode);
 
   let nextScale: number;
   if (typeof params.overrideScale === 'number' && Number.isFinite(params.overrideScale)) {
@@ -324,7 +271,7 @@ export function computeFaceFocusTransform(params: {
   const targetOffsetY = (FACE_GOLDEN_VIEWPORT_Y - 0.5) * vh;
   const rawPanY = targetOffsetY - nextScale * (anchorY - 0.5) * fitH;
 
-  const clamped = clampPanLocal(
+  const clamped = clampZoomPan(
     rawPanX,
     rawPanY,
     nextScale,
@@ -360,7 +307,7 @@ export function findMagneticFaceAtTap(params: {
     return null;
   }
   const fitMode = params.fitMode ?? 'contain';
-  const { fitW, fitH } = computeFittedSizeLocal(
+  const { fitW, fitH } = computeFittedImageSize(
     params.viewportW,
     params.viewportH,
     params.imageW,

@@ -27,6 +27,18 @@ import {
   type DiagStateSnapshot,
   mergeDiagLogs,
 } from './parser.js';
+import {
+  DEBUG_APP_LOGS_DIR_NAME,
+  DEBUG_CONTROL_HOST,
+  DEBUG_CONTROL_SCHEME,
+  DEBUG_CONTROL_URL_PREFIX,
+  DEBUG_KNOWN_LOG_FILENAMES,
+  DEBUG_LIVE_ENDPOINTS,
+  DEBUG_LIVE_TOKEN_HEADER,
+  DEBUG_LOG_FILES,
+  buildDebugControlUrl as buildSharedDebugControlUrl,
+  type DebugControlUrlParams,
+} from '../../../../../src/constants/debugBridgeContract.ts';
 
 export type DiagPlatform = 'ios' | 'android';
 
@@ -67,57 +79,23 @@ export interface SendCommandResult {
 }
 
 /**
- * 诊断桥接协议常量镜像（SSOT: src/constants/debugBridgeContract.ts）。
- * 因 packages/aptool/tsconfig.json 限制 rootDir="src"，此处集中维护单一镜像，
- * 并由 tests/diagnostics-bridge.test.mts 强制校验与 SSOT 一致。
+ * 诊断桥接协议常量聚合视图（直接消费 SSOT: src/constants/debugBridgeContract.ts）。
  */
 export const DEBUG_BRIDGE_CONTRACT = {
-  appLogsDirName: 'app-logs',
-  controlScheme: 'andyphonetool',
-  controlHost: 'debug-ctl',
-  controlUrlPrefix: 'andyphonetool://debug-ctl',
-  liveTokenHeader: 'x-diag-token',
-  logFiles: {
-    currentLog: 'logs-current.jsonl',
-    prevLog: 'logs-prev.jsonl',
-    stateSnapshot: 'state-snapshot.json',
-    cmdResult: 'cmd-result.json',
-    cmdRequest: 'cmd-request.json',
-  },
-  liveEndpoints: {
-    events: '/events',
-    nextCommand: '/next-command',
-    commandResult: '/command-result',
-  },
+  appLogsDirName: DEBUG_APP_LOGS_DIR_NAME,
+  controlScheme: DEBUG_CONTROL_SCHEME,
+  controlHost: DEBUG_CONTROL_HOST,
+  controlUrlPrefix: DEBUG_CONTROL_URL_PREFIX,
+  liveTokenHeader: DEBUG_LIVE_TOKEN_HEADER,
+  logFiles: DEBUG_LOG_FILES,
+  liveEndpoints: DEBUG_LIVE_ENDPOINTS,
 } as const;
 
-export function buildDebugControlUrl(params: {
-  id?: string;
-  action?: string;
-  args?: Record<string, unknown>;
-  mailbox?: boolean;
-  serverUrl?: string;
-  token?: string;
-}): string {
-  const parts: string[] = [];
-  if (params.id) parts.push(`id=${encodeURIComponent(params.id)}`);
-  if (params.action) parts.push(`action=${encodeURIComponent(params.action)}`);
-  if (params.args) parts.push(`args=${encodeURIComponent(JSON.stringify(params.args))}`);
-  if (params.mailbox) parts.push('mailbox=1');
-  if (params.serverUrl) parts.push(`server=${encodeURIComponent(params.serverUrl)}`);
-  if (params.token) parts.push(`token=${encodeURIComponent(params.token)}`);
-  return parts.length > 0
-    ? `${DEBUG_BRIDGE_CONTRACT.controlUrlPrefix}?${parts.join('&')}`
-    : DEBUG_BRIDGE_CONTRACT.controlUrlPrefix;
+export function buildDebugControlUrl(params: DebugControlUrlParams): string {
+  return buildSharedDebugControlUrl(params);
 }
 
-const KNOWN_LOG_FILES = [
-  DEBUG_BRIDGE_CONTRACT.logFiles.currentLog,
-  DEBUG_BRIDGE_CONTRACT.logFiles.prevLog,
-  DEBUG_BRIDGE_CONTRACT.logFiles.stateSnapshot,
-  DEBUG_BRIDGE_CONTRACT.logFiles.cmdResult,
-  DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest,
-] as const;
+const KNOWN_LOG_FILES = DEBUG_KNOWN_LOG_FILENAMES;
 
 export function resolveAdbBinary(): string {
   const envHomes = [process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT].filter(

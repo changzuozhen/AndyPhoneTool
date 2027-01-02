@@ -4,7 +4,6 @@
  * - 群晖 NAS：syno_pending_v2（按 serverKey 隔离草稿；已审进度以服务端 rating > 0 为唯一事实源）
  * - 相机预设与偏好：camera_presets_v1 + prefs_v1
  */
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS, KEYCHAIN_SLOT_KEYS } from '../../constants/storageKeys.ts';
 import type {
   CameraReviewPreset,

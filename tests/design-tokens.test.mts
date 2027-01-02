@@ -15,7 +15,7 @@ test('DesignTokens enforce distinct shape grammar for interactive vs read-only',
   assert.equal(DesignTokens.radius.pill, 999);
   assert.ok(DesignTokens.radius.sm <= 6);
   assert.ok(DesignTokens.radius.xs <= 5);
-  assert.ok(DesignTokens.surface.recessed !== DesignTokens.surface.elevated);
+  assert.notEqual(String(DesignTokens.surface.recessed), String(DesignTokens.surface.elevated));
   assert.ok(AFFORDANCE_SPEC_RULES.length >= 4);
 });
 

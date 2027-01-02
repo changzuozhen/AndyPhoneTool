@@ -11,9 +11,10 @@ import {
   type LatencyProbeResult,
   type SpeedUnitMode,
 } from './net-speed/speedMetrics';
+import { ASYNC_STORAGE_KEYS } from '@/constants/storageKeys';
 import { emitLocalSyncDomainEdited } from './synology/syncChangeBus';
 
-const PREFS_STORAGE_KEY = 'andy_net_speed_overlay_prefs_v1';
+const PREFS_STORAGE_KEY = ASYNC_STORAGE_KEYS.NET_SPEED_OVERLAY_PREFS;
 
 export const DEFAULT_OVERLAY_PREFS: OverlayConfig = {
   style: 'sparkline',

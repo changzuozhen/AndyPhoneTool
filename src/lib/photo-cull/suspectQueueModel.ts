@@ -8,7 +8,6 @@
  */
 import {
   resolveCurrentAssetMark,
-  // @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 } from './cullEngine.ts';
 import type { QualityAssessment } from './qualityScoring';
 import type { CullAsset, CullDecision, PendingMutation } from './types';

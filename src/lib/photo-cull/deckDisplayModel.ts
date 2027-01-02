@@ -3,7 +3,9 @@
  * 约束：零 React / React Native / Expo 依赖，零相对运行时导入，供 App 运行时与 `node --test` 共用。
  */
 
-export const DECK_DISPLAY_CONFIG_KEY = 'andyphonetool.photo_cull.deck_display_v1';
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
+
+export const DECK_DISPLAY_CONFIG_KEY = ASYNC_STORAGE_KEYS.DECK_DISPLAY_CONFIG;
 
 export type DeckImageFitMode = 'contain' | 'cover' | 'smart';
 export type ResolvedImageFit = 'contain' | 'cover';

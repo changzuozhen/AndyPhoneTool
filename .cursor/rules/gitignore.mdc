@@ -1,32 +1,12 @@
 ---
-description: Git ignore hygiene — always check before staging or committing
+description: Thin pointer to AGENTS.md (single source of truth for all AI rules)
 alwaysApply: true
 ---
 
-# Git Ignore Hygiene
+# AI Rules Pointer (SSOT)
 
-Apply these rules whenever you stage files or create a commit, even if the user only asked to commit.
+Do not duplicate rules here. Before editing, staging, committing, pushing, or installing builds, read and follow **`AGENTS.md`** in the repo root (sole authoritative source for all AI clients).
 
-## Never stage
-
-- Native build outputs: `modules/**/android/build/`, `modules/**/android/.gradle/`, `modules/**/ios/build/`
-- Prebuild-generated roots: `/android`, `/ios` (already gitignored)
-- Local env/secrets: `.env*.local`, keys, provisioning profiles
-- IDE noise: `.idea/`, `*.iml`, `*.xcuserstate`, `**/xcuserdata/`
-
-## Before every commit
-
-1. Run `git status` and `git diff` — stage only files that belong to the current task.
-2. If unrelated changes appear (e.g. `app.json` `android.package` from prebuild), exclude them unless the task explicitly requires them.
-3. If a new artifact path keeps showing up untracked, add it to `.gitignore` first, then commit the feature.
-
-## When unsure
-
-Prefer a focused commit over bundling generated or unrelated files. Warn the user if they asked to commit something that should stay ignored.
-
-## Remote Sync, Privacy Gate & Immediate Push
-
-1. **Fetch & rebase before coding**: Before making changes in this repo, run `git fetch origin` to check remote progress (e.g., `origin/main`); if local is behind, rebase promptly onto the latest remote branch before editing to avoid accumulated conflicts.
-2. **Verify & privacy-scan before committing**: Before committing, pass `npm run verify` and review `git status` and `git diff` file by file. Never commit `.env*.local`, real accounts/passwords/tokens/`_sid`/`passphrase`/OTP, Apple `DEVELOPMENT_TEAM`, real private LAN IPs / NAS domains / QuickConnect IDs, local absolute paths (e.g., `/Users/...`), or precise home GPS coordinates to the public repo.
-3. **Push immediately once clean**: Stage explicitly by file (never `git add -A`), create a semantic Chinese commit, and as soon as privacy/sensitive-data safety is confirmed, `git push` immediately (explicitly using the `changzuozhen` GitHub credentials in multi-account environments). After pushing, confirm `origin/main...HEAD` is `0 0`.
-4. **Build & install Release onto connected phone after app changes**: For any app feature, UI, or native/business logic change, after passing verification and pushing to `origin/main`, detect the connected physical phone (preferring any local target in gitignored `.cursor/rules/*.local.mdc` / `.agents/rules/*.local.md`) and promptly build and install the latest offline Release bundle onto the device, confirming the working tree is clean and debug icons are restored afterward (or validate compilation locally and notify the user if only docs/rules changed or the phone is disconnected/locked).
+- **Multi-session / `/swarm` slots & Git Hooks**: see `docs/multi-session-collab.md`.
+- **Automated checks**: run `npm run verify` (`typecheck` + `tsconfig.test.json` + `check:arch` + tests) before committing; managed hooks in `scripts/git-hooks/` guard Anchor commits/pushes and privacy hygiene.
+- **Local device overrides**: if present, also respect gitignored `.cursor/rules/*.local.mdc` / `.agents/rules/*.local.md`.

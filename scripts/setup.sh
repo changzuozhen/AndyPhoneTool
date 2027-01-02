@@ -105,10 +105,15 @@ else
   echo "[ok] npm install 完成"
 fi
 
-# ── 5. 构建 aptool CLI ──────────────────────────────────────
-step "构建 aptool CLI"
+# ── 5. 构建 aptool CLI 与挂载受管 Git Hooks ──────────────────
+step "构建 aptool CLI 与挂载受管 Git Hooks"
 npm run aptool:build
 echo "[ok] aptool CLI 已构建"
+
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  git config core.hooksPath scripts/git-hooks
+  echo "[ok] 已启用受管 Git Hooks (core.hooksPath = scripts/git-hooks)"
+fi
 
 # ── 6. 可选: 注入 zsh ───────────────────────────────────────
 if [[ "$INSTALL_ZSH" == "true" ]]; then
@@ -124,8 +129,8 @@ step "验证环境"
 
 npm run tool -- shell status
 
-npm run typecheck
-echo "[ok] TypeScript 类型检查通过"
+npm run verify
+echo "[ok] 架构门禁、TypeScript 类型检查与单元测试全部通过"
 
 # ── 完成 ────────────────────────────────────────────────────
 echo ""

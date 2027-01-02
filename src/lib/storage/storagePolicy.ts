@@ -3,7 +3,6 @@
  * 约束：零 React Native / expo-* 依赖，零无扩展名相对运行时导入（仅 import type），
  *       供 App 运行时与 node --test 直接共用。
  */
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS, type KnownAsyncStorageKey } from '../../constants/storageKeys.ts';
 import type {
   AsyncStorageKeyReport,
@@ -66,14 +65,14 @@ const DEVICE_LOW_WARN_BYTES = 3 * BYTES_PER_GB;
 const DEVICE_LOW_DANGER_BYTES = 1 * BYTES_PER_GB;
 const LARGE_IMAGE_CACHE_HEADROOM_BYTES = 2 * BYTES_PER_GB;
 
-const L3_REVIEWED_HISTORY_KEYS = new Set([
-  'andy_tool_photo_cull_local_reviewed_v2',
-  'andy_tool_photo_cull_reviewed_v1',
+const L3_REVIEWED_HISTORY_KEYS = new Set<string>([
+  ASYNC_STORAGE_KEYS.LOCAL_REVIEWED_V2,
+  ASYNC_STORAGE_KEYS.LEGACY_REVIEWED_V1,
 ]);
 
-const L3_BOOKMARK_SCOPE_KEYS = new Set([
-  'andy_tool_photo_cull_resume_bookmarks_v1',
-  'andy_tool_photo_cull_recent_nas_scopes_v1',
+const L3_BOOKMARK_SCOPE_KEYS = new Set<string>([
+  ASYNC_STORAGE_KEYS.RESUME_BOOKMARKS_V1,
+  ASYNC_STORAGE_KEYS.RECENT_NAS_SCOPES_V1,
 ]);
 
 export interface ImageCacheByteBudgets {
@@ -619,7 +618,7 @@ type KnownKeyClassifier = (
  * TypeScript 会强制要求在此补充脱敏分类器，从根源杜绝活跃业务键落入 `unknown_residue` 被 L3 误删。
  */
 const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifier> = {
-  andy_tool_photo_cull_local_pending_v2: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.LOCAL_PENDING_V2]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
     return {
@@ -635,7 +634,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_syno_pending_v2: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.SYNO_PENDING_V2]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const { outerCount, innerCount } = countNestedRecordEntries(parsed.value);
     return {
@@ -653,7 +652,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_syno_pending_tombstones_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.SYNO_PENDING_TOMBSTONES_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const { outerCount, innerCount } = countNestedRecordEntries(parsed.value);
     const flatCount =
@@ -681,7 +680,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_local_reviewed_v2: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.LOCAL_REVIEWED_V2]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
     return {
@@ -696,7 +695,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_reviewed_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.LEGACY_REVIEWED_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
     return {
@@ -711,7 +710,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_resume_bookmarks_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.RESUME_BOOKMARKS_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
     return {
@@ -726,7 +725,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_recent_nas_scopes_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.RECENT_NAS_SCOPES_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
     return {
@@ -741,7 +740,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_prefs_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.PREFS_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const gestureLabel =
@@ -778,7 +777,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_camera_presets_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.CAMERA_PRESETS_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
     return {
@@ -794,7 +793,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_camera_preset_tombstones_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.CAMERA_PRESET_TOMBSTONES_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = Array.isArray(parsed.value)
       ? parsed.value.length
@@ -814,7 +813,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_capsules_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.CAPSULES_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
     return {
@@ -830,7 +829,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_time_anchor_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.TIME_ANCHOR_CONFIG_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const anchorCount = Array.isArray(obj?.anchors) ? obj.anchors.length : 0;
@@ -855,7 +854,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_quality_scan_checkpoint_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.QUALITY_SCAN_CHECKPOINT]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
     return {
@@ -871,7 +870,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_quality_false_positives_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.QUALITY_FALSE_POSITIVE]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = Array.isArray(parsed.value)
       ? parsed.value.length
@@ -891,7 +890,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_photo_cull_quality_engine_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.QUALITY_ENGINE_PREF]: (rawValue, bytes) => {
     const clean = rawValue?.trim() ?? '';
     const healthy =
       rawValue === null || clean === 'system' || clean === 'nima' || clean === 'hybrid';
@@ -914,7 +913,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_sync_device_identity_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.SYNC_DEVICE_IDENTITY]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const hasDeviceId = typeof obj?.deviceId === 'string' && obj.deviceId.trim().length > 0;
@@ -934,7 +933,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_nas_sync_prefs_meta_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
     return {
@@ -950,7 +949,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool.photo_cull.pin_exif_hud.v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.PIN_EXIF_HUD]: (rawValue, bytes) => {
     const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
     return {
       title: 'EXIF 悬浮信息常驻开关',
@@ -965,7 +964,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool.photo_cull.deck_display_v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.DECK_DISPLAY_CONFIG]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const presetLabel =
@@ -1007,7 +1006,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool.photo_cull.face_guide_seen.v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.PHOTO_CULL_FACE_GUIDE_SEEN_V1]: (rawValue, bytes) => {
     const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
     return {
       title: '追脸手势引导已读标记',
@@ -1022,7 +1021,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool.photo_cull.deck_guide_seen.v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.PHOTO_CULL_DECK_GUIDE_SEEN_V1]: (rawValue, bytes) => {
     const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
     return {
       title: '1x 滑卡舞台手势引导已读标记',
@@ -1037,7 +1036,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_nas_server_config_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.NAS_SERVER_CONFIG]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const modeLabel =
@@ -1071,7 +1070,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool:debug-pill:v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.DEBUG_PILL_PREFS]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const count = obj ? Object.keys(obj).length : 0;
@@ -1090,7 +1089,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool:perf-monitor:v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.PERF_MONITOR_PREFS]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const count = obj ? Object.keys(obj).length : 0;
@@ -1113,7 +1112,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool:perf-hud:v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.PERF_HUD_PREFS]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const count = obj ? Object.keys(obj).length : 0;
@@ -1135,7 +1134,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  'andyphonetool:tool-hub-prefs:v1': (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.TOOL_HUB_PREFS]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const count = obj ? Object.keys(obj).length : 0;
@@ -1152,7 +1151,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_net_speed_overlay_prefs_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.NET_SPEED_OVERLAY_PREFS]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const count = obj ? Object.keys(obj).length : 0;
@@ -1169,7 +1168,7 @@ const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifi
     };
   },
 
-  andy_tool_app_icon_prefs_v1: (rawValue, bytes) => {
+  [ASYNC_STORAGE_KEYS.APP_ICON_PREFS]: (rawValue, bytes) => {
     const parsed = parseJsonSafe(rawValue);
     const obj = isPlainRecord(parsed.value) ? parsed.value : null;
     const theme =

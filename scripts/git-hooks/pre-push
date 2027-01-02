@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# AndyPhoneTool 受管 Git pre-push 门禁：
+# 拦截在主工作区（Anchor）直接执行 git push，确保所有合入经由隔离槽位 `aptool slot land` 单线串行落盘。
+set -euo pipefail
+
+TOP_LEVEL="$(git rev-parse --show-toplevel)"
+GIT_DIR_REAL="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+GIT_COMMON_REAL="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+
+if [[ "$GIT_DIR_REAL" == "$GIT_COMMON_REAL" && "${APTOOL_ALLOW_ANCHOR_PUSH:-0}" != "1" ]]; then
+  cat >&2 <<'EOF'
+[pre-push:blocked] 禁止从主工作区（Anchor 只读锚点）直接执行 git push！
+请在隔离槽位内通过 `npm run tool -- slot land [--ship | --docs-only]` 完成隐私门禁、自动 rebase、verify 与线性推送。
+（确需紧急维护覆盖时可显式传入 APTOOL_ALLOW_ANCHOR_PUSH=1 git push ...）
+EOF
+  exit 1
+fi
+
+if command -v node >/dev/null 2>&1 && [[ -f "$TOP_LEVEL/scripts/check-arch-health.mjs" ]]; then
+  node "$TOP_LEVEL/scripts/check-arch-health.mjs" --quiet-warnings
+fi

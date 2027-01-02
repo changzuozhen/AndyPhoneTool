@@ -1,8 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { ASYNC_STORAGE_KEYS } from '@/constants/storageKeys';
 import { emitLocalSyncDomainEdited } from '@/lib/synology/syncChangeBus';
 
-const STORAGE_KEY = 'andyphonetool:tool-hub-prefs:v1';
+const STORAGE_KEY = ASYNC_STORAGE_KEYS.TOOL_HUB_PREFS;
 
 export type ToolHubPreferences = {
   pinnedIds: string[];

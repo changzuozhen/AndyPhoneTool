@@ -529,7 +529,7 @@ function evaluateCullContextMirrorStatus(
   const prefsObj = parseJsonObjectSafe(rawAsyncByKey.get(PREFS_V1_KEY));
   const bookmarksObj = parseJsonObjectSafe(rawAsyncByKey.get(RESUME_BOOKMARKS_V1_KEY));
   const scopesRaw = rawAsyncByKey.get(RECENT_NAS_SCOPES_V1_KEY);
-  const presetsRaw = rawAsyncByKey.get('andy_tool_photo_cull_camera_presets_v1');
+  const presetsRaw = rawAsyncByKey.get(ASYNC_STORAGE_KEYS.CAMERA_PRESETS_V1);
 
   const hasPrimaryLastSession = Boolean(
     prefsObj?.lastSession &&

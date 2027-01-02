@@ -480,6 +480,7 @@ test('computeFaceFocusTransform and findMagneticFaceAtTap respect cover fitMode'
     center: { x: 0.1, y: 0.425 },
     eyeCenter: { x: 0.1, y: 0.4 },
     blinkSuspected: false,
+    confidence: 0.98,
   };
 
   // Under cover, face center X in viewport px = -50 + 0.1 * 900 = 40

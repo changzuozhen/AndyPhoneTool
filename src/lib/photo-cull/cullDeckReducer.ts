@@ -7,7 +7,6 @@ import {
   formatNasStarLabel,
   mapNasRatingToDecision,
   NAS_SCHEME_A_STARS,
-  // @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 } from './cullGroupingAndFilter.ts';
 import type {
   CullAsset,

@@ -6,7 +6,6 @@
  * - 零 React / React Native / Expo 依赖，零无扩展名相对运行时导入，供 App 与 `node --test` 共用。
  */
 
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 
 export const TIME_ANCHOR_CONFIG_V1_KEY = ASYNC_STORAGE_KEYS.TIME_ANCHOR_CONFIG_V1;

@@ -4,7 +4,9 @@
  * 约束：零 React Native / expo-* 依赖，仅 import type，零无扩展名相对运行时导入，供 App 与 node --test 共用。
  */
 
-export const APP_ICON_PREFS_STORAGE_KEY = 'andy_tool_app_icon_prefs_v1';
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
+
+export const APP_ICON_PREFS_STORAGE_KEY = ASYNC_STORAGE_KEYS.APP_ICON_PREFS;
 
 export const DEBUG_NATIVE_ICON_NAME = 'AppIconDebug' as const;
 

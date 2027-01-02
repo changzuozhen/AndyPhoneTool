@@ -87,3 +87,48 @@
 - **最终验证结果**：`npm run verify` 全绿（主仓 `tsc --noEmit` + `@andyphonetool/aptool` `tsc --noEmit` 零错误；**`44` 个测试文件 / `330/330` 用例全部通过**，含 Q7 统一疑点队列/帮助文案与 `aptool` 8 槽位多会话协作单测）；`npm run aptool:build` 通过；严格隐私安全扫描确认零 `.env*.local`、零 `/Users/...` 本机路径、零 `DEVELOPMENT_TEAM` 与零真实凭据/IP 泄漏。
 - **跨包构建边界提示**：因根 `tsconfig.json` 暂未启用 `allowImportingTsExtensions`，且 `packages/aptool/tsconfig.json` 限制 `rootDir: "src"`，被 `node --test` 直载的纯函数模块与 `aptool` CLI 暂时保留由单测强制对齐的轻量镜像常量；后续如需进一步消除镜像，可评估统一根 `tsconfig.json` 扩展名策略或抽取独立共享 workspace 包。
 - **后续演进方向**：按需继续拆分 `photo-cull.tsx` 内主滑卡台剩余逻辑（`usePhotoCullFaceInspect` / `usePhotoCullCloudSync` / `PhotoCullDeckStageView`），并在推送 `origin/main` 后完成双真机（`iPhone 13 Pro Max` / `iPad Pro 11-inch`）离线 Release 包安装与 `aptool diag snapshot` 实机回归核对。
+
+---
+
+## 5. 仓库配置根因复盘、工程治理加固与经验总结
+
+三视角重构结束后，我们对仓库工程配置、AI 规则配置与门禁机制做了一次系统性只读审计，追溯「为什么仓库会积累出 `18,356` 行巨石文件、`10` 个零引用死文件、`8` 个漏登存储键、跨模块复制代码，以及多会话并发撞车与 `65536` token 编辑超时」的配置层根因，并同步落地长效工程护栏。
+
+### 5.1 四大配置层根因诊断
+
+1. **自动化质量门禁、Git Hooks 与远端 CI 全面缺失**
+   - 仓库不存在 `.github/workflows`，无 ESLint / Biome / Prettier / Husky，`.git/hooks/*` 全为默认 `.sample` 且 `core.hooksPath` 未设置；`scripts/setup.sh` 仅运行 `typecheck` 而未运行 `npm test` 或挂载 hooks。
+   - `npm run verify` 仅包含 `typecheck && test`，缺少文件体积上限/棘轮、孤儿组件可达性、存储键 SSOT 与隐私红线预检；而 `aptool` 的 `privacy.ts` 仅在 `slot land` 触发，直接于 Anchor 主仓 `git commit` / `git push` 可完全绕过隐私门禁（且 `privacy.ts` 原先仅匹配当前系统 `userInfo().username` 路径，未拦截其他用户名 `/Users/<other>` 路径）。
+   - 结果：即使重构后，`src/` + `packages/aptool/src/` 仍有 **16 个文件 `>1,500` 行**（`photo-cull.tsx` 仍 `13,596` 行）、**37 个文件 `>1,000` 行**，且 `storagePolicy.ts` / `storageInspector.ts` / `appIconModel.ts` / `netSpeedOverlay.ts` 仍残留若干硬编码 `andy_*` 键常量。
+
+2. **TypeScript、Node 原生单测与跨包契约的四处配置断层**
+   - **`TS5097` 逼出 `@ts-ignore` 与代码复制**：`expo/tsconfig.base` 已开启 `"noEmit": true` 与 `"moduleResolution": "bundler"`，但根 `tsconfig.json` 未开启 `"allowImportingTsExtensions": true`；而 `node --test` 原生 ESM 要求相对运行时导入显式带 `.ts` 后缀，导致 `src/lib/**` 出现 **13 个文件 / 18 处 `// @ts-ignore TS5097`**，甚至迫使 `faceZoomMath.ts` 复制 `zoomMath.ts`、`debugRegistryLogic.ts` 复制 `debugBridgeContract.ts`。
+   - **43 条 `MODULE_TYPELESS_PACKAGE_JSON` 告警与性能损耗**：根 `package.json` 缺少 `"type": "module"`（仅 `packages/aptool/package.json` 配了），每次运行 `npm test` 都触发 **43 条**重复解析告警。
+   - **测试文件脱离类型检查**：根 `tsconfig.json` 排除了 `"tests"`，全部 **44 个** `tests/*.test.mts`（含 **115 条**相对 `../src/...ts` 导入）完全游离于 `npm run typecheck` 之外，实测首检即捞出 5 个文件 / 7 处存量类型微瑕。
+   - **跨包共享受阻**：`packages/aptool/tsconfig.json` 设置了 `"rootDir": "src"` / `"outDir": "dist"` / `"declaration": true`，阻碍 `aptool`（实际由 `tsup` 打包）直接导入零依赖的 `src/constants/debugBridgeContract.ts`，迫使 `transport.ts` 维护人工镜像。
+
+3. **多端 AI 规则漂移与编辑器噪声配置**
+   - `.cursor/rules/gitignore.mdc`（`alwaysApply: true`）严重落后于 `AGENTS.md`，遗漏了 Expo v58 文档提示、`aptool diag` 排查优先、`aptool slot` 8 槽位 / Anchor 只读 / `/swarm` 单槽规范，且仍写单数 `connected physical phone`。
+   - 本机 gitignored 的 `.cursor/rules/local-device-release.local.mdc` 仅登记单机，与 `.agents/rules/local-device-release.local.md` 的双真机配置漂移。
+   - `.vscode/settings.json` 配置了无 linter 支撑的 `source.fixAll` 与易在大文件制造无关重排 diff 的 `source.sortMembers`；`.claude/` 被 `.gitignore` 忽略，新环境不继承项目配置。
+
+4. **缺乏大文件微步编辑红线与 `/swarm` 槽内分片约定**
+   - `AGENTS.md` 与 `docs/multi-session-collab.md` 此前均未限制单次编辑行数与新建文件体积，改写万行级文件时容易在单回合触发 `65536` output-token 编辑超时断链。
+   - `aptool` 重叠雷达（`overlap.ts`）只校验「槽位 vs 槽位 / 脏主仓」，缺乏 `/swarm` 单槽内多 worker 文件独占分片规范；且 Anchor 的未追踪草稿会让 `slot ship` 保持 `dirty (1)` fail closed，需提前规整。
+
+### 5.2 五项长效工程配置修复方案
+
+| 编号 | 治理项 | 关键配置 / 机制 | 达成效果 |
+| --- | --- | --- | --- |
+| 1 | `tsconfig` + 单测全覆盖 | 根 `tsconfig.json` 开 `allowImportingTsExtensions: true`；新增 `tsconfig.test.json`（含 `types: ["node"]`，严禁 `baseUrl`）；根 `devDependencies` 显式加 `@types/node` | 消灭全部 18 处 `@ts-ignore TS5097` 与 2 处避规复制；全部 `tests/*.test.mts` 纳入 `typecheck` 且与 RN 全局类型严格隔离 |
+| 2 | 消除 ESM 解析告警 | 根 `package.json` 增设 `"type": "module"`；新增 `plugins/package.json`（`{ "type": "commonjs" }`）保护 7 个 Expo Config Plugin | `npm test` **0 条** `MODULE_TYPELESS_PACKAGE_JSON` 告警；Expo / Metro / `plugins/*.js` 零改动兼容 |
+| 3 | 解锁跨包 SSOT 共享 | `packages/aptool/tsconfig.json` 改用 `noEmit: true` + `allowImportingTsExtensions: true`（移除 `rootDir: "src"` / `declaration: true`） | `packages/aptool/src/lib/diag/transport.ts` 直引 `src/constants/debugBridgeContract.ts`，根除人工协议镜像 |
+| 4 | 四合一架构护栏与受管 Hooks | 新增零依赖 `scripts/check-arch-health.mjs`（行数棘轮、存储键 SSOT、BFS 可达性与 `TS5097` 拦截、静态隐私扫描）接入 `npm run verify`；新增 `scripts/git-hooks/{pre-commit,pre-push}`，由 `setup.sh` / `prepare` / `ensureCollabDirs` 自动挂载；补强 `privacy.ts` 通用 `/Users/<alnum>` 拦截 | 阻止巨石反弹、死文件孤岛、存储键绕过、Anchor 直改绕过与本机路径泄漏 |
+| 5 | AI 规则 SSOT 与协作红线 | `AGENTS.md` 升级为唯一权威正文（补入微步编辑防 `65536` token 规范与 `/swarm` 独占分片协议）；`.cursor/rules/gitignore.mdc` 瘦身为 `<= 25` 行薄指针；同步本地双真机规则；移除 `.vscode/settings.json` 中 `source.sortMembers` 与 `source.fixAll` | 全 AI 客户端规则零漂移，多会话与大文件改造有硬边界保护 |
+
+### 5.3 关键经验总结
+
+1. **规范必须落为可执行门禁，而不仅是文档**：写进 `AGENTS.md` 的行数、SSOT 与隐私要求只有变成 `npm run verify` 里的毫秒级确定性脚本和 `pre-commit`/`pre-push` Hook，才能跨会话长期不退化。
+2. **用单一权威正文 + 薄指针防止多端规则腐化**：所有 AI 客户端统一指向 `AGENTS.md`，其他工具目录只放 `<= 25` 行指针文件，并由 `check-arch-health.mjs` 守卫不再滋生语义副本。
+3. **Node 22/24 原生 TS 测试应与 RN `tsconfig` 解耦而协同**：用 `allowImportingTsExtensions: true` 对齐导入协议，用独立的 `tsconfig.test.json` 隔离 `types: ["node"]`，用最小目录级 `plugins/package.json` 保护 CJS 脚本。
+4. **超大文件重构遵循「先小模块过 `tsc`，再薄接线」**：把单次编辑控制在 `<= 150` 行、新建文件控制在 `<= 1,500` 行，配合 `/swarm` 单槽零重叠文件分片，能彻底规避 `65536` output-token 溢出与并行冲突。

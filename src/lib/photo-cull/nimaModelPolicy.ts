@@ -9,7 +9,6 @@
  */
 import type { QualityEngineFlag } from 'image-quality-analyzer';
 
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type { QualityEngineMode } from './qualityScoring';
 

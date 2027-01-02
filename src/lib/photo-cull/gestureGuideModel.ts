@@ -2,7 +2,6 @@
  * 相册滑卡整理（/tools/photo-cull）手势与验脸引导层纯模型。
  * 仅使用 `import type`，不含任何运行时相对导入，以兼容 `node --test` 直接执行。
  */
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type { CullGestureMode } from './types';
 

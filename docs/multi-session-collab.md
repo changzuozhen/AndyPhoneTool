@@ -163,12 +163,34 @@ flowchart TD
 
 ---
 
-## `/swarm` 槽内收敛原则
+## 受管 Git Hooks（Anchor 防直改与槽内快检）
 
-- **一个 `/swarm` 只借 1 个槽位**：协调者启动 `/swarm` 前先执行一次 `slot acquire`，把该槽位路径作为全部 worker 的唯一工作目录。
-- **文件独占分片**：多个 worker 在同一槽位内按互不重叠的文件/目录分工协作，严禁同时编辑同一文件。
-- **禁止污染主仓与无节制开槽**：不要把主仓当作合并草稿区，也不要让每个 worker 各自 `slot acquire` 或随意创建 worktree。
-- **统一验证与合入**：所有 worker 完成后，由负责验证/合入的单一角色在槽内跑 `npm run verify`、提交并执行 `slot land` 收口。
+仓库通过 `scripts/git-hooks/` 维护受版本控制的 Git Hooks，并由三处入口幂等执行 `git config core.hooksPath scripts/git-hooks` 自动挂载（`scripts/setup.sh`、`package.json` 的 `prepare` 脚本，以及 `aptool` 协作目录初始化 `ensureCollabDirs`）：
+
+| Hook | 主仓 Anchor 行为 | 隔离槽位（worktree）行为 |
+|------|------------------|--------------------------|
+| `scripts/git-hooks/pre-commit` | 硬拦截直接 `git commit`，打印 `slot acquire` → 槽内提交 → `slot land [--ship]` 引导（紧急逃生阀：`APTOOL_ALLOW_ANCHOR_COMMIT=1`） | 对 `git diff --cached` 执行违禁文件名与敏感内容快扫，并运行 `node scripts/check-arch-health.mjs`（四合一架构护栏） |
+| `scripts/git-hooks/pre-push` | 硬拦截直接 `git push`（紧急逃生阀：`APTOOL_ALLOW_ANCHOR_PUSH=1`）；`slot ship` 的 `merge --ff-only` 与槽内 `slot land` 的推送不受影响 | 正常放行（`slot land` 会在 `land.lock` 内再跑一次隐私门禁与 `npm run verify`） |
+
+---
+
+## `/swarm` 槽内零重叠文件分片协议
+
+- **Coordinator 先借唯一共享槽位**：启动 `/swarm` 前只执行一次 `slot acquire`，并在每个 worker 的 brief 中显式写明 `<slot-worktree-path>` 绝对路径作为唯一可写工作目录。
+- **文件独占分片**：多个 worker 在同一槽位内按互不重叠的文件 / 目录分工（例如 Slice A 工程配置与 `src/lib/**`、Slice B `scripts/` 与 Hooks、Slice C `AGENTS.md` 与 `docs/`），严禁同时编辑同一文件。
+- **禁止污染主仓与无节制开槽**：任何 worker 都不得修改主仓 Anchor（亦受 `pre-commit` / `pre-push` 拦截），也不得各自执行 `slot acquire` 或新建 worktree。
+- **统一验证与单线收口**：全部 worker 汇报 `[done]` 后，由单一收口角色在槽内执行 `npm run verify`、显式按路径暂存提交并运行 `slot land [--ship | --docs-only]` 归还槽位。
+
+---
+
+## 大文件微步拆解 SOP（防 `65536` Output-Token 溢出）
+
+对 `>800` 行存量文件进行重构或改造时，严禁单回合整文件重写或把上千行原文放进 `edit_file` 的 `Target`：
+
+1. **新建文件限高**：所有新建源码文件（`src/`、`packages/aptool/src/`）硬上限 **`1,500` 行**，由 `scripts/check-arch-health.mjs` 棘轮自动守卫。
+2. **先抽小模块**：使用 `write_file` 将纯逻辑、自定义 Hook 或子视图拆出为独立小模块（建议 **`<500` 行**），先单独确认 `npm run typecheck` 通过。
+3. **后薄接线**：回到大宿主文件使用小步 `edit_file` 做薄接线（单次 `Target + Replacement ≤ 150` 行，单轮累计输出代码 `≤ 250` 行）。
+4. **每微步独立校验**：每次微步修改后立即运行对应 `typecheck` / 目标单测，确认绿灯再继续，避免触发 `65536` output-token 编辑超时断链。
 
 ---
 

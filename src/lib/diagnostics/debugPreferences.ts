@@ -1,7 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useState } from 'react';
 
-const DEBUG_PILL_PREFS_KEY = 'andyphonetool:debug-pill:v1';
+import { ASYNC_STORAGE_KEYS } from '@/constants/storageKeys';
+
+const DEBUG_PILL_PREFS_KEY = ASYNC_STORAGE_KEYS.DEBUG_PILL_PREFS;
 
 export interface FloatingDebugPreferences {
   enabled: boolean;

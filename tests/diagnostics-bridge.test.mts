@@ -47,7 +47,9 @@ import {
 import { redactLogMeta } from '../src/lib/diagnostics/logFormat.ts';
 
 test('DebugRegistry: 支持快照/动作注册注销、异常隔离与敏感字段统一脱敏', async () => {
-  const registry = createDebugRegistry({ sanitize: redactLogMeta });
+  const registry = createDebugRegistry({
+    sanitize: (value) => redactLogMeta(value as Record<string, unknown> | undefined),
+  });
 
   const disposeApp = registry.registerSnapshotProvider('app', () => ({
     pathname: '/tools/photo-cull',
@@ -307,30 +309,32 @@ test('debugBridgeContract: App 契约、debugRegistryLogic、debugBridgeRuntime 
   assert.ok(runtimeSrc.includes('DEBUG_MAILBOX_FILENAMES.request'));
   assert.ok(runtimeSrc.includes('DEBUG_MAILBOX_FILENAMES.result'));
 
-  // 确认 aptool transport 镜像与 SSOT 逐字一致且无旧的硬编码信箱文件名残留
+  // 确认 aptool transport 直接消费 SSOT 契约模块且无人工硬编码镜像残留
   const transportSrc = readFileSync(
     new URL('../packages/aptool/src/lib/diag/transport.ts', import.meta.url),
     'utf8'
   );
-  const checkPairs: Array<[string, string]> = [
-    ['appLogsDirName', DEBUG_APP_LOGS_DIR_NAME],
-    ['controlScheme', CONTRACT_CONTROL_SCHEME],
-    ['controlHost', CONTRACT_CONTROL_HOST],
-    ['controlUrlPrefix', CONTRACT_CONTROL_URL_PREFIX],
-    ['liveTokenHeader', DEBUG_LIVE_TOKEN_HEADER],
-    ['currentLog', DEBUG_LOG_FILES.currentLog],
-    ['prevLog', DEBUG_LOG_FILES.prevLog],
-    ['stateSnapshot', DEBUG_LOG_FILES.stateSnapshot],
-    ['cmdResult', DEBUG_LOG_FILES.cmdResult],
-    ['cmdRequest', DEBUG_LOG_FILES.cmdRequest],
-    ['events', DEBUG_LIVE_ENDPOINTS.events],
-    ['nextCommand', DEBUG_LIVE_ENDPOINTS.nextCommand],
-    ['commandResult', DEBUG_LIVE_ENDPOINTS.commandResult],
+  assert.match(
+    transportSrc,
+    /from '\.\.\/\.\.\/\.\.\/\.\.\/\.\.\/src\/constants\/debugBridgeContract\.ts'/,
+  );
+  const expectedRefs = [
+    'appLogsDirName: DEBUG_APP_LOGS_DIR_NAME',
+    'controlScheme: DEBUG_CONTROL_SCHEME',
+    'controlHost: DEBUG_CONTROL_HOST',
+    'controlUrlPrefix: DEBUG_CONTROL_URL_PREFIX',
+    'liveTokenHeader: DEBUG_LIVE_TOKEN_HEADER',
+    'logFiles: DEBUG_LOG_FILES',
+    'liveEndpoints: DEBUG_LIVE_ENDPOINTS',
   ];
-  for (const [key, expected] of checkPairs) {
+  for (const ref of expectedRefs) {
     assert.ok(
-      transportSrc.includes(`${key}: '${expected}'`),
-      `aptool transport DEBUG_BRIDGE_CONTRACT.${key} 应等于 '${expected}'`
+      transportSrc.includes(ref),
+      `aptool transport DEBUG_BRIDGE_CONTRACT 应直接绑定 SSOT: ${ref}`
     );
   }
+  assert.equal(DEBUG_APP_LOGS_DIR_NAME, 'app-logs');
+  assert.equal(DEBUG_LIVE_TOKEN_HEADER, 'x-diag-token');
+  assert.equal(DEBUG_LOG_FILES.stateSnapshot, 'state-snapshot.json');
+  assert.equal(DEBUG_LIVE_ENDPOINTS.events, '/events');
 });

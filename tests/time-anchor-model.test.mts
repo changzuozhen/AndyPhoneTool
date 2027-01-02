@@ -14,6 +14,7 @@ import {
   sanitizeTimeAnchorConfig,
   upsertTimeAnchor,
   type TimeAnchor,
+  type TimeAnchorConfig,
 } from '../src/lib/photo-cull/timeAnchorModel.ts';
 import {
   sanitizeCameraPresetTombstones,
@@ -188,7 +189,7 @@ test('computeCalendarElapsed respects overYearMode formatting and pre-birth phot
 });
 
 test('multi-anchor CRUD, timezone display, and preset binding resolution', () => {
-  let cfg = { ...DEFAULT_TIME_ANCHOR_CONFIG, anchors: [] };
+  let cfg: TimeAnchorConfig = { ...DEFAULT_TIME_ANCHOR_CONFIG, anchors: [] };
   const baby1 = upsertTimeAnchor(
     cfg,
     {

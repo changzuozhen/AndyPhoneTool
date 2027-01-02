@@ -3,6 +3,7 @@
  * 相册偏好安全合并以及首页快捷搜索匹配。
  * 约束：零 React Native / expo-* 依赖，仅 import type，零无扩展名相对运行时导入，供 App 与 node --test 共用。
  */
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type { PhotoCullPrefs } from '../photo-cull/types';
 import type {
   MAX_IMAGE_CACHE_MB,
@@ -10,7 +11,7 @@ import type {
 } from '../storage/storagePolicy';
 import type { ImageCachePresetMb } from '../storage/storageTypes';
 
-export const PIN_EXIF_HUD_STORAGE_KEY = 'andyphonetool.photo_cull.pin_exif_hud.v1';
+export const PIN_EXIF_HUD_STORAGE_KEY = ASYNC_STORAGE_KEYS.PIN_EXIF_HUD;
 
 export const MIN_CUSTOM_QUOTA_MB: typeof MIN_IMAGE_CACHE_MB = 32;
 export const MAX_CUSTOM_QUOTA_MB: typeof MAX_IMAGE_CACHE_MB = 8192;

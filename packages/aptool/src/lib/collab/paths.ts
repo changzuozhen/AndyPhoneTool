@@ -126,11 +126,24 @@ export function resolveCollabPaths(startDir?: string): CollabPaths {
   };
 }
 
+export function ensureManagedGitHooks(anchorRoot: string): boolean {
+  const managedPreCommit = join(anchorRoot, 'scripts', 'git-hooks', 'pre-commit');
+  if (!existsSync(managedPreCommit)) {
+    return false;
+  }
+  const currentHooksPath = tryRunGit(anchorRoot, ['config', '--local', '--get', 'core.hooksPath'])?.trim();
+  if (currentHooksPath === 'scripts/git-hooks') {
+    return false;
+  }
+  return tryRunGit(anchorRoot, ['config', '--local', 'core.hooksPath', 'scripts/git-hooks']) !== null;
+}
+
 export function ensureCollabDirs(paths: CollabPaths): void {
   mkdirSync(paths.poolRoot, { recursive: true });
   mkdirSync(paths.collabDir, { recursive: true });
   mkdirSync(paths.leasesDir, { recursive: true });
   mkdirSync(paths.locksDir, { recursive: true });
+  ensureManagedGitHooks(paths.anchorRoot);
 }
 
 export function formatShanghaiWorktreeDirName(slotId: string, now = new Date()): string {

@@ -4,7 +4,6 @@
  * 严禁写入 filename、uri、subtitle、相册名、主机名或目录路径等敏感信息。
  */
 
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 
 export const QUALITY_INDEX_DIR_NAME = 'quality-index';

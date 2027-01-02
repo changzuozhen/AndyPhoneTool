@@ -4,7 +4,6 @@
  * 约束：零 React Native / expo-* 依赖，零无扩展名相对运行时导入（仅 import type），
  *       供 App 运行时与 node --test 直接共用。
  */
-// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
 import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type {
   DeckActionDockMode,
