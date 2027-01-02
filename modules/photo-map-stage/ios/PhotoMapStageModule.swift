@@ -1,3 +1,4 @@
+import CoreLocation
 import ExpoModulesCore
 import Foundation
 
@@ -165,12 +166,84 @@ struct StageCameraTargetRecord: Record {
   var viaFraming: StageCameraFramingRecord?
 }
 
+struct StageGeocodeInputRecord: Record {
+  @Field
+  var key: String = ""
+
+  @Field
+  var lat: Double = 0.0
+
+  @Field
+  var lon: Double = 0.0
+}
+
+private actor NativeReverseGeocodeCache {
+  static let shared = NativeReverseGeocodeCache()
+  private var cache: [String: [String: String]] = [:]
+  private let zhLocale = Locale(identifier: "zh_CN")
+
+  func reverseGeocodeBatch(_ items: [StageGeocodeInputRecord]) async -> [[String: String]] {
+    var results: [[String: String]] = []
+    results.reserveCapacity(items.count)
+
+    for item in items {
+      guard item.lat.isFinite, item.lon.isFinite, abs(item.lat) <= 90, abs(item.lon) <= 180 else {
+        continue
+      }
+      let gridKey = String(format: "%.3f,%.3f", item.lat, item.lon)
+      if let cached = cache[gridKey] {
+        var row = cached
+        row["key"] = item.key
+        results.append(row)
+        continue
+      }
+
+      let location = CLLocation(latitude: item.lat, longitude: item.lon)
+      let geocoder = CLGeocoder()
+      let placemarks: [CLPlacemark]
+      do {
+        placemarks = try await geocoder.reverseGeocodeLocation(location, preferredLocale: zhLocale)
+      } catch {
+        continue
+      }
+      guard let placemark = placemarks.first else { continue }
+
+      var entry: [String: String] = [:]
+      if let city = placemark.locality ?? placemark.administrativeArea, !city.isEmpty {
+        entry["city"] = city
+      }
+      if let district = placemark.subLocality, !district.isEmpty {
+        entry["district"] = district
+      }
+      if let street = placemark.thoroughfare, !street.isEmpty {
+        entry["street"] = street
+      }
+      if let poi = placemark.areasOfInterest?.first ?? placemark.inlandWater ?? placemark.name, !poi.isEmpty {
+        entry["poi"] = poi
+      }
+      if cache.count >= 2_000 {
+        cache.removeAll(keepingCapacity: true)
+      }
+      cache[gridKey] = entry
+      var row = entry
+      row["key"] = item.key
+      results.append(row)
+    }
+
+    return results
+  }
+}
+
 public final class PhotoMapStageModule: Module {
   public func definition() -> ModuleDefinition {
     Name("PhotoMapStage")
 
     Function("isSupported") {
       true
+    }
+
+    AsyncFunction("reverseGeocodeBatch") { (items: [StageGeocodeInputRecord]) async -> [[String: String]] in
+      await NativeReverseGeocodeCache.shared.reverseGeocodeBatch(items)
     }
 
     View(PhotoMapStageView.self) {

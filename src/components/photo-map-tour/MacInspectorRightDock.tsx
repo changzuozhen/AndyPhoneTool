@@ -12,6 +12,7 @@ import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-n
 
 import { ActionButton, InfoBadge, LiquidGlassSurface } from '@/components/ui';
 import { computeMinTouchHitSlop, DesignTokens } from '@/constants/designTokens';
+import { formatRichTourMoment, resolveReadableLocation } from '@/lib/photo-map-tour/placeTimeFormatter';
 import type {
   GeoTourPoint,
   StayNode,
@@ -22,7 +23,6 @@ import {
   findStayForPoint,
   formatCoordSourceLabel,
   formatDarkroomMetaLine,
-  formatTourTimestamp,
   resolvePointThumbUri,
 } from './tourViewHelpers';
 
@@ -67,6 +67,12 @@ export function MacInspectorRightDock({
 
   const primaryUri = resolvePointThumbUri(displayPt);
   const coordMeta = displayPt ? formatCoordSourceLabel(displayPt.coordSource) : null;
+  const displayLoc = displayPt
+    ? resolveReadableLocation({ point: displayPt, stay: activeStay })
+    : null;
+  const displayMoment = displayPt
+    ? formatRichTourMoment(displayPt.effectiveTimeMs)
+    : null;
   const radar = activeRadars[0] ?? null;
 
   const tap = () => {
@@ -135,13 +141,14 @@ export function MacInspectorRightDock({
               <View style={styles.metaBlock}>
                 <View style={styles.placeLine}>
                   <Text numberOfLines={1} style={styles.placeTitle}>
-                    {displayPt.placeLabel ?? displayPt.cityLabel ?? displayPt.filename}
+                    {displayLoc?.fullPlace ?? displayPt.filename}
                   </Text>
                   <Text style={styles.timeText}>
-                    {formatTourTimestamp(displayPt.effectiveTimeMs, true)}
+                    {displayMoment?.compactStamp ?? '--:--'}
                   </Text>
                 </View>
                 <Text numberOfLines={1} style={styles.darkroomLine}>
+                  {displayMoment?.periodLabel ? `${displayMoment.periodLabel} · ` : ''}
                   {formatDarkroomMetaLine(displayPt)}
                 </Text>
               </View>
@@ -196,7 +203,7 @@ export function MacInspectorRightDock({
                     )}
                   </View>
                   <Text numberOfLines={1} style={styles.dualCaption}>
-                    主线 · {displayPt?.placeLabel ?? primaryLaneId}
+                    主线 · {displayLoc?.shortPlace ?? primaryLaneId}
                   </Text>
                 </View>
 

@@ -1,11 +1,14 @@
 /**
  * 相册时空巡游（Photo Map Tour）导演动画循环、左手 WASD 流体阻尼滑行与硬件快捷键处理 Hook。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { StageCameraTarget, StageHardwareKeyEvent } from 'photo-map-stage';
 
 import { planFrameThenMoveCamera } from '@/lib/photo-map-tour/cameraChoreography';
-import { sampleCruisePlaybackAt } from '@/lib/photo-map-tour/director';
+import {
+  findCruiseElapsedForAsset,
+  sampleCruisePlaybackAt,
+} from '@/lib/photo-map-tour/director';
 import type {
   CruiseScheduleStep,
   MapViewportRegion,
@@ -55,6 +58,9 @@ export interface TourMotionAndHotkeysState {
   isPlayingCruise: boolean;
   cruiseSpeed: CruiseSpeedMultiplier;
   cruiseProgress: number;
+  elapsedCruiseDurationMs: number;
+  totalCruiseDurationMs: number;
+  stationTickRatios: readonly number[];
   currentCruiseStep: CruiseScheduleStep | null;
   interruptedByGesture: boolean;
   toggleCruisePlay: () => void;
@@ -62,6 +68,10 @@ export interface TourMotionAndHotkeysState {
   resumeCruiseFromCursor: () => void;
   setCruiseSpeed: (speed: CruiseSpeedMultiplier) => void;
   stepCruiseSpeed: (delta: -1 | 1) => void;
+  seekCruiseProgress: (progress01: number, isDragging?: boolean) => void;
+  syncCruiseToAsset: (assetId: string, stayNodeId?: string, timeMs?: number) => void;
+  stepPlaybackPhoto: (delta: -1 | 1) => void;
+  stepPlaybackStay: (delta: -1 | 1) => void;
   handleUserGestureInterrupt: () => void;
   handleHardwareKeyEvent: (event: { nativeEvent: StageHardwareKeyEvent }) => void;
 }
@@ -93,6 +103,7 @@ export function useTourMotionAndHotkeys(
   const [isPlayingCruise, setIsPlayingCruise] = useState(false);
   const [cruiseSpeed, setCruiseSpeed] = useState<CruiseSpeedMultiplier>(1);
   const [cruiseProgress, setCruiseProgress] = useState(0);
+  const [elapsedCruiseDurationMs, setElapsedCruiseDurationMs] = useState(0);
   const [currentCruiseStep, setCurrentCruiseStep] = useState<CruiseScheduleStep | null>(null);
   const [interruptedByGesture, setInterruptedByGesture] = useState(false);
 
@@ -100,8 +111,27 @@ export function useTourMotionAndHotkeys(
   latestRef.current = params;
 
   const cruiseElapsedRef = useRef(0);
+  const isScrubbingRef = useRef(false);
+  const lastPlannedStepIdRef = useRef<string | null>(null);
+  const plannedTargetStayStepIdRef = useRef<string | null>(null);
+  const resetClockRef = useRef(false);
   const speedRef = useRef<CruiseSpeedMultiplier>(cruiseSpeed);
   speedRef.current = cruiseSpeed;
+
+  const { totalCruiseDurationMs, stationTickRatios } = useMemo(() => {
+    let acc = 0;
+    const dwellStarts: number[] = [];
+    for (const step of params.cruiseSchedule) {
+      if (step.kind === 'stay_dwell') {
+        dwellStarts.push(acc);
+      }
+      acc += Math.max(1, step.durationPlaybackMs);
+    }
+    const total = Math.max(0, acc);
+    const ticks =
+      total > 0 ? dwellStarts.slice(0, 48).map((start) => Number((start / total).toFixed(4))) : [];
+    return { totalCruiseDurationMs: total, stationTickRatios: ticks };
+  }, [params.cruiseSchedule]);
 
   const heldDirectionRef = useRef<-1 | 0 | 1>(0);
   const heldStartedAtRef = useRef(0);
@@ -126,9 +156,17 @@ export function useTourMotionAndHotkeys(
       (sum, s) => sum + Math.max(1, s.durationPlaybackMs),
       0,
     );
-    const matchedElapsed = findElapsedForCursorMs(cur.cruiseSchedule, cur.cursorMs);
+    const matchedElapsed =
+      cruiseElapsedRef.current > 0 && cruiseElapsedRef.current < totalDur - 40
+        ? cruiseElapsedRef.current
+        : findElapsedForCursorMs(cur.cruiseSchedule, cur.cursorMs);
     cruiseElapsedRef.current =
       matchedElapsed >= totalDur - 40 ? 0 : matchedElapsed;
+    lastPlannedStepIdRef.current = null;
+    plannedTargetStayStepIdRef.current = null;
+    resetClockRef.current = true;
+    setElapsedCruiseDurationMs(Math.round(cruiseElapsedRef.current));
+    setCruiseProgress(totalDur > 0 ? Number((cruiseElapsedRef.current / totalDur).toFixed(4)) : 0);
     setInterruptedByGesture(false);
     setIsPlayingCruise(true);
   }, []);
@@ -149,6 +187,181 @@ export function useTourMotionAndHotkeys(
         Math.max(0, (idx === -1 ? 1 : idx) + delta),
       );
       return CRUISE_SPEED_STEPS[nextIdx];
+    });
+  }, []);
+
+  const seekCruiseProgress = useCallback((progress01: number, isDragging = false) => {
+    const cur = latestRef.current;
+    if (cur.cruiseSchedule.length === 0) return;
+    if (cur.browseMode !== 'cruise') {
+      cur.onSwitchBrowseMode('cruise');
+    }
+    isScrubbingRef.current = isDragging;
+    const totalDur = cur.cruiseSchedule.reduce(
+      (sum, s) => sum + Math.max(1, s.durationPlaybackMs),
+      0,
+    );
+    const clamped01 = Math.min(1, Math.max(0, Number.isFinite(progress01) ? progress01 : 0));
+    const nextElapsed = Math.round(clamped01 * totalDur);
+    cruiseElapsedRef.current = nextElapsed;
+    resetClockRef.current = true;
+    setInterruptedByGesture(false);
+    setElapsedCruiseDurationMs(nextElapsed);
+    setCruiseProgress(Number(clamped01.toFixed(4)));
+
+    const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, nextElapsed);
+    setCurrentCruiseStep(sampled.step);
+    lastPlannedStepIdRef.current = sampled.step?.id ?? null;
+    plannedTargetStayStepIdRef.current =
+      sampled.step?.kind === 'stay_dwell' ? sampled.step.id : null;
+
+    let camera: Omit<StageCameraTarget, 'seq'> | null = null;
+    if (sampled.targetCoord) {
+      if (isDragging) {
+        camera = {
+          lat: sampled.targetCoord.lat,
+          lon: sampled.targetCoord.lon,
+          spanMeters: sampled.spanMeters,
+          pitchDeg: cur.is3DEnabled ? sampled.pitchDeg : 0,
+          headingDeg: cur.is3DEnabled ? sampled.headingDeg : 0,
+          durationMs: 120,
+        };
+      } else {
+        const plan = planFrameThenMoveCamera({
+          currentCenter: {
+            lat: cur.viewportRegion.centerLat,
+            lon: cur.viewportRegion.centerLon,
+          },
+          currentSpanMeters: cur.viewportRegion.spanMeters,
+          toCoord: sampled.targetCoord,
+          targetSpanMeters: sampled.spanMeters,
+          targetPitchDeg: cur.is3DEnabled ? sampled.pitchDeg : 0,
+          targetHeadingDeg: cur.is3DEnabled ? sampled.headingDeg : 0,
+          speedMultiplier: speedRef.current,
+        });
+        camera = {
+          lat: plan.moveStage.lat,
+          lon: plan.moveStage.lon,
+          spanMeters: plan.moveStage.spanMeters,
+          pitchDeg: plan.moveStage.pitchDeg,
+          headingDeg: plan.moveStage.headingDeg,
+          durationMs: plan.moveStage.durationMs,
+          viaFraming: plan.framingStage ?? undefined,
+        };
+      }
+    }
+
+    cur.onApplyCruiseSample({
+      cursorMs: sampled.cursorMs,
+      focusAssetId: sampled.focusAssetId,
+      camera,
+    });
+  }, []);
+
+  const syncCruiseToAsset = useCallback(
+    (assetId: string, stayNodeId?: string, timeMs?: number) => {
+      const cur = latestRef.current;
+      if (cur.cruiseSchedule.length === 0) return;
+      const totalDur = cur.cruiseSchedule.reduce(
+        (sum, s) => sum + Math.max(1, s.durationPlaybackMs),
+        0,
+      );
+      const nextElapsed = findCruiseElapsedForAsset(
+        cur.cruiseSchedule,
+        assetId,
+        stayNodeId,
+        timeMs,
+      );
+      cruiseElapsedRef.current = nextElapsed;
+      resetClockRef.current = true;
+      setElapsedCruiseDurationMs(nextElapsed);
+      setCruiseProgress(totalDur > 0 ? Number((nextElapsed / totalDur).toFixed(4)) : 0);
+      const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, nextElapsed);
+      setCurrentCruiseStep(sampled.step);
+      lastPlannedStepIdRef.current = sampled.step?.id ?? null;
+      plannedTargetStayStepIdRef.current =
+        sampled.step?.kind === 'stay_dwell' ? sampled.step.id : null;
+    },
+    [],
+  );
+
+  const stepPlaybackPhoto = useCallback((delta: -1 | 1) => {
+    setIsPlayingCruise(false);
+    setInterruptedByGesture(false);
+    latestRef.current.onStepSinglePoint(delta);
+  }, []);
+
+  const stepPlaybackStay = useCallback((delta: -1 | 1) => {
+    const cur = latestRef.current;
+    if (cur.browseMode !== 'cruise' || cur.cruiseSchedule.length === 0) {
+      setIsPlayingCruise(false);
+      cur.onStepStayOrChapter(delta);
+      return;
+    }
+
+    const dwellEntries: Array<{ step: CruiseScheduleStep; startElapsedMs: number; idx: number }> = [];
+    let acc = 0;
+    for (let i = 0; i < cur.cruiseSchedule.length; i += 1) {
+      const s = cur.cruiseSchedule[i];
+      if (s.kind === 'stay_dwell') {
+        dwellEntries.push({ step: s, startElapsedMs: acc, idx: i });
+      }
+      acc += Math.max(1, s.durationPlaybackMs);
+    }
+    if (dwellEntries.length === 0) {
+      cur.onStepStayOrChapter(delta);
+      return;
+    }
+
+    const curElapsed = cruiseElapsedRef.current;
+    let curPos = 0;
+    for (let k = 0; k < dwellEntries.length; k += 1) {
+      if (dwellEntries[k].startElapsedMs <= curElapsed + 120) {
+        curPos = k;
+      }
+    }
+    const targetPos = Math.min(dwellEntries.length - 1, Math.max(0, curPos + delta));
+    const target = dwellEntries[targetPos];
+    const prevEntry = targetPos > 0 ? dwellEntries[targetPos - 1] : null;
+    const totalDur = Math.max(1, acc);
+    const nextElapsed = Math.min(totalDur, target.startElapsedMs + 40);
+
+    cruiseElapsedRef.current = nextElapsed;
+    resetClockRef.current = true;
+    lastPlannedStepIdRef.current = target.step.id;
+    plannedTargetStayStepIdRef.current = target.step.id;
+    setInterruptedByGesture(false);
+    setElapsedCruiseDurationMs(nextElapsed);
+    setCruiseProgress(Number((nextElapsed / totalDur).toFixed(4)));
+    setCurrentCruiseStep(target.step);
+
+    const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, nextElapsed);
+    const plan = planFrameThenMoveCamera({
+      currentCenter: {
+        lat: cur.viewportRegion.centerLat,
+        lon: cur.viewportRegion.centerLon,
+      },
+      currentSpanMeters: cur.viewportRegion.spanMeters,
+      fromCoord: prevEntry?.step.targetCoord ?? null,
+      toCoord: target.step.targetCoord,
+      targetSpanMeters: target.step.spanMeters,
+      targetPitchDeg: cur.is3DEnabled ? target.step.pitchDeg : 0,
+      targetHeadingDeg: cur.is3DEnabled ? target.step.headingDeg : 0,
+      speedMultiplier: speedRef.current,
+    });
+
+    cur.onApplyCruiseSample({
+      cursorMs: sampled.cursorMs,
+      focusAssetId: sampled.focusAssetId ?? target.step.focusAssetIds[0] ?? null,
+      camera: {
+        lat: plan.moveStage.lat,
+        lon: plan.moveStage.lon,
+        spanMeters: plan.moveStage.spanMeters,
+        pitchDeg: plan.moveStage.pitchDeg,
+        headingDeg: plan.moveStage.headingDeg,
+        durationMs: plan.moveStage.durationMs,
+        viaFraming: plan.framingStage ?? undefined,
+      },
     });
   }, []);
 
@@ -173,8 +386,6 @@ export function useTourMotionAndHotkeys(
     let lastUiCommitTs = 0;
     let lastUiStepId: string | null = null;
     let lastUiFocusId: string | null = null;
-    let lastPlannedStepId: string | null = null;
-    let plannedTargetStayStepId: string | null = null;
 
     const tick = (nowTs: number) => {
       const cur = latestRef.current;
@@ -182,30 +393,38 @@ export function useTourMotionAndHotkeys(
         setIsPlayingCruise(false);
         return;
       }
+      if (resetClockRef.current) {
+        resetClockRef.current = false;
+        prevTs = nowTs;
+      }
       const dt = prevTs === null ? 16 : Math.min(64, Math.max(0, nowTs - prevTs));
       prevTs = nowTs;
 
-      cruiseElapsedRef.current += dt * speedRef.current;
+      if (!isScrubbingRef.current) {
+        cruiseElapsedRef.current += dt * speedRef.current;
+      }
       const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, cruiseElapsedRef.current);
 
       const stepId = sampled.step?.id ?? null;
       const uiDue =
-        sampled.finished ||
-        stepId !== lastUiStepId ||
-        sampled.focusAssetId !== lastUiFocusId ||
-        nowTs - lastUiCommitTs >= 110;
+        !isScrubbingRef.current &&
+        (sampled.finished ||
+          stepId !== lastUiStepId ||
+          sampled.focusAssetId !== lastUiFocusId ||
+          nowTs - lastUiCommitTs >= 110);
 
       if (uiDue) {
         lastUiCommitTs = nowTs;
         lastUiStepId = stepId;
         lastUiFocusId = sampled.focusAssetId;
         setCruiseProgress(sampled.progress);
+        setElapsedCruiseDurationMs(Math.round(cruiseElapsedRef.current));
         setCurrentCruiseStep(sampled.step);
 
         let cameraPayload: Omit<StageCameraTarget, 'seq'> | null = null;
         const step = sampled.step;
-        if (step && step.id !== lastPlannedStepId) {
-          lastPlannedStepId = step.id;
+        if (step && step.id !== lastPlannedStepIdRef.current) {
+          lastPlannedStepIdRef.current = step.id;
           const stepIdx = cur.cruiseSchedule.findIndex((s) => s.id === step.id);
           const prevStep = stepIdx > 0 ? cur.cruiseSchedule[stepIdx - 1] : null;
           const nextStep =
@@ -217,7 +436,7 @@ export function useTourMotionAndHotkeys(
             step.kind === 'night_skip' ||
             step.kind === 'flight_hop';
 
-          if (isTransition || step.id !== plannedTargetStayStepId) {
+          if (isTransition || step.id !== plannedTargetStayStepIdRef.current) {
             const destStep = isTransition && nextStep?.kind === 'stay_dwell' ? nextStep : step;
             const plan = planFrameThenMoveCamera({
               currentCenter: {
@@ -234,7 +453,7 @@ export function useTourMotionAndHotkeys(
               minFramingSpanMeters:
                 step.kind === 'flight_hop' ? step.spanMeters : undefined,
             });
-            plannedTargetStayStepId = destStep.id;
+            plannedTargetStayStepIdRef.current = destStep.id;
             cameraPayload = {
               lat: plan.moveStage.lat,
               lon: plan.moveStage.lon,
@@ -496,6 +715,9 @@ export function useTourMotionAndHotkeys(
     isPlayingCruise,
     cruiseSpeed,
     cruiseProgress,
+    elapsedCruiseDurationMs,
+    totalCruiseDurationMs,
+    stationTickRatios,
     currentCruiseStep,
     interruptedByGesture,
     toggleCruisePlay,
@@ -503,6 +725,10 @@ export function useTourMotionAndHotkeys(
     resumeCruiseFromCursor,
     setCruiseSpeed,
     stepCruiseSpeed,
+    seekCruiseProgress,
+    syncCruiseToAsset,
+    stepPlaybackPhoto,
+    stepPlaybackStay,
     handleUserGestureInterrupt,
     handleHardwareKeyEvent,
   };

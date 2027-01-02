@@ -20,13 +20,13 @@ import {
 
 import { ActionButton, InfoBadge } from '@/components/ui';
 import { computeMinTouchHitSlop, DesignTokens } from '@/constants/designTokens';
+import { formatRichTourMoment, resolveReadableLocation } from '@/lib/photo-map-tour/placeTimeFormatter';
 import type { GeoTourPoint, StayNode } from '@/lib/photo-map-tour/types';
 
 import {
   findStayForPoint,
   formatCoordSourceLabel,
   formatDarkroomMetaLine,
-  formatTourTimestamp,
   resolvePointThumbUri,
 } from './tourViewHelpers';
 
@@ -78,6 +78,13 @@ export function PhotoSpotPreviewSheet({
   const isLightbox = mode === 'lightbox';
   const imgUri = resolvePointThumbUri(activePoint);
   const coordInfo = activePoint ? formatCoordSourceLabel(activePoint.coordSource) : null;
+  const activeStay = mode === 'missing_drawer' ? null : findStayForPoint(activePoint, stayNodes);
+  const activeLoc = activePoint
+    ? resolveReadableLocation({ point: activePoint, stay: activeStay })
+    : null;
+  const activeMoment = activePoint
+    ? formatRichTourMoment(activePoint.effectiveTimeMs)
+    : null;
 
   const tap = () => {
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
@@ -97,7 +104,7 @@ export function PhotoSpotPreviewSheet({
               <Text numberOfLines={1} style={styles.title}>
                 {mode === 'missing_drawer'
                   ? `无地理位置胶片刻度（${missingPoints.length} 张）`
-                  : activePoint?.placeLabel ?? activePoint?.cityLabel ?? activePoint?.filename ?? '照片详情'}
+                  : activeLoc?.fullPlace ?? '照片详情'}
               </Text>
               {coordInfo && <InfoBadge label={coordInfo.label} tone={coordInfo.tone} size="xs" />}
             </View>
@@ -157,7 +164,7 @@ export function PhotoSpotPreviewSheet({
               <View style={styles.metaRow}>
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text numberOfLines={1} style={styles.metaPrimary}>
-                    {formatTourTimestamp(activePoint.effectiveTimeMs, true)} · {activePoint.filename}
+                    {activeMoment?.fullNarrative ?? '--'} · {activePoint.filename}
                   </Text>
                   <Text numberOfLines={1} style={styles.metaSecondary}>
                     {formatDarkroomMetaLine(activePoint)}

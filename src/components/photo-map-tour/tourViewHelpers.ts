@@ -178,7 +178,7 @@ export function computeTourSafeViewportInsets(params: {
       top: Math.max(68, params.safeTop + 56),
       left: params.leftDrawerOpen ? 248 : 16,
       right: params.rightDockOpen ? 396 : 16,
-      bottom: Math.max(132, params.safeBottom + 124),
+      bottom: Math.max(152, params.safeBottom + 144),
     };
   }
   return {
@@ -186,8 +186,8 @@ export function computeTourSafeViewportInsets(params: {
     left: 12,
     right: 12,
     bottom: Math.max(
-      params.bottomFilmstripExpanded ? 236 : 158,
-      params.safeBottom + (params.bottomFilmstripExpanded ? 216 : 140),
+      params.bottomFilmstripExpanded ? 256 : 186,
+      params.safeBottom + (params.bottomFilmstripExpanded ? 236 : 168),
     ),
   };
 }

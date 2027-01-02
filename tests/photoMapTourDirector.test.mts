@@ -17,10 +17,17 @@ import {
   buildViewportLodMarkers,
   computeActiveSubTrackRadars,
   computeWaveformDensityBuckets,
+  findCruiseElapsedForAsset,
   resolveLodZoomTier,
   sampleCruisePlaybackAt,
   stepTimeWindowWidth,
 } from '../src/lib/photo-map-tour/director.ts';
+import {
+  composePlaceHierarchy,
+  formatPlaybackClock,
+  formatRichTourMoment,
+  isRawFallbackNoise,
+} from '../src/lib/photo-map-tour/placeTimeFormatter.ts';
 import { buildPhotoMapTrackGraph } from '../src/lib/photo-map-tour/trackGraph.ts';
 import type { PhotoMapBrowseMode, RawTourAssetInput } from '../src/lib/photo-map-tour/types.ts';
 
@@ -516,4 +523,92 @@ test('near_frame Z 序尾置、同址 20m 焦点封面胜出与 single 模式停
   assert.equal(singleMarkers[0].count, 1);
   assert.equal(singleMarkers[1].assetId, 'sg-focus');
   assert.equal(singleMarkers[1].count, 3);
+});
+
+test('时空叙事格式化、零 stay-ID 离线方位兜底与 findCruiseElapsedForAsset 精确往返定位', () => {
+  const moment = formatRichTourMoment(Date.UTC(2026, 11, 28, 7, 42, 0)); // 15:42 CST 周一
+  assert.equal(moment.periodLabel, '下午');
+  assert.equal(moment.hm, '15:42');
+  assert.ok(moment.fullNarrative.includes('2026-12-28') && moment.fullNarrative.includes('下午 15:42'));
+  assert.equal(formatPlaybackClock(38_000), '00:38');
+  assert.equal(formatPlaybackClock(3_912_000), '1:05:12');
+
+  assert.equal(isRawFallbackNoise('stay-37'), true);
+  assert.equal(isRawFallbackNoise('IMG_0421.HEIC'), true);
+  assert.equal(isRawFallbackNoise('故宫博物院'), false);
+
+  const hierarchy = composePlaceHierarchy({
+    city: '北京市',
+    district: '昌平区',
+    street: '回龙观西大街',
+    poi: '回龙观西大街',
+  });
+  assert.equal(hierarchy.city, '北京');
+  assert.equal(hierarchy.shortPlace, '昌平区 · 回龙观西大街');
+  assert.equal(hierarchy.fullPlace, '北京 · 昌平区 · 回龙观西大街');
+
+  // 无任何 placeLabel/cityLabel 的本机相册坐标资产绝不能输出 stay-N 或文件名
+  const t0 = Date.UTC(2026, 9, 1, 2, 15, 0);
+  const unlabeledAssets: RawTourAssetInput[] = [
+    {
+      id: 'local-1',
+      source: 'local',
+      mediaType: 'photo',
+      filename: 'IMG_1001.HEIC',
+      uri: 'ph://local-1',
+      width: 4032,
+      height: 3024,
+      takenAtMs: t0,
+      wgs84: { lat: 39.9999, lon: 116.2755 }, // 北京西北方位公开景区
+    },
+    {
+      id: 'local-2',
+      source: 'local',
+      mediaType: 'photo',
+      filename: 'IMG_1002.HEIC',
+      uri: 'ph://local-2',
+      width: 4032,
+      height: 3024,
+      takenAtMs: t0 + 15 * MIN_MS,
+      wgs84: { lat: 39.9999 + 0.0002, lon: 116.2755 + 0.0002 },
+    },
+    {
+      id: 'local-3',
+      source: 'local',
+      mediaType: 'photo',
+      filename: 'IMG_1003.HEIC',
+      uri: 'ph://local-3',
+      width: 4032,
+      height: 3024,
+      takenAtMs: t0 + 50 * MIN_MS,
+      wgs84: { lat: 39.9142, lon: 116.4112 }, // 北京中心城区
+    },
+  ];
+  const rawGraph = buildPhotoMapTrackGraph(unlabeledAssets);
+  const rawSchedule = buildCruiseDirectorSchedule(rawGraph);
+  assert.ok(rawSchedule.length >= 2);
+  for (const step of rawSchedule) {
+    assert.ok(!/stay-\d+/i.test(step.label), `step label leaked internal id: ${step.label}`);
+    assert.ok(!/\.HEIC/i.test(step.label), `step label leaked filename: ${step.label}`);
+  }
+  assert.ok(rawSchedule.some((s) => s.label.includes('北京')));
+
+  const rawMarkers = buildViewportLodMarkers(rawGraph, {
+    centerLat: 39.9999,
+    centerLon: 116.2755,
+    spanMeters: 1_500,
+  });
+  for (const m of rawMarkers) {
+    assert.ok(!/stay-\d+/i.test(m.title) && !/\.HEIC/i.test(m.title), `marker title leaked: ${m.title}`);
+    assert.ok(m.subtitle && /\d{2}-\d{2}\s+周.\s+\d{2}:\d{2}/.test(m.subtitle), `expected card timestamp in subtitle, got: ${m.subtitle}`);
+  }
+
+  // findCruiseElapsedForAsset 往返精确匹配多封面驻留焦点
+  const demoGraph = buildPhotoMapTrackGraph(loadDemoMapTourAssets());
+  const demoSchedule = buildCruiseDirectorSchedule(demoGraph);
+  const multiDwell = demoSchedule.find((s) => s.kind === 'stay_dwell' && s.focusAssetIds.length >= 2)!;
+  const secondFocusId = multiDwell.focusAssetIds[1];
+  const elapsed = findCruiseElapsedForAsset(demoSchedule, secondFocusId, multiDwell.anchorStayId);
+  const sampled = sampleCruisePlaybackAt(demoSchedule, elapsed);
+  assert.equal(sampled.focusAssetId, secondFocusId);
 });

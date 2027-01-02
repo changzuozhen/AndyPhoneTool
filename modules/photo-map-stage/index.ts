@@ -24,6 +24,8 @@ import type {
   PhotoMapStageProps,
   StageCameraTarget,
   StageCoord,
+  StageGeocodeRequestItem,
+  StageGeocodeResultItem,
   StageHoverEvent,
   StageMarkerItem,
   StageRegionChangeEvent,
@@ -74,6 +76,26 @@ export function isNativePhotoMapStageAvailable(): boolean {
   } catch {
     cachedAvailability = false;
     return false;
+  }
+}
+
+export async function reverseGeocodeStageCoords(
+  items: StageGeocodeRequestItem[],
+): Promise<StageGeocodeResultItem[]> {
+  if (Platform.OS !== 'ios' || items.length === 0) {
+    return [];
+  }
+  try {
+    const mod = requireOptionalNativeModule<{
+      reverseGeocodeBatch?: (batch: StageGeocodeRequestItem[]) => Promise<StageGeocodeResultItem[]>;
+    }>('PhotoMapStage');
+    if (!mod || typeof mod.reverseGeocodeBatch !== 'function') {
+      return [];
+    }
+    const res = await mod.reverseGeocodeBatch(items);
+    return Array.isArray(res) ? res : [];
+  } catch {
+    return [];
   }
 }
 
@@ -525,6 +547,18 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
         m.tier === 'near_frame' && m.rating > 0
           ? h(View, { style: styles.starBadge }, h(Text, { style: styles.starText }, `★${m.rating}`))
           : null,
+        (m.tier === 'near_frame' || m.tier === 'mid_stack') && m.isSelected && (m.subtitle || m.title)
+          ? h(
+              View,
+              { pointerEvents: 'none', style: [styles.selectedCallout, { borderColor: accent }] },
+              m.subtitle
+                ? h(Text, { numberOfLines: 1, style: [styles.calloutTime, { color: accent }] }, m.subtitle)
+                : null,
+              m.title
+                ? h(Text, { numberOfLines: 1, style: styles.calloutPlace }, m.title)
+                : null,
+            )
+          : null,
       );
     });
 
@@ -750,4 +784,18 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(56,189,248,0.2)',
   },
   modeText: { color: '#38BDF8', fontSize: 9, fontWeight: '700' },
+  selectedCallout: {
+    position: 'absolute',
+    bottom: 62,
+    minWidth: 120,
+    maxWidth: 196,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 8,
+    backgroundColor: 'rgba(10,16,28,0.94)',
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  calloutTime: { fontSize: 9.5, fontWeight: '700' },
+  calloutPlace: { color: '#F8FAFC', fontSize: 10.5, fontWeight: '600' },
 });

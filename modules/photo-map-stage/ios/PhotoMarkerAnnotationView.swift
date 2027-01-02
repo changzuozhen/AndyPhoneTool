@@ -276,6 +276,10 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
   private let clockBadge = UILabel()
   private let pointerPip = UIView()
 
+  private let calloutBubble = UIView()
+  private let calloutTimeLabel = UILabel()
+  private let calloutPlaceLabel = UILabel()
+
   override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
     super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
     setupViews()
@@ -367,6 +371,29 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
     clockBadge.layer.masksToBounds = true
     addSubview(clockBadge)
 
+    calloutBubble.isUserInteractionEnabled = false
+    calloutBubble.isHidden = true
+    calloutBubble.backgroundColor = UIColor(red: 0.04, green: 0.07, blue: 0.13, alpha: 0.94)
+    calloutBubble.layer.cornerRadius = 9
+    calloutBubble.layer.borderWidth = 1.2
+    calloutBubble.layer.shadowColor = UIColor.black.cgColor
+    calloutBubble.layer.shadowOpacity = 0.52
+    calloutBubble.layer.shadowRadius = 6
+    calloutBubble.layer.shadowOffset = CGSize(width: 0, height: 2)
+
+    calloutTimeLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+    calloutTimeLabel.textAlignment = .center
+    calloutTimeLabel.lineBreakMode = .byTruncatingTail
+    calloutBubble.addSubview(calloutTimeLabel)
+
+    calloutPlaceLabel.font = UIFont.systemFont(ofSize: 11, weight: .semibold)
+    calloutPlaceLabel.textColor = UIColor(white: 0.98, alpha: 1.0)
+    calloutPlaceLabel.textAlignment = .center
+    calloutPlaceLabel.lineBreakMode = .byTruncatingTail
+    calloutBubble.addSubview(calloutPlaceLabel)
+
+    addSubview(calloutBubble)
+
     let tap = UITapGestureRecognizer(target: self, action: #selector(handleDirectTap))
     tap.cancelsTouchesInView = true
     addGestureRecognizer(tap)
@@ -430,6 +457,7 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
     subtitleLabel.isHidden = true
     countCapsule.isHidden = true
     starBadge.isHidden = true
+    calloutBubble.isHidden = true
 
     let cardFrame: CGRect
     let cornerRadius: CGFloat
@@ -566,6 +594,7 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
     primaryCard.layer.shadowColor = (isSelected ? accent : UIColor.black).cgColor
     primaryCard.layer.shadowOpacity = isSelected ? 0.72 : 0.46
     primaryCard.layer.shadowRadius = isSelected ? 10 : 7
+    updateCalloutBubble(item: item, cardFrame: cardFrame, isSelected: isSelected, accent: accent)
     updateHighlightPulse(isHighlighted: isSelected || isHighlighted, cardFrame: cardFrame, cornerRadius: cornerRadius, accent: accent)
     transform = isSelected ? CGAffineTransform(scaleX: 1.08, y: 1.08) : .identity
 
@@ -612,5 +641,56 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
     opacity.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
     opacity.isRemovedOnCompletion = false
     highlightRingLayer.add(opacity, forKey: "highlightPulse")
+  }
+
+  private func updateCalloutBubble(
+    item: StageMarkerItemRecord,
+    cardFrame: CGRect,
+    isSelected: Bool,
+    accent: UIColor
+  ) {
+    let timeText = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let placeText = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let supportedTier = item.tier == "near_frame" || item.tier == "mid_stack"
+    guard supportedTier, isSelected, (!timeText.isEmpty || !placeText.isEmpty) else {
+      calloutBubble.isHidden = true
+      return
+    }
+
+    calloutBubble.isHidden = false
+    calloutBubble.layer.borderColor = accent.withAlphaComponent(0.85).cgColor
+    calloutTimeLabel.text = timeText
+    calloutTimeLabel.textColor = item.isInterpolated
+      ? UIColor(red: 0.99, green: 0.78, blue: 0.34, alpha: 1.0)
+      : accent
+    calloutPlaceLabel.text = placeText
+
+    let hasTime = !timeText.isEmpty
+    let hasPlace = !placeText.isEmpty
+    calloutTimeLabel.isHidden = !hasTime
+    calloutPlaceLabel.isHidden = !hasPlace
+
+    let timeWidth = hasTime
+      ? (timeText as NSString).size(withAttributes: [.font: calloutTimeLabel.font as Any]).width
+      : 0
+    let placeWidth = hasPlace
+      ? (placeText as NSString).size(withAttributes: [.font: calloutPlaceLabel.font as Any]).width
+      : 0
+    let bubbleW = min(216.0, max(132.0, ceil(max(timeWidth, placeWidth)) + 20.0))
+    let bubbleH: CGFloat = (hasTime && hasPlace) ? 34.0 : 22.0
+    let bubbleX = (bounds.width - bubbleW) * 0.5
+    let bubbleY = cardFrame.minY - bubbleH - 7.0
+
+    calloutBubble.frame = CGRect(x: bubbleX, y: bubbleY, width: bubbleW, height: bubbleH)
+    let innerW = bubbleW - 14.0
+    if hasTime && hasPlace {
+      calloutTimeLabel.frame = CGRect(x: 7, y: 3, width: innerW, height: 13)
+      calloutPlaceLabel.frame = CGRect(x: 7, y: 16, width: innerW, height: 15)
+    } else if hasTime {
+      calloutTimeLabel.frame = CGRect(x: 7, y: 4, width: innerW, height: 14)
+    } else {
+      calloutPlaceLabel.frame = CGRect(x: 7, y: 3, width: innerW, height: 16)
+    }
+    bringSubviewToFront(calloutBubble)
   }
 }

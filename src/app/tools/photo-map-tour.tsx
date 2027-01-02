@@ -243,12 +243,21 @@ export default function PhotoMapTourScreen(): React.JSX.Element {
                 lanes={ctrl.activeGraph.lanes}
                 soloLaneId={ctrl.soloLaneId}
                 missingCount={ctrl.activeGraph.missingPoints.length}
+                narrativeMeta={ctrl.narrativeMeta}
                 isPlayingCruise={ctrl.motion.isPlayingCruise}
+                isFinishedCruise={ctrl.motion.cruiseProgress >= 0.999}
                 cruiseSpeed={ctrl.motion.cruiseSpeed}
-                currentCruiseStep={ctrl.motion.currentCruiseStep}
+                cruiseProgress={ctrl.motion.cruiseProgress}
+                elapsedCruiseDurationMs={ctrl.motion.elapsedCruiseDurationMs}
+                totalCruiseDurationMs={ctrl.motion.totalCruiseDurationMs}
+                stationTickRatios={ctrl.motion.stationTickRatios}
                 interruptedByGesture={ctrl.motion.interruptedByGesture}
                 onSwitchMode={ctrl.switchBrowseMode}
                 onScrubTimeMs={ctrl.scrubToTimeMs}
+                onSeekCruiseProgress={ctrl.motion.seekCruiseProgress}
+                onSeekSingleRatio={ctrl.seekSinglePhotoByRatio}
+                onStepPhoto={ctrl.motion.stepPlaybackPhoto}
+                onStepStay={ctrl.motion.stepPlaybackStay}
                 onSelectWindowSpan={ctrl.setWindowSpanMs}
                 onStepWindowWidth={ctrl.handleStepWindowWidth}
                 onToggleCruisePlay={ctrl.motion.toggleCruisePlay}
@@ -274,16 +283,24 @@ export default function PhotoMapTourScreen(): React.JSX.Element {
               soloLaneId={ctrl.soloLaneId}
               focusedAssetId={ctrl.focusedAssetId}
               filmstripExpanded={ctrl.bottomFilmstripExpanded}
+              narrativeMeta={ctrl.narrativeMeta}
               isPlayingCruise={ctrl.motion.isPlayingCruise}
+              isFinishedCruise={ctrl.motion.cruiseProgress >= 0.999}
               cruiseSpeed={ctrl.motion.cruiseSpeed}
-              currentCruiseStep={ctrl.motion.currentCruiseStep}
+              cruiseProgress={ctrl.motion.cruiseProgress}
+              elapsedCruiseDurationMs={ctrl.motion.elapsedCruiseDurationMs}
+              totalCruiseDurationMs={ctrl.motion.totalCruiseDurationMs}
+              stationTickRatios={ctrl.motion.stationTickRatios}
               interruptedByGesture={ctrl.motion.interruptedByGesture}
               onSwitchMode={ctrl.switchBrowseMode}
               onScrubTimeMs={ctrl.scrubToTimeMs}
+              onSeekCruiseProgress={ctrl.motion.seekCruiseProgress}
+              onSeekSingleRatio={ctrl.seekSinglePhotoByRatio}
               onSelectWindowSpan={ctrl.setWindowSpanMs}
               onToggleSoloLane={ctrl.setSoloLaneId}
               onSelectPoint={(pt) => ctrl.focusPointOnMap(pt)}
-              onStepPoint={ctrl.stepSinglePoint}
+              onStepPhoto={ctrl.motion.stepPlaybackPhoto}
+              onStepStay={ctrl.motion.stepPlaybackStay}
               onToggleFilmstrip={() => ctrl.setBottomFilmstripExpanded((v) => !v)}
               onToggleCruisePlay={ctrl.motion.toggleCruisePlay}
               onResumeCruise={ctrl.motion.resumeCruiseFromCursor}

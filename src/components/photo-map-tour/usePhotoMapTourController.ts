@@ -14,6 +14,11 @@ import type {
 import { planFrameThenMoveCamera } from '@/lib/photo-map-tour/cameraChoreography';
 import { computeBoundingRegion, projectCoordForMap } from '@/lib/photo-map-tour/coords';
 import { stepTimeWindowWidth } from '@/lib/photo-map-tour/director';
+import {
+  formatRichTourMoment,
+  formatStayDurationSummary,
+  resolveReadableLocation,
+} from '@/lib/photo-map-tour/placeTimeFormatter';
 import { TRACK_LANE_PALETTE } from '@/lib/photo-map-tour/trackGraph';
 import type {
   GeoTourPoint, MapViewportRegion, PhotoMapBrowseMode, StayNode, SubTrackRadarInfo, TripChapter,
@@ -22,7 +27,22 @@ import type {
 import { suggestSpanMetersForWindowWidth } from './tourViewHelpers';
 import { useTourGraphDerived } from './useTourGraphDerived';
 import { useTourMotionAndHotkeys } from './useTourMotionAndHotkeys';
+import { useTourPlaceEnrichment } from './useTourPlaceEnrichment';
 import { useTourDiagBridge, useTourSourceAndBridge } from './useTourSourceAndBridge';
+
+export interface TourNarrativeMeta {
+  timePrimary: string;
+  timeShort: string;
+  locationPrimary: string;
+  locationShort: string;
+  actionBadge: string;
+  actionTone: 'accent' | 'warm' | 'neutral';
+  staySummary: string;
+  stationOrderLabel: string;
+  photoOrderLabel: string;
+  activePhotoIndex: number;
+  totalPhotoCount: number;
+}
 
 const DEFAULT_WINDOW_SPAN_MS = 2 * 3_600_000;
 
@@ -46,6 +66,7 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
   const viewportRegionRef = useRef(viewportRegion);
   viewportRegionRef.current = viewportRegion;
   const lastFocusedCoordRef = useRef<{ lat: number; lon: number } | null>(null);
+  const syncCruiseRef = useRef<(assetId: string, stayNodeId?: string, timeMs?: number) => void>(() => {});
   const [cameraCommand, setCameraCommand] = useState<StageCameraTarget | null>(null);
   const cameraSeqRef = useRef(1);
 
@@ -70,12 +91,14 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
     [prefs.is3DEnabled],
   );
 
+  const enrichedAssets = useTourPlaceEnrichment(rawAssets, focusedAssetId);
+
   const {
     fullGraph, chaptersInfo, activeGraph, cameraShiftHints, primaryLaneId,
     boundingRegion, windowStartMs, windowEndMs, lodMarkers, laneColorMap,
     stageMarkers, stagePolylines, activeRadars, waveformBuckets, cruiseSchedule,
   } = useTourGraphDerived({
-    rawAssets, cameraOffsets, prefs, cursorMs, windowSpanMs, focusedAssetId,
+    rawAssets: enrichedAssets, cameraOffsets, prefs, cursorMs, windowSpanMs, focusedAssetId,
     hoveredAssetId, primaryLaneOverride, soloLaneId, viewportRegion, isDesktopWorkbench,
     isScanning: scanState.loading,
   });
@@ -125,6 +148,7 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
     (pt: GeoTourPoint, customSpanMeters?: number) => {
       setFocusedAssetId(pt.assetId);
       setCursorMs(pt.effectiveTimeMs);
+      syncCruiseRef.current(pt.assetId, pt.stayNodeId, pt.effectiveTimeMs);
       if (pt.wgs84) {
         const proj = projectCoordForMap(pt.wgs84, 'gcj02_auto');
         const curRegion = viewportRegionRef.current;
@@ -193,6 +217,7 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
         }
       }
       setFocusedAssetId(nearest.assetId);
+      syncCruiseRef.current(nearest.assetId, nearest.stayNodeId, nearest.effectiveTimeMs);
       if (syncCamera && nearest.wgs84) {
         const proj = projectCoordForMap(nearest.wgs84, 'gcj02_auto');
         pushCamera({
@@ -364,6 +389,32 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       if (camera) pushCamera(camera);
     },
   });
+  syncCruiseRef.current = motion.syncCruiseToAsset;
+
+  const seekSinglePhotoByRatio = useCallback(
+    (ratio: number, isDragging: boolean) => {
+      if (activeGraph.points.length === 0) return;
+      const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+      const idx = Math.min(
+        activeGraph.points.length - 1,
+        Math.max(0, Math.round(clamped * (activeGraph.points.length - 1))),
+      );
+      const pt = activeGraph.points[idx];
+      if (!isDragging) {
+        focusPointOnMap(pt);
+        return;
+      }
+      setFocusedAssetId(pt.assetId);
+      setCursorMs(pt.effectiveTimeMs);
+      syncCruiseRef.current(pt.assetId, pt.stayNodeId, pt.effectiveTimeMs);
+      if (pt.wgs84) {
+        const proj = projectCoordForMap(pt.wgs84, 'gcj02_auto');
+        lastFocusedCoordRef.current = { lat: proj.lat, lon: proj.lon };
+        pushCamera({ lat: proj.lat, lon: proj.lon, spanMeters: 1_400, durationMs: 120 });
+      }
+    },
+    [activeGraph.points, focusPointOnMap, pushCamera],
+  );
 
   const jumpToPhotoCull = useCallback(
     async (targetAssetId?: string) => {
@@ -418,6 +469,84 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
         : null) ?? focusedPoint,
     [activeGraph.points, focusedPoint, hoveredAssetId],
   );
+
+  const sortedStayNodes = useMemo(
+    () => [...activeGraph.stayNodes].sort((a, b) => a.startMs - b.startMs),
+    [activeGraph.stayNodes],
+  );
+
+  const narrativeMeta = useMemo<TourNarrativeMeta>(() => {
+    const activePoint = focusedPoint;
+    const stay = activePoint?.stayNodeId
+      ? sortedStayNodes.find((s) => s.id === activePoint.stayNodeId) ?? null
+      : null;
+    const moment = formatRichTourMoment(activePoint?.effectiveTimeMs ?? cursorMs);
+    const loc = resolveReadableLocation({ point: activePoint, stay });
+    const totalPhotoCount = activeGraph.points.length;
+    const activePhotoIndex = activePoint
+      ? Math.max(0, activeGraph.points.findIndex((p) => p.assetId === activePoint.assetId))
+      : 0;
+    const stayIdx = stay ? sortedStayNodes.findIndex((s) => s.id === stay.id) : -1;
+    const stationOrderLabel =
+      sortedStayNodes.length > 0 && stayIdx >= 0
+        ? `第 ${stayIdx + 1}/${sortedStayNodes.length} 站`
+        : sortedStayNodes.length > 0
+          ? `共 ${sortedStayNodes.length} 站`
+          : '';
+    const photoOrderLabel = totalPhotoCount > 0 ? `${activePhotoIndex + 1}/${totalPhotoCount} 张` : '0 张';
+
+    let actionBadge = 'EXIF 原点';
+    let actionTone: TourNarrativeMeta['actionTone'] = 'accent';
+    if (prefs.browseMode === 'cruise' && motion.currentCruiseStep) {
+      switch (motion.currentCruiseStep.kind) {
+        case 'stay_dwell':
+          actionBadge = '驻留';
+          actionTone = 'accent';
+          break;
+        case 'ground_move':
+          actionBadge = '漫游前往';
+          actionTone = 'accent';
+          break;
+        case 'night_skip':
+          actionBadge = '夜间快进';
+          actionTone = 'neutral';
+          break;
+        case 'flight_hop':
+          actionBadge = '跨城飞跃';
+          actionTone = 'warm';
+          break;
+      }
+    } else if (activePoint && activePoint.coordSource !== 'exif') {
+      actionBadge = '⏱ 轨迹推算';
+      actionTone = 'warm';
+    } else if (stay) {
+      actionBadge = formatStayDurationSummary(stay.startMs, stay.endMs, stay.pointIds.length);
+      actionTone = 'neutral';
+    }
+
+    return {
+      timePrimary: moment.fullNarrative,
+      timeShort: moment.cardStamp,
+      locationPrimary: loc.fullPlace,
+      locationShort: loc.shortPlace,
+      actionBadge,
+      actionTone,
+      staySummary: stay
+        ? formatStayDurationSummary(stay.startMs, stay.endMs, stay.pointIds.length)
+        : '',
+      stationOrderLabel,
+      photoOrderLabel,
+      activePhotoIndex,
+      totalPhotoCount,
+    };
+  }, [
+    activeGraph.points,
+    cursorMs,
+    focusedPoint,
+    motion.currentCruiseStep,
+    prefs.browseMode,
+    sortedStayNodes,
+  ]);
 
   const handleRegionChange = useCallback((ev: { nativeEvent: StageRegionChangeEvent }) => {
     const r = ev.nativeEvent;
@@ -529,10 +658,10 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       if (!Number.isFinite(span)) switchBrowseMode('album');
       else if (prefs.browseMode !== 'window') updatePrefs({ browseMode: 'window' });
     },
-    focusedPoint, previewPoint, focusedAssetId, focusPointOnMap,
+    focusedPoint, previewPoint, focusedAssetId, narrativeMeta, focusPointOnMap,
     pulseCoord, hoverStayPointForPulse, primaryLaneId, soloLaneId, setSoloLaneId,
     stageMarkers, stagePolylines, activeRadars, waveformBuckets, cameraCommand,
-    switchBrowseMode, scrubToTimeMs, stepSinglePoint, stepStayOrChapter,
+    switchBrowseMode, scrubToTimeMs, seekSinglePhotoByRatio, stepSinglePoint, stepStayOrChapter,
     handleStepWindowWidth, swapSubTrackLane, replayFromFork, recenterFocus,
     selectChapter, jumpToPhotoCull, handleRegionChange, handleMarkerPress, handleMarkerHoverChange,
     motion, zenMode, setZenMode, leftDrawerOpen, setLeftDrawerOpen,

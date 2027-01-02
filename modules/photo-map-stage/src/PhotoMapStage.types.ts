@@ -120,6 +120,20 @@ export interface PhotoMapStageProps {
   onHardwareKeyEvent?: (event: { nativeEvent: StageHardwareKeyEvent }) => void;
 }
 
+export interface StageGeocodeRequestItem {
+  key: string;
+  lat: number;
+  lon: number;
+}
+
+export interface StageGeocodeResultItem {
+  key: string;
+  city?: string;
+  district?: string;
+  street?: string;
+  poi?: string;
+}
+
 export interface PhotoMapStageHandle {
   setCameraTarget: (target: StageCameraTarget) => void;
 }

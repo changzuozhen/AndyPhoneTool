@@ -18,20 +18,20 @@ import {
 
 import { InfoBadge, LiquidGlassSurface } from '@/components/ui';
 import { computeMinTouchHitSlop, DesignTokens } from '@/constants/designTokens';
+import { formatRichTourMoment } from '@/lib/photo-map-tour/placeTimeFormatter';
 import type {
-  CruiseScheduleStep,
   PhotoMapBrowseMode,
   TrackLane,
 } from '@/lib/photo-map-tour/types';
 
+import { TourPlaybackTransportBar } from './TourPlaybackTransportBar';
 import {
   BROWSE_MODE_META,
   CRUISE_SPEED_STEPS,
   FINITE_WINDOW_OPTIONS,
-  formatTourDateSpan,
-  formatTourTimestamp,
   type CruiseSpeedMultiplier,
 } from './tourViewHelpers';
+import type { TourNarrativeMeta } from './usePhotoMapTourController';
 
 export interface WaveformBucketItem {
   startMs: number;
@@ -56,12 +56,21 @@ export interface MagneticWaveformTimelineProps {
   lanes: readonly TrackLane[];
   soloLaneId: string | null;
   missingCount: number;
+  narrativeMeta: TourNarrativeMeta;
   isPlayingCruise: boolean;
+  isFinishedCruise: boolean;
   cruiseSpeed: CruiseSpeedMultiplier;
-  currentCruiseStep: CruiseScheduleStep | null;
+  cruiseProgress: number;
+  elapsedCruiseDurationMs: number;
+  totalCruiseDurationMs: number;
+  stationTickRatios: readonly number[];
   interruptedByGesture: boolean;
   onSwitchMode: (mode: PhotoMapBrowseMode) => void;
   onScrubTimeMs: (nextMs: number, syncCamera?: boolean) => void;
+  onSeekCruiseProgress: (ratio: number, isDragging: boolean) => void;
+  onSeekSingleRatio: (ratio: number, isDragging: boolean) => void;
+  onStepPhoto: (delta: -1 | 1) => void;
+  onStepStay: (delta: -1 | 1) => void;
   onSelectWindowSpan: (spanMs: number) => void;
   onStepWindowWidth: (direction: 'narrow' | 'widen') => void;
   onToggleCruisePlay: () => void;
@@ -75,10 +84,12 @@ const HIT_SLOP_28 = computeMinTouchHitSlop(28, 34);
 export function MagneticWaveformTimeline({
   bottomInset, leftOffset, rightOffset, browseMode, tMinMs, tMaxMs,
   cursorMs, windowStartMs, windowEndMs, windowSpanMs, buckets, lanes,
-  soloLaneId, missingCount, isPlayingCruise, cruiseSpeed, currentCruiseStep,
-  interruptedByGesture, onSwitchMode, onScrubTimeMs, onSelectWindowSpan,
-  onStepWindowWidth, onToggleCruisePlay, onResumeCruise, onSelectCruiseSpeed,
-  onOpenMissingDrawer,
+  soloLaneId, missingCount, narrativeMeta, isPlayingCruise, isFinishedCruise,
+  cruiseSpeed, cruiseProgress, elapsedCruiseDurationMs, totalCruiseDurationMs,
+  stationTickRatios, interruptedByGesture, onSwitchMode, onScrubTimeMs,
+  onSeekCruiseProgress, onSeekSingleRatio, onStepPhoto, onStepStay,
+  onSelectWindowSpan, onStepWindowWidth, onToggleCruisePlay, onResumeCruise,
+  onSelectCruiseSpeed, onOpenMissingDrawer,
 }: MagneticWaveformTimelineProps): React.JSX.Element {
   const barWidthRef = useRef(640);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
@@ -180,15 +191,31 @@ export function MagneticWaveformTimeline({
 
           <View style={styles.centerMeta}>
             {hoverTimeMs !== null ? (
-              <InfoBadge label={`掠过预演 · ${formatTourTimestamp(hoverTimeMs, true)}`} tone="warm" size="xs" mono />
-            ) : browseMode === 'cruise' && currentCruiseStep ? (
-              <InfoBadge label={currentCruiseStep.label} tone="accent" size="xs" />
+              <InfoBadge
+                label={`掠过预演 · ${formatRichTourMoment(hoverTimeMs).fullNarrative}`}
+                tone="warm"
+                size="xs"
+                mono
+              />
             ) : (
-              <Text numberOfLines={1} style={styles.dateSpanText}>
-                {browseMode === 'single'
-                  ? formatTourTimestamp(cursorMs, true)
-                  : formatTourDateSpan(windowStartMs, windowEndMs)}
-              </Text>
+              <View style={styles.narrativeCenterRow}>
+                <InfoBadge
+                  label={narrativeMeta.actionBadge}
+                  tone={narrativeMeta.actionTone}
+                  size="xs"
+                />
+                <Text numberOfLines={1} style={styles.dateSpanText}>
+                  {narrativeMeta.timePrimary}
+                </Text>
+                <Text numberOfLines={1} style={styles.placeSpanText}>
+                  📍 {narrativeMeta.locationPrimary}
+                </Text>
+                {narrativeMeta.stationOrderLabel ? (
+                  <Text numberOfLines={1} style={styles.orderSpanText}>
+                    {narrativeMeta.stationOrderLabel} · {narrativeMeta.photoOrderLabel}
+                  </Text>
+                ) : null}
+              </View>
             )}
           </View>
 
@@ -278,6 +305,33 @@ export function MagneticWaveformTimeline({
             )}
           </View>
         </View>
+
+        {(browseMode === 'cruise' || browseMode === 'single') && (
+          <TourPlaybackTransportBar
+            mode={browseMode === 'cruise' ? 'cruise' : 'single'}
+            compact
+            progress01={
+              browseMode === 'cruise'
+                ? cruiseProgress
+                : narrativeMeta.totalPhotoCount > 1
+                  ? narrativeMeta.activePhotoIndex / (narrativeMeta.totalPhotoCount - 1)
+                  : 0
+            }
+            isPlaying={browseMode === 'cruise' ? isPlayingCruise : false}
+            isFinished={browseMode === 'cruise' ? isFinishedCruise : false}
+            elapsedPlaybackMs={elapsedCruiseDurationMs}
+            totalPlaybackMs={totalCruiseDurationMs}
+            stationTickRatios={browseMode === 'cruise' ? stationTickRatios : []}
+            activePhotoIndex1={narrativeMeta.activePhotoIndex + 1}
+            totalPhotoCount={narrativeMeta.totalPhotoCount}
+            cruiseSpeed={cruiseSpeed}
+            onSeekProgress={browseMode === 'cruise' ? onSeekCruiseProgress : onSeekSingleRatio}
+            onTogglePlay={onToggleCruisePlay}
+            onStepPhoto={onStepPhoto}
+            onStepStay={onStepStay}
+            onSelectSpeed={browseMode === 'cruise' ? onSelectCruiseSpeed : undefined}
+          />
+        )}
 
         {/* 下半区：磁性拍摄密度波形柱 + 多轨彩色并发泳道 */}
         <View
@@ -376,8 +430,11 @@ const styles = StyleSheet.create({
   modeText: { color: DesignTokens.text.secondary, fontSize: 11, fontWeight: '700' },
   modeTextActive: { color: DesignTokens.text.accent },
   modeKey: { color: DesignTokens.text.tertiary, fontSize: 9, fontWeight: '700' },
-  centerMeta: { flex: 1, alignItems: 'center', minWidth: 150 },
-  dateSpanText: { color: DesignTokens.text.primary, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  centerMeta: { flex: 1, alignItems: 'center', minWidth: 180 },
+  narrativeCenterRow: { flexDirection: 'row', alignItems: 'center', gap: 7, maxWidth: '100%' },
+  dateSpanText: { color: DesignTokens.text.primary, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums'], flexShrink: 1 },
+  placeSpanText: { color: DesignTokens.text.secondary, fontSize: 11.5, fontWeight: '600', flexShrink: 1 },
+  orderSpanText: { color: DesignTokens.text.tertiary, fontSize: 10.5, fontWeight: '700', fontVariant: ['tabular-nums'] },
   rightControls: { flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
   resumePill: {
     flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, paddingHorizontal: 10,

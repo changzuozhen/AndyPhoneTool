@@ -11,6 +11,7 @@ import {
   slerpWgs84,
 } from './coords.ts';
 import { TRACK_LANE_PALETTE } from './trackGraph.ts';
+import { formatRichTourMoment, resolveReadableLocation } from './placeTimeFormatter.ts';
 import {
   DEFAULT_MAP_TOUR_STRATEGY,
   type CruiseScheduleStep,
@@ -290,6 +291,8 @@ export function buildViewportLodMarkers(
       const stay = pt.stayNodeId ? stayById.get(pt.stayNodeId) : undefined;
       const laneId = pt.laneId ?? stay?.laneId ?? graph.primaryLaneId;
       const interp = isInterpolatedPoint(pt);
+      const loc = resolveReadableLocation({ point: pt, stay });
+      const moment = formatRichTourMoment(pt.effectiveTimeMs);
       const item: LodMarkerItem = {
         id: `near:${pt.assetId}`,
         stayNodeId: pt.stayNodeId ?? `stay:${pt.assetId}`,
@@ -297,8 +300,8 @@ export function buildViewportLodMarkers(
         laneId,
         tier: 'near_frame',
         coord: projected,
-        title: pt.placeLabel ?? stay?.placeLabel ?? pt.cityLabel ?? pt.filename,
-        subtitle: interp ? '⏱ 轨迹推算' : pt.subtitle,
+        title: loc.shortPlace,
+        subtitle: interp ? `${moment.cardStamp} · ⏱推算` : moment.cardStamp,
         count,
         deviceCount: deviceCountOverride ?? stay?.deviceCount ?? 1,
         rating: pt.rating,
@@ -401,6 +404,8 @@ export function buildViewportLodMarkers(
       const maxRating = Math.max(...pts.map((p) => p.rating));
       const allInterp = pts.every(isInterpolatedPoint);
       const devCount = stay?.deviceCount ?? countDistinctDevices(pts);
+      const loc = resolveReadableLocation({ point: cover, stay });
+      const moment = formatRichTourMoment(cover.effectiveTimeMs);
 
       const item: LodMarkerItem = {
         id: `mid:${sid}`,
@@ -409,8 +414,11 @@ export function buildViewportLodMarkers(
         laneId,
         tier: 'mid_stack',
         coord: projected,
-        title: stay?.placeLabel ?? cover.placeLabel ?? stay?.cityLabel ?? cover.filename,
-        subtitle: devCount > 1 ? `${pts.length} 张 · ${devCount} 台设备同框` : `${pts.length} 张`,
+        title: loc.shortPlace,
+        subtitle:
+          devCount > 1
+            ? `${moment.cardStamp} · ${pts.length}张·${devCount}机位`
+            : `${moment.cardStamp} · ${pts.length}张`,
         count: pts.length,
         deviceCount: devCount,
         rating: maxRating,
@@ -706,11 +714,7 @@ export function computeActiveSubTrackRadars(
       label: lane.label,
       colorToken: lane.colorToken,
       activeStayId: subSnap.stay.id,
-      placeLabel:
-        subSnap.stay.placeLabel ??
-        subSnap.stay.cityLabel ??
-        latestPt?.placeLabel ??
-        lane.label,
+      placeLabel: resolveReadableLocation({ stay: subSnap.stay, point: latestPt }).shortPlace,
       distanceToPrimaryKm: Number(distKm.toFixed(2)),
       latestAssetId: latestPt?.assetId ?? subSnap.stay.coverAssetId,
       latestThumbUri: latestPt?.thumbUri ?? latestPt?.previewUri ?? latestPt?.uri,
@@ -790,7 +794,7 @@ export function buildCruiseDirectorSchedule(
           spanMeters: Math.max(140_000, Math.min(3_600_000, Math.round(distKm * 650))),
           pitchDeg: 48,
           headingDeg: Number(heading.toFixed(1)),
-          label: `跨城飞跃 · ${stay.cityLabel ?? stay.placeLabel ?? stay.id}`,
+          label: `跨城飞跃 · ${resolveReadableLocation({ stay }).city}`,
         });
       } else if (gapMs > NIGHT_SILENCE_THRESHOLD_MS) {
         schedule.push({
@@ -820,7 +824,7 @@ export function buildCruiseDirectorSchedule(
           spanMeters: Math.max(1_800, Math.min(28_000, Math.round(distKm * 1_350 + 1_600))),
           pitchDeg: 36,
           headingDeg: Number(heading.toFixed(1)),
-          label: `漫游前往 · ${stay.placeLabel ?? stay.cityLabel ?? stay.id}`,
+          label: `漫游前往 · ${resolveReadableLocation({ stay }).shortPlace}`,
         });
       }
     } else if (stays.length > 1) {
@@ -859,7 +863,7 @@ export function buildCruiseDirectorSchedule(
       spanMeters: Math.max(900, Math.min(2_800, Math.round(stay.radiusMeters * 6 + 900))),
       pitchDeg: 42,
       headingDeg: Number(prevHeading.toFixed(1)),
-      label: `驻留 · ${stay.placeLabel ?? stay.cityLabel ?? stay.id}`,
+      label: `驻留 · ${resolveReadableLocation({ stay }).shortPlace}`,
     });
   }
 
@@ -970,6 +974,62 @@ export function sampleCruisePlaybackAt(
     progress,
     finished,
   };
+}
+
+/**
+ * 将焦点照片/停留点反向定位到巡游时间表的精确累计播放毫秒，保障点选与步进后总进度条零回弹对齐。
+ */
+export function findCruiseElapsedForAsset(
+  schedule: readonly CruiseScheduleStep[],
+  assetId: string,
+  stayNodeId?: string,
+  fallbackTimeMs?: number,
+): number {
+  if (schedule.length === 0) return 0;
+
+  let acc = 0;
+  for (const step of schedule) {
+    const dur = Math.max(1, step.durationPlaybackMs);
+    if (step.kind === 'stay_dwell') {
+      const idx = step.focusAssetIds.indexOf(assetId);
+      if (idx >= 0) {
+        const count = Math.max(1, step.focusAssetIds.length);
+        return Math.round(acc + ((idx + 0.25) / count) * dur);
+      }
+    }
+    acc += dur;
+  }
+
+  if (stayNodeId) {
+    acc = 0;
+    for (const step of schedule) {
+      const dur = Math.max(1, step.durationPlaybackMs);
+      if (step.kind === 'stay_dwell' && step.anchorStayId === stayNodeId) {
+        if (fallbackTimeMs !== undefined && step.endMs > step.startMs) {
+          const alpha = Math.min(0.95, Math.max(0.05, (fallbackTimeMs - step.startMs) / (step.endMs - step.startMs)));
+          return Math.round(acc + alpha * dur);
+        }
+        return Math.round(acc + dur * 0.2);
+      }
+      acc += dur;
+    }
+  }
+
+  if (fallbackTimeMs !== undefined) {
+    acc = 0;
+    for (const step of schedule) {
+      const dur = Math.max(1, step.durationPlaybackMs);
+      if (fallbackTimeMs <= step.startMs) return Math.round(acc);
+      if (fallbackTimeMs <= step.endMs) {
+        const span = Math.max(1, step.endMs - step.startMs);
+        const alpha = Math.min(1, Math.max(0, (fallbackTimeMs - step.startMs) / span));
+        return Math.round(acc + alpha * dur);
+      }
+      acc += dur;
+    }
+  }
+
+  return 0;
 }
 
 /**
