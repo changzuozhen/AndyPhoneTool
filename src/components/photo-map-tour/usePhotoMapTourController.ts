@@ -73,6 +73,7 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
   } = useTourGraphDerived({
     rawAssets, cameraOffsets, prefs, cursorMs, windowSpanMs, focusedAssetId,
     hoveredAssetId, primaryLaneOverride, soloLaneId, viewportRegion, isDesktopWorkbench,
+    isScanning: scanState.loading,
   });
 
   // 数据源或图首次就绪时初始化焦点、时间游标与全局包围镜头
@@ -385,12 +386,23 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
 
   const handleRegionChange = useCallback((ev: { nativeEvent: StageRegionChangeEvent }) => {
     const r = ev.nativeEvent;
-    setViewportRegion({
-      centerLat: r.centerLat,
-      centerLon: r.centerLon,
-      spanMeters: r.spanMeters,
-      latDelta: r.latDelta,
-      lonDelta: r.lonDelta,
+    setViewportRegion((prev) => {
+      const spanDiffRatio =
+        Math.abs(r.spanMeters - prev.spanMeters) / Math.max(1, prev.spanMeters);
+      if (
+        Math.abs(r.centerLat - prev.centerLat) < 1e-4 &&
+        Math.abs(r.centerLon - prev.centerLon) < 1e-4 &&
+        spanDiffRatio < 0.04
+      ) {
+        return prev;
+      }
+      return {
+        centerLat: r.centerLat,
+        centerLon: r.centerLon,
+        spanMeters: r.spanMeters,
+        latDelta: r.latDelta,
+        lonDelta: r.lonDelta,
+      };
     });
   }, []);
 

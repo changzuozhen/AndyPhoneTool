@@ -162,12 +162,19 @@ export function useTourMotionAndHotkeys(
     }
   }, [params.browseMode, isPlayingCruise]);
 
-  // ── 1. 巡游导演弹性播放循环（requestAnimationFrame） ──
+  // ── 1. 巡游导演弹性播放循环（节流 UI 刷新 + 按关键帧驱动镜头，避免 120Hz 跨桥风暴） ──
   useEffect(() => {
     if (!isPlayingCruise) return undefined;
     let rafId: number | null = null;
     let prevTs: number | null = null;
-    let lastCameraPushTs = 0;
+    let lastUiCommitTs = 0;
+    let lastUiStepId: string | null = null;
+    let lastUiFocusId: string | null = null;
+    let lastCamPushTs = 0;
+    let lastCamStepId: string | null = null;
+    let lastCamLat = Number.NaN;
+    let lastCamLon = Number.NaN;
+    let lastCamSpan = Number.NaN;
 
     const tick = (nowTs: number) => {
       const cur = latestRef.current;
@@ -181,30 +188,57 @@ export function useTourMotionAndHotkeys(
       cruiseElapsedRef.current += dt * speedRef.current;
       const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, cruiseElapsedRef.current);
 
-      setCruiseProgress(sampled.progress);
-      setCurrentCruiseStep(sampled.step);
+      const stepId = sampled.step?.id ?? null;
+      const stepKind = sampled.step?.kind ?? null;
+      const stepChanged = stepId !== lastCamStepId;
+      const uiDue =
+        sampled.finished ||
+        stepId !== lastUiStepId ||
+        sampled.focusAssetId !== lastUiFocusId ||
+        nowTs - lastUiCommitTs >= 110;
 
-      const shouldPushCam =
-        sampled.targetCoord !== null && (nowTs - lastCameraPushTs >= 140 || sampled.finished);
-      if (shouldPushCam) {
-        lastCameraPushTs = nowTs;
+      if (uiDue) {
+        lastUiCommitTs = nowTs;
+        lastUiStepId = stepId;
+        lastUiFocusId = sampled.focusAssetId;
+        setCruiseProgress(sampled.progress);
+        setCurrentCruiseStep(sampled.step);
+
+        let cameraPayload: Omit<StageCameraTarget, 'seq'> | null = null;
+        if (sampled.targetCoord) {
+          const isDwell = stepKind === 'stay_dwell';
+          const movedEnough =
+            !Number.isFinite(lastCamLat) ||
+            Math.abs(sampled.targetCoord.lat - lastCamLat) > 0.00015 ||
+            Math.abs(sampled.targetCoord.lon - lastCamLon) > 0.00015 ||
+            Math.abs(sampled.spanMeters - lastCamSpan) / Math.max(1, lastCamSpan) > 0.06;
+          const shouldPushCam = isDwell
+            ? stepChanged
+            : stepChanged || (movedEnough && nowTs - lastCamPushTs >= 650) || sampled.finished;
+
+          if (shouldPushCam) {
+            lastCamPushTs = nowTs;
+            lastCamStepId = stepId;
+            lastCamLat = sampled.targetCoord.lat;
+            lastCamLon = sampled.targetCoord.lon;
+            lastCamSpan = sampled.spanMeters;
+            cameraPayload = {
+              lat: sampled.targetCoord.lat,
+              lon: sampled.targetCoord.lon,
+              spanMeters: sampled.spanMeters,
+              pitchDeg: cur.is3DEnabled ? sampled.pitchDeg : 0,
+              headingDeg: cur.is3DEnabled ? sampled.headingDeg : 0,
+              durationMs: isDwell ? 650 : 620,
+            };
+          }
+        }
+
+        cur.onApplyCruiseSample({
+          cursorMs: sampled.cursorMs,
+          focusAssetId: sampled.focusAssetId,
+          camera: cameraPayload,
+        });
       }
-
-      cur.onApplyCruiseSample({
-        cursorMs: sampled.cursorMs,
-        focusAssetId: sampled.focusAssetId,
-        camera:
-          shouldPushCam && sampled.targetCoord
-            ? {
-                lat: sampled.targetCoord.lat,
-                lon: sampled.targetCoord.lon,
-                spanMeters: sampled.spanMeters,
-                pitchDeg: cur.is3DEnabled ? sampled.pitchDeg : 0,
-                headingDeg: cur.is3DEnabled ? sampled.headingDeg : 0,
-                durationMs: 180,
-              }
-            : null,
-      });
 
       if (sampled.finished) {
         setIsPlayingCruise(false);
@@ -224,6 +258,7 @@ export function useTourMotionAndHotkeys(
   const ensureGlideLoopRunning = useCallback(() => {
     if (glideRafRef.current !== null) return;
     let prevTs: number | null = null;
+    let lastGlideScrubTs = 0;
 
     const stepGlide = (nowTs: number) => {
       const dt = prevTs === null ? 16 : Math.min(50, Math.max(1, nowTs - prevTs));
@@ -255,13 +290,14 @@ export function useTourMotionAndHotkeys(
             singleHoldAccumMsRef.current = 0;
             cur.onStepSinglePoint(vel > 0 ? 1 : -1);
           }
-        } else {
+        } else if (nowTs - lastGlideScrubTs >= 72) {
+          lastGlideScrubTs = nowTs;
           const totalSpan = Math.max(60_000, cur.tMaxMs - cur.tMinMs);
           const baseSpan =
             Number.isFinite(cur.windowSpanMs) && cur.windowSpanMs > 0
               ? Math.min(totalSpan, cur.windowSpanMs)
               : totalSpan * 0.15;
-          const deltaTimeMs = vel * baseSpan * 0.028 * (dt / 16);
+          const deltaTimeMs = vel * baseSpan * 0.028 * (dt / 16) * 4;
           const nextCursor = Math.min(
             cur.tMaxMs,
             Math.max(cur.tMinMs, cur.cursorMs + deltaTimeMs),

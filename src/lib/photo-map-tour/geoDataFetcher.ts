@@ -8,7 +8,7 @@
 import type * as MediaLibraryTypes from 'expo-media-library';
 import { Platform } from 'react-native';
 
-import { fetchLocalAssetsPage } from '@/lib/photo-cull/localMediaProvider';
+import { requestLocalPhotoPermission } from '@/lib/photo-cull/localMediaProvider';
 import { fetchNasPhotoAssetsPage } from '@/lib/photo-cull/nasPhotosProvider';
 import {
   normalizePhotoMetadata,
@@ -48,11 +48,12 @@ import { normalizeCameraModelName } from './interpolation.ts';
 import type { PhotoMapSourceKind, RawTourAssetInput, Wgs84Coord } from './types.ts';
 
 const NAS_LIST_PAGE_SIZE = 200;
-const LOCAL_LIST_PAGE_SIZE = 100;
+const LOCAL_LIST_PAGE_SIZE = 200;
 const DEFAULT_MAX_NAS_ASSETS = 6_000;
-const DEFAULT_MAX_LOCAL_ASSETS = 3_000;
+const DEFAULT_MAX_LOCAL_ASSETS = 2_000;
 const LOCAL_META_CONCURRENCY = 8;
 const FIRST_WAVE_SAMPLE_BUDGET = 200;
+const BACKFILL_PROGRESS_MIN_INTERVAL_MS = 650;
 
 export interface GeoProgressiveProgress {
   phase: 'listing' | 'sample_wave' | 'backfill_wave' | 'completed';
@@ -462,6 +463,7 @@ export async function loadGeoTourAssetsProgressive(
         phase: 'sample_wave' | 'backfill_wave',
       ) => {
         if (waveIndices.length === 0 || options.signal?.aborted) return;
+        let lastBackfillEmitMs = Date.now();
         const indicesByItemId = new Map<number, number[]>();
         const itemIds: number[] = [];
 
@@ -549,13 +551,17 @@ export async function loadGeoTourAssetsProgressive(
 
           recordPersistedGeoEntriesBatch(toPersist);
           if (phase === 'backfill_wave') {
-            emitSnapshot(options.onProgress, {
-              phase: 'backfill_wave',
-              assets,
-              resolvedMetaCount,
-              indexHitCount,
-              isComplete: false,
-            });
+            const nowMs = Date.now();
+            if (nowMs - lastBackfillEmitMs >= BACKFILL_PROGRESS_MIN_INTERVAL_MS) {
+              lastBackfillEmitMs = nowMs;
+              emitSnapshot(options.onProgress, {
+                phase: 'backfill_wave',
+                assets,
+                resolvedMetaCount,
+                indexHitCount,
+                isComplete: false,
+              });
+            }
           }
         });
 
@@ -598,24 +604,67 @@ export async function loadGeoTourAssetsProgressive(
     };
   }
 
-  // ── 3. 本机系统相册数据源（expo-media-library，并发 8 渐进补全） ──
-  const maxLocalAssets = Math.max(1, options.maxAssets ?? DEFAULT_MAX_LOCAL_ASSETS);
-  const localCullAssets: CullAsset[] = [];
-  let localOffset = 0;
-
-  while (!options.signal?.aborted && localCullAssets.length < maxLocalAssets) {
-    const limit = Math.min(LOCAL_LIST_PAGE_SIZE, maxLocalAssets - localCullAssets.length);
-    const page = await fetchLocalAssetsPage({
-      offset: localOffset,
-      limit,
-      ascending: true,
-    });
-    localCullAssets.push(...page.assets);
-    localOffset = page.nextOffset;
-    if (!page.hasMore || page.assets.length === 0) break;
+  // ── 3. 本机系统相册数据源（直接读 Query 元数据 + Asset.getLocation，零 getUri / getExif 原图解码） ──
+  const lib = getMediaLibSafe();
+  if (!lib) {
+    throw new Error('本机系统相册仅支持 iOS / Android 真机与模拟器，请切换为「演示沙盒」或「NAS 相册」');
+  }
+  const perm = await requestLocalPhotoPermission();
+  if (!perm.granted) {
+    throw new Error('尚未授予系统相册访问权限，请前往系统设置开启照片读取权限');
   }
 
-  const assets = localCullAssets.map(cullAssetToBaseTourInput);
+  const maxLocalAssets = Math.max(1, options.maxAssets ?? DEFAULT_MAX_LOCAL_ASSETS);
+  const assets: RawTourAssetInput[] = [];
+  let localOffset = 0;
+
+  while (!options.signal?.aborted && assets.length < maxLocalAssets) {
+    const limit = Math.min(LOCAL_LIST_PAGE_SIZE, maxLocalAssets - assets.length);
+    const metas = await new lib.Query()
+      .within(lib.AssetField.MEDIA_TYPE, [lib.MediaType.IMAGE, lib.MediaType.VIDEO])
+      .orderBy({ key: lib.AssetField.CREATION_TIME, ascending: true })
+      .offset(localOffset)
+      .limit(limit)
+      .exeForMetadata();
+
+    for (const meta of metas) {
+      const filename = meta.filename ?? `${meta.id}.jpg`;
+      const isVideo = meta.mediaType === lib.MediaType.VIDEO;
+      const isScreenshot =
+        (Array.isArray(meta.mediaSubtypes) &&
+          meta.mediaSubtypes.includes(lib.MediaSubtype.SCREENSHOT)) ||
+        /^screenshot/i.test(filename) ||
+        filename.toLowerCase().includes('screenshot');
+      const width = meta.width ?? 1200;
+      const height = meta.height ?? 1600;
+      const durationSec = isVideo ? Math.round((meta.duration ?? 0) / 1000) : undefined;
+      const estimatedBytes = isVideo
+        ? Math.max(4_000_000, Math.round((durationSec || 5) * 2_200_000))
+        : Math.max(600_000, Math.round((width * height) / 4));
+
+      assets.push({
+        id: meta.id,
+        source: 'local',
+        mediaType: isVideo ? 'video' : 'photo',
+        filename,
+        uri: meta.id,
+        thumbUri: meta.id,
+        previewUri: meta.id,
+        width,
+        height,
+        takenAtMs: meta.creationTime ?? meta.modificationTime ?? Date.now(),
+        rating: 0,
+        isScreenshot,
+        subtitle: isVideo ? `视频 · ${durationSec ?? 0}s` : '本机相册',
+        fileSize: estimatedBytes,
+        durationSec,
+      });
+    }
+
+    localOffset += metas.length;
+    if (metas.length < limit || metas.length === 0) break;
+  }
+
   const fingerprints = assets.map((a) =>
     buildGeoAssetFingerprint({
       takenAtMs: a.takenAtMs,
@@ -650,8 +699,7 @@ export async function loadGeoTourAssetsProgressive(
     });
   }
 
-  const lib = getMediaLibSafe();
-  if (lib && missIndices.length > 0 && !options.signal?.aborted) {
+  if (missIndices.length > 0 && !options.signal?.aborted) {
     const { firstWave, backfill } = splitFirstWaveAndBackfill(missIndices);
 
     const hydrateLocalWave = async (
@@ -660,61 +708,32 @@ export async function loadGeoTourAssetsProgressive(
     ) => {
       if (waveIndices.length === 0 || options.signal?.aborted) return;
       const pendingWrites: GeoIndexWriteInput[] = [];
-      let sinceLastProgress = 0;
+      let lastBackfillEmitMs = Date.now();
 
       await runPool(waveIndices, LOCAL_META_CONCURRENCY, options.signal, async (idx) => {
         if (options.signal?.aborted) return;
         const target = assets[idx];
-        const cullBase = localCullAssets[idx];
         try {
           const assetObj = new lib.Asset(target.id);
-          const [rawLoc, rawExif] = await Promise.all([
-            assetObj.getLocation().catch(() => null),
-            assetObj.getExif().catch(() => null),
-          ]);
-          const altRaw = (rawLoc as { altitude?: unknown } | null)?.altitude;
-          const location =
+          // 仅读取 PhotoKit 数据库内存中的 location 属性，绝不调 getExif() 避免触发 requestContentEditingInput 全图解码与 iCloud 下载
+          const rawLoc = await assetObj.getLocation().catch(() => null);
+          if (
             rawLoc &&
             typeof rawLoc.latitude === 'number' &&
             typeof rawLoc.longitude === 'number' &&
             Number.isFinite(rawLoc.latitude) &&
             Number.isFinite(rawLoc.longitude)
-              ? {
-                  latitude: rawLoc.latitude,
-                  longitude: rawLoc.longitude,
-                  altitude: typeof altRaw === 'number' && Number.isFinite(altRaw) ? altRaw : null,
-                }
-              : null;
-
-          const normalized = normalizePhotoMetadata({
-            asset: cullBase,
-            rawExif: rawExif && typeof rawExif === 'object' ? rawExif : null,
-            location,
-          });
-          const normCam = normalizeCameraModelName(normalized.camera.cameraDisplay);
-          if (normCam) target.cameraModel = normCam;
-          if (normalized.captureTime.timezoneOffset) {
-            target.exifTzOffset = normalized.captureTime.timezoneOffset;
-          }
-          if (
-            normalized.location.hasCoordinates &&
-            normalized.location.latitude !== undefined &&
-            normalized.location.longitude !== undefined
           ) {
             target.wgs84 = {
-              lat: normalized.location.latitude,
-              lon: normalized.location.longitude,
-              ...(normalized.location.altitudeMeters !== undefined
-                ? { alt: normalized.location.altitudeMeters }
-                : {}),
+              lat: rawLoc.latitude,
+              lon: rawLoc.longitude,
             };
           }
         } catch {
-          // 单张本机 EXIF/Location 读取异常不阻塞队列
+          // 单张本机 Location 读取异常不阻塞队列
         }
 
         resolvedMetaCount += 1;
-        sinceLastProgress += 1;
         pendingWrites.push({
           id: target.id,
           t: target.takenAtMs,
@@ -726,15 +745,18 @@ export async function loadGeoTourAssetsProgressive(
           fp: fingerprints[idx],
         });
 
-        if (phase === 'backfill_wave' && sinceLastProgress >= 40) {
-          sinceLastProgress = 0;
-          emitSnapshot(options.onProgress, {
-            phase: 'backfill_wave',
-            assets,
-            resolvedMetaCount,
-            indexHitCount,
-            isComplete: false,
-          });
+        if (phase === 'backfill_wave') {
+          const nowMs = Date.now();
+          if (nowMs - lastBackfillEmitMs >= BACKFILL_PROGRESS_MIN_INTERVAL_MS) {
+            lastBackfillEmitMs = nowMs;
+            emitSnapshot(options.onProgress, {
+              phase: 'backfill_wave',
+              assets,
+              resolvedMetaCount,
+              indexHitCount,
+              isComplete: false,
+            });
+          }
         }
       });
 

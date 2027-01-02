@@ -42,6 +42,20 @@ export interface UseTourGraphDerivedParams {
   soloLaneId: string | null;
   viewportRegion: MapViewportRegion;
   isDesktopWorkbench: boolean;
+  isScanning?: boolean;
+}
+
+const CRUISE_WINDOW_BUCKET_MS = 5 * 60_000;
+const HINT_SAMPLE_BUDGET = 600;
+
+function sampleAssetsForShiftHints(rawAssets: readonly RawTourAssetInput[]): readonly RawTourAssetInput[] {
+  if (rawAssets.length <= HINT_SAMPLE_BUDGET) return rawAssets;
+  const step = rawAssets.length / HINT_SAMPLE_BUDGET;
+  const sampled: RawTourAssetInput[] = [];
+  for (let i = 0; i < HINT_SAMPLE_BUDGET; i += 1) {
+    sampled.push(rawAssets[Math.min(rawAssets.length - 1, Math.floor(i * step))]);
+  }
+  return sampled;
 }
 
 export function useTourGraphDerived(params: UseTourGraphDerivedParams) {
@@ -57,6 +71,7 @@ export function useTourGraphDerived(params: UseTourGraphDerivedParams) {
     soloLaneId,
     viewportRegion,
     isDesktopWorkbench,
+    isScanning = false,
   } = params;
 
   const fullGraph = useMemo(
@@ -86,7 +101,10 @@ export function useTourGraphDerived(params: UseTourGraphDerivedParams) {
     return awayFiltered.points.length > 0 ? awayFiltered : fullGraph;
   }, [fullGraph, chaptersInfo.chapters, prefs.onlyTripChapters]);
 
-  const cameraShiftHints = useMemo(() => detectCameraHourShiftHint(rawAssets), [rawAssets]);
+  const cameraShiftHints = useMemo(() => {
+    if (isScanning || rawAssets.length === 0) return [];
+    return detectCameraHourShiftHint(sampleAssetsForShiftHints(rawAssets));
+  }, [isScanning, rawAssets]);
 
   const primaryLaneId = useMemo(() => {
     if (
@@ -126,7 +144,11 @@ export function useTourGraphDerived(params: UseTourGraphDerivedParams) {
         : [pt.effectiveTimeMs - 300_000, pt.effectiveTimeMs + 300_000];
     }
     if (prefs.browseMode === 'cruise') {
-      return [tMinMs, Math.max(tMinMs, cursorMs + 15 * 60_000)];
+      const quantizedEnd = Math.min(
+        tMaxMs,
+        Math.ceil((cursorMs + 15 * 60_000) / CRUISE_WINDOW_BUCKET_MS) * CRUISE_WINDOW_BUCKET_MS,
+      );
+      return [tMinMs, Math.max(tMinMs, quantizedEnd)];
     }
     if (!Number.isFinite(windowSpanMs)) {
       return [tMinMs, tMaxMs];

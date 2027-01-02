@@ -1,6 +1,7 @@
 import Foundation
 import ImageIO
 import MapKit
+import Photos
 import QuartzCore
 import UIKit
 
@@ -22,11 +23,13 @@ final class PhotoThumbnailLoader {
   static let shared = PhotoThumbnailLoader()
 
   private let cache = NSCache<NSString, UIImage>()
-  private let queue = DispatchQueue(
-    label: "com.andyphonetool.photomapstage.thumbs",
-    qos: .userInitiated,
-    attributes: .concurrent
-  )
+  private let queue: OperationQueue = {
+    let q = OperationQueue()
+    q.name = "com.andyphonetool.photomapstage.thumbs"
+    q.qualityOfService = .userInitiated
+    q.maxConcurrentOperationCount = 4
+    return q
+  }()
 
   private init() {
     cache.countLimit = 320
@@ -57,7 +60,47 @@ final class PhotoThumbnailLoader {
     // Immediate darkroom poster placeholder before async decode completes
     onImage(cachedOrRenderPoster(key: posterKey, initial: initial, colorHex: colorHex))
 
-    queue.async { [weak self] in
+    if trimmed.lowercased().hasPrefix("ph://") {
+      let rawId = String(trimmed.dropFirst(5))
+      let fallbackId = rawId.split(separator: "/").first.map(String.init) ?? rawId
+      queue.addOperation { [weak self] in
+        guard let self else { return }
+        if let hit = self.cache.object(forKey: thumbKey) {
+          DispatchQueue.main.async { onImage(hit) }
+          return
+        }
+        var phAsset = PHAsset.fetchAssets(withLocalIdentifiers: [rawId], options: nil).firstObject
+        if phAsset == nil && fallbackId != rawId {
+          phAsset = PHAsset.fetchAssets(withLocalIdentifiers: [fallbackId], options: nil).firstObject
+        }
+        guard let asset = phAsset else { return }
+
+        let opts = PHImageRequestOptions()
+        opts.resizeMode = .fast
+        opts.deliveryMode = .opportunistic
+        opts.isNetworkAccessAllowed = false
+        opts.isSynchronous = false
+
+        PHImageManager.default().requestImage(
+          for: asset,
+          targetSize: CGSize(width: 160, height: 160),
+          contentMode: .aspectFill,
+          options: opts
+        ) { [weak self] image, info in
+          guard let self, let image else { return }
+          let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+          if !isDegraded {
+            self.storeInCache(image, forKey: thumbKey)
+          }
+          DispatchQueue.main.async {
+            onImage(image)
+          }
+        }
+      }
+      return
+    }
+
+    queue.addOperation { [weak self] in
       guard let self else { return }
       if let hit = self.cache.object(forKey: thumbKey) {
         DispatchQueue.main.async { onImage(hit) }

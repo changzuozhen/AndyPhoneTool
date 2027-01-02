@@ -486,3 +486,42 @@ test('Demo Dataset Integration: loadDemoMapTourAssets 端到端产出大本营�
   assert.ok(graph.missingPoints.some((p) => p.isScreenshot));
   assert.ok(graph.stayNodes.some((s) => s.isHomeBase && s.cityLabel === '杭州'));
 });
+
+test('Regression: single-device 2-second burst with 260m-650m GPS jitter never spawns false fork lanes', () => {
+  const base = 1_760_600_000_000;
+  const inputs: RawTourAssetInput[] = [
+    makeInput({
+      id: 'local-1',
+      takenAtMs: base,
+      wgs84: { lat: 30.259, lon: 120.1489 },
+      cameraModel: 'iPad Pro',
+      placeLabel: '西湖断桥',
+    }),
+    makeInput({
+      id: 'local-2',
+      takenAtMs: base + 2_000,
+      wgs84: { lat: 30.2618, lon: 120.1516 },
+      cameraModel: 'iPad Pro',
+      placeLabel: '北山街',
+    }),
+    makeInput({
+      id: 'local-3',
+      takenAtMs: base + 4_000,
+      wgs84: { lat: 30.2582, lon: 120.1462 },
+      cameraModel: 'iPad Pro',
+      placeLabel: '白堤',
+    }),
+    makeInput({
+      id: 'local-4',
+      takenAtMs: base + 6_000,
+      wgs84: { lat: 30.2625, lon: 120.1538 },
+      cameraModel: 'iPad Pro',
+      placeLabel: '平湖秋月',
+    }),
+  ];
+
+  const graph = buildPhotoMapTrackGraph(inputs);
+  assert.equal(graph.lanes.length, 1);
+  assert.equal(graph.forkMergeEvents.length, 0);
+  assert.equal(graph.primaryLaneId, 'A');
+});

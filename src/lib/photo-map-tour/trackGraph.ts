@@ -45,6 +45,7 @@ const PING_PONG_MIN_DISTANCE_KM = 2.0;
 const PING_PONG_MAX_STEP_MS = 90 * 60_000;
 const PING_PONG_LOOKAHEAD_MS = 2 * 3_600_000;
 const MAX_METRO_FORK_ANCHOR_KM = 120;
+const MIN_CONCURRENT_FORK_DISTANCE_KM = 1.8;
 
 export interface BuildPhotoMapTrackGraphOptions {
   cameraOffsets?: CameraTimeOffsetMap;
@@ -678,16 +679,18 @@ export function buildPhotoMapTrackGraph(
       }
     }
 
-    // 4. 地面常规移动匹配（排除异地交替并发 Ping-Pong）
+    // 4. 地面常规移动匹配（排除异地交替并发 Ping-Pong；< 1.8km 短距 GPS 抖动/步移不误判并发分叉）
     let bestGroundHead: ActiveHead | null = null;
     let bestGroundScore = Number.POSITIVE_INFINITY;
     for (const head of activeHeads) {
       const dtMs = Math.max(0, t - head.lastTimeMs);
-      const speedKmh = computeGroundSpeedKmh(head.currentStay.centerWgs84, pt.wgs84!, dtMs);
-      if (speedKmh > strategy.maxGroundSpeedKmh) continue;
+      const effectiveDtMs = Math.max(60_000, dtMs);
+      const distKm = haversineDistanceKm(head.currentStay.centerWgs84, pt.wgs84!);
+      const speedKmh = computeGroundSpeedKmh(head.currentStay.centerWgs84, pt.wgs84!, effectiveDtMs);
+      const isShortLocalHop = distKm < MIN_CONCURRENT_FORK_DISTANCE_KM && dtMs < strategy.stayMaxGapMs;
+      if (!isShortLocalHop && speedKmh > strategy.maxGroundSpeedKmh) continue;
       if (isConcurrentPingPongFromHead(head, pt, i, validPoints, strategy)) continue;
 
-      const distKm = haversineDistanceKm(head.currentStay.centerWgs84, pt.wgs84!);
       const actorPenalty = actor && head.seenActors.has(actor) ? 0 : 0.25;
       const score = distKm + actorPenalty;
       if (score < bestGroundScore) {

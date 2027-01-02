@@ -34,6 +34,7 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
   private var pulseAnnotation: PhotoPulseAnnotation?
 
   private var lastCameraCommandSeq: Int?
+  private var lastAppliedCamera: StageCameraTargetRecord?
   private var pendingCameraTarget: StageCameraTargetRecord?
   private var hasAppliedInitialFit: Bool = false
 
@@ -231,6 +232,10 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
       guard CLLocationCoordinate2DIsValid(nextCoord) else { continue }
 
       if let existing = annotationsById[item.id] {
+        let prev = existing.item
+        if Self.markersVisuallyEqual(prev, item) {
+          continue
+        }
         existing.item = item
         if abs(existing.coordinate.latitude - nextCoord.latitude) > 1e-7 ||
            abs(existing.coordinate.longitude - nextCoord.longitude) > 1e-7 {
@@ -323,6 +328,21 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
     let heading = target.headingDeg ?? mapView.camera.heading
     let durationSec = max(0.0, min(4.0, (target.durationMs ?? 520.0) / 1000.0))
 
+    if let prev = lastAppliedCamera {
+      let prevLat = min(85.0, max(-85.0, prev.lat.isFinite ? prev.lat : 0.0))
+      let prevLon = min(180.0, max(-180.0, prev.lon.isFinite ? prev.lon : 0.0))
+      let prevSpan = min(35_000_000.0, max(120.0, prev.spanMeters.isFinite ? prev.spanMeters : 5_000.0))
+      let prevPitch = min(70.0, max(0.0, prev.pitchDeg ?? defaultPitch))
+      let spanRatio = abs(spanMeters - prevSpan) / max(1.0, prevSpan)
+      if abs(lat - prevLat) < 0.00008 &&
+         abs(lon - prevLon) < 0.00008 &&
+         spanRatio < 0.04 &&
+         abs(pitch - prevPitch) < 1.5 {
+        return
+      }
+    }
+    lastAppliedCamera = target
+
     let camera = MKMapCamera(
       lookingAtCenter: center,
       fromDistance: distance,
@@ -330,23 +350,30 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
       heading: CLLocationDirection(heading)
     )
 
-    programmaticMoveDeadline = CACurrentMediaTime() + durationSec + 0.25
-    if durationSec <= 0.04 {
+    programmaticMoveDeadline = CACurrentMediaTime() + max(0.35, durationSec + 0.30)
+    if durationSec <= 0.05 {
       mapView.setCamera(camera, animated: false)
       emitRegionChange(force: true)
     } else {
-      UIView.animate(
-        withDuration: durationSec,
-        delay: 0,
-        options: [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction],
-        animations: {
-          self.mapView.camera = camera
-        },
-        completion: { [weak self] _ in
-          self?.emitRegionChange(force: true)
-        }
-      )
+      mapView.setCamera(camera, animated: true)
     }
+  }
+
+  private static func markersVisuallyEqual(_ a: StageMarkerItemRecord, _ b: StageMarkerItemRecord) -> Bool {
+    return a.tier == b.tier &&
+      abs(a.lat - b.lat) < 1e-7 &&
+      abs(a.lon - b.lon) < 1e-7 &&
+      a.title == b.title &&
+      a.subtitle == b.subtitle &&
+      a.count == b.count &&
+      a.deviceCount == b.deviceCount &&
+      a.rating == b.rating &&
+      a.isInterpolated == b.isInterpolated &&
+      (a.isSelected ?? false) == (b.isSelected ?? false) &&
+      (a.isHighlighted ?? false) == (b.isHighlighted ?? false) &&
+      a.thumbUri == b.thumbUri &&
+      a.colorHex == b.colorHex &&
+      (a.stackThumbUris ?? []) == (b.stackThumbUris ?? [])
   }
 
   private func autoFitInitialBoundsIfNeeded() {
@@ -444,8 +471,13 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
 
   private func emitRegionChange(force: Bool) {
     let now = CACurrentMediaTime()
-    if !force && (now - lastRegionEmitTime) < 0.055 {
-      return
+    if !force {
+      if now < programmaticMoveDeadline {
+        return
+      }
+      if (now - lastRegionEmitTime) < 0.14 {
+        return
+      }
     }
     lastRegionEmitTime = now
     let region = mapView.region
