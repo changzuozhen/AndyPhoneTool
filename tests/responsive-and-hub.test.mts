@@ -186,7 +186,7 @@ test('layoutMath: 断点、形态、网格列数与徽标覆盖典型视口', ()
 });
 
 test('tools 注册表: 唯一 ID、包含 slingshot-lab、无 coming-soon 且分类合法', () => {
-  assert.equal(TOOLS.length, 7);
+  assert.equal(TOOLS.length, 8);
   const validCategoryIds = new Set<ToolCategoryId>(
     TOOL_CATEGORIES.map((category) => category.id),
   );
@@ -225,12 +225,12 @@ test('tools 注册表: 唯一 ID、包含 slingshot-lab、无 coming-soon 且分
 
 test('toolIndex: 多词分词搜索、分类筛选与分类计数', () => {
   const allResult = filterAndSortTools(TOOLS, {});
-  assert.equal(allResult.totalAvailableCount, 7);
+  assert.equal(allResult.totalAvailableCount, 8);
   assert.equal(allResult.hasActiveFilter, false);
   assert.deepEqual(allResult.categoryCounts, {
-    all: 7,
+    all: 8,
     utilities: 1,
-    'media-nas': 2,
+    'media-nas': 3,
     diagnostics: 3,
     labs: 1,
   });
@@ -257,15 +257,15 @@ test('toolIndex: 多词分词搜索、分类筛选与分类计数', () => {
   assert.equal(mediaNas.hasActiveFilter, true);
   assert.deepEqual(
     mediaNas.items.map((t) => t.id),
-    ['photo-cull', 'nas-download'],
+    ['photo-cull', 'photo-map-tour', 'nas-download'],
   );
-  assert.equal(mediaNas.categoryCounts.all, 7);
-  assert.equal(mediaNas.categoryCounts['media-nas'], 2);
+  assert.equal(mediaNas.categoryCounts.all, 8);
+  assert.equal(mediaNas.categoryCounts['media-nas'], 3);
 
   // 无匹配结果
   const empty = filterAndSortTools(TOOLS, { query: 'definitely-nonexistent-xyz' });
   assert.equal(empty.items.length, 0);
-  assert.equal(empty.categoryCounts.all, 7);
+  assert.equal(empty.categoryCounts.all, 8);
 });
 
 test('toolIndex: 置顶排序、最近使用去重截断与纯转换函数', () => {
@@ -280,6 +280,7 @@ test('toolIndex: 置顶排序、最近使用去重截断与纯转换函数', () 
       'net-speed',
       'camera-flash',
       'photo-cull',
+      'photo-map-tour',
       'nas-download',
       'device-info',
       'storage-center',
@@ -375,10 +376,10 @@ test('toolIndex: 跨端运行形态适配提示', () => {
   });
 });
 
-test('tools 全路由分级契约: 覆盖全部 10 个路由、DIAGNOSTIC_TOOLS 分离且色值对齐 Primitives', () => {
-  assert.equal(TOOLS.length, 7);
+test('tools 全路由分级契约: 覆盖全部 11 个路由、DIAGNOSTIC_TOOLS 分离且色值对齐 Primitives', () => {
+  assert.equal(TOOLS.length, 8);
   assert.equal(DIAGNOSTIC_TOOLS.length, 3);
-  assert.equal(ALL_REGISTERED_TOOLS.length, 10);
+  assert.equal(ALL_REGISTERED_TOOLS.length, 11);
 
   const allowedPrimitiveColors = new Set<string>([
     Primitives.amber.solid,
@@ -398,6 +399,7 @@ test('tools 全路由分级契约: 覆盖全部 10 个路由、DIAGNOSTIC_TOOLS 
   const expectedAllRoutes: ToolRoute[] = [
     '/tools/camera-flash',
     '/tools/photo-cull',
+    '/tools/photo-map-tour',
     '/tools/nas-download',
     '/tools/device-info',
     '/tools/net-speed',

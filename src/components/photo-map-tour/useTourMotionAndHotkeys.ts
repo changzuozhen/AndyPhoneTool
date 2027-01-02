@@ -1,0 +1,459 @@
+/**
+ * 相册时空巡游（Photo Map Tour）导演动画循环、左手 WASD 流体阻尼滑行与硬件快捷键处理 Hook。
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { StageCameraTarget, StageHardwareKeyEvent } from 'photo-map-stage';
+
+import { sampleCruisePlaybackAt } from '@/lib/photo-map-tour/director';
+import type {
+  CruiseScheduleStep,
+  PhotoMapBrowseMode,
+  SubTrackRadarInfo,
+} from '@/lib/photo-map-tour/types';
+
+import {
+  CRUISE_SPEED_STEPS,
+  type CruiseSpeedMultiplier,
+} from './tourViewHelpers';
+
+export interface UseTourMotionAndHotkeysParams {
+  browseMode: PhotoMapBrowseMode;
+  anyModalOpen: boolean;
+  tMinMs: number;
+  tMaxMs: number;
+  cursorMs: number;
+  windowSpanMs: number;
+  is3DEnabled: boolean;
+  cruiseSchedule: readonly CruiseScheduleStep[];
+  activeRadars: readonly SubTrackRadarInfo[];
+  onSwitchBrowseMode: (mode: PhotoMapBrowseMode) => void;
+  onScrubToTimeMs: (nextCursorMs: number, syncCamera?: boolean) => void;
+  onStepSinglePoint: (delta: -1 | 1) => void;
+  onStepStayOrChapter: (delta: -1 | 1) => void;
+  onStepWindowWidth: (direction: 'narrow' | 'widen') => void;
+  onSwapSubTrackLane: (targetLaneId?: string) => void;
+  onReplayFromFork: (radar?: SubTrackRadarInfo) => void;
+  onRecenterFocus: () => void;
+  onToggle3D: () => void;
+  onToggleThreeStarFilter: () => void;
+  onToggleRightDock: () => void;
+  onToggleLeftDrawer: () => void;
+  onToggleZenMode: () => void;
+  onToggleLightbox: () => void;
+  onToggleKeymapSheet: () => void;
+  onApplyCruiseSample: (sample: {
+    cursorMs: number;
+    focusAssetId: string | null;
+    camera: Omit<StageCameraTarget, 'seq'> | null;
+  }) => void;
+}
+
+export interface TourMotionAndHotkeysState {
+  isPlayingCruise: boolean;
+  cruiseSpeed: CruiseSpeedMultiplier;
+  cruiseProgress: number;
+  currentCruiseStep: CruiseScheduleStep | null;
+  interruptedByGesture: boolean;
+  toggleCruisePlay: () => void;
+  pauseCruise: (byGesture?: boolean) => void;
+  resumeCruiseFromCursor: () => void;
+  setCruiseSpeed: (speed: CruiseSpeedMultiplier) => void;
+  stepCruiseSpeed: (delta: -1 | 1) => void;
+  handleUserGestureInterrupt: () => void;
+  handleHardwareKeyEvent: (event: { nativeEvent: StageHardwareKeyEvent }) => void;
+}
+
+function findElapsedForCursorMs(
+  schedule: readonly CruiseScheduleStep[],
+  targetCursorMs: number,
+): number {
+  if (schedule.length === 0) return 0;
+  let acc = 0;
+  for (const step of schedule) {
+    const dur = Math.max(1, step.durationPlaybackMs);
+    if (targetCursorMs <= step.startMs) {
+      return acc;
+    }
+    if (targetCursorMs <= step.endMs) {
+      const span = Math.max(1, step.endMs - step.startMs);
+      const alpha = Math.min(1, Math.max(0, (targetCursorMs - step.startMs) / span));
+      return acc + alpha * dur;
+    }
+    acc += dur;
+  }
+  return 0;
+}
+
+export function useTourMotionAndHotkeys(
+  params: UseTourMotionAndHotkeysParams,
+): TourMotionAndHotkeysState {
+  const [isPlayingCruise, setIsPlayingCruise] = useState(false);
+  const [cruiseSpeed, setCruiseSpeed] = useState<CruiseSpeedMultiplier>(1);
+  const [cruiseProgress, setCruiseProgress] = useState(0);
+  const [currentCruiseStep, setCurrentCruiseStep] = useState<CruiseScheduleStep | null>(null);
+  const [interruptedByGesture, setInterruptedByGesture] = useState(false);
+
+  const latestRef = useRef(params);
+  latestRef.current = params;
+
+  const cruiseElapsedRef = useRef(0);
+  const speedRef = useRef<CruiseSpeedMultiplier>(cruiseSpeed);
+  speedRef.current = cruiseSpeed;
+
+  const heldDirectionRef = useRef<-1 | 0 | 1>(0);
+  const heldStartedAtRef = useRef(0);
+  const glideVelocityRef = useRef(0);
+  const glideRafRef = useRef<number | null>(null);
+  const singleHoldAccumMsRef = useRef(0);
+
+  const pauseCruise = useCallback((byGesture = false) => {
+    setIsPlayingCruise(false);
+    if (byGesture) {
+      setInterruptedByGesture(true);
+    }
+  }, []);
+
+  const resumeCruiseFromCursor = useCallback(() => {
+    const cur = latestRef.current;
+    if (cur.cruiseSchedule.length === 0) return;
+    if (cur.browseMode !== 'cruise') {
+      cur.onSwitchBrowseMode('cruise');
+    }
+    const totalDur = cur.cruiseSchedule.reduce(
+      (sum, s) => sum + Math.max(1, s.durationPlaybackMs),
+      0,
+    );
+    const matchedElapsed = findElapsedForCursorMs(cur.cruiseSchedule, cur.cursorMs);
+    cruiseElapsedRef.current =
+      matchedElapsed >= totalDur - 40 ? 0 : matchedElapsed;
+    setInterruptedByGesture(false);
+    setIsPlayingCruise(true);
+  }, []);
+
+  const toggleCruisePlay = useCallback(() => {
+    if (isPlayingCruise) {
+      pauseCruise(false);
+    } else {
+      resumeCruiseFromCursor();
+    }
+  }, [isPlayingCruise, pauseCruise, resumeCruiseFromCursor]);
+
+  const stepCruiseSpeed = useCallback((delta: -1 | 1) => {
+    setCruiseSpeed((prev) => {
+      const idx = CRUISE_SPEED_STEPS.indexOf(prev);
+      const nextIdx = Math.min(
+        CRUISE_SPEED_STEPS.length - 1,
+        Math.max(0, (idx === -1 ? 1 : idx) + delta),
+      );
+      return CRUISE_SPEED_STEPS[nextIdx];
+    });
+  }, []);
+
+  const handleUserGestureInterrupt = useCallback(() => {
+    if (isPlayingCruise) {
+      pauseCruise(true);
+    }
+  }, [isPlayingCruise, pauseCruise]);
+
+  // 切换到非 cruise 模式时自动停止播放动画
+  useEffect(() => {
+    if (params.browseMode !== 'cruise' && isPlayingCruise) {
+      setIsPlayingCruise(false);
+    }
+  }, [params.browseMode, isPlayingCruise]);
+
+  // ── 1. 巡游导演弹性播放循环（requestAnimationFrame） ──
+  useEffect(() => {
+    if (!isPlayingCruise) return undefined;
+    let rafId: number | null = null;
+    let prevTs: number | null = null;
+    let lastCameraPushTs = 0;
+
+    const tick = (nowTs: number) => {
+      const cur = latestRef.current;
+      if (cur.cruiseSchedule.length === 0) {
+        setIsPlayingCruise(false);
+        return;
+      }
+      const dt = prevTs === null ? 16 : Math.min(64, Math.max(0, nowTs - prevTs));
+      prevTs = nowTs;
+
+      cruiseElapsedRef.current += dt * speedRef.current;
+      const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, cruiseElapsedRef.current);
+
+      setCruiseProgress(sampled.progress);
+      setCurrentCruiseStep(sampled.step);
+
+      const shouldPushCam =
+        sampled.targetCoord !== null && (nowTs - lastCameraPushTs >= 140 || sampled.finished);
+      if (shouldPushCam) {
+        lastCameraPushTs = nowTs;
+      }
+
+      cur.onApplyCruiseSample({
+        cursorMs: sampled.cursorMs,
+        focusAssetId: sampled.focusAssetId,
+        camera:
+          shouldPushCam && sampled.targetCoord
+            ? {
+                lat: sampled.targetCoord.lat,
+                lon: sampled.targetCoord.lon,
+                spanMeters: sampled.spanMeters,
+                pitchDeg: cur.is3DEnabled ? sampled.pitchDeg : 0,
+                headingDeg: cur.is3DEnabled ? sampled.headingDeg : 0,
+                durationMs: 180,
+              }
+            : null,
+      });
+
+      if (sampled.finished) {
+        setIsPlayingCruise(false);
+        setInterruptedByGesture(false);
+        return;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [isPlayingCruise]);
+
+  // ── 2. 左手 A/D 长按流体滑行与松手阻尼停靠循环 ──
+  const ensureGlideLoopRunning = useCallback(() => {
+    if (glideRafRef.current !== null) return;
+    let prevTs: number | null = null;
+
+    const stepGlide = (nowTs: number) => {
+      const dt = prevTs === null ? 16 : Math.min(50, Math.max(1, nowTs - prevTs));
+      prevTs = nowTs;
+      const cur = latestRef.current;
+      const held = heldDirectionRef.current;
+
+      if (held !== 0) {
+        const heldDuration = nowTs - heldStartedAtRef.current;
+        if (heldDuration > 180) {
+          const accel = Math.min(3.2, 1 + (heldDuration - 180) / 750);
+          glideVelocityRef.current =
+            glideVelocityRef.current * 0.78 + held * accel * 0.22;
+        }
+      } else {
+        glideVelocityRef.current *= Math.pow(0.82, dt / 16);
+        if (Math.abs(glideVelocityRef.current) < 0.03) {
+          glideVelocityRef.current = 0;
+          glideRafRef.current = null;
+          return;
+        }
+      }
+
+      const vel = glideVelocityRef.current;
+      if (Math.abs(vel) >= 0.03) {
+        if (cur.browseMode === 'single') {
+          singleHoldAccumMsRef.current += dt * Math.abs(vel);
+          if (singleHoldAccumMsRef.current >= 135) {
+            singleHoldAccumMsRef.current = 0;
+            cur.onStepSinglePoint(vel > 0 ? 1 : -1);
+          }
+        } else {
+          const totalSpan = Math.max(60_000, cur.tMaxMs - cur.tMinMs);
+          const baseSpan =
+            Number.isFinite(cur.windowSpanMs) && cur.windowSpanMs > 0
+              ? Math.min(totalSpan, cur.windowSpanMs)
+              : totalSpan * 0.15;
+          const deltaTimeMs = vel * baseSpan * 0.028 * (dt / 16);
+          const nextCursor = Math.min(
+            cur.tMaxMs,
+            Math.max(cur.tMinMs, cur.cursorMs + deltaTimeMs),
+          );
+          cur.onScrubToTimeMs(nextCursor, true);
+        }
+      }
+
+      glideRafRef.current = requestAnimationFrame(stepGlide);
+    };
+
+    glideRafRef.current = requestAnimationFrame(stepGlide);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (glideRafRef.current !== null) {
+        cancelAnimationFrame(glideRafRef.current);
+      }
+    };
+  }, []);
+
+  // ── 3. Mac / iPad 妙控键盘与 Web 统一快捷键状态机 ──
+  const handleHardwareKeyEvent = useCallback(
+    (event: { nativeEvent: StageHardwareKeyEvent }) => {
+      const e = event.nativeEvent;
+      if (!e || latestRef.current.anyModalOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key === ' ' ? ' ' : e.key.toLowerCase();
+
+      if (e.phase === 'up') {
+        if (
+          (key === 'a' || key === 'arrowleft') &&
+          heldDirectionRef.current === -1
+        ) {
+          heldDirectionRef.current = 0;
+        } else if (
+          (key === 'd' || key === 'arrowright') &&
+          heldDirectionRef.current === 1
+        ) {
+          heldDirectionRef.current = 0;
+        }
+        return;
+      }
+
+      const cur = latestRef.current;
+
+      // A / D（兼容 ← / →）：时间轴向后 / 向前流动
+      if (key === 'a' || key === 'arrowleft' || key === 'd' || key === 'arrowright') {
+        const dir: -1 | 1 = key === 'a' || key === 'arrowleft' ? -1 : 1;
+        if (isPlayingCruise) pauseCruise(false);
+
+        if (e.shiftKey) {
+          if (!e.repeat) cur.onStepStayOrChapter(dir);
+          return;
+        }
+
+        if (!e.repeat) {
+          if (cur.browseMode === 'single') {
+            cur.onStepSinglePoint(dir);
+          } else {
+            const totalSpan = Math.max(60_000, cur.tMaxMs - cur.tMinMs);
+            const stepSpan =
+              Number.isFinite(cur.windowSpanMs) && cur.windowSpanMs > 0
+                ? Math.min(totalSpan, cur.windowSpanMs) * 0.22
+                : totalSpan * 0.05;
+            cur.onScrubToTimeMs(
+              Math.min(cur.tMaxMs, Math.max(cur.tMinMs, cur.cursorMs + dir * stepSpan)),
+              true,
+            );
+          }
+          heldDirectionRef.current = dir;
+          heldStartedAtRef.current = performance.now();
+          singleHoldAccumMsRef.current = 0;
+          ensureGlideLoopRunning();
+        }
+        return;
+      }
+
+      if (e.repeat && key !== 'w' && key !== 's' && key !== 'arrowup' && key !== 'arrowdown' && key !== '[' && key !== ']') {
+        return;
+      }
+
+      // W / S（兼容 ↑ / ↓、] / [）：时间窗视野收窄 / 展宽
+      if (key === 'w' || key === 'arrowup' || key === ']') {
+        if (isPlayingCruise) pauseCruise(false);
+        cur.onStepWindowWidth('narrow');
+        return;
+      }
+      if (key === 's' || key === 'arrowdown' || key === '[') {
+        if (isPlayingCruise) pauseCruise(false);
+        cur.onStepWindowWidth('widen');
+        return;
+      }
+
+      // Space：巡游播放 / 暂停
+      if (key === ' ' || key === 'space') {
+        toggleCruisePlay();
+        return;
+      }
+
+      // Q / E：巡游态降速/升速，非巡游态跳上一处/下一处停留点
+      if (key === 'q') {
+        if (cur.browseMode === 'cruise' || isPlayingCruise) {
+          stepCruiseSpeed(-1);
+        } else {
+          cur.onStepStayOrChapter(-1);
+        }
+        return;
+      }
+      if (key === 'e') {
+        if (cur.browseMode === 'cruise' || isPlayingCruise) {
+          stepCruiseSpeed(1);
+        } else {
+          cur.onStepStayOrChapter(1);
+        }
+        return;
+      }
+
+      // Tab / Shift+Tab：并发支线切换机位 / 回到分叉时刻
+      if (key === 'tab') {
+        if (e.shiftKey) {
+          cur.onReplayFromFork(cur.activeRadars[0]);
+        } else {
+          cur.onSwapSubTrackLane(cur.activeRadars[0]?.laneId);
+        }
+        return;
+      }
+
+      // F / Shift+F：右侧检视舱 / 全屏原图灯箱
+      if (key === 'f') {
+        if (e.shiftKey) {
+          cur.onToggleLightbox();
+        } else {
+          cur.onToggleRightDock();
+        }
+        return;
+      }
+
+      if (key === 'c') {
+        cur.onToggle3D();
+        return;
+      }
+      if (key === 'r') {
+        cur.onRecenterFocus();
+        return;
+      }
+      if (key === 'g') {
+        cur.onToggleThreeStarFilter();
+        return;
+      }
+      if (key === '`' || key === '~' || key === 'z') {
+        cur.onToggleZenMode();
+        return;
+      }
+      if (key === 'h') {
+        cur.onToggleLeftDrawer();
+        return;
+      }
+      if (key === '?' || (e.shiftKey && key === '/')) {
+        cur.onToggleKeymapSheet();
+        return;
+      }
+
+      // 1 ~ 5：瞬切五套模式
+      const modeMap: Record<string, PhotoMapBrowseMode> = {
+        '1': 'single',
+        '2': 'window',
+        '3': 'album',
+        '4': 'tracks',
+        '5': 'cruise',
+      };
+      if (key in modeMap) {
+        cur.onSwitchBrowseMode(modeMap[key]);
+      }
+    },
+    [ensureGlideLoopRunning, isPlayingCruise, pauseCruise, stepCruiseSpeed, toggleCruisePlay],
+  );
+
+  return {
+    isPlayingCruise,
+    cruiseSpeed,
+    cruiseProgress,
+    currentCruiseStep,
+    interruptedByGesture,
+    toggleCruisePlay,
+    pauseCruise,
+    resumeCruiseFromCursor,
+    setCruiseSpeed,
+    stepCruiseSpeed,
+    handleUserGestureInterrupt,
+    handleHardwareKeyEvent,
+  };
+}

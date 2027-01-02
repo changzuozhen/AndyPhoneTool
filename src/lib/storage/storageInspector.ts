@@ -120,6 +120,9 @@ const PROTECTED_KEYS_NEVER_DELETE = new Set<string>([
   ASYNC_STORAGE_KEYS.SYNC_DEVICE_IDENTITY,
   ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1,
   STORAGE_CACHE_POLICY_KEY,
+  ASYNC_STORAGE_KEYS.GEO_TOUR_PREFS_V1,
+  ASYNC_STORAGE_KEYS.GEO_CAMERA_TZ_OFFSETS_V1,
+  ASYNC_STORAGE_KEYS.GEO_TOUR_SCAN_CHECKPOINT_V1,
 ]);
 
 type KeychainSlotSpec = KeychainAuditSlotDefinition;
@@ -718,6 +721,7 @@ export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapsho
   const reclaimableL1Bytes =
     totalImageCacheBytes +
     buckets.face_detect_cache.bytes +
+    buckets.geo_timeline_index.bytes +
     buckets.temp_exports_picker.bytes;
   const reclaimableL2Bytes = reclaimableL1Bytes + buckets.diag_logs.bytes;
   const l3ClearableAsyncBytes = asyncStorageKeys.reduce(
@@ -1005,10 +1009,15 @@ async function executeL1Cleanup(
   // 1) 原子清空端侧验脸特征索引（内存 + 队列 + 磁盘文件）
   await clearFaceDetectCacheBucket(counters);
 
-  // 2) 清理 nas-tls-cache 与临时导出目录
+  // 2) 清理 nas-tls-cache、geo-timeline-index 与临时导出目录
   for (const root of cacheRoots) {
     try {
       deleteDirectoryFilesRecursive(new Directory(root.dir, 'nas-tls-cache'), counters);
+    } catch {
+      // 忽略目录异常
+    }
+    try {
+      deleteDirectoryFilesRecursive(new Directory(root.dir, 'geo-timeline-index'), counters);
     } catch {
       // 忽略目录异常
     }
@@ -1054,7 +1063,7 @@ async function executeL1Cleanup(
     }
   }
 
-  notes.push('已清空图片缓存、验脸特征索引与临时导出目录（L1）');
+  notes.push('已清空图片缓存、验脸特征索引、时空巡游索引与临时导出目录（L1）');
 }
 
 async function executeL2Cleanup(

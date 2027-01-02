@@ -30,6 +30,9 @@
       ],
       "perf-hud-overlay": [
         "./modules/perf-hud-overlay/index.ts"
+      ],
+      "photo-map-stage": [
+        "./modules/photo-map-stage/index.ts"
       ]
     }
   },

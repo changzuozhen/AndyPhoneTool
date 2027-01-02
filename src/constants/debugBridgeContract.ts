@@ -44,6 +44,44 @@ export const DEBUG_LIVE_ENDPOINTS = {
   commandResult: '/command-result',
 } as const;
 
+export const DEBUG_PHOTO_MAP_TOUR_SNAPSHOT_KEY = 'photoMapTour' as const;
+export const DEBUG_PHOTO_MAP_TOUR_RESET_ACTION = 'photoMapTour.resetView' as const;
+
+/**
+ * `photoMapTour` 调试快照唯一允许输出的 14 个脱敏数字/布尔/枚举指标字段。
+ * 严禁输出任何 lat/lon 坐标、地名、文件名、NAS IP/域名、口令或 _sid。
+ */
+export const DEBUG_PHOTO_MAP_TOUR_SNAPSHOT_FIELDS = [
+  'source',
+  'browseMode',
+  'onlyThreeStarPlus',
+  'interpolationEnabled',
+  'totalAssets',
+  'resolvedExifCount',
+  'interpolatedCount',
+  'missingCount',
+  'stayNodeCount',
+  'trackLaneCount',
+  'forkMergeCount',
+  'lodRenderedCount',
+  'indexHitRate',
+  'lastScanMs',
+] as const;
+
+export const DEBUG_PHOTO_MAP_TOUR_FORBIDDEN_FIELDS = [
+  'lat',
+  'lon',
+  'wgs84',
+  'gcj02',
+  'placeLabel',
+  'cityLabel',
+  'filename',
+  'uri',
+  'host',
+  'passphrase',
+  '_sid',
+] as const;
+
 export interface DebugControlUrlParams {
   id?: string;
   action?: string;

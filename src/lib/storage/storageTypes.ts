@@ -15,6 +15,7 @@ export type SandboxBucketId =
   | 'image_cache_tls'
   | 'image_cache_engine'
   | 'face_detect_cache'
+  | 'geo_timeline_index'
   | 'temp_exports_picker'
   | 'diag_logs'
   | 'system_runtime_cache'
@@ -64,6 +65,7 @@ export type AsyncStorageCategoryId =
 
 export type AsyncStorageModuleLabel =
   | '相册整理'
+  | '时空巡游'
   | 'NAS 连接'
   | '系统调试'
   | '首页与网速'

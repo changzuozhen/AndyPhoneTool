@@ -342,6 +342,23 @@ export function PhotoCullHomeView({
             </Pressable>
           </View>
 
+          <Pressable
+            onPress={() => {
+              if (Platform.OS !== 'web') void Haptics.selectionAsync();
+              router.push({ pathname: '/tools/photo-map-tour', params: { from: 'photo-cull', source } } as unknown as Href);
+            }}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="开启相册时空巡游"
+            style={({ pressed }) => [styles.handoffEntryPill, { flex: 0, justifyContent: 'space-between' }, pressed && { opacity: 0.82 }]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Ionicons name="compass-outline" size={15} color={AppTheme.accent} />
+              <Text style={styles.handoffEntryText}>开启时空巡游 · 暗色航图与多线足迹回放</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={14} color={AppTheme.accent} />
+          </Pressable>
+
           {isNasMode && (
             <NasSessionStatusBar
               connected={Boolean(fotoSid && nasCfg.host)}

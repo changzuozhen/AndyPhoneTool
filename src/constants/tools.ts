@@ -19,6 +19,7 @@ export type ToolVisibility = 'primary' | 'diagnostic';
 export type ToolRoute =
   | '/tools/camera-flash'
   | '/tools/photo-cull'
+  | '/tools/photo-map-tour'
   | '/tools/nas-download'
   | '/tools/device-info'
   | '/tools/net-speed'
@@ -120,6 +121,21 @@ export const TOOLS: readonly ToolDefinition[] = [
     visibility: 'primary',
     tags: ['滑卡筛片', 'NAS', '验脸', '归档'],
     keywords: ['phoom', 'synology', 'photos', 'xiangce'],
+    platforms: ['ios', 'ipad', 'android', 'mac'],
+    accentColor: TOOL_ACCENT_BLUE,
+  },
+  {
+    id: 'photo-map-tour',
+    title: '相册时空巡游',
+    description: '暗色航图沙盘、多线并发分合流、微单轨迹反哺与弹性自动巡游剧场',
+    icon: 'compass-outline',
+    route: '/tools/photo-map-tour',
+    available: true,
+    category: 'media-nas',
+    kind: 'native-tool',
+    visibility: 'primary',
+    tags: ['航图沙盘', '多线并发', '轨迹插值', '自动巡游'],
+    keywords: ['map', 'tour', 'gps', 'track', 'footprint', 'synology', 'ditu', 'xunyou', 'guiji'],
     platforms: ['ios', 'ipad', 'android', 'mac'],
     accentColor: TOOL_ACCENT_BLUE,
   },

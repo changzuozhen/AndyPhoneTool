@@ -51,6 +51,7 @@ export interface StorageDashboardViewModel {
   totalLocalBytes: number;
   imageCacheBytes: number;
   faceIndexBytes: number;
+  geoIndexBytes: number;
   tempAndLogsBytes: number;
   docsAndAsyncBytes: number;
   systemCacheBytes: number;
@@ -175,6 +176,7 @@ export function buildStorageDashboardViewModel(params: {
     (snapshot.buckets.image_cache_tls?.bytes ?? 0) +
     (snapshot.buckets.image_cache_engine?.bytes ?? 0);
   const faceIndexBytes = snapshot.buckets.face_detect_cache?.bytes ?? 0;
+  const geoIndexBytes = snapshot.buckets.geo_timeline_index?.bytes ?? 0;
   const tempAndLogsBytes =
     (snapshot.buckets.temp_exports_picker?.bytes ?? 0) +
     (snapshot.buckets.diag_logs?.bytes ?? 0);
@@ -186,6 +188,7 @@ export function buildStorageDashboardViewModel(params: {
     1,
     imageCacheBytes +
       faceIndexBytes +
+      geoIndexBytes +
       tempAndLogsBytes +
       docsAndAsyncBytes +
       systemCacheBytes +
@@ -229,6 +232,7 @@ export function buildStorageDashboardViewModel(params: {
     totalLocalBytes,
     imageCacheBytes,
     faceIndexBytes,
+    geoIndexBytes,
     tempAndLogsBytes,
     docsAndAsyncBytes,
     systemCacheBytes,

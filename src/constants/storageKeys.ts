@@ -47,6 +47,11 @@ export const ASYNC_STORAGE_KEYS = {
   NET_SPEED_OVERLAY_PREFS: 'andy_net_speed_overlay_prefs_v1',
   APP_ICON_PREFS: 'andy_tool_app_icon_prefs_v1',
   STORAGE_CACHE_POLICY: 'andy_tool_storage_cache_policy_v1',
+
+  // ── 相册时空巡游（航图偏好、相机时区校准与索引断点） ──
+  GEO_TOUR_PREFS_V1: 'andy_tool_geo_tour_prefs_v1',
+  GEO_CAMERA_TZ_OFFSETS_V1: 'andy_tool_geo_camera_tz_offsets_v1',
+  GEO_TOUR_SCAN_CHECKPOINT_V1: 'andy_tool_geo_tour_scan_checkpoint_v1',
 } as const;
 
 export type KnownAsyncStorageKey =

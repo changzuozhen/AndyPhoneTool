@@ -338,6 +338,10 @@ test('classifySandboxTopEntry routes known directories and isolates unknown resi
     'face_detect_cache',
   );
   assert.equal(
+    classifySandboxTopEntry('cache', 'geo-timeline-index', true),
+    'geo_timeline_index',
+  );
+  assert.equal(
     classifySandboxTopEntry('cache', 'com.hackemist.SDImageCache', true),
     'image_cache_engine',
   );
@@ -573,8 +577,8 @@ test('classifyAsyncStorageEntry handles all 16 known keys, redacts sensitive fie
   assert.equal(KEYCHAIN_SLOT_KEYS.NAS_FS_SID, 'andy_nas_fs_sid_v1');
 });
 
-test('all 29 registered AsyncStorage keys classify exhaustively without unknown_residue and L3 protects user anchors/whitelists/tombstones', () => {
-  assert.equal(ALL_KNOWN_ASYNC_STORAGE_KEYS.length, 29);
+test('all 32 registered AsyncStorage keys classify exhaustively without unknown_residue and L3 protects user anchors/whitelists/tombstones/geo-tour', () => {
+  assert.equal(ALL_KNOWN_ASYNC_STORAGE_KEYS.length, 32);
 
   const samplePayloads: Record<string, string> = {
     [ASYNC_STORAGE_KEYS.SYNO_PENDING_TOMBSTONES_V1]: JSON.stringify({
@@ -603,6 +607,17 @@ test('all 29 registered AsyncStorage keys classify exhaustively without unknown_
     [ASYNC_STORAGE_KEYS.PIN_EXIF_HUD]: '1',
     [ASYNC_STORAGE_KEYS.PHOTO_CULL_FACE_GUIDE_SEEN_V1]: '1',
     [ASYNC_STORAGE_KEYS.PHOTO_CULL_DECK_GUIDE_SEEN_V1]: '1',
+    [ASYNC_STORAGE_KEYS.GEO_TOUR_PREFS_V1]: JSON.stringify({
+      defaultSpeed: 2,
+      favoriteAlbumPath: '/SecretTripFolder/2026',
+    }),
+    [ASYNC_STORAGE_KEYS.GEO_CAMERA_TZ_OFFSETS_V1]: JSON.stringify({
+      'SONY ILCE-7C2 SN999': 60,
+      'FUJIFILM X-T5 Private': -480,
+    }),
+    [ASYNC_STORAGE_KEYS.GEO_TOUR_SCAN_CHECKPOINT_V1]: JSON.stringify({
+      'syno:shared:/SecretGeoFolder': { cursor: 200 },
+    }),
   };
 
   const reports = ALL_KNOWN_ASYNC_STORAGE_KEYS.map((key) => {
@@ -622,6 +637,11 @@ test('all 29 registered AsyncStorage keys classify exhaustively without unknown_
       'private-user',
       'PrivateBabyName',
       'SecretFolder',
+      'SecretTripFolder',
+      'SecretGeoFolder',
+      'ILCE-7C2',
+      'SN999',
+      'FUJIFILM X-T5 Private',
       'private-secret-value',
     ]) {
       assert.equal(
@@ -642,11 +662,24 @@ test('all 29 registered AsyncStorage keys classify exhaustively without unknown_
     ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1,
     ASYNC_STORAGE_KEYS.PERF_HUD_PREFS,
     ASYNC_STORAGE_KEYS.PHOTO_CULL_DECK_GUIDE_SEEN_V1,
+    ASYNC_STORAGE_KEYS.GEO_TOUR_PREFS_V1,
+    ASYNC_STORAGE_KEYS.GEO_CAMERA_TZ_OFFSETS_V1,
+    ASYNC_STORAGE_KEYS.GEO_TOUR_SCAN_CHECKPOINT_V1,
   ];
   for (const key of protectedNewKeys) {
     const found = reports.find((r) => r.key === key);
     assert.ok(found, `Missing report for ${key}`);
     assert.equal(found.canClearInL3, false, `${key} must be protected from L3 deletion`);
+  }
+  for (const geoKey of [
+    ASYNC_STORAGE_KEYS.GEO_TOUR_PREFS_V1,
+    ASYNC_STORAGE_KEYS.GEO_CAMERA_TZ_OFFSETS_V1,
+    ASYNC_STORAGE_KEYS.GEO_TOUR_SCAN_CHECKPOINT_V1,
+  ]) {
+    const found = reports.find((r) => r.key === geoKey);
+    assert.ok(found);
+    assert.equal(found.moduleLabel, '时空巡游');
+    assert.equal(found.category, 'preferences_config');
   }
 
   // Verify domain modules import storage keys from SSOT instead of duplicating raw string literals
@@ -659,6 +692,7 @@ test('all 29 registered AsyncStorage keys classify exhaustively without unknown_
     '../src/lib/photo-cull/qualityIndexPolicy.ts',
     '../src/lib/photo-cull/nimaModelPolicy.ts',
     '../src/lib/photo-cull/nasCullSync.ts',
+    '../src/lib/storage/storageKeyClassifiers.ts',
   ];
   for (const relPath of ssotConsumers) {
     const src = readFileSync(new URL(relPath, import.meta.url), 'utf8');
@@ -718,6 +752,7 @@ test('all 29 registered AsyncStorage keys classify exhaustively without unknown_
   assert.ok(l3Plan.impactSummary && l3Plan.impactSummary.length > 10);
 
   // Dashboard ViewModel & self-explanatory L3 option specs verification
+  buckets.geo_timeline_index.bytes = 2 * MB;
   const budgets = computeImageCacheByteBudgets(snapshot.policy.maxImageCacheMb);
   const vm = buildStorageDashboardViewModel({
     snapshot,
@@ -727,6 +762,8 @@ test('all 29 registered AsyncStorage keys classify exhaustively without unknown_
   assert.equal(vm.tieredPlans.length, 3);
   assert.equal(vm.quotaTone, 'accent');
   assert.equal(vm.isOverPolicy, false);
+  assert.equal(vm.geoIndexBytes, 2 * MB);
+  assert.equal(vm.distributionTotal, 2 * MB + snapshot.asyncStorageTotalBytes);
   assert.equal(formatStoragePresetLabel(512), '512 MB');
   assert.equal(formatStoragePresetLabel(4096), '4 GB');
   assert.equal(resolveFindingSeverityMeta('danger').tone, 'danger');

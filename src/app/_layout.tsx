@@ -301,6 +301,10 @@ export default function RootLayout() {
             name="tools/photo-cull"
             options={{ headerShown: false, presentation: 'fullScreenModal', statusBarStyle: 'light' }}
           />
+          <Stack.Screen
+            name="tools/photo-map-tour"
+            options={{ headerShown: false, presentation: 'fullScreenModal', statusBarStyle: 'light' }}
+          />
           <Stack.Screen name="tools/nas-download" options={{ headerShown: false }} />
           <Stack.Screen name="tools/slingshot-lab" options={{ headerShown: false }} />
           <Stack.Screen name="tools/design-system" options={{ headerShown: false }} />
