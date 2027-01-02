@@ -211,6 +211,7 @@ docs/
   photo-map-tour-design.md              # 相册时空巡游（航图沙盘）产品与架构规格
   synology-photos-api-reference.md      # Synology Photos API 实测与避坑手册
   nas-companion-mailbox-design.md       # NAS 伴生套件单向索引仓与认证加密信箱架构设计
+  nas-companion-implementation-todo.md  # NAS 伴生套件跨设备续工实施清单与模块拆分蓝图
   net-speed-overlay-plan.md             # 网速悬浮窗设计与实现方案
   perf-hud-and-settings-map.md          # 原生性能 HUD 与脑图式设置中心总结
   responsive-and-hub-design.md          # 平板 / Mac 适配与可扩展工具 Hub 设计

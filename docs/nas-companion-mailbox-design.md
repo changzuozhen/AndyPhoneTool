@@ -1,7 +1,7 @@
 # NAS 伴生套件单向索引仓与认证加密信箱架构设计
 
 > **状态**：**v1.1 实施定稿**（已锁定 D1–D5 技术选型、8 项底层边界修补与 Phase 0..3 实施路线，唯一事实源 SSOT）。  
-> **关联文档**：[synology-photos-api-reference.md](./synology-photos-api-reference.md) · [photo-map-tour-design.md](./photo-map-tour-design.md) · [photo-cull-design.md](./photo-cull-design.md) · [floating-debug-bridge-design.md](./floating-debug-bridge-design.md)
+> **关联文档**：[nas-companion-implementation-todo.md](./nas-companion-implementation-todo.md) · [synology-photos-api-reference.md](./synology-photos-api-reference.md) · [photo-map-tour-design.md](./photo-map-tour-design.md) · [photo-cull-design.md](./photo-cull-design.md) · [floating-debug-bridge-design.md](./floating-debug-bridge-design.md)
 
 ---
 
