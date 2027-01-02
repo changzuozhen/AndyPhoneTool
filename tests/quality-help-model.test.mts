@@ -61,7 +61,7 @@ test('本机模式：明确说明加入本机「待删」池且可撤销', () =>
   }
 });
 
-test('scan 页覆盖手动触发、端侧 1024px、三档引擎、NAS 断点续扫/缓存/relay', () => {
+test('scan 页覆盖手动触发、4 档扫描作用域、端侧 1024px、三档引擎、NAS 断点续扫/缓存/relay', () => {
   const nasScan = collectAllText(getQualityHelpContent('scan', { isNasMode: true }));
   assert.match(nasScan, /手动/);
   assert.match(nasScan, /1024px/);
@@ -71,40 +71,58 @@ test('scan 页覆盖手动触发、端侧 1024px、三档引擎、NAS 断点续�
   assert.match(nasScan, /断点续扫/);
   assert.match(nasScan, /4 GB/);
   assert.match(nasScan, /relay/);
+  assert.match(nasScan, /当前滑窗/);
+  assert.match(nasScan, /往后 200 张/);
+  assert.match(nasScan, /往后 500 张/);
+  assert.match(nasScan, /全相册/);
+  assert.match(nasScan, /#起止序号/);
+  assert.match(nasScan, /#2641–#2800/);
 });
 
-test('triage 页明确原因 Tab、两区交互与批量按钮作用域', () => {
+test('triage 页明确待确认/已处理分离、统一时间序、复选框解耦、高星保护与整批撤销', () => {
   const nasTriage = getQualityHelpContent('triage', { isNasMode: true });
   const text = collectAllText(nasTriage);
   for (const tab of ['失焦', '闭眼', '连拍次选', '曝光', '低质量']) {
     assert.match(text, new RegExp(tab));
   }
-  assert.match(text, /高置信/);
-  assert.match(text, /需对比/);
+  assert.match(text, /待确认/);
+  assert.match(text, /已处理/);
+  assert.match(text, /统一.*拍摄时间序/);
+  assert.match(text, /轻点缩略图/);
+  assert.match(text, /对比复核台/);
+  assert.match(text, /右上角复选框/);
+  assert.match(text, /自动保护.*高星/);
+  assert.match(text, /整批一键撤销/);
   assert.match(text, /已勾选/);
-  assert.match(text, /误报/);
+  assert.match(text, /已排除/);
+  assert.doesNotMatch(text, /误报/);
   assert.ok((nasTriage.actions?.length ?? 0) >= 4);
 });
 
-test('compare 页包含完整 actions 作用范围与胶片条全部 legends', () => {
+test('compare 页包含无损排除疑点、双向导航不回卷、防糊片参照过滤及已排除图例', () => {
   for (const isNasMode of [true, false]) {
     const content = getQualityHelpContent('compare', { isNasMode });
     const text = collectAllText(content);
     assert.match(text, /700pt/);
     assert.match(text, /A\/B/);
     assert.match(text, /疑点队列 X \/ Y · 待复核 N 张/);
+    assert.match(text, /不再死循环回卷/);
+    assert.match(text, /相邻照片同样偏糊，无更清晰参照/);
+    assert.match(text, /已淘汰/);
+    assert.match(text, /<= 1\.1x/);
+    assert.doesNotMatch(text, /误报/);
 
     const actions = content.actions ?? [];
     assert.equal(actions.length, 6, `compare (${isNasMode}) should have 6 actions`);
 
     const actionLabels = actions.map((a) => a.label).join('|');
     const actionScopes = actions.map((a) => a.scope).join('|');
-    assert.match(actionLabels, isNasMode ? /1★ 淘汰/ : /待删/);
-    assert.match(actionLabels, /留/);
-    assert.match(actionLabels, /留最佳，其余删/);
+    assert.match(actionLabels, isNasMode ? /左图标 1★ 淘汰/ : /左图移入待删/);
+    assert.match(actionLabels, /没问题（排除疑点）/);
+    assert.match(actionLabels, /仅留最佳 1 张/);
     assert.match(actionLabels, /参照/);
-    assert.match(actionLabels, /误报/);
-    assert.match(actionLabels, /下一个疑点/);
+    assert.match(actionLabels, /◂ 上一个/);
+    assert.match(actionLabels, /下一个 ▸/);
 
     assert.match(actionScopes, /左图 1 张/);
     assert.match(actionScopes, /整组连拍/);
@@ -118,7 +136,8 @@ test('compare 页包含完整 actions 作用范围与胶片条全部 legends', (
     assert.ok(badges.includes('参'));
     assert.ok(badges.includes(isNasMode ? '1★' : '待删'));
     assert.ok(badges.includes(isNasMode ? '3★' : '已留'));
-    assert.ok(badges.includes('误'));
+    assert.ok(badges.includes('已排除'));
+    assert.ok(!badges.includes('误'));
   }
 });
 
