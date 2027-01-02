@@ -238,6 +238,15 @@ import {
   type QualityMetricsInput,
 } from '@/lib/photo-cull/qualityScoring';
 import {
+  buildNormalizedSuspectEntries,
+  buildQualityScanScopeSummary,
+  planSafeBurstKeepBest,
+  resolveScanTargetWindow,
+  type NormalizedSuspectEntry,
+  type QualityScanRangeMode,
+  type QualityScanScopeSummary,
+} from '@/lib/photo-cull/suspectQueueModel';
+import {
   FaceDetectionLruQueue,
   planFaceDetectionWindowOffsets,
 } from '@/lib/photo-cull/faceDetectionQueue';
@@ -367,6 +376,7 @@ import type {
   CullSortOrder,
   DetectedFace,
   FaceDetectionResult,
+  HistoryEntry,
   NasAlbumEntry,
   NasBrowseMode,
   NasCleanupGroupItem,
@@ -613,7 +623,7 @@ export default function PhotoCullScreen() {
   const deckDisplayRef = useRef<DeckDisplayConfig>(deckDisplay);
   deckDisplayRef.current = deckDisplay;
   const [displaySheetOpen, setDisplaySheetOpen] = useState(false);
-  // 智能初筛 Q3–Q5 状态与扫描控制器
+  // 智能初筛 Q3–Q7 状态、4 档作用范围、扩展页索引与整批原子撤销栈
   const [qualityScanSheetOpen, setQualityScanSheetOpen] = useState(false);
   const [qualityEngineMode, setQualityEngineMode] = useState<QualityEngineMode>('system');
   const [nimaModelReady, setNimaModelReady] = useState(false);
@@ -624,12 +634,43 @@ export default function PhotoCullScreen() {
     createIdleQualityScanProgress(0),
   );
   const qualityScanRunnerRef = useRef<QualityScanRunner | null>(null);
+  const qualityMetadataFetchCancelRef = useRef<(() => void) | null>(null);
+  const [qualityScanRangeMode, setQualityScanRangeMode] =
+    useState<QualityScanRangeMode>('window');
+  const qualityScanRangeModeRef = useRef<QualityScanRangeMode>('window');
+  qualityScanRangeModeRef.current = qualityScanRangeMode;
+  const [qualityExtendedAssetsById, setQualityExtendedAssetsById] = useState<
+    Record<string, CullAsset>
+  >({});
+  const qualityExtendedAssetsByIdRef = useRef<Record<string, CullAsset>>({});
+  qualityExtendedAssetsByIdRef.current = qualityExtendedAssetsById;
+  const [qualityExtendedGlobalNumberById, setQualityExtendedGlobalNumberById] = useState<
+    Record<string, number>
+  >({});
+  const [qualityScannedRange, setQualityScannedRange] = useState<{
+    startGlobalNumber: number;
+    endGlobalNumber: number;
+    count: number;
+  } | null>(null);
+  const qualityUndoBatchesRef = useRef<
+    Array<{
+      label: string;
+      historySteps: number;
+      prevFalsePositiveIds?: Set<string>;
+    }>
+  >([]);
+  const [qualityUndoStackMeta, setQualityUndoStackMeta] = useState<{
+    count: number;
+    topLabel?: string;
+  }>({ count: 0, topLabel: undefined });
   const [qualityIndexMap, setQualityIndexMap] = useState<
     Record<string, QualityMetricsInput>
   >({});
   const [qualityFalsePositiveIds, setQualityFalsePositiveIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const qualityFalsePositiveIdsRef = useRef<Set<string>>(qualityFalsePositiveIds);
+  qualityFalsePositiveIdsRef.current = qualityFalsePositiveIds;
   const [suspectTriageOpen, setSuspectTriageOpen] = useState(false);
   const [compareReviewState, setCompareReviewState] = useState<{
     open: boolean;
@@ -659,6 +700,8 @@ export default function PhotoCullScreen() {
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   const [allAssets, setAllAssets] = useState<CullAsset[]>(() => loadDemoAssets());
+  const allAssetsRef = useRef<CullAsset[]>(allAssets);
+  allAssetsRef.current = allAssets;
   // 分源持久化状态（v2）：本机、群晖 NAS（按 serverKey 隔离）与演示沙盒彻底解耦
   const [localReviewedStore, setLocalReviewedStore] = useState<Record<string, CullDecision>>({});
   const [localPendingStore, setLocalPendingStore] = useState<Record<string, PendingMutation>>({});
@@ -739,10 +782,14 @@ export default function PhotoCullScreen() {
     pickForPresetOnly: boolean;
   }>({ open: false, initialTab: 'folder', pickForPresetOnly: false });
   const [nextPageOffset, setNextPageOffset] = useState(0);
+  const nextPageOffsetRef = useRef(0);
+  nextPageOffsetRef.current = nextPageOffset;
   const [windowStartOffset, setWindowStartOffset] = useState(0);
   const windowStartOffsetRef = useRef(0);
   windowStartOffsetRef.current = windowStartOffset;
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
+  const hasMoreAssetsRef = useRef(false);
+  hasMoreAssetsRef.current = hasMoreAssets;
   const [serverTotalItemCount, setServerTotalItemCount] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadingMoreRef = useRef(false);
@@ -1763,16 +1810,154 @@ export default function PhotoCullScreen() {
     });
   }, []);
 
+  const executeNasPageFetchWithRecoveryRef = useRef<
+    | ((
+        effectiveCfg: NasServerConfig,
+        effectiveSid: string,
+        fetchOpts: Parameters<typeof fetchNasPhotoAssetsPage>[2],
+      ) => ReturnType<typeof fetchNasPhotoAssetsPage>)
+    | null
+  >(null);
+
+  const applyNasLocalRatingRollback = useCallback(
+    (assetId: string, revertedRating: number, fallbackAsset?: CullAsset | null) => {
+      setAllAssets((prev) =>
+        prev.map((a) => (a.id === assetId ? { ...a, rating: revertedRating } : a)),
+      );
+      setQualityExtendedAssetsById((prev) =>
+        assetId in prev
+          ? { ...prev, [assetId]: { ...prev[assetId], rating: revertedRating } }
+          : prev,
+      );
+      const resolvedBase =
+        fallbackAsset ??
+        allAssetsRef.current.find((a) => a.id === assetId) ??
+        qualityExtendedAssetsByIdRef.current[assetId];
+      setReviewNasAnnotated((prev) => {
+        const exists = prev.assets.some((a) => a.id === assetId);
+        if (!exists && revertedRating <= 0) return prev;
+        const nextAssets =
+          revertedRating <= 0
+            ? prev.assets.filter((a) => a.id !== assetId)
+            : exists
+              ? prev.assets.map((a) =>
+                  a.id === assetId ? { ...a, rating: revertedRating } : a,
+                )
+              : resolvedBase
+                ? [{ ...resolvedBase, rating: revertedRating }, ...prev.assets]
+                : prev.assets;
+        return {
+          ...prev,
+          assets: nextAssets,
+          starCounts: null,
+        };
+      });
+      setHomeNasStarCounts(null);
+      setPostCommitOneStarAssets((prev) => {
+        if (revertedRating === 1) {
+          const existing = prev.find((a) => a.id === assetId);
+          if (existing) {
+            return prev.map((a) => (a.id === assetId ? { ...a, rating: 1 } : a));
+          }
+          return resolvedBase ? [...prev, { ...resolvedBase, rating: 1 }] : prev;
+        }
+        return prev.filter((a) => a.id !== assetId);
+      });
+    },
+    [],
+  );
+
+  const revertSideEffectsForUndoneEntry = useCallback(
+    (lastEntry: HistoryEntry, wasAlreadyCloudSynced: boolean) => {
+      if (lastEntry.source === 'synology' && !wasAlreadyCloudSynced) {
+        const revertedRating =
+          lastEntry.prevPending?.starRating ?? lastEntry.prevAssetRating ?? 0;
+        applyNasLocalRatingRollback(
+          lastEntry.assetId,
+          revertedRating,
+          lastEntry.prevPending?.asset ?? lastEntry.newPending?.asset ?? null,
+        );
+        return;
+      }
+
+      if (wasAlreadyCloudSynced && fotoSid && nasCfg.host) {
+        const revertedRating = lastEntry.prevAssetRating ?? 0;
+        const revertedItemIds =
+          lastEntry.newPending?.asset.synologyItemIds ??
+          lastEntry.prevPending?.asset.synologyItemIds ??
+          allAssetsRef.current.find((a) => a.id === lastEntry.assetId)?.synologyItemIds ??
+          qualityExtendedAssetsByIdRef.current[lastEntry.assetId]?.synologyItemIds ??
+          [];
+        if (revertedItemIds.length > 0) {
+          const itemSpace: SynologyPhotosSpace = lastEntry.assetId.startsWith('syno:personal:')
+            ? 'personal'
+            : 'shared';
+          applyNasLocalRatingRollback(
+            lastEntry.assetId,
+            revertedRating,
+            lastEntry.newPending?.asset ?? lastEntry.prevPending?.asset ?? null,
+          );
+          const activeCfg = nasCfg;
+          const activeSid = fotoSid;
+          void updateNasPhotoRatings(
+            activeCfg,
+            activeSid,
+            [
+              {
+                assetId: lastEntry.assetId,
+                space: itemSpace,
+                itemIds: revertedItemIds,
+                rating: revertedRating,
+              },
+            ],
+            {
+              defaultSpace: nasSpace,
+              onSessionExpiredRelogin: async () => {
+                const relogin = await trySilentRelogin(activeCfg, 'Foto');
+                if (relogin.ok) {
+                  setFotoSid(relogin.sid);
+                  return relogin.sid;
+                }
+                return null;
+              },
+            },
+          )
+            .then((res) => {
+              if (res.refreshedSid) setFotoSid(res.refreshedSid);
+              logActionEvent('cull.nas.undo_cloud_revert', '撤销已上云星标并同步回退群晖评分', {
+                meta: {
+                  revertedRating,
+                  succeededCount: res.succeededCount,
+                  failedCount: res.failedCount,
+                },
+              });
+            })
+            .catch(() => {});
+        }
+      }
+    },
+    [applyNasLocalRatingRollback, fotoSid, nasCfg, nasSpace],
+  );
+
+  const syncQualityUndoMeta = useCallback(() => {
+    const stack = qualityUndoBatchesRef.current;
+    setQualityUndoStackMeta({
+      count: stack.length,
+      topLabel: stack.length > 0 ? stack[stack.length - 1]?.label : undefined,
+    });
+  }, []);
+
   const handleUndo = useCallback(() => {
-    if (deckState.history.length === 0) return;
-    const lastEntry = deckState.history[deckState.history.length - 1];
+    const curDeck = ownedDeckRef.current.deck;
+    if (curDeck.history.length === 0) return;
+    const lastEntry = curDeck.history[curDeck.history.length - 1];
     logActionEvent('cull.deck.undo', `撤销评审操作：${lastEntry?.assetFilename ?? ''}`, {
       meta: {
         kind: lastEntry?.kind,
         assetId: lastEntry?.assetId,
         decision: lastEntry?.decision,
         prevIndex: lastEntry?.prevIndex,
-        currentIndex: deckState.currentIndex,
+        currentIndex: curDeck.currentIndex,
       },
     });
     const wasAlreadyCloudSynced = Boolean(
@@ -1780,81 +1965,27 @@ export default function PhotoCullScreen() {
         lastEntry.source === 'synology' &&
         lastEntry.decision &&
         lastEntry.decision !== 'skip' &&
-        !(lastEntry.assetId in deckState.pendingMutations),
+        !(lastEntry.assetId in curDeck.pendingMutations),
     );
     pendingCapsuleRef.current = null;
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     }
     dispatchDeck({ type: 'UNDO' });
-
-    if (wasAlreadyCloudSynced && lastEntry && fotoSid && nasCfg.host) {
-      const revertedRating = lastEntry.prevAssetRating ?? 0;
-      const revertedItemIds =
-        lastEntry.newPending?.asset.synologyItemIds ??
-        lastEntry.prevPending?.asset.synologyItemIds ??
-        allAssets.find((a) => a.id === lastEntry.assetId)?.synologyItemIds ??
-        [];
-      if (revertedItemIds.length > 0) {
-        const itemSpace: SynologyPhotosSpace = lastEntry.assetId.startsWith('syno:personal:')
-          ? 'personal'
-          : 'shared';
-        setAllAssets((prev) =>
-          prev.map((a) => (a.id === lastEntry.assetId ? { ...a, rating: revertedRating } : a)),
-        );
-        setPostCommitOneStarAssets((prev) => {
-          if (revertedRating === 1) {
-            const existing = prev.find((a) => a.id === lastEntry.assetId);
-            if (existing) {
-              return prev.map((a) => (a.id === lastEntry.assetId ? { ...a, rating: 1 } : a));
-            }
-            const base =
-              lastEntry.newPending?.asset ??
-              lastEntry.prevPending?.asset ??
-              allAssets.find((a) => a.id === lastEntry.assetId);
-            return base ? [...prev, { ...base, rating: 1 }] : prev;
-          }
-          return prev.filter((a) => a.id !== lastEntry.assetId);
-        });
-        const activeCfg = nasCfg;
-        const activeSid = fotoSid;
-        void updateNasPhotoRatings(
-          activeCfg,
-          activeSid,
-          [
-            {
-              assetId: lastEntry.assetId,
-              space: itemSpace,
-              itemIds: revertedItemIds,
-              rating: revertedRating,
-            },
-          ],
-          {
-            defaultSpace: nasSpace,
-            onSessionExpiredRelogin: async () => {
-              const relogin = await trySilentRelogin(activeCfg, 'Foto');
-              if (relogin.ok) {
-                setFotoSid(relogin.sid);
-                return relogin.sid;
-              }
-              return null;
-            },
-          },
-        )
-          .then((res) => {
-            if (res.refreshedSid) setFotoSid(res.refreshedSid);
-            logActionEvent('cull.nas.undo_cloud_revert', '撤销已上云星标并同步回退群晖评分', {
-              meta: {
-                revertedRating,
-                succeededCount: res.succeededCount,
-                failedCount: res.failedCount,
-              },
-            });
-          })
-          .catch(() => {});
+    if (lastEntry) {
+      revertSideEffectsForUndoneEntry(lastEntry, wasAlreadyCloudSynced);
+    }
+    if (qualityUndoBatchesRef.current.length > 0) {
+      const topBatch = qualityUndoBatchesRef.current[qualityUndoBatchesRef.current.length - 1];
+      if (topBatch.historySteps > 0) {
+        topBatch.historySteps -= 1;
+        if (topBatch.historySteps === 0 && !topBatch.prevFalsePositiveIds) {
+          qualityUndoBatchesRef.current.pop();
+        }
+        syncQualityUndoMeta();
       }
     }
-  }, [allAssets, deckState.history, deckState.pendingMutations, dispatchDeck, fotoSid, nasCfg, nasSpace]);
+  }, [dispatchDeck, revertSideEffectsForUndoneEntry, syncQualityUndoMeta]);
 
   // Web / 桌面浏览器滑卡快捷键（仅在滑卡台、无弹窗、非输入态下生效）
   useEffect(() => {
@@ -1943,6 +2074,11 @@ export default function PhotoCullScreen() {
         setAllAssets((prev) =>
           prev.map((a) => (a.id === entry.assetId ? { ...a, rating: nextStar } : a)),
         );
+        setQualityExtendedAssetsById((prev) =>
+          entry.assetId in prev
+            ? { ...prev, [entry.assetId]: { ...prev[entry.assetId], rating: nextStar } }
+            : prev,
+        );
         setReviewNasAnnotated((prev) => {
           const exists = prev.assets.some((a) => a.id === entry.assetId);
           if (!exists && nextStar <= 0) return prev;
@@ -1998,7 +2134,109 @@ export default function PhotoCullScreen() {
   const scheduledFaceAssetIdRef = useRef<string | null>(null);
   const [faceDetectionMap, setFaceDetectionMap] = useState<Record<string, FaceDetectionResult>>({});
 
-  // ── 智能初筛 Q4+Q5 评估、疑点集合与可撤销批量/对比决策 ────────────────────────
+  // ── 智能初筛 Q4–Q7 评估、4 档范围元数据扩展、统一疑点队列与整批原子撤销 ─────────────
+  const qualityCombinedAssets = useMemo<CullAsset[]>(() => {
+    const extEntries = Object.values(qualityExtendedAssetsById);
+    if (extEntries.length === 0) return allAssets;
+    const byId = new Map<string, CullAsset>();
+    for (const asset of allAssets) {
+      byId.set(asset.id, asset);
+    }
+    for (const extAsset of extEntries) {
+      if (!byId.has(extAsset.id)) {
+        byId.set(extAsset.id, extAsset);
+      }
+    }
+    return Array.from(byId.values());
+  }, [allAssets, qualityExtendedAssetsById]);
+
+  const qualityAssetsByIdMap = useMemo(() => {
+    const map = new Map<string, CullAsset>();
+    for (const asset of qualityCombinedAssets) {
+      map.set(asset.id, asset);
+    }
+    return map;
+  }, [qualityCombinedAssets]);
+
+  const qualityGlobalNumberById = useMemo<Record<string, number>>(() => {
+    const map: Record<string, number> = { ...qualityExtendedGlobalNumberById };
+    for (let i = 0; i < allAssets.length; i += 1) {
+      map[allAssets[i].id] = windowStartOffset + i + 1;
+    }
+    return map;
+  }, [allAssets, qualityExtendedGlobalNumberById, windowStartOffset]);
+
+  const qualityAlbumTotalCount = useMemo<number | null>(() => {
+    if (
+      source === 'synology' &&
+      (activePreset ? 'folder' : nasBrowseMode) === 'album' &&
+      nasSelectedAlbum?.itemCount &&
+      nasSelectedAlbum.itemCount > 0
+    ) {
+      return nasSelectedAlbum.itemCount;
+    }
+    if (typeof serverTotalItemCount === 'number' && Number.isFinite(serverTotalItemCount)) {
+      return serverTotalItemCount;
+    }
+    if (!hasMoreAssets && deckState.assets.length > 0) {
+      return (
+        windowStartOffset +
+        Math.max(deckState.assets.length, nextPageOffset - windowStartOffset)
+      );
+    }
+    return resumeBookmarks[ownedDeck.scopeKey]?.knownTotalCount ?? null;
+  }, [
+    activePreset,
+    deckState.assets.length,
+    hasMoreAssets,
+    nasBrowseMode,
+    nasSelectedAlbum?.itemCount,
+    nextPageOffset,
+    ownedDeck.scopeKey,
+    resumeBookmarks,
+    serverTotalItemCount,
+    source,
+    windowStartOffset,
+  ]);
+
+  const qualityPlannedWindow = useMemo(
+    () =>
+      resolveScanTargetWindow({
+        rangeMode: qualityScanRangeMode,
+        windowStartOffset,
+        windowCount: allAssets.length,
+        deckCurrentIndex: deckState.currentIndex,
+        albumTotalCount: qualityAlbumTotalCount,
+      }),
+    [
+      allAssets.length,
+      deckState.currentIndex,
+      qualityAlbumTotalCount,
+      qualityScanRangeMode,
+      windowStartOffset,
+    ],
+  );
+
+  const qualityScopeSummary = useMemo<QualityScanScopeSummary>(
+    () =>
+      buildQualityScanScopeSummary({
+        rangeMode: qualityScanRangeMode,
+        windowStartOffset,
+        windowCount: allAssets.length,
+        deckCurrentIndex: deckState.currentIndex,
+        albumTotalCount: qualityAlbumTotalCount,
+        scannedRange: qualityScannedRange,
+      }),
+    [
+      allAssets.length,
+      deckState.currentIndex,
+      qualityAlbumTotalCount,
+      qualityScanRangeMode,
+      qualityScannedRange,
+      windowStartOffset,
+    ],
+  );
+
   const effectiveQualityIndex = useMemo<
     Readonly<Record<string, QualityMetricsInput | undefined>>
   >(() => {
@@ -2009,13 +2247,13 @@ export default function PhotoCullScreen() {
   }, [qualityIndexMap, source]);
 
   const qualityBurstRankings = useMemo(
-    () => computeBurstGroupRankings(allAssets, effectiveQualityIndex, faceDetectionMap),
-    [allAssets, effectiveQualityIndex, faceDetectionMap],
+    () => computeBurstGroupRankings(qualityCombinedAssets, effectiveQualityIndex, faceDetectionMap),
+    [effectiveQualityIndex, faceDetectionMap, qualityCombinedAssets],
   );
 
   const qualityAssessmentsById = useMemo<Record<string, QualityAssessment>>(() => {
     const map: Record<string, QualityAssessment> = {};
-    for (const asset of allAssets) {
+    for (const asset of qualityCombinedAssets) {
       const entry = effectiveQualityIndex[asset.id];
       const faceResult = faceDetectionMap[asset.id];
       if (!entry && !faceResult && !asset.burstGroupId) continue;
@@ -2029,92 +2267,497 @@ export default function PhotoCullScreen() {
       );
     }
     return map;
-  }, [allAssets, effectiveQualityIndex, faceDetectionMap, qualityBurstRankings, qualityEngineMode]);
+  }, [
+    effectiveQualityIndex,
+    faceDetectionMap,
+    qualityBurstRankings,
+    qualityCombinedAssets,
+    qualityEngineMode,
+  ]);
 
-  const suspectAssetIds = useMemo<Set<string>>(() => {
+  const normalizedSuspectEntries = useMemo<NormalizedSuspectEntry[]>(
+    () =>
+      buildNormalizedSuspectEntries({
+        assets: qualityCombinedAssets,
+        assessmentsById: qualityAssessmentsById,
+        isNasMode: source === 'synology',
+        falsePositiveIds: qualityFalsePositiveIds,
+        pendingMutations: deckState.pendingMutations,
+        reviewedIds: deckState.reviewedIds,
+        globalNumberById: qualityGlobalNumberById,
+      }),
+    [
+      deckState.pendingMutations,
+      deckState.reviewedIds,
+      qualityAssessmentsById,
+      qualityCombinedAssets,
+      qualityFalsePositiveIds,
+      qualityGlobalNumberById,
+      source,
+    ],
+  );
+
+  const pendingSuspectAssetIds = useMemo<Set<string>>(() => {
     const set = new Set<string>();
-    for (const [assetId, assessment] of Object.entries(qualityAssessmentsById)) {
-      if (assessment.reasons.length > 0 && assessment.confidence) {
-        set.add(assetId);
+    for (const entry of normalizedSuspectEntries) {
+      if (entry.status === 'pending') {
+        set.add(entry.asset.id);
       }
     }
     return set;
-  }, [qualityAssessmentsById]);
+  }, [normalizedSuspectEntries]);
 
-  const suspectAssetIdsRef = useRef<Set<string>>(suspectAssetIds);
-  suspectAssetIdsRef.current = suspectAssetIds;
+  const pendingSuspectAssetIdsRef = useRef<Set<string>>(pendingSuspectAssetIds);
+  pendingSuspectAssetIdsRef.current = pendingSuspectAssetIds;
 
   const refreshQualityIndexSnapshot = useCallback(() => {
     setQualityIndexMap(getAllPersistedQualityEntriesSnapshot());
   }, []);
 
+  const resolveQualityScopeKey = useCallback((rangeMode: QualityScanRangeMode) => {
+    const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
+    return rangeMode === 'window'
+      ? activeScopeKey
+      : `${activeScopeKey}::range:${rangeMode}`;
+  }, []);
+
+  const applyFalsePositiveSetUpdate = useCallback(
+    (nextSet: Set<string>) => {
+      const prevSet = qualityFalsePositiveIdsRef.current;
+      const added: string[] = [];
+      const removed: string[] = [];
+      for (const id of nextSet) {
+        if (!prevSet.has(id)) added.push(id);
+      }
+      for (const id of prevSet) {
+        if (!nextSet.has(id)) removed.push(id);
+      }
+      qualityFalsePositiveIdsRef.current = nextSet;
+      setQualityFalsePositiveIds(nextSet);
+      for (const id of added) {
+        if (!id.startsWith('demo-')) {
+          void markQualityFalsePositive(id, true);
+        }
+      }
+      for (const id of removed) {
+        if (!id.startsWith('demo-')) {
+          void markQualityFalsePositive(id, false);
+        }
+      }
+    },
+    [],
+  );
+
+  const pushQualityUndoBatch = useCallback(
+    (batch: {
+      label: string;
+      historySteps: number;
+      prevFalsePositiveIds?: Set<string>;
+    }) => {
+      qualityUndoBatchesRef.current.push(batch);
+      syncQualityUndoMeta();
+    },
+    [syncQualityUndoMeta],
+  );
+
+  const handleQualityUndo = useCallback(() => {
+    const batch = qualityUndoBatchesRef.current.pop();
+    if (!batch) {
+      handleUndo();
+      return;
+    }
+    syncQualityUndoMeta();
+
+    const curDeck = ownedDeckRef.current.deck;
+    const stepsToUndo = Math.min(batch.historySteps, curDeck.history.length);
+    if (stepsToUndo > 0) {
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      pendingCapsuleRef.current = null;
+      const entriesToUndo = curDeck.history
+        .slice(curDeck.history.length - stepsToUndo)
+        .reverse();
+      const simPending: Record<string, PendingMutation> = {
+        ...curDeck.pendingMutations,
+      };
+      for (const entry of entriesToUndo) {
+        const wasAlreadyCloudSynced = Boolean(
+          entry.source === 'synology' &&
+            entry.decision &&
+            entry.decision !== 'skip' &&
+            !(entry.assetId in simPending),
+        );
+        revertSideEffectsForUndoneEntry(entry, wasAlreadyCloudSynced);
+        if (entry.prevPending) {
+          simPending[entry.assetId] = entry.prevPending;
+        } else {
+          delete simPending[entry.assetId];
+        }
+        dispatchDeck({ type: 'UNDO' });
+      }
+    }
+
+    if (batch.prevFalsePositiveIds) {
+      applyFalsePositiveSetUpdate(new Set(batch.prevFalsePositiveIds));
+    }
+    logActionEvent('cull.quality.undo_batch', `撤销疑点处理：${batch.label}`, {
+      meta: { historySteps: stepsToUndo, hasFpSnapshot: Boolean(batch.prevFalsePositiveIds) },
+    });
+  }, [
+    applyFalsePositiveSetUpdate,
+    dispatchDeck,
+    handleUndo,
+    revertSideEffectsForUndoneEntry,
+    syncQualityUndoMeta,
+  ]);
+
   const handleOpenQualityScanSheet = useCallback(() => {
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
     refreshQualityIndexSnapshot();
-    const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
-    void loadQualityScanCheckpoint(activeScopeKey).then((cp) => {
+    const scopeKey = resolveQualityScopeKey(qualityScanRangeModeRef.current);
+    void loadQualityScanCheckpoint(scopeKey).then((cp) => {
       setQualityCheckpointOffset(cp && cp.offset > 0 ? cp.offset : null);
     });
     setSuspectTriageOpen(false);
     setCompareReviewState((prev) => (prev.open ? { ...prev, open: false } : prev));
     setQualityScanSheetOpen(true);
-  }, [refreshQualityIndexSnapshot]);
+  }, [refreshQualityIndexSnapshot, resolveQualityScopeKey]);
+
+  const handleChangeQualityScanRangeMode = useCallback(
+    (nextMode: QualityScanRangeMode) => {
+      if (qualityScanRunnerRef.current?.getProgress().status === 'running') return;
+      qualityMetadataFetchCancelRef.current?.();
+      qualityMetadataFetchCancelRef.current = null;
+      qualityScanRunnerRef.current?.cancel();
+      qualityScanRunnerRef.current = null;
+
+      qualityScanRangeModeRef.current = nextMode;
+      setQualityScanRangeMode(nextMode);
+      setQualityScannedRange(null);
+
+      const nextTarget = resolveScanTargetWindow({
+        rangeMode: nextMode,
+        windowStartOffset: windowStartOffsetRef.current,
+        windowCount: allAssetsRef.current.length,
+        deckCurrentIndex: ownedDeckRef.current.deck.currentIndex,
+        albumTotalCount: qualityAlbumTotalCount,
+      });
+      setQualityScanProgress(createIdleQualityScanProgress(nextTarget.targetCount));
+      const nextScopeKey = resolveQualityScopeKey(nextMode);
+      void loadQualityScanCheckpoint(nextScopeKey).then((cp) => {
+        setQualityCheckpointOffset(cp && cp.offset > 0 ? cp.offset : null);
+      });
+    },
+    [qualityAlbumTotalCount, resolveQualityScopeKey],
+  );
+
+  const fetchQualityScopeAssets = useCallback(
+    async (
+      rangeMode: QualityScanRangeMode,
+      isCancelled: () => boolean,
+    ): Promise<{
+      scanAssets: CullAsset[];
+      startGlobalNumber: number;
+      endGlobalNumber: number;
+    } | null> => {
+      const currentWindowStart = windowStartOffsetRef.current;
+      const windowAssets = allAssetsRef.current;
+      const targetWindow = resolveScanTargetWindow({
+        rangeMode,
+        windowStartOffset: currentWindowStart,
+        windowCount: windowAssets.length,
+        deckCurrentIndex: ownedDeckRef.current.deck.currentIndex,
+        albumTotalCount: qualityAlbumTotalCount,
+      });
+
+      const localSliceStart = targetWindow.startOffset - currentWindowStart;
+      if (
+        sourceRef.current === 'demo' ||
+        !targetWindow.isExtendedFetch ||
+        (localSliceStart >= 0 &&
+          targetWindow.targetCount > 0 &&
+          localSliceStart + targetWindow.targetCount <= windowAssets.length)
+      ) {
+        const sliced =
+          localSliceStart >= 0 && rangeMode !== 'window'
+            ? windowAssets.slice(localSliceStart, localSliceStart + targetWindow.targetCount)
+            : windowAssets;
+        const startNum = targetWindow.startOffset + 1;
+        const endNum =
+          sliced.length > 0 ? startNum + sliced.length - 1 : targetWindow.startOffset;
+        return {
+          scanAssets: sliced,
+          startGlobalNumber: startNum,
+          endGlobalNumber: endNum,
+        };
+      }
+
+      const windowById = new Map<string, CullAsset>();
+      const windowGlobalById: Record<string, number> = {};
+      for (let i = 0; i < windowAssets.length; i += 1) {
+        windowById.set(windowAssets[i].id, windowAssets[i]);
+        windowGlobalById[windowAssets[i].id] = currentWindowStart + i + 1;
+      }
+
+      const collected: CullAsset[] = [];
+      const seenIds = new Set<string>();
+      const extendedById: Record<string, CullAsset> = {};
+      const extendedGlobalNumbers: Record<string, number> = {};
+
+      let fetchOffset = targetWindow.startOffset;
+      let canFetchMore = true;
+
+      if (localSliceStart >= 0) {
+        const prefix = windowAssets.slice(localSliceStart);
+        for (const item of prefix) {
+          if (seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          collected.push(item);
+          if (rangeMode !== 'album_all' && collected.length >= targetWindow.targetCount) {
+            break;
+          }
+        }
+        fetchOffset = Math.max(nextPageOffsetRef.current, currentWindowStart + windowAssets.length);
+        canFetchMore = hasMoreAssetsRef.current;
+      }
+
+      const runEpoch = requestEpochRef.current;
+      const effectiveSource = sourceRef.current;
+      const presetNow = activePresetRef.current;
+      const effectiveNasCfg = nasCfgRef.current;
+
+      while (
+        canFetchMore &&
+        !isCancelled() &&
+        runEpoch === requestEpochRef.current &&
+        (rangeMode === 'album_all' || collected.length < targetWindow.targetCount)
+      ) {
+        let incoming: CullAsset[] = [];
+        let pageNextOffset = fetchOffset;
+        let pageHasMore = false;
+
+        if (effectiveSource === 'local') {
+          const page = await fetchLocalAssetsPage({
+            offset: fetchOffset,
+            limit: LOCAL_PAGE_SIZE,
+            ascending: sortOrderRef.current === 'oldest',
+          });
+          incoming = page.assets;
+          pageNextOffset = page.nextOffset;
+          pageHasMore = page.hasMore;
+        } else if (effectiveSource === 'synology') {
+          const fetcher = executeNasPageFetchWithRecoveryRef.current;
+          if (!fetcher || !effectiveNasCfg.host || !fotoSid) break;
+          const effectiveSpace = presetNow?.space ?? nasSpace;
+          const effectiveBrowseMode: NasBrowseMode = presetNow ? 'folder' : nasBrowseMode;
+          const effectiveFolderPath =
+            presetNow?.folderPath ??
+            (effectiveBrowseMode === 'folder' ? nasSelectedFolder?.path ?? '' : '');
+          const page = await fetcher(effectiveNasCfg, fotoSid, {
+            space: effectiveSpace,
+            browseMode: effectiveBrowseMode,
+            folderPath: effectiveFolderPath || undefined,
+            folderId:
+              !presetNow && effectiveBrowseMode === 'folder'
+                ? nasSelectedFolder?.id
+                : undefined,
+            albumId: effectiveBrowseMode === 'album' ? nasSelectedAlbum?.id : undefined,
+            albumName: effectiveBrowseMode === 'album' ? nasSelectedAlbum?.name : undefined,
+            albumPassphrase:
+              effectiveBrowseMode === 'album' ? nasSelectedAlbum?.passphrase : undefined,
+            sortOrder: sortOrderRef.current,
+            offset: fetchOffset,
+            limit: NAS_PAGE_SIZE,
+            enableStemGrouping: presetNow?.enableStemGrouping ?? true,
+            ratingValues:
+              effectiveBrowseMode === 'album'
+                ? undefined
+                : nasRatingFilterRef.current === 'one_star'
+                  ? [1]
+                  : nasRatingFilterRef.current === 'unrated'
+                    ? [0]
+                    : undefined,
+          });
+          incoming = page.assets;
+          pageNextOffset = page.nextOffset;
+          pageHasMore = page.hasMore;
+        } else {
+          break;
+        }
+
+        if (isCancelled() || runEpoch !== requestEpochRef.current) return null;
+
+        for (let k = 0; k < incoming.length; k += 1) {
+          const rawItem = incoming[k];
+          if (seenIds.has(rawItem.id)) continue;
+          seenIds.add(rawItem.id);
+          const resolvedItem = windowById.get(rawItem.id) ?? rawItem;
+          if (!windowById.has(rawItem.id)) {
+            extendedById[rawItem.id] = rawItem;
+            extendedGlobalNumbers[rawItem.id] = fetchOffset + k + 1;
+          }
+          collected.push(resolvedItem);
+          if (rangeMode !== 'album_all' && collected.length >= targetWindow.targetCount) {
+            break;
+          }
+        }
+
+        if (!pageHasMore || incoming.length === 0 || pageNextOffset <= fetchOffset) {
+          canFetchMore = false;
+        } else {
+          fetchOffset = pageNextOffset;
+        }
+      }
+
+      if (isCancelled() || runEpoch !== requestEpochRef.current) return null;
+
+      if (Object.keys(extendedById).length > 0) {
+        setQualityExtendedAssetsById((prev) => ({ ...prev, ...extendedById }));
+      }
+      if (Object.keys(extendedGlobalNumbers).length > 0) {
+        setQualityExtendedGlobalNumberById((prev) => ({ ...prev, ...extendedGlobalNumbers }));
+      }
+
+      const firstId = collected[0]?.id;
+      const lastId = collected[collected.length - 1]?.id;
+      const startNum =
+        (firstId ? extendedGlobalNumbers[firstId] ?? windowGlobalById[firstId] : undefined) ??
+        targetWindow.startOffset + 1;
+      const endNum =
+        (lastId ? extendedGlobalNumbers[lastId] ?? windowGlobalById[lastId] : undefined) ??
+        (collected.length > 0 ? startNum + collected.length - 1 : targetWindow.startOffset);
+
+      return {
+        scanAssets: collected,
+        startGlobalNumber: startNum,
+        endGlobalNumber: endNum,
+      };
+    },
+    [
+      fotoSid,
+      nasBrowseMode,
+      nasSelectedAlbum?.id,
+      nasSelectedAlbum?.name,
+      nasSelectedAlbum?.passphrase,
+      nasSelectedFolder?.id,
+      nasSelectedFolder?.path,
+      nasSpace,
+      qualityAlbumTotalCount,
+    ],
+  );
 
   const handleStartQualityScan = useCallback(
     (startOffsetOverride?: number) => {
       if (qualityScanRunnerRef.current?.getProgress().status === 'running') return;
-      const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
+      if (qualityMetadataFetchCancelRef.current) return;
+
+      const activeRangeMode = qualityScanRangeModeRef.current;
+      const scopeKey = resolveQualityScopeKey(activeRangeMode);
       const startOffset =
         typeof startOffsetOverride === 'number' && startOffsetOverride > 0
           ? startOffsetOverride
           : 0;
-      const runner = createQualityScanRunner({
-        scopeKey: activeScopeKey,
-        assets: allAssets,
-        source: sourceRef.current,
-        engine: qualityEngineMode,
-        nimaModelReady,
-        batchSize: qualityScanBatchSize,
-        keepPreviewCached: qualityKeepPreviewCached,
-        nasCfg: sourceRef.current === 'synology' ? nasCfgRef.current : null,
-        startOffset,
-        getFaceResult: (asset) => faceDetectionMap[asset.id],
-        shouldYieldToCurrentCard: () =>
-          Boolean(
-            deckState.assets[deckState.currentIndex]?.id &&
-              scheduledFaceAssetIdRef.current === deckState.assets[deckState.currentIndex]?.id,
-          ),
-        onProgress: (progress) => {
-          setQualityScanProgress(progress);
-          if (progress.status === 'paused') {
-            setQualityCheckpointOffset(progress.currentOffset > 0 ? progress.currentOffset : null);
-          } else if (progress.status === 'completed') {
-            setQualityCheckpointOffset(null);
-          }
-        },
-        onBatchResults: () => {
+
+      let cancelled = false;
+      qualityMetadataFetchCancelRef.current = () => {
+        cancelled = true;
+      };
+
+      const plannedCount = qualityPlannedWindow.targetCount;
+      setQualityScanProgress({
+        ...createIdleQualityScanProgress(plannedCount, 0, startOffset),
+        status: 'running',
+        totalCount: plannedCount,
+      });
+
+      void (async () => {
+        try {
+          const fetched = await fetchQualityScopeAssets(activeRangeMode, () => cancelled);
+          qualityMetadataFetchCancelRef.current = null;
+          if (!fetched || cancelled) return;
+
+          const { scanAssets, startGlobalNumber, endGlobalNumber } = fetched;
+          const runner = createQualityScanRunner({
+            scopeKey,
+            assets: scanAssets,
+            source: sourceRef.current,
+            engine: qualityEngineMode,
+            nimaModelReady,
+            batchSize: qualityScanBatchSize,
+            keepPreviewCached: qualityKeepPreviewCached,
+            nasCfg: sourceRef.current === 'synology' ? nasCfgRef.current : null,
+            startOffset,
+            getFaceResult: (asset) => faceDetectionMap[asset.id],
+            shouldYieldToCurrentCard: () =>
+              Boolean(
+                deckState.assets[deckState.currentIndex]?.id &&
+                  scheduledFaceAssetIdRef.current ===
+                    deckState.assets[deckState.currentIndex]?.id,
+              ),
+            onProgress: (progress) => {
+              setQualityScanProgress(progress);
+              if (progress.status === 'paused') {
+                setQualityCheckpointOffset(
+                  progress.currentOffset > 0 ? progress.currentOffset : null,
+                );
+                if (progress.scannedCount > 0) {
+                  setQualityScannedRange({
+                    startGlobalNumber,
+                    endGlobalNumber,
+                    count: scanAssets.length,
+                  });
+                }
+              } else if (progress.status === 'completed') {
+                setQualityCheckpointOffset(null);
+                setQualityScannedRange({
+                  startGlobalNumber,
+                  endGlobalNumber,
+                  count: scanAssets.length,
+                });
+              }
+            },
+            onBatchResults: () => {
+              refreshQualityIndexSnapshot();
+            },
+          });
+          qualityScanRunnerRef.current = runner;
+          await (startOffset > 0 ? runner.resume() : runner.start());
           refreshQualityIndexSnapshot();
-        },
-      });
-      qualityScanRunnerRef.current = runner;
-      void (startOffset > 0 ? runner.resume() : runner.start()).then(() => {
-        refreshQualityIndexSnapshot();
-      });
+        } catch (err) {
+          qualityMetadataFetchCancelRef.current = null;
+          if (!cancelled) {
+            setQualityScanProgress({
+              ...createIdleQualityScanProgress(plannedCount, 0, startOffset),
+              status: 'error',
+              errorMessage: err instanceof Error ? err.message : '拉取扫描范围失败',
+            });
+          }
+        }
+      })();
     },
     [
-      allAssets,
       deckState.assets,
       deckState.currentIndex,
       faceDetectionMap,
+      fetchQualityScopeAssets,
       nimaModelReady,
       qualityEngineMode,
       qualityKeepPreviewCached,
+      qualityPlannedWindow.targetCount,
       qualityScanBatchSize,
       refreshQualityIndexSnapshot,
+      resolveQualityScopeKey,
     ],
   );
 
   const handlePauseQualityScan = useCallback(() => {
+    if (qualityMetadataFetchCancelRef.current) {
+      qualityMetadataFetchCancelRef.current();
+      qualityMetadataFetchCancelRef.current = null;
+      setQualityScanProgress((prev) => ({ ...prev, status: 'paused' }));
+      return;
+    }
     qualityScanRunnerRef.current?.pause();
   }, []);
 
@@ -2130,13 +2773,16 @@ export default function PhotoCullScreen() {
   }, [handleStartQualityScan, qualityCheckpointOffset, refreshQualityIndexSnapshot]);
 
   const handleResetQualityCheckpoint = useCallback(() => {
+    qualityMetadataFetchCancelRef.current?.();
+    qualityMetadataFetchCancelRef.current = null;
     qualityScanRunnerRef.current?.cancel();
     qualityScanRunnerRef.current = null;
-    const activeScopeKey = ownedDeckRef.current.scopeKey || `${sourceRef.current}:default`;
-    void clearQualityScanCheckpoint(activeScopeKey);
+    const scopeKey = resolveQualityScopeKey(qualityScanRangeModeRef.current);
+    void clearQualityScanCheckpoint(scopeKey);
     setQualityCheckpointOffset(null);
-    setQualityScanProgress(createIdleQualityScanProgress(allAssets.length));
-  }, [allAssets.length]);
+    setQualityScannedRange(null);
+    setQualityScanProgress(createIdleQualityScanProgress(qualityPlannedWindow.targetCount));
+  }, [qualityPlannedWindow.targetCount, resolveQualityScopeKey]);
 
   const handleOpenSuspectTriage = useCallback(() => {
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
@@ -2158,20 +2804,12 @@ export default function PhotoCullScreen() {
 
   const handleToggleQualityFalsePositive = useCallback(
     (assetId: string, flagged: boolean) => {
-      if (assetId.startsWith('demo-')) {
-        setQualityFalsePositiveIds((prev) => {
-          const next = new Set(prev);
-          if (flagged) next.add(assetId);
-          else next.delete(assetId);
-          return next;
-        });
-        return;
-      }
-      void markQualityFalsePositive(assetId, flagged).then((nextSet) => {
-        setQualityFalsePositiveIds(nextSet);
-      });
+      const nextSet = new Set(qualityFalsePositiveIdsRef.current);
+      if (flagged) nextSet.add(assetId);
+      else nextSet.delete(assetId);
+      applyFalsePositiveSetUpdate(nextSet);
     },
-    [],
+    [applyFalsePositiveSetUpdate],
   );
 
   const buildRetagEntry = useCallback(
@@ -2187,28 +2825,116 @@ export default function PhotoCullScreen() {
     [],
   );
 
+  const handleDismissSuspectFromCompare = useCallback(
+    (asset: CullAsset) => {
+      const curDeck = ownedDeckRef.current.deck;
+      const prevFalsePositiveIds = new Set(qualityFalsePositiveIdsRef.current);
+      const mark = resolveCurrentAssetMark({
+        asset,
+        pending: curDeck.pendingMutations[asset.id] ?? null,
+        reviewedDecision: curDeck.reviewedIds[asset.id],
+      });
+      const isCurrentlyDismissed = prevFalsePositiveIds.has(asset.id) && !mark.isRejected;
+
+      const nextSet = new Set(prevFalsePositiveIds);
+      if (isCurrentlyDismissed) {
+        nextSet.delete(asset.id);
+        applyFalsePositiveSetUpdate(nextSet);
+        pushQualityUndoBatch({
+          label: '撤销恢复',
+          historySteps: 0,
+          prevFalsePositiveIds,
+        });
+        logActionEvent('cull.quality.restore_suspect', '恢复已排除疑点为待确认');
+        return;
+      }
+
+      nextSet.add(asset.id);
+      applyFalsePositiveSetUpdate(nextSet);
+      let historySteps = 0;
+      if (mark.isRejected) {
+        handleRetagAsset(
+          buildRetagEntry(asset),
+          sourceRef.current === 'synology'
+            ? { kind: 'nas_star', starRating: 0 }
+            : { kind: 'local_decision', decision: 'unreviewed' },
+        );
+        historySteps = 1;
+      }
+      pushQualityUndoBatch({
+        label: '撤销排除',
+        historySteps,
+        prevFalsePositiveIds,
+      });
+      logActionEvent('cull.quality.dismiss_suspect', '排除疑点并保持原有星标不变', {
+        meta: { revertedReject: historySteps > 0 },
+      });
+    },
+    [
+      applyFalsePositiveSetUpdate,
+      buildRetagEntry,
+      handleRetagAsset,
+      pushQualityUndoBatch,
+    ],
+  );
+
   const handleRetagAssetFromCompare = useCallback(
     (asset: CullAsset, target: RetagTarget) => {
+      const prevFalsePositiveIds = new Set(qualityFalsePositiveIdsRef.current);
+      const isRejectTarget =
+        target.kind === 'nas_star'
+          ? target.starRating === 1
+          : target.decision === 'trash';
+      if (isRejectTarget && prevFalsePositiveIds.has(asset.id)) {
+        const nextSet = new Set(prevFalsePositiveIds);
+        nextSet.delete(asset.id);
+        applyFalsePositiveSetUpdate(nextSet);
+      }
       handleRetagAsset(buildRetagEntry(asset), target);
+      pushQualityUndoBatch({
+        label: isRejectTarget ? '撤销淘汰' : '撤销改标',
+        historySteps: 1,
+        prevFalsePositiveIds,
+      });
     },
-    [buildRetagEntry, handleRetagAsset],
+    [
+      applyFalsePositiveSetUpdate,
+      buildRetagEntry,
+      handleRetagAsset,
+      pushQualityUndoBatch,
+    ],
   );
 
   const handleBatchRejectSuspects = useCallback(
     (assetIds: string[]) => {
       if (assetIds.length === 0) return;
+      const prevFalsePositiveIds = new Set(qualityFalsePositiveIdsRef.current);
+      const nextSet = new Set(prevFalsePositiveIds);
+      let fpChanged = false;
+      for (const id of assetIds) {
+        if (nextSet.delete(id)) fpChanged = true;
+      }
+      if (fpChanged) {
+        applyFalsePositiveSetUpdate(nextSet);
+      }
+
       const target: RetagTarget =
         sourceRef.current === 'synology'
           ? { kind: 'nas_star', starRating: 1 }
           : { kind: 'local_decision', decision: 'trash' };
       let count = 0;
       for (const id of assetIds) {
-        const asset = allAssets.find((a) => a.id === id);
+        const asset = qualityAssetsByIdMap.get(id);
         if (!asset) continue;
         handleRetagAsset(buildRetagEntry(asset), target);
         count += 1;
       }
       if (count > 0) {
+        pushQualityUndoBatch({
+          label: count > 1 ? `撤销本批 (${count})` : '撤销淘汰',
+          historySteps: count,
+          prevFalsePositiveIds,
+        });
         logActionEvent(
           'cull.quality.batch_reject',
           `智能初筛批量淘汰 ${count} 张疑点照片`,
@@ -2216,31 +2942,76 @@ export default function PhotoCullScreen() {
         );
       }
     },
-    [allAssets, buildRetagEntry, handleRetagAsset],
+    [
+      applyFalsePositiveSetUpdate,
+      buildRetagEntry,
+      handleRetagAsset,
+      pushQualityUndoBatch,
+      qualityAssetsByIdMap,
+    ],
   );
 
   const handleBatchRejectBurstOthersFromCompare = useCallback(
     (keepAssetId: string, rejectAssetIds: string[]) => {
       const nasNow = sourceRef.current === 'synology';
-      const keepAsset = allAssets.find((a) => a.id === keepAssetId);
-      if (keepAsset) {
+      const curDeck = ownedDeckRef.current.deck;
+      const prevFalsePositiveIds = new Set(qualityFalsePositiveIdsRef.current);
+      const plan = planSafeBurstKeepBest({
+        bestAssetId: keepAssetId,
+        rankedAssetIds: [keepAssetId, ...rejectAssetIds],
+        assetsById: qualityAssetsByIdMap,
+        isNasMode: nasNow,
+        falsePositiveIds: prevFalsePositiveIds,
+        pendingMutations: curDeck.pendingMutations,
+        reviewedIds: curDeck.reviewedIds,
+      });
+
+      const nextSet = new Set(prevFalsePositiveIds);
+      let fpChanged = false;
+      for (const id of plan.rejectAssetIds) {
+        if (nextSet.delete(id)) fpChanged = true;
+      }
+      if (fpChanged) {
+        applyFalsePositiveSetUpdate(nextSet);
+      }
+
+      let historySteps = 0;
+      const keepAsset = qualityAssetsByIdMap.get(plan.keepAssetId);
+      if (keepAsset && plan.shouldWriteKeepMark) {
         handleRetagAsset(
           buildRetagEntry(keepAsset),
           nasNow
             ? { kind: 'nas_star', starRating: 3 }
             : { kind: 'local_decision', decision: 'keep' },
         );
+        historySteps += 1;
       }
+
       const rejectTarget: RetagTarget = nasNow
         ? { kind: 'nas_star', starRating: 1 }
         : { kind: 'local_decision', decision: 'trash' };
-      for (const id of rejectAssetIds) {
-        const targetAsset = allAssets.find((a) => a.id === id);
+      for (const id of plan.rejectAssetIds) {
+        const targetAsset = qualityAssetsByIdMap.get(id);
         if (!targetAsset) continue;
         handleRetagAsset(buildRetagEntry(targetAsset), rejectTarget);
+        historySteps += 1;
+      }
+
+      if (historySteps > 0) {
+        pushQualityUndoBatch({
+          label: `撤销连拍 (${historySteps})`,
+          historySteps,
+          prevFalsePositiveIds,
+        });
       }
     },
-    [allAssets, buildRetagEntry, handleRetagAsset],
+    [
+      applyFalsePositiveSetUpdate,
+      buildRetagEntry,
+      handleRetagAsset,
+      pushQualityUndoBatch,
+      qualityAssetsByIdMap,
+    ],
   );
   const [faceInspectState, setFaceInspectState] = useState<{ active: boolean; faceIndex: number }>({
     active: false,
@@ -3263,6 +4034,19 @@ export default function PhotoCullScreen() {
       faceQueueRef.current?.clear();
       inFlightThumbKeysRef.current.clear();
       prefetchControllerRef.current?.reset();
+      qualityMetadataFetchCancelRef.current?.();
+      qualityMetadataFetchCancelRef.current = null;
+      qualityScanRunnerRef.current?.cancel();
+      qualityScanRunnerRef.current = null;
+      qualityScanRangeModeRef.current = 'window';
+      setQualityScanRangeMode('window');
+      setQualityExtendedAssetsById({});
+      setQualityExtendedGlobalNumberById({});
+      setQualityScannedRange(null);
+      setQualityCheckpointOffset(null);
+      setQualityScanProgress(createIdleQualityScanProgress(0));
+      qualityUndoBatchesRef.current = [];
+      syncQualityUndoMeta();
       clearManualZoomAnchor();
       lastEvaluatedManualAssetIdRef.current = null;
       rebuildDeckForSource(
@@ -3276,7 +4060,7 @@ export default function PhotoCullScreen() {
         scopeOverrides,
       );
     },
-    [clearManualZoomAnchor, rebuildDeckForSource, sortOrder],
+    [clearManualZoomAnchor, rebuildDeckForSource, sortOrder, syncQualityUndoMeta],
   );
   clearCandidatePoolRef.current = clearCandidatePool;
 
@@ -3336,6 +4120,7 @@ export default function PhotoCullScreen() {
     },
     [enterNasOtpStep],
   );
+  executeNasPageFetchWithRecoveryRef.current = executeNasPageFetchWithRecovery;
 
   const refreshSource = useCallback(
     async (
@@ -5493,7 +6278,7 @@ export default function PhotoCullScreen() {
             reviewedDecision: predicted.reviewedIds[curNext.id],
             isSessionSkipped: predicted.sessionSkippedIds.includes(curNext.id),
             filterMode: activeFilter,
-            suspectAssetIds: suspectAssetIdsRef.current,
+            suspectAssetIds: pendingSuspectAssetIdsRef.current,
           });
         if (!nextMatches) {
           const nextIdx = findNextFilteredIndex({
@@ -5504,7 +6289,7 @@ export default function PhotoCullScreen() {
             pendingMutations: predicted.pendingMutations,
             reviewedIds: predicted.reviewedIds,
             sessionSkippedIds: predicted.sessionSkippedIds,
-            suspectAssetIds: suspectAssetIdsRef.current,
+            suspectAssetIds: pendingSuspectAssetIdsRef.current,
             wrap: false,
           });
           if (nextIdx >= 0) {
@@ -5560,7 +6345,7 @@ export default function PhotoCullScreen() {
         reviewedDecision: curDeck.reviewedIds[curAsset.id],
         isSessionSkipped: curDeck.sessionSkippedIds.includes(curAsset.id),
         filterMode: nextFilter,
-        suspectAssetIds: suspectAssetIdsRef.current,
+        suspectAssetIds: pendingSuspectAssetIdsRef.current,
       });
     if (curMatches) {
       showBoundaryNotice(
@@ -5577,7 +6362,7 @@ export default function PhotoCullScreen() {
       pendingMutations: curDeck.pendingMutations,
       reviewedIds: curDeck.reviewedIds,
       sessionSkippedIds: curDeck.sessionSkippedIds,
-      suspectAssetIds: suspectAssetIdsRef.current,
+      suspectAssetIds: pendingSuspectAssetIdsRef.current,
       wrap: true,
     });
     if (nextIdx >= 0) {
@@ -5616,7 +6401,7 @@ export default function PhotoCullScreen() {
           pendingMutations: curDeck.pendingMutations,
           reviewedIds: curDeck.reviewedIds,
           sessionSkippedIds: curDeck.sessionSkippedIds,
-          suspectAssetIds: suspectAssetIdsRef.current,
+          suspectAssetIds: pendingSuspectAssetIdsRef.current,
           wrap: false,
         });
         if (nextIdx >= 0) {
@@ -8821,23 +9606,26 @@ export default function PhotoCullScreen() {
     />
   );
 
-  // 智能初筛 Q4+Q5 弹窗组（单原生 Modal 互斥切换，零嵌套 Modal）
+  // 智能初筛 Q4–Q7 弹窗组（单原生 Modal 互斥切换，零嵌套 Modal）
   const suspectModalsElement = (
     <>
       <SuspectTriageModal
         visible={suspectTriageOpen}
         isNasMode={isNasMode}
         engineMode={qualityEngineMode}
-        assets={allAssets}
+        assets={qualityCombinedAssets}
         assessmentsById={qualityAssessmentsById}
         falsePositiveIds={qualityFalsePositiveIds}
         pendingMutations={deckState.pendingMutations}
         reviewedIds={deckState.reviewedIds}
-        undoCount={undoCount}
+        undoCount={qualityUndoStackMeta.count}
+        undoLabel={qualityUndoStackMeta.topLabel}
+        scopeSummaryText={qualityScopeSummary.shortRangeLabel}
+        globalNumberById={qualityGlobalNumberById}
         mapAssetUri={mapAssetUri}
         onBatchReject={handleBatchRejectSuspects}
         onOpenCompare={handleOpenCompareReview}
-        onUndo={handleUndo}
+        onUndo={handleQualityUndo}
         onOpenScanSheet={handleOpenQualityScanSheet}
         onClose={() => setSuspectTriageOpen(false)}
       />
@@ -8847,19 +9635,23 @@ export default function PhotoCullScreen() {
         engineMode={qualityEngineMode}
         suspectAssetId={compareReviewState.suspectAssetId}
         orderedSuspectIds={compareReviewState.orderedSuspectIds}
-        allAssets={allAssets}
+        allAssets={qualityCombinedAssets}
         qualityIndex={effectiveQualityIndex}
         faceIndex={faceDetectionMap}
         assessmentsById={qualityAssessmentsById}
         falsePositiveIds={qualityFalsePositiveIds}
         pendingMutations={deckState.pendingMutations}
         reviewedIds={deckState.reviewedIds}
-        undoCount={undoCount}
+        undoCount={qualityUndoStackMeta.count}
+        undoLabel={qualityUndoStackMeta.topLabel}
+        scopeSummaryText={qualityScopeSummary.shortRangeLabel}
+        globalNumberById={qualityGlobalNumberById}
         mapAssetUri={mapAssetUri}
         onRetagAsset={handleRetagAssetFromCompare}
         onBatchRejectBurstOthers={handleBatchRejectBurstOthersFromCompare}
+        onDismissSuspect={handleDismissSuspectFromCompare}
         onToggleFalsePositive={handleToggleQualityFalsePositive}
-        onUndo={handleUndo}
+        onUndo={handleQualityUndo}
         onSelectSuspect={(assetId) =>
           setCompareReviewState((prev) => ({
             ...prev,
@@ -8876,18 +9668,34 @@ export default function PhotoCullScreen() {
         visible={qualityScanSheetOpen}
         onClose={() => setQualityScanSheetOpen(false)}
         source={source}
-        totalCount={allAssets.length}
+        totalCount={
+          qualityScanRangeMode === 'window'
+            ? allAssets.length
+            : qualityPlannedWindow.targetCount
+        }
+        knownTotalCount={qualityAlbumTotalCount}
+        hasMoreAssets={hasMoreAssets}
         scannedCount={Object.keys(effectiveQualityIndex).filter((id) =>
-          allAssets.some((a) => a.id === id),
+          (qualityScanRangeMode === 'window' ? allAssets : qualityCombinedAssets).some(
+            (a) => a.id === id,
+          ),
         ).length}
         checkpointOffset={qualityCheckpointOffset}
-        suspectCount={suspectAssetIds.size}
+        suspectCount={normalizedSuspectEntries.length}
+        pendingSuspectCount={pendingSuspectAssetIds.size}
+        scanRangeMode={qualityScanRangeMode}
+        onChangeScanRangeMode={handleChangeQualityScanRangeMode}
+        scopeSummary={qualityScopeSummary}
         engine={qualityEngineMode}
         onChangeEngine={(nextEngine) => {
           setQualityEngineMode(nextEngine);
           void saveQualityEnginePref(nextEngine);
         }}
         nimaModelReady={nimaModelReady}
+        onOpenModelSettings={() => {
+          setQualityScanSheetOpen(false);
+          router.push('/settings/cull' as Href);
+        }}
         batchSize={qualityScanBatchSize}
         onChangeBatchSize={setQualityScanBatchSize}
         keepPreviewCached={qualityKeepPreviewCached}
@@ -8987,11 +9795,12 @@ export default function PhotoCullScreen() {
           reviewedDecision: deckState.reviewedIds[currentAsset.id],
           isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
           filterMode: deckQuickFilter,
-          suspectAssetIds,
+          suspectAssetIds: pendingSuspectAssetIds,
         }));
-    const currentSuspectAssessment = currentAsset
-      ? qualityAssessmentsById[currentAsset.id]
-      : undefined;
+    const currentSuspectAssessment =
+      currentAsset && pendingSuspectAssetIds.has(currentAsset.id)
+        ? qualityAssessmentsById[currentAsset.id]
+        : undefined;
     const currentSuspectReasons = currentSuspectAssessment?.reasons ?? [];
     const currentSuspectBadgeText =
       currentSuspectReasons.length > 0
@@ -9089,7 +9898,7 @@ export default function PhotoCullScreen() {
       </Pressable>
     );
 
-    const suspectCount = suspectAssetIds.size;
+    const suspectCount = pendingSuspectAssetIds.size;
     const renderQualitySuspectPill = () => (
       <Pressable
         onPress={suspectCount > 0 ? handleOpenSuspectTriage : handleOpenQualityScanSheet}
@@ -9124,7 +9933,9 @@ export default function PhotoCullScreen() {
       currentSuspectBadgeText && currentAsset && deckDisplay.showCardBadges ? (
         <Pressable
           onPress={() => {
-            const ordered = Array.from(suspectAssetIds);
+            const ordered = normalizedSuspectEntries
+              .filter((entry) => entry.status === 'pending')
+              .map((entry) => entry.asset.id);
             handleOpenCompareReview(
               currentAsset.id,
               ordered.includes(currentAsset.id) ? ordered : [currentAsset.id, ...ordered],
