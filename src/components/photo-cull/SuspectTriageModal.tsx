@@ -1,10 +1,10 @@
 /**
  * 智能初筛 · 疑点总览弹窗（Q4）：
- * - 单原生 Modal 呈现，点击「需对比」条目时交由上层切换至 `CompareReviewStage`（零嵌套 Modal）。
- * - 顶部按原因分 Tab（全部 · 失焦 · 闭眼 · 连拍次选 · 曝光 · 低质量），实时展示计数。
- * - `compare` 模式下额外展示两引擎一致率（复用 `computeCompareAgreementRate`）与「两引擎一致 / 仅系统 / 仅 NIMA」分组切换。
- * - 高置信区采用 3 列缩略图网格默认全选，点缩略图可取消勾选；底部主按钮严格区分 NAS「全部标 1★」与本机「全部待删」，派发可撤销批量 `RETAG_ASSET`。
- * - 需对比区点击任意一张进入 `CompareReviewStage`，并从该张开始按当前过滤顺序向后走。
+ * - 单原生 Modal 呈现，轻点任意缩略图主体切换至 `CompareReviewStage`（零嵌套 Modal）。
+ * - 顶栏下方展示作用域范围与一级状态筛选条（待确认 / 已处理 / 全部），默认只看「待确认」。
+ * - 列表通过 `buildNormalizedSuspectEntries` 按统一拍摄时间升序排列（与胶片条、复核台同向）。
+ * - 高置信待确认项右上角提供独立 34×34 复选框热区用于批量淘汰；已保留（>=2★/keep/favorite）、已排除与已淘汰项严格不入勾选项。
+ * - 仅在作用域变更、全选/取消全选或批量提交后重置勾选状态，切 Tab 或从复核台返回不丢失勾选。
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -27,7 +27,6 @@ import {
   QualityHelpOverlay,
 } from '@/components/photo-cull/QualityHelpOverlay';
 import { AppTheme } from '@/constants/theme';
-import { resolveCurrentAssetMark } from '@/lib/photo-cull/cullEngine';
 import {
   computeCompareAgreementRate,
   getSuspectReasonLabel,
@@ -35,6 +34,11 @@ import {
   type QualityEngineMode,
   type SuspectReason,
 } from '@/lib/photo-cull/qualityScoring';
+import {
+  buildNormalizedSuspectEntries,
+  type NormalizedSuspectEntry,
+  type SuspectTriageStatusFilter,
+} from '@/lib/photo-cull/suspectQueueModel';
 import type { CullAsset, CullDecision, PendingMutation } from '@/lib/photo-cull/types';
 import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 
@@ -48,6 +52,9 @@ export interface SuspectTriageModalProps {
   pendingMutations: Readonly<Record<string, PendingMutation>>;
   reviewedIds: Readonly<Record<string, CullDecision>>;
   undoCount: number;
+  scopeSummaryText?: string;
+  globalNumberById?: Readonly<Record<string, number>>;
+  undoLabel?: string;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   onBatchReject: (assetIds: string[]) => void;
   onOpenCompare: (assetId: string, orderedSuspectIds: string[]) => void;
@@ -82,6 +89,14 @@ const CONTENT_MAX_WIDTH = 760;
 
 function pickThumbUri(asset: CullAsset): string {
   return asset.thumbUri || asset.previewUri || asset.uri;
+}
+
+function formatCardHourMinute(createdAt: number): string {
+  if (!Number.isFinite(createdAt) || createdAt <= 0) return '--:--';
+  const date = new Date(createdAt);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
 }
 
 function formatShortScore(
@@ -119,15 +134,6 @@ function matchesCompareGroup(
   return assessment.systemIsSuspect === false && assessment.nimaIsSuspect === true;
 }
 
-interface SuspectItem {
-  asset: CullAsset;
-  assessment: QualityAssessment;
-  isFalsePositive: boolean;
-  isRejected: boolean;
-  isKept: boolean;
-  markLabel: string | null;
-}
-
 export function SuspectTriageModal({
   visible,
   isNasMode,
@@ -138,6 +144,9 @@ export function SuspectTriageModal({
   pendingMutations,
   reviewedIds,
   undoCount,
+  scopeSummaryText,
+  globalNumberById,
+  undoLabel,
   mapAssetUri,
   onBatchReject,
   onOpenCompare,
@@ -148,6 +157,7 @@ export function SuspectTriageModal({
   const insets = useSafeAreaInsets();
   const { width: vpW } = useWindowDimensions();
 
+  const [statusFilter, setStatusFilter] = useState<SuspectTriageStatusFilter>('pending');
   const [reasonTab, setReasonTab] = useState<ReasonTab>('all');
   const [compareGroupTab, setCompareGroupTab] = useState<CompareGroupTab>('all');
   const [deselectedIds, setDeselectedIds] = useState<Set<string>>(() => new Set());
@@ -159,10 +169,10 @@ export function SuspectTriageModal({
     }
   }, [visible]);
 
+  // 仅在扫描作用范围变更时清空取消勾选缓存，切 Tab 或从复核台返回时保留用户勾选
   useEffect(() => {
-    if (!visible) return;
     setDeselectedIds(new Set());
-  }, [visible, reasonTab, compareGroupTab]);
+  }, [scopeSummaryText]);
 
   const allEvaluated = useMemo(() => {
     const out: QualityAssessment[] = [];
@@ -178,125 +188,127 @@ export function SuspectTriageModal({
     [allEvaluated, engineMode],
   );
 
-  const allSuspectItems = useMemo<SuspectItem[]>(() => {
-    const list: SuspectItem[] = [];
-    for (const asset of assets) {
-      const assessment = assessmentsById[asset.id];
-      if (!assessment || assessment.reasons.length === 0 || !assessment.confidence) {
-        continue;
-      }
-      const mark = resolveCurrentAssetMark({
-        asset,
-        pending: pendingMutations[asset.id] ?? null,
-        reviewedDecision: reviewedIds[asset.id],
-      });
-      const isRejected = mark.isRejected;
-      const isKept =
-        mark.decision === 'keep' ||
-        mark.decision === 'favorite' ||
-        (isNasMode && typeof mark.starRating === 'number' && mark.starRating >= 2);
-      const markLabel = isRejected
-        ? isNasMode
-          ? '1★'
-          : '待删'
-        : isKept
-          ? isNasMode && mark.starRating
-            ? `${mark.starRating}★`
-            : '已留'
-          : null;
-      list.push({
-        asset,
-        assessment,
-        isFalsePositive: falsePositiveIds.has(asset.id),
-        isRejected,
-        isKept,
-        markLabel,
-      });
+  const allSuspectEntries = useMemo<NormalizedSuspectEntry[]>(
+    () =>
+      buildNormalizedSuspectEntries({
+        assets,
+        assessmentsById,
+        isNasMode,
+        falsePositiveIds,
+        pendingMutations,
+        reviewedIds,
+        globalNumberById,
+      }),
+    [
+      assets,
+      assessmentsById,
+      falsePositiveIds,
+      globalNumberById,
+      isNasMode,
+      pendingMutations,
+      reviewedIds,
+    ],
+  );
+
+  const statusCounts = useMemo(() => {
+    let pending = 0;
+    let handled = 0;
+    for (const entry of allSuspectEntries) {
+      if (entry.status === 'pending') pending += 1;
+      else handled += 1;
     }
-    return list;
-  }, [assets, assessmentsById, falsePositiveIds, isNasMode, pendingMutations, reviewedIds]);
+    return {
+      pending,
+      handled,
+      all: allSuspectEntries.length,
+    };
+  }, [allSuspectEntries]);
+
+  const statusFilteredEntries = useMemo(() => {
+    if (statusFilter === 'all') return allSuspectEntries;
+    if (statusFilter === 'pending') {
+      return allSuspectEntries.filter((entry) => entry.status === 'pending');
+    }
+    return allSuspectEntries.filter((entry) => entry.status !== 'pending');
+  }, [allSuspectEntries, statusFilter]);
 
   const reasonCounts = useMemo(() => {
     const counts: Record<ReasonTab, number> = {
-      all: allSuspectItems.length,
+      all: statusFilteredEntries.length,
       blur: 0,
       blink: 0,
       burst_inferior: 0,
       exposure: 0,
       low_quality: 0,
     };
-    for (const item of allSuspectItems) {
-      for (const reason of item.assessment.reasons) {
+    for (const entry of statusFilteredEntries) {
+      for (const reason of entry.assessment.reasons) {
         counts[reason] += 1;
       }
     }
     return counts;
-  }, [allSuspectItems]);
+  }, [statusFilteredEntries]);
 
   const compareGroupCounts = useMemo(() => {
     const byReason =
       reasonTab === 'all'
-        ? allSuspectItems
-        : allSuspectItems.filter((item) => item.assessment.reasons.includes(reasonTab));
+        ? statusFilteredEntries
+        : statusFilteredEntries.filter((entry) =>
+            entry.assessment.reasons.includes(reasonTab),
+          );
     const counts: Record<CompareGroupTab, number> = {
       all: byReason.length,
       agree: 0,
       system_only: 0,
       nima_only: 0,
     };
-    for (const item of byReason) {
-      if (item.assessment.enginesAgree === true) counts.agree += 1;
+    for (const entry of byReason) {
+      if (entry.assessment.enginesAgree === true) counts.agree += 1;
       else if (
-        item.assessment.systemIsSuspect === true &&
-        item.assessment.nimaIsSuspect === false
+        entry.assessment.systemIsSuspect === true &&
+        entry.assessment.nimaIsSuspect === false
       ) {
         counts.system_only += 1;
       } else if (
-        item.assessment.systemIsSuspect === false &&
-        item.assessment.nimaIsSuspect === true
+        entry.assessment.systemIsSuspect === false &&
+        entry.assessment.nimaIsSuspect === true
       ) {
         counts.nima_only += 1;
       }
     }
     return counts;
-  }, [allSuspectItems, reasonTab]);
+  }, [reasonTab, statusFilteredEntries]);
 
   const filteredItems = useMemo(() => {
-    return allSuspectItems.filter((item) => {
-      if (reasonTab !== 'all' && !item.assessment.reasons.includes(reasonTab)) {
+    return statusFilteredEntries.filter((entry) => {
+      if (reasonTab !== 'all' && !entry.assessment.reasons.includes(reasonTab)) {
         return false;
       }
-      if (engineMode === 'compare' && !matchesCompareGroup(item.assessment, compareGroupTab)) {
+      if (engineMode === 'compare' && !matchesCompareGroup(entry.assessment, compareGroupTab)) {
         return false;
       }
       return true;
     });
-  }, [allSuspectItems, compareGroupTab, engineMode, reasonTab]);
-
-  const highConfidenceItems = useMemo(
-    () => filteredItems.filter((item) => item.assessment.confidence === 'high'),
-    [filteredItems],
-  );
-
-  const compareConfidenceItems = useMemo(
-    () => filteredItems.filter((item) => item.assessment.confidence !== 'high'),
-    [filteredItems],
-  );
+  }, [compareGroupTab, engineMode, reasonTab, statusFilteredEntries]);
 
   const selectableHighItems = useMemo(
-    () => highConfidenceItems.filter((item) => !item.isRejected && !item.isFalsePositive),
-    [highConfidenceItems],
+    () =>
+      filteredItems.filter(
+        (entry) =>
+          entry.assessment.confidence === 'high' && entry.status === 'pending',
+      ),
+    [filteredItems],
   );
 
   const selectedHighIds = useMemo(() => {
     return selectableHighItems
-      .map((item) => item.asset.id)
+      .map((entry) => entry.asset.id)
       .filter((id) => !deselectedIds.has(id));
   }, [deselectedIds, selectableHighItems]);
 
   const orderedSuspectIds = useMemo(
-    () => [...compareConfidenceItems, ...highConfidenceItems].map((item) => item.asset.id),
-    [compareConfidenceItems, highConfidenceItems],
+    () => filteredItems.map((entry) => entry.asset.id),
+    [filteredItems],
   );
 
   const allHighSelected =
@@ -327,9 +339,21 @@ export function SuspectTriageModal({
       void Haptics.selectionAsync();
     }
     if (allHighSelected) {
-      setDeselectedIds(new Set(selectableHighItems.map((i) => i.asset.id)));
+      setDeselectedIds((prev) => {
+        const next = new Set(prev);
+        for (const item of selectableHighItems) {
+          next.add(item.asset.id);
+        }
+        return next;
+      });
     } else {
-      setDeselectedIds(new Set());
+      setDeselectedIds((prev) => {
+        const next = new Set(prev);
+        for (const item of selectableHighItems) {
+          next.delete(item.asset.id);
+        }
+        return next;
+      });
     }
   };
 
@@ -343,107 +367,143 @@ export function SuspectTriageModal({
   };
 
   const primaryBatchLabel = isNasMode
-    ? `全部标 1★${selectedHighIds.length > 0 ? `（${selectedHighIds.length}）` : ''}`
-    : `全部待删${selectedHighIds.length > 0 ? `（${selectedHighIds.length}）` : ''}`;
+    ? `将已勾选 ${selectedHighIds.length} 张标 1★`
+    : `将已勾选 ${selectedHighIds.length} 张移入待删`;
 
-  const renderGridCard = (item: SuspectItem, mode: 'high' | 'compare') => {
-    const mapped = mapAssetUri(item.asset);
+  const renderGridCard = (entry: NormalizedSuspectEntry) => {
+    const mapped = mapAssetUri(entry.asset);
     const thumbUri = pickThumbUri(mapped);
-    const canSelect = mode === 'high' && !item.isRejected && !item.isFalsePositive;
-    const isSelected = canSelect && !deselectedIds.has(item.asset.id);
-    const primaryReason = item.assessment.reasons[0];
-    const extraReasonCount = Math.max(0, item.assessment.reasons.length - 1);
-    const scoreText = formatShortScore(item.assessment, engineMode);
+    const isHighSelectable =
+      entry.assessment.confidence === 'high' && entry.status === 'pending';
+    const isSelected = isHighSelectable && !deselectedIds.has(entry.asset.id);
+    const primaryReason = entry.assessment.reasons[0];
+    const extraReasonCount = Math.max(0, entry.assessment.reasons.length - 1);
+    const scoreText = formatShortScore(entry.assessment, engineMode);
+    const hhmm = formatCardHourMinute(entry.asset.createdAt);
+    const posText =
+      entry.globalNumber !== null ? `#${entry.globalNumber} · ${hhmm}` : hhmm;
+    const isHandled = entry.status !== 'pending';
 
     return (
-      <Pressable
-        key={item.asset.id}
-        onPress={() => {
-          if (mode === 'high' && canSelect) {
-            handleToggleHighSelect(item.asset.id);
-          } else {
-            if (Platform.OS !== 'web') void Haptics.selectionAsync();
-            onOpenCompare(item.asset.id, orderedSuspectIds);
-          }
-        }}
-        onLongPress={() => {
-          if (Platform.OS !== 'web') void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          onOpenCompare(item.asset.id, orderedSuspectIds);
-        }}
-        accessibilityRole="button"
-        accessibilityLabel={`${item.asset.filename}，${item.assessment.summaryText}`}
-        style={({ pressed }) => [
+      <View
+        key={entry.asset.id}
+        style={[
           styles.gridCell,
           { width: cellSize, height: cellSize },
           isSelected && styles.gridCellSelected,
-          item.isRejected && styles.gridCellRejected,
-          pressed && { opacity: 0.82 },
+          entry.status === 'rejected' && styles.gridCellRejected,
+          entry.status === 'kept' && styles.gridCellKept,
+          entry.status === 'dismissed' && styles.gridCellDismissed,
         ]}
       >
-        <Image
-          source={{ uri: thumbUri }}
-          cachePolicy={resolveImageViewCachePolicy(thumbUri)}
-          contentFit="cover"
-          transition={120}
-          style={StyleSheet.absoluteFill}
-        />
+        {/* 卡片主体：轻点统一进入对比复核台 */}
+        <Pressable
+          onPress={() => {
+            if (Platform.OS !== 'web') void Haptics.selectionAsync();
+            onOpenCompare(entry.asset.id, orderedSuspectIds);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={`${entry.asset.filename}，${entry.assessment.summaryText}，轻点进入对比复核`}
+          style={({ pressed }) => [
+            StyleSheet.absoluteFill,
+            pressed && { opacity: 0.82 },
+          ]}
+        >
+          <Image
+            source={{ uri: thumbUri }}
+            cachePolicy={resolveImageViewCachePolicy(thumbUri)}
+            contentFit="cover"
+            transition={120}
+            style={StyleSheet.absoluteFill}
+          />
 
-        {(item.isRejected || item.isFalsePositive) && (
-          <View style={[StyleSheet.absoluteFill, styles.cellDimOverlay]} pointerEvents="none" />
-        )}
+          {isHandled && (
+            <View style={[StyleSheet.absoluteFill, styles.cellDimOverlay]} pointerEvents="none" />
+          )}
 
-        <View style={styles.cellTopRow} pointerEvents="none">
-          <View style={styles.cellReasonPill}>
-            <Text style={styles.cellReasonText} numberOfLines={1}>
-              {primaryReason ? getSuspectReasonLabel(primaryReason) : '疑点'}
-              {extraReasonCount > 0 ? ` +${extraReasonCount}` : ''}
-            </Text>
+          <View style={styles.cellTopRow} pointerEvents="none">
+            <View style={styles.cellReasonPill}>
+              <Text style={styles.cellReasonText} numberOfLines={1}>
+                {primaryReason ? getSuspectReasonLabel(primaryReason) : '疑点'}
+                {extraReasonCount > 0 ? ` +${extraReasonCount}` : ''}
+              </Text>
+            </View>
+
+            {!isHighSelectable && entry.statusLabel ? (
+              <View
+                style={[
+                  styles.statusBadge,
+                  entry.status === 'rejected'
+                    ? styles.statusBadgeReject
+                    : entry.status === 'kept'
+                      ? styles.statusBadgeKeep
+                      : styles.statusBadgeDismissed,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.statusBadgeText,
+                    entry.status === 'dismissed' && styles.statusBadgeTextDismissed,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {entry.statusLabel}
+                </Text>
+              </View>
+            ) : !isHighSelectable && entry.status === 'pending' ? (
+              <View style={styles.compareIconChip}>
+                <Ionicons name="git-compare-outline" size={11} color="#FFD166" />
+              </View>
+            ) : null}
           </View>
 
-          {mode === 'high' && canSelect ? (
+          <View style={styles.cellBottomBar} pointerEvents="none">
+            <Text style={styles.cellPositionText} numberOfLines={1}>
+              {posText}
+            </Text>
+            {scoreText ? (
+              <Text style={styles.cellScoreText} numberOfLines={1}>
+                {scoreText}
+              </Text>
+            ) : null}
+          </View>
+        </Pressable>
+
+        {/* 高置信 pending 卡片右上角独立 34×34 热区复选框（兄弟节点确保与卡片点击完全解耦） */}
+        {isHighSelectable ? (
+          <Pressable
+            onPress={() => handleToggleHighSelect(entry.asset.id)}
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: isSelected }}
+            accessibilityLabel={`切换批量勾选 ${entry.asset.filename}`}
+            style={styles.checkboxHitArea}
+          >
             <View
               style={[
                 styles.checkboxCircle,
                 isSelected && styles.checkboxCircleSelected,
               ]}
             >
-              {isSelected && <Ionicons name="checkmark" size={12} color="#FFFFFF" />}
+              {isSelected ? <Ionicons name="checkmark" size={12} color="#FFFFFF" /> : null}
             </View>
-          ) : item.isFalsePositive ? (
-            <View style={styles.fpBadge}>
-              <Text style={styles.fpBadgeText}>误报</Text>
-            </View>
-          ) : item.markLabel ? (
-            <View
-              style={[
-                styles.markBadge,
-                item.isRejected ? styles.markBadgeReject : styles.markBadgeKeep,
-              ]}
-            >
-              <Text style={styles.markBadgeText}>{item.markLabel}</Text>
-            </View>
-          ) : null}
-        </View>
-
-        <View style={styles.cellBottomRow} pointerEvents="none">
-          {scoreText ? (
-            <Text style={styles.cellScoreText} numberOfLines={1}>
-              {scoreText}
-            </Text>
-          ) : (
-            <View />
-          )}
-          {mode === 'compare' && (
-            <View style={styles.compareIconChip}>
-              <Ionicons name="git-compare-outline" size={10} color="#FFD166" />
-            </View>
-          )}
-        </View>
-      </Pressable>
+          </Pressable>
+        ) : null}
+      </View>
     );
   };
 
   const showBottomBar = selectableHighItems.length > 0;
+  const resolvedUndoLabel = undoLabel ?? '撤销';
+
+  const statusFilterOptions: readonly {
+    id: SuspectTriageStatusFilter;
+    label: string;
+    count: number;
+  }[] = [
+    { id: 'pending', label: '待确认', count: statusCounts.pending },
+    { id: 'handled', label: '已处理', count: statusCounts.handled },
+    { id: 'all', label: '全部', count: statusCounts.all },
+  ];
 
   return (
     <Modal
@@ -469,8 +529,20 @@ export function SuspectTriageModal({
             <Text style={styles.headerTitle} numberOfLines={1}>
               疑点总览
             </Text>
-            <View style={styles.headerCountBadge}>
-              <Text style={styles.headerCountText}>{allSuspectItems.length}</Text>
+            <View
+              style={[
+                styles.headerCountBadge,
+                statusCounts.pending === 0 && styles.headerCountBadgeDone,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.headerCountText,
+                  statusCounts.pending === 0 && styles.headerCountTextDone,
+                ]}
+              >
+                {statusCounts.pending === 0 ? '0 待审' : `${statusCounts.pending}`}
+              </Text>
             </View>
           </View>
 
@@ -480,11 +552,13 @@ export function SuspectTriageModal({
                 onPress={onUndo}
                 hitSlop={6}
                 accessibilityRole="button"
-                accessibilityLabel="撤销上一步操作"
+                accessibilityLabel={resolvedUndoLabel}
                 style={styles.headerPillBtn}
               >
                 <Ionicons name="arrow-undo" size={14} color={AppTheme.accentWarm} />
-                <Text style={styles.headerPillText}>撤销</Text>
+                <Text style={styles.headerPillText} numberOfLines={1}>
+                  {resolvedUndoLabel}
+                </Text>
               </Pressable>
             )}
             {onOpenScanSheet && (
@@ -506,6 +580,51 @@ export function SuspectTriageModal({
               onPress={() => setHelpOpen(true)}
               accessibilityLabel="查看疑点总览说明"
             />
+          </View>
+        </View>
+
+        {/* 范围摘要横幅 */}
+        {scopeSummaryText ? (
+          <View style={styles.scopeSummaryBar}>
+            <Ionicons name="albums-outline" size={12} color={AppTheme.accentWarm} />
+            <Text style={styles.scopeSummaryText} numberOfLines={1}>
+              {scopeSummaryText}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* 一级状态筛选条：待确认 | 已处理 | 全部 */}
+        <View style={styles.statusFilterWrap}>
+          <View style={styles.statusFilterTrack}>
+            {statusFilterOptions.map((opt) => {
+              const active = statusFilter === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => {
+                    if (active) return;
+                    if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                    setStatusFilter(opt.id);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  style={[
+                    styles.statusFilterBtn,
+                    active && styles.statusFilterBtnActive,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.statusFilterText,
+                      active && styles.statusFilterTextActive,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {opt.label} ({opt.count})
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
         </View>
 
@@ -608,7 +727,7 @@ export function SuspectTriageModal({
           </View>
         )}
 
-        {/* 主列表 */}
+        {/* 主列表：统一拍摄时间升序网格 */}
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={[
@@ -616,7 +735,7 @@ export function SuspectTriageModal({
             {
               width: contentWidth,
               alignSelf: 'center',
-              paddingBottom: (showBottomBar ? 96 : 28) + insets.bottom,
+              paddingBottom: (showBottomBar ? 114 : 28) + insets.bottom,
             },
           ]}
         >
@@ -624,86 +743,83 @@ export function SuspectTriageModal({
             <View style={styles.emptyWrap}>
               <Ionicons name="checkmark-circle-outline" size={44} color={AppTheme.success} />
               <Text style={styles.emptyTitle}>
-                {allSuspectItems.length === 0 ? '当前范围暂无检出疑点' : '当前筛选下没有疑点'}
+                {allSuspectEntries.length === 0
+                  ? '当前范围暂无检出疑点'
+                  : statusFilter === 'pending' && statusCounts.pending === 0 && reasonTab === 'all'
+                    ? '待确认疑点已全部处理'
+                    : '当前筛选下没有疑点'}
               </Text>
               <Text style={styles.emptyDesc}>
-                {allSuspectItems.length === 0
-                  ? '点击右上角「初筛」可开始或继续端侧质量扫描。'
-                  : '切换上方原因 Tab 或引擎分组查看更多照片。'}
+                {allSuspectEntries.length === 0
+                  ? '点击右上角「初筛」可开始或调整扫描范围。'
+                  : statusFilter === 'pending' && statusCounts.pending === 0 && reasonTab === 'all'
+                    ? `已处理 ${statusCounts.handled} 张照片，可切换上方「已处理」或「全部」复查。`
+                    : '切换上方状态、原因 Tab 或引擎分组查看更多照片。'}
               </Text>
-              {reasonTab !== 'all' && (
-                <Pressable
-                  onPress={() => setReasonTab('all')}
-                  style={styles.emptyActionBtn}
-                >
-                  <Text style={styles.emptyActionText}>查看全部疑点</Text>
-                </Pressable>
-              )}
+              <View style={styles.emptyActionsRow}>
+                {reasonTab !== 'all' && (
+                  <Pressable
+                    onPress={() => setReasonTab('all')}
+                    style={styles.emptyActionBtn}
+                  >
+                    <Text style={styles.emptyActionText}>查看全部原因</Text>
+                  </Pressable>
+                )}
+                {statusFilter === 'pending' && statusCounts.handled > 0 && (
+                  <Pressable
+                    onPress={() => setStatusFilter('handled')}
+                    style={styles.emptyActionBtn}
+                  >
+                    <Text style={styles.emptyActionText}>
+                      查看已处理 ({statusCounts.handled})
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
           ) : (
-            <>
-              {/* 高置信区 */}
-              {highConfidenceItems.length > 0 && (
-                <View style={styles.section}>
-                  <View style={styles.sectionHeader}>
-                    <View style={styles.sectionTitleRow}>
-                      <View style={[styles.sectionDot, { backgroundColor: AppTheme.danger }]} />
-                      <Text style={styles.sectionTitle}>
-                        高置信（{highConfidenceItems.length}）
-                      </Text>
-                    </View>
-                    {selectableHighItems.length > 0 && (
-                      <Pressable
-                        onPress={handleToggleSelectAllHigh}
-                        hitSlop={6}
-                        style={styles.selectAllBtn}
-                      >
-                        <Text style={styles.selectAllText}>
-                          {allHighSelected ? '取消全选' : '全选'}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-                  <View style={styles.scopeHintBox}>
-                    <Ionicons
-                      name="information-circle-outline"
-                      size={13}
-                      color={AppTheme.accentWarm}
-                      style={styles.scopeHintIcon}
-                    />
-                    <Text style={styles.sectionHint}>
-                      默认勾选未处理项，轻点缩略图取消勾选，长按进入对比复核；底部按钮仅作用于已勾选的{' '}
-                      {selectedHighIds.length} 张（可一键撤销，
-                      {isNasMode ? 'NAS 仅标 1★ 淘汰、不直接删原文件' : '本机仅加入待删池、不直接删原文件'}
-                      ）。
+            <View style={styles.section}>
+              <View style={styles.sectionHeader}>
+                <View style={styles.sectionTitleRow}>
+                  <Ionicons name="time-outline" size={14} color={AppTheme.accentWarm} />
+                  <Text style={styles.sectionTitle}>
+                    按拍摄时间序（{filteredItems.length}）
+                  </Text>
+                </View>
+                {selectableHighItems.length > 0 ? (
+                  <Pressable
+                    onPress={handleToggleSelectAllHigh}
+                    hitSlop={6}
+                    style={styles.selectAllBtn}
+                  >
+                    <Text style={styles.selectAllText}>
+                      {allHighSelected
+                        ? '取消全选高置信'
+                        : `全选高置信 (${selectableHighItems.length})`}
                     </Text>
-                  </View>
-                  <View style={styles.grid}>
-                    {highConfidenceItems.map((item) => renderGridCard(item, 'high'))}
-                  </View>
-                </View>
-              )}
+                  </Pressable>
+                ) : null}
+              </View>
 
-              {/* 需对比区 */}
-              {compareConfidenceItems.length > 0 && (
-                <View style={styles.section}>
-                  <View style={styles.sectionHeader}>
-                    <View style={styles.sectionTitleRow}>
-                      <View
-                        style={[styles.sectionDot, { backgroundColor: AppTheme.accentWarm }]}
-                      />
-                      <Text style={styles.sectionTitle}>
-                        需对比（{compareConfidenceItems.length}）
-                      </Text>
-                    </View>
-                    <Text style={styles.sectionMeta}>点任一张进入对比复核台</Text>
-                  </View>
-                  <View style={styles.grid}>
-                    {compareConfidenceItems.map((item) => renderGridCard(item, 'compare'))}
-                  </View>
-                </View>
-              )}
-            </>
+              <View style={styles.scopeHintBox}>
+                <Ionicons
+                  name="information-circle-outline"
+                  size={13}
+                  color={AppTheme.accentWarm}
+                  style={styles.scopeHintIcon}
+                />
+                <Text style={styles.sectionHint}>
+                  轻点任意缩略图进入对比复核；
+                  {selectableHighItems.length > 0
+                    ? '高置信待确认项右上角复选框用于批量处理，已保留高星照自动受保护。'
+                    : '按拍摄时间先后顺排，与复核台及胶片条保持同向。'}
+                </Text>
+              </View>
+
+              <View style={styles.grid}>
+                {filteredItems.map((entry) => renderGridCard(entry))}
+              </View>
+            </View>
           )}
         </ScrollView>
 
@@ -718,10 +834,11 @@ export function SuspectTriageModal({
             <View style={styles.bottomBarInner}>
               <View style={styles.bottomInfo}>
                 <Text style={styles.bottomCountText}>
-                  已选 {selectedHighIds.length} / {selectableHighItems.length} 张
+                  已勾选 {selectedHighIds.length} / {selectableHighItems.length} 张高置信待确认项
                 </Text>
                 <Text style={styles.bottomSubText}>
-                  {isNasMode ? '仅标 1★ 淘汰，不删除原文件（可撤销）' : '仅加入待删池（可撤销）'}
+                  不影响需对比区、未勾选项与已保留照片 ·{' '}
+                  {isNasMode ? '仅标 1★ 淘汰，不删原文件' : '仅移入待删池'}（可整批撤销）
                 </Text>
               </View>
               <Pressable
@@ -786,18 +903,25 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   headerCountBadge: {
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: 999,
     backgroundColor: 'rgba(239,68,68,0.22)',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(239,68,68,0.55)',
   },
+  headerCountBadgeDone: {
+    backgroundColor: 'rgba(34,197,94,0.18)',
+    borderColor: 'rgba(34,197,94,0.52)',
+  },
   headerCountText: {
     color: '#FCA5A5',
     fontSize: 11,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
+  },
+  headerCountTextDone: {
+    color: '#86EFAC',
   },
   headerRight: {
     flexDirection: 'row',
@@ -806,6 +930,7 @@ const styles = StyleSheet.create({
   },
   headerPillBtn: {
     height: 32,
+    maxWidth: 132,
     paddingHorizontal: 10,
     borderRadius: 999,
     backgroundColor: 'rgba(255,255,255,0.09)',
@@ -819,6 +944,63 @@ const styles = StyleSheet.create({
     color: AppTheme.textPrimary,
     fontSize: 12,
     fontWeight: '700',
+    flexShrink: 1,
+  },
+  scopeSummaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    backgroundColor: 'rgba(255,179,71,0.08)',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,179,71,0.2)',
+  },
+  scopeSummaryText: {
+    flex: 1,
+    color: AppTheme.accentWarm,
+    fontSize: 11.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  statusFilterWrap: {
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    paddingBottom: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.08)',
+  },
+  statusFilterTrack: {
+    flexDirection: 'row',
+    padding: 3,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
+    gap: 4,
+  },
+  statusFilterBtn: {
+    flex: 1,
+    height: 32,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  statusFilterBtnActive: {
+    backgroundColor: 'rgba(255,209,102,0.2)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,209,102,0.55)',
+  },
+  statusFilterText: {
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  statusFilterTextActive: {
+    color: '#FFD166',
+    fontWeight: '800',
   },
   tabBarWrap: {
     borderBottomWidth: StyleSheet.hairlineWidth,
@@ -826,7 +1008,7 @@ const styles = StyleSheet.create({
   },
   tabScrollContent: {
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 9,
     gap: 8,
   },
   reasonTab: {
@@ -923,8 +1105,8 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingHorizontal: HORIZONTAL_PADDING,
-    paddingTop: 14,
-    gap: 20,
+    paddingTop: 12,
+    gap: 16,
   },
   section: {
     gap: 8,
@@ -933,20 +1115,16 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
   },
   sectionTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-  },
-  sectionDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    gap: 5,
   },
   sectionTitle: {
     color: AppTheme.textPrimary,
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: '800',
   },
   scopeHintBox: {
@@ -968,10 +1146,6 @@ const styles = StyleSheet.create({
     color: AppTheme.textSecondary,
     fontSize: 11.5,
     lineHeight: 16,
-  },
-  sectionMeta: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
   },
   selectAllBtn: {
     paddingHorizontal: 10,
@@ -1003,6 +1177,12 @@ const styles = StyleSheet.create({
   gridCellRejected: {
     borderColor: 'rgba(239,68,68,0.45)',
   },
+  gridCellKept: {
+    borderColor: 'rgba(34,197,94,0.5)',
+  },
+  gridCellDismissed: {
+    borderColor: 'rgba(245,158,11,0.5)',
+  },
   cellDimOverlay: {
     backgroundColor: 'rgba(0,0,0,0.42)',
   },
@@ -1023,12 +1203,24 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(10,12,18,0.82)',
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,179,71,0.55)',
-    maxWidth: '72%',
+    maxWidth: '66%',
   },
   cellReasonText: {
     color: '#FDE68A',
     fontSize: 10,
     fontWeight: '800',
+  },
+  checkboxHitArea: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    width: 34,
+    height: 34,
+    alignItems: 'flex-end',
+    justifyContent: 'flex-start',
+    paddingTop: 5,
+    paddingRight: 5,
+    zIndex: 4,
   },
   checkboxCircle: {
     width: 20,
@@ -1036,7 +1228,7 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1.5,
     borderColor: '#FFFFFF',
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: 'rgba(0,0,0,0.55)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1044,58 +1236,55 @@ const styles = StyleSheet.create({
     backgroundColor: '#DC2626',
     borderColor: '#FCA5A5',
   },
-  fpBadge: {
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: 5,
-    backgroundColor: 'rgba(107,114,128,0.9)',
-  },
-  fpBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 9,
-    fontWeight: '800',
-  },
-  markBadge: {
+  statusBadge: {
     paddingHorizontal: 5,
     paddingVertical: 2,
     borderRadius: 5,
   },
-  markBadgeReject: {
+  statusBadgeReject: {
     backgroundColor: '#DC2626',
   },
-  markBadgeKeep: {
-    backgroundColor: 'rgba(34,197,94,0.9)',
+  statusBadgeKeep: {
+    backgroundColor: 'rgba(22,163,74,0.92)',
   },
-  markBadgeText: {
+  statusBadgeDismissed: {
+    backgroundColor: '#F59E0B',
+  },
+  statusBadgeText: {
     color: '#FFFFFF',
     fontSize: 9,
     fontWeight: '800',
   },
-  cellBottomRow: {
-    position: 'absolute',
-    bottom: 5,
-    left: 5,
-    right: 5,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 4,
+  statusBadgeTextDismissed: {
+    color: '#090D14',
   },
-  cellScoreText: {
-    color: '#F3F4F6',
+  cellBottomBar: {
+    position: 'absolute',
+    bottom: 4,
+    left: 4,
+    right: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: 'rgba(10,12,18,0.82)',
+    gap: 1,
+  },
+  cellPositionText: {
+    color: '#E5E7EB',
     fontSize: 9.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
-    backgroundColor: 'rgba(10,12,18,0.78)',
-    paddingHorizontal: 5,
-    paddingVertical: 1.5,
-    borderRadius: 4,
-    overflow: 'hidden',
+  },
+  cellScoreText: {
+    color: '#FFD166',
+    fontSize: 9,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   compareIconChip: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
+    width: 19,
+    height: 19,
+    borderRadius: 9.5,
     backgroundColor: 'rgba(10,12,18,0.82)',
     alignItems: 'center',
     justifyContent: 'center',
@@ -1111,6 +1300,7 @@ const styles = StyleSheet.create({
     color: AppTheme.textPrimary,
     fontSize: 16,
     fontWeight: '800',
+    textAlign: 'center',
   },
   emptyDesc: {
     color: AppTheme.textSecondary,
@@ -1118,8 +1308,14 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 19,
   },
-  emptyActionBtn: {
+  emptyActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
     marginTop: 6,
+  },
+  emptyActionBtn: {
     paddingHorizontal: 16,
     paddingVertical: 9,
     borderRadius: 999,
@@ -1158,30 +1354,32 @@ const styles = StyleSheet.create({
   },
   bottomCountText: {
     color: AppTheme.textPrimary,
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
   bottomSubText: {
     color: AppTheme.textSecondary,
     fontSize: 11,
+    lineHeight: 15,
   },
   batchPrimaryBtn: {
     height: 44,
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     borderRadius: 12,
     backgroundColor: '#DC2626',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
+    flexShrink: 0,
   },
   batchPrimaryBtnDisabled: {
     opacity: 0.4,
   },
   batchPrimaryText: {
     color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: '800',
   },
 });

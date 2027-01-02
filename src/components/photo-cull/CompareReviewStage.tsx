@@ -4,10 +4,9 @@
  *   - iPad（宽 >= 700pt）：左右分屏，左疑点、右参照，双图缩放和平移联动（共享 `scaleSV` / `txSV` / `tySV`）；
  *     默认自动放大到人脸或对焦点区域（复用 `computeFaceFocusTransform`）。
  *   - 手机（宽 < 700pt）：单张全屏显示疑点；按住画面看参照、松开回来；轻点角标 `A/B` 固定切换。
- * - 下方胶片条展示同组连拍或前后 10 分钟相邻照片，提供五态视觉区分、当前左图粗金框高亮与图例指引；
- *   点疑点队列照片切左侧疑点，点普通照片切右侧参照；找不到参照时显示单张 + 「无可对比照片」。
- * - 操作栏：明确单张 vs 连拍整组作用域、参照候选计数 X/Y、2 秒轻量页内 Toast 回显与零嵌套 Modal 帮助浮层。
- * - 全部决策派发可撤销 `RETAG_ASSET`，完成决策后自动跳至下一个疑点。
+ * - 参照选择传入已淘汰、已排除与疑点索引，过滤更糊或已淘汰邻片；若仅剩偏糊参照则显式琥珀色提示。
+ * - 下方胶片条通过 `sortAssetsForUnifiedTimeline` 与 `orderedSuspectIds` 保持同向，图例与角标使用「已排除」。
+ * - 操作栏：双向「◂ 上一个 / 下一个 ▸」（到队尾提示完成不再静默回卷 1/N）、单张淘汰、无损「没问题（排除疑点）」与安全连拍保最佳。
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -53,6 +52,13 @@ import {
   type QualityEngineMode,
   type QualityMetricsInput,
 } from '@/lib/photo-cull/qualityScoring';
+import {
+  buildNormalizedSuspectEntries,
+  planSafeBurstKeepBest,
+  resolveSuspectStepNavigation,
+  sortAssetsForUnifiedTimeline,
+  type NormalizedSuspectEntry,
+} from '@/lib/photo-cull/suspectQueueModel';
 import type {
   CullAsset,
   CullDecision,
@@ -75,9 +81,13 @@ export interface CompareReviewStageProps {
   pendingMutations: Readonly<Record<string, PendingMutation>>;
   reviewedIds: Readonly<Record<string, CullDecision>>;
   undoCount: number;
+  scopeSummaryText?: string;
+  globalNumberById?: Readonly<Record<string, number>>;
+  undoLabel?: string;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   onRetagAsset: (asset: CullAsset, target: RetagTarget) => void;
   onBatchRejectBurstOthers: (keepAssetId: string, rejectAssetIds: string[]) => void;
+  onDismissSuspect?: (asset: CullAsset) => void;
   onToggleFalsePositive: (assetId: string, flagged: boolean) => void;
   onUndo?: () => void;
   onSelectSuspect: (assetId: string) => void;
@@ -90,6 +100,7 @@ const MIN_ZOOM_SCALE = 1;
 const MAX_ZOOM_SCALE = 5;
 const DOUBLE_TAP_ZOOM_SCALE = 2.6;
 const TOAST_DURATION_MS = 2000;
+const ALL_RESOLVED_EXIT_DELAY_MS = 750;
 
 type CompareToastTone = 'danger' | 'keep' | 'warn' | 'neutral';
 
@@ -121,13 +132,29 @@ function formatTimeDeltaShort(fromTs: number, toTs: number): string {
   return secs > 0 ? `${mins}m${secs}s` : `${mins}m`;
 }
 
+function formatFallbackPositionLabel(
+  asset: CullAsset,
+  globalNumber: number | undefined,
+): string {
+  const d = new Date(asset.createdAt);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  const dateTime = Number.isFinite(asset.createdAt) ? `${mm}-${dd} ${hh}:${min}` : '';
+  if (typeof globalNumber === 'number' && Number.isFinite(globalNumber)) {
+    return dateTime ? `#${globalNumber} · ${dateTime}` : `#${globalNumber}`;
+  }
+  return dateTime;
+}
+
 function formatSuspectCornerBadge(
   assessment: QualityAssessment | undefined,
   engineMode: QualityEngineMode,
 ): { mainText: string; engineText: string | null } {
   if (!assessment || assessment.reasons.length === 0) {
     return {
-      mainText: '当前照片',
+      mainText: '质量复核',
       engineText:
         engineMode === 'compare' &&
         assessment?.systemScore !== undefined &&
@@ -242,9 +269,13 @@ export function CompareReviewStage({
   pendingMutations,
   reviewedIds,
   undoCount,
+  scopeSummaryText,
+  globalNumberById,
+  undoLabel,
   mapAssetUri,
   onRetagAsset,
   onBatchRejectBurstOthers,
+  onDismissSuspect,
   onToggleFalsePositive,
   onUndo,
   onSelectSuspect,
@@ -263,11 +294,19 @@ export function CompareReviewStage({
   const [helpOpen, setHelpOpen] = useState(false);
   const [toast, setToast] = useState<CompareToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearToastTimer = useCallback(() => {
     if (toastTimerRef.current) {
       clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
+    }
+  }, []);
+
+  const clearExitTimer = useCallback(() => {
+    if (exitTimerRef.current) {
+      clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
     }
   }, []);
 
@@ -286,8 +325,13 @@ export function CompareReviewStage({
   useEffect(() => {
     return () => {
       clearToastTimer();
+      clearExitTimer();
     };
-  }, [clearToastTimer]);
+  }, [clearExitTimer, clearToastTimer]);
+
+  useEffect(() => {
+    clearExitTimer();
+  }, [clearExitTimer, suspectAssetId]);
 
   // 双图共享缩放与平移（iPad 左右分屏联动；手机单屏 A/B 切换同位对比）
   const scaleSV = useSharedValue(1);
@@ -319,16 +363,50 @@ export function CompareReviewStage({
   );
 
   const suspectAssessment = suspectAsset ? assessmentsById[suspectAsset.id] : undefined;
-  const isFalsePositive = suspectAsset ? falsePositiveIds.has(suspectAsset.id) : false;
 
   const orderedSuspectIdSet = useMemo(
     () => new Set(orderedSuspectIds),
     [orderedSuspectIds],
   );
 
-  const pendingSuspectCount = useMemo(() => {
-    let count = 0;
+  const normalizedEntries = useMemo(
+    () =>
+      buildNormalizedSuspectEntries({
+        assets: allAssets,
+        assessmentsById,
+        isNasMode,
+        falsePositiveIds,
+        pendingMutations,
+        reviewedIds,
+        globalNumberById,
+      }),
+    [
+      allAssets,
+      assessmentsById,
+      falsePositiveIds,
+      globalNumberById,
+      isNasMode,
+      pendingMutations,
+      reviewedIds,
+    ],
+  );
+
+  const entryById = useMemo(() => {
+    const map = new Map<string, NormalizedSuspectEntry>();
+    for (const entry of normalizedEntries) {
+      map.set(entry.asset.id, entry);
+    }
+    return map;
+  }, [normalizedEntries]);
+
+  const pendingIdSet = useMemo(() => {
+    const set = new Set<string>();
     for (const id of orderedSuspectIds) {
+      const entry = entryById.get(id);
+      if (entry) {
+        if (entry.status === 'pending') set.add(id);
+        continue;
+      }
       if (falsePositiveIds.has(id)) continue;
       const asset = assetsById.get(id);
       if (!asset) continue;
@@ -337,18 +415,18 @@ export function CompareReviewStage({
         pending: pendingMutations[id] ?? null,
         reviewedDecision: reviewedIds[id],
       });
-      const isRejected = mark.isRejected;
       const isKept =
         mark.decision === 'keep' ||
         mark.decision === 'favorite' ||
         (isNasMode && typeof mark.starRating === 'number' && mark.starRating >= 2);
-      if (!isRejected && !isKept) {
-        count += 1;
+      if (!mark.isRejected && !isKept) {
+        set.add(id);
       }
     }
-    return count;
+    return set;
   }, [
     assetsById,
+    entryById,
     falsePositiveIds,
     isNasMode,
     orderedSuspectIds,
@@ -356,24 +434,55 @@ export function CompareReviewStage({
     reviewedIds,
   ]);
 
+  const pendingSuspectCount = pendingIdSet.size;
+
+  const rejectedAssetIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const asset of allAssets) {
+      const mark = resolveCurrentAssetMark({
+        asset,
+        pending: pendingMutations[asset.id] ?? null,
+        reviewedDecision: reviewedIds[asset.id],
+      });
+      if (mark.isRejected) {
+        set.add(asset.id);
+      }
+    }
+    return set;
+  }, [allAssets, pendingMutations, reviewedIds]);
+
   const suspectOrderIndex = useMemo(() => {
     if (!suspectAssetId) return -1;
     return orderedSuspectIds.indexOf(suspectAssetId);
   }, [orderedSuspectIds, suspectAssetId]);
 
-  const nextSuspectId = useMemo(() => {
-    if (orderedSuspectIds.length <= 1) return null;
-    if (suspectOrderIndex < 0) return orderedSuspectIds[0] ?? null;
-    if (suspectOrderIndex + 1 < orderedSuspectIds.length) {
-      return orderedSuspectIds[suspectOrderIndex + 1];
-    }
-    return null;
-  }, [orderedSuspectIds, suspectOrderIndex]);
+  const prevNav = useMemo(
+    () =>
+      resolveSuspectStepNavigation({
+        orderedSuspectIds,
+        currentSuspectId: suspectAssetId,
+        mode: 'prev',
+        pendingIdSet,
+      }),
+    [orderedSuspectIds, pendingIdSet, suspectAssetId],
+  );
 
   const refInfo = useMemo(() => {
     if (!suspectAsset) return null;
-    return resolveComparisonReference(suspectAsset, allAssets, qualityIndex, faceIndex);
-  }, [allAssets, faceIndex, qualityIndex, suspectAsset]);
+    return resolveComparisonReference(suspectAsset, allAssets, qualityIndex, faceIndex, {
+      rejectedAssetIds,
+      falsePositiveIds,
+      assessmentsById,
+    });
+  }, [
+    allAssets,
+    assessmentsById,
+    faceIndex,
+    falsePositiveIds,
+    qualityIndex,
+    rejectedAssetIds,
+    suspectAsset,
+  ]);
 
   const burstRanking = useMemo(() => {
     if (!suspectAsset?.burstGroupId) return null;
@@ -383,27 +492,42 @@ export function CompareReviewStage({
     return rankings[suspectAsset.burstGroupId] ?? null;
   }, [allAssets, faceIndex, qualityIndex, suspectAsset]);
 
-  const burstRejectIds = useMemo(() => {
-    if (!burstRanking) return [];
-    return burstRanking.rankedAssetIds.filter((id) => id !== burstRanking.bestAssetId);
-  }, [burstRanking]);
+  const burstPlan = useMemo(() => {
+    if (!burstRanking || !suspectAsset?.burstGroupId) return null;
+    return planSafeBurstKeepBest({
+      bestAssetId: burstRanking.bestAssetId,
+      rankedAssetIds: burstRanking.rankedAssetIds,
+      assetsById,
+      isNasMode,
+      falsePositiveIds,
+      pendingMutations,
+      reviewedIds,
+    });
+  }, [
+    assetsById,
+    burstRanking,
+    falsePositiveIds,
+    isNasMode,
+    pendingMutations,
+    reviewedIds,
+    suspectAsset?.burstGroupId,
+  ]);
 
   const filmstripAssets = useMemo<CullAsset[]>(() => {
     if (!suspectAsset) return [];
-    if (suspectAsset.burstGroupId) {
-      return allAssets
-        .filter((a) => a.burstGroupId === suspectAsset.burstGroupId)
-        .sort((a, b) => a.createdAt - b.createdAt);
-    }
-    return allAssets
-      .filter((a) => {
-        if (a.id === suspectAsset.id) return true;
-        if (a.mediaType !== 'photo') return false;
-        if (a.burstGroupId) return false;
-        return Math.abs(a.createdAt - suspectAsset.createdAt) <= QUALITY_NON_BURST_ADJACENT_WINDOW_MS;
-      })
-      .sort((a, b) => a.createdAt - b.createdAt);
-  }, [allAssets, suspectAsset]);
+    const rawList = suspectAsset.burstGroupId
+      ? allAssets.filter((a) => a.burstGroupId === suspectAsset.burstGroupId)
+      : allAssets.filter((a) => {
+          if (a.id === suspectAsset.id) return true;
+          if (a.mediaType !== 'photo') return false;
+          if (a.burstGroupId) return false;
+          return (
+            Math.abs(a.createdAt - suspectAsset.createdAt) <=
+            QUALITY_NON_BURST_ADJACENT_WINDOW_MS
+          );
+        });
+    return sortAssetsForUnifiedTimeline(rawList, globalNumberById);
+  }, [allAssets, globalNumberById, suspectAsset]);
 
   // 切换疑点时重置参照选择与手机 A/B 状态
   useEffect(() => {
@@ -421,9 +545,25 @@ export function CompareReviewStage({
     return refInfo?.referenceAsset ?? null;
   }, [assetsById, refInfo?.referenceAsset, selectedRefId, suspectAsset]);
 
+  const activeRefIsAlsoSuspect = useMemo(() => {
+    if (!activeRefAsset) return false;
+    if (refInfo?.referenceAsset.id === activeRefAsset.id) {
+      return Boolean(refInfo.referenceIsAlsoSuspect);
+    }
+    const assessment = assessmentsById[activeRefAsset.id];
+    return Boolean(
+      assessment &&
+        assessment.reasons.length > 0 &&
+        !falsePositiveIds.has(activeRefAsset.id),
+    );
+  }, [activeRefAsset, assessmentsById, falsePositiveIds, refInfo]);
+
   const candidateIds = useMemo(() => {
     if (refInfo && refInfo.candidateAssets.length > 0) {
       return refInfo.candidateAssets.map((c) => c.id);
+    }
+    if (!refInfo) {
+      return [];
     }
     return filmstripAssets.filter((a) => a.id !== suspectAsset?.id).map((a) => a.id);
   }, [filmstripAssets, refInfo, suspectAsset?.id]);
@@ -486,9 +626,10 @@ export function CompareReviewStage({
       autoFocusedKeyRef.current = '';
       setHelpOpen(false);
       clearToastTimer();
+      clearExitTimer();
       setToast(null);
     }
-  }, [clearToastTimer, visible]);
+  }, [clearExitTimer, clearToastTimer, visible]);
 
   const handleResetZoom = useCallback(() => {
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
@@ -651,15 +792,56 @@ export function CompareReviewStage({
     ],
   }));
 
-  const advanceToNextSuspect = useCallback(() => {
-    if (nextSuspectId) {
-      onSelectSuspect(nextSuspectId);
-    } else if (onBackToTriage) {
-      onBackToTriage();
-    } else {
-      onClose();
-    }
-  }, [nextSuspectId, onBackToTriage, onClose, onSelectSuspect]);
+  const scheduleReturnOverview = useCallback(() => {
+    clearExitTimer();
+    exitTimerRef.current = setTimeout(() => {
+      exitTimerRef.current = null;
+      if (onBackToTriage) {
+        onBackToTriage();
+      } else {
+        onClose();
+      }
+    }, ALL_RESOLVED_EXIT_DELAY_MS);
+  }, [clearExitTimer, onBackToTriage, onClose]);
+
+  const navigateAfterDecision = useCallback(
+    (resolvedIds: readonly string[], actionToast: CompareToastState) => {
+      if (!suspectAsset) return;
+      const nextPending = new Set(pendingIdSet);
+      for (const id of resolvedIds) {
+        nextPending.delete(id);
+      }
+      const nav = resolveSuspectStepNavigation({
+        orderedSuspectIds,
+        currentSuspectId: suspectAsset.id,
+        mode: 'after_decision',
+        pendingIdSet: nextPending,
+      });
+
+      if (nav.nextAssetId) {
+        if (nav.wrappedToRemainingPending) {
+          showToast(
+            `${actionToast.text} · 已跳至前面剩余待确认项`,
+            actionToast.tone,
+          );
+        } else {
+          showToast(actionToast.text, actionToast.tone);
+        }
+        onSelectSuspect(nav.nextAssetId);
+      } else {
+        showToast('待确认疑点已全部处理完成，即将返回总览', 'keep');
+        scheduleReturnOverview();
+      }
+    },
+    [
+      onSelectSuspect,
+      orderedSuspectIds,
+      pendingIdSet,
+      scheduleReturnOverview,
+      showToast,
+      suspectAsset,
+    ],
+  );
 
   const handleRejectSuspect = useCallback(() => {
     if (!suspectAsset) return;
@@ -673,52 +855,71 @@ export function CompareReviewStage({
         ? { kind: 'nas_star', starRating: 1 }
         : { kind: 'local_decision', decision: 'trash' },
     );
-    showToast(
-      `已标 1 张为 ${isNasMode ? '1★ 淘汰（不删原文件）' : '待删'} · ${shortName}（可撤销）`,
-      'danger',
-    );
-    advanceToNextSuspect();
-  }, [advanceToNextSuspect, isNasMode, onRetagAsset, showToast, suspectAsset]);
+    navigateAfterDecision([suspectAsset.id], {
+      text: `已标 1 张为 ${isNasMode ? '1★ 淘汰（不删原文件）' : '待删'} · ${shortName}（可撤销）`,
+      tone: 'danger',
+    });
+  }, [isNasMode, navigateAfterDecision, onRetagAsset, suspectAsset]);
 
-  const handleKeepSuspect = useCallback(() => {
+  const handleDismissSuspect = useCallback(() => {
     if (!suspectAsset) return;
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     }
-    const shortName = formatAssetShortName(suspectAsset.filename);
-    onRetagAsset(
-      suspectAsset,
-      isNasMode
-        ? { kind: 'nas_star', starRating: 3 }
-        : { kind: 'local_decision', decision: 'keep' },
-    );
-    showToast(
-      `已保留 1 张${isNasMode ? '（3★）' : ''} · ${shortName}（可撤销）`,
-      'keep',
-    );
-    advanceToNextSuspect();
-  }, [advanceToNextSuspect, isNasMode, onRetagAsset, showToast, suspectAsset]);
+    const currentEntry = entryById.get(suspectAsset.id);
+    const isCurrentlyDismissed = currentEntry
+      ? currentEntry.status === 'dismissed'
+      : falsePositiveIds.has(suspectAsset.id);
+
+    if (onDismissSuspect) {
+      onDismissSuspect(suspectAsset);
+    } else {
+      onToggleFalsePositive(suspectAsset.id, !isCurrentlyDismissed);
+    }
+
+    if (isCurrentlyDismissed) {
+      showToast(
+        `已恢复为待确认 · ${formatAssetShortName(suspectAsset.filename)}（可撤销）`,
+        'neutral',
+      );
+      return;
+    }
+
+    navigateAfterDecision([suspectAsset.id], {
+      text: '已排除疑点，保持原有星标不变（可撤销）',
+      tone: 'keep',
+    });
+  }, [
+    entryById,
+    falsePositiveIds,
+    navigateAfterDecision,
+    onDismissSuspect,
+    onToggleFalsePositive,
+    showToast,
+    suspectAsset,
+  ]);
 
   const handleKeepBestRejectOthers = useCallback(() => {
-    if (!burstRanking || !suspectAsset?.burstGroupId) return;
-    const keepId = burstRanking.bestAssetId;
-    const rejectIds = burstRanking.rankedAssetIds.filter((id) => id !== keepId);
-    if (rejectIds.length === 0) return;
+    if (!burstPlan || !suspectAsset?.burstGroupId || burstPlan.rejectAssetIds.length === 0) {
+      return;
+    }
     if (Platform.OS !== 'web') {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     }
-    onBatchRejectBurstOthers(keepId, rejectIds);
-    showToast(
-      `连拍组已留最佳 1 张，其余 ${rejectIds.length} 张标${isNasMode ? ' 1★' : '待删'}（可撤销）`,
-      'keep',
-    );
-    advanceToNextSuspect();
+    onBatchRejectBurstOthers(burstPlan.keepAssetId, burstPlan.rejectAssetIds);
+    const protectedText =
+      burstPlan.protectedCount > 0
+        ? `（已保护 ${burstPlan.protectedCount} 张已留/高星）`
+        : '';
+    navigateAfterDecision([burstPlan.keepAssetId, ...burstPlan.rejectAssetIds], {
+      text: `连拍组已留最佳 1 张，其余 ${burstPlan.rejectAssetIds.length} 张标${isNasMode ? ' 1★' : '待删'}${protectedText}（可撤销）`,
+      tone: 'keep',
+    });
   }, [
-    advanceToNextSuspect,
-    burstRanking,
+    burstPlan,
     isNasMode,
+    navigateAfterDecision,
     onBatchRejectBurstOthers,
-    showToast,
     suspectAsset?.burstGroupId,
   ]);
 
@@ -733,27 +934,38 @@ export function CompareReviewStage({
     [candidateIds, candidateIndex],
   );
 
-  const handleToggleFP = useCallback(() => {
-    if (!suspectAsset) return;
+  const handlePrevSuspect = useCallback(() => {
+    if (!prevNav.nextAssetId) return;
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
-    const nextFlagged = !isFalsePositive;
-    const shortName = formatAssetShortName(suspectAsset.filename);
-    onToggleFalsePositive(suspectAsset.id, nextFlagged);
-    if (nextFlagged) {
-      showToast('已记本机误报（仅此 1 张，不改星标、不移出队列）', 'warn');
-    } else {
-      showToast(`已取消本机误报标记 · ${shortName}`, 'neutral');
-    }
-  }, [isFalsePositive, onToggleFalsePositive, showToast, suspectAsset]);
+    onSelectSuspect(prevNav.nextAssetId);
+  }, [onSelectSuspect, prevNav.nextAssetId]);
 
   const handleNextSuspect = useCallback(() => {
+    if (!suspectAsset) return;
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
-    if (nextSuspectId) {
-      onSelectSuspect(nextSuspectId);
-    } else if (orderedSuspectIds.length > 0 && orderedSuspectIds[0] !== suspectAssetId) {
-      onSelectSuspect(orderedSuspectIds[0]);
+    const nav = resolveSuspectStepNavigation({
+      orderedSuspectIds,
+      currentSuspectId: suspectAsset.id,
+      mode: 'next',
+      pendingIdSet,
+    });
+    if (nav.nextAssetId) {
+      if (nav.wrappedToRemainingPending) {
+        showToast('已到队尾，跳至剩余待确认项', 'warn');
+      }
+      onSelectSuspect(nav.nextAssetId);
+    } else {
+      showToast('待确认疑点已全部处理完成', 'keep');
+      scheduleReturnOverview();
     }
-  }, [nextSuspectId, onSelectSuspect, orderedSuspectIds, suspectAssetId]);
+  }, [
+    onSelectSuspect,
+    orderedSuspectIds,
+    pendingIdSet,
+    scheduleReturnOverview,
+    showToast,
+    suspectAsset,
+  ]);
 
   if (!visible || !suspectAsset) {
     return null;
@@ -770,64 +982,77 @@ export function CompareReviewStage({
     refAssessment?.effectiveSharpness !== undefined
       ? `清晰 ${refAssessment.effectiveSharpness.toFixed(1)}`
       : null;
-  const refModeLabel = activeRefAsset
+  const refSubLabel = activeRefAsset
     ? suspectAsset.burstGroupId && activeRefAsset.burstGroupId === suspectAsset.burstGroupId
       ? burstRanking?.bestAssetId === activeRefAsset.id
-        ? '参照 · 组内最佳'
-        : '参照 · 同组连拍'
-      : `参照 · 相邻 ${formatTimeDeltaShort(suspectAsset.createdAt, activeRefAsset.createdAt)}`
+        ? '同组最佳'
+        : '同组连拍'
+      : `相邻 ${formatTimeDeltaShort(suspectAsset.createdAt, activeRefAsset.createdAt)}`
     : null;
 
   const phoneShowingRef = Boolean(activeRefAsset) && (phoneHoldingRef || phoneShowRefLocked);
+  const currentEntry = entryById.get(suspectAsset.id);
   const currentMark = resolveCurrentAssetMark({
     asset: suspectAsset,
     pending: pendingMutations[suspectAsset.id] ?? null,
     reviewedDecision: reviewedIds[suspectAsset.id],
   });
-  const isCurrentRejected = currentMark.isRejected;
-  const isCurrentKept =
-    !isCurrentRejected &&
-    (currentMark.decision === 'keep' ||
-      currentMark.decision === 'favorite' ||
-      (isNasMode &&
-        typeof currentMark.starRating === 'number' &&
-        currentMark.starRating >= 2));
-  const currentKeptBadgeLabel =
-    isNasMode && typeof currentMark.starRating === 'number' && currentMark.starRating >= 2
-      ? `已标 ${currentMark.starRating}★ 保留`
-      : '已标 保留';
+  const isCurrentRejected = currentEntry
+    ? currentEntry.status === 'rejected'
+    : currentMark.isRejected;
+  const isCurrentDismissed = currentEntry
+    ? currentEntry.status === 'dismissed'
+    : !isCurrentRejected && falsePositiveIds.has(suspectAsset.id);
+  const isCurrentKept = currentEntry
+    ? currentEntry.status === 'kept'
+    : !isCurrentRejected &&
+      !isCurrentDismissed &&
+      (currentMark.decision === 'keep' ||
+        currentMark.decision === 'favorite' ||
+        (isNasMode &&
+          typeof currentMark.starRating === 'number' &&
+          currentMark.starRating >= 2));
+
+  const positionLabel =
+    currentEntry?.positionLabel ||
+    formatFallbackPositionLabel(suspectAsset, globalNumberById?.[suspectAsset.id]);
+
+  const leftPaneStatusText = isCurrentRejected
+    ? `左图 · 已标${isNasMode ? ' 1★ 淘汰' : '待删'}`
+    : isCurrentDismissed
+      ? '左图 · 已排除'
+      : isCurrentKept
+        ? `左图 · ${currentEntry?.statusLabel ?? '已留'}`
+        : '左图 · 待确认';
+
+  const leftPaneFullLabel = positionLabel
+    ? `${leftPaneStatusText} · ${positionLabel}`
+    : leftPaneStatusText;
+
+  const noRefTitle =
+    filmstripAssets.length > 1
+      ? '相邻照片同样偏糊，无更清晰参照'
+      : '无可对比照片';
+  const noRefDesc =
+    filmstripAssets.length > 1
+      ? '同组或前后 10 分钟内的相邻照片均已被淘汰或清晰度不足，可在下方胶片条手动点选任意照片临时对比。'
+      : '当前照片无同组连拍，且前后 10 分钟内无相邻非连拍照片。';
 
   const canCycleRef = candidateIds.length > 1;
   const activeRefOrder = candidateIndex >= 0 ? candidateIndex + 1 : 1;
-  const burstRejectCount = burstRejectIds.length;
-  const canKeepBestBurst = Boolean(burstRanking && burstRejectCount >= 1);
-  const rejectLabel = isNasMode ? '1★ 淘汰' : '待删';
+  const burstRejectCount = burstPlan?.rejectAssetIds.length ?? 0;
+  const canKeepBestBurst = Boolean(burstPlan && burstRejectCount >= 1);
+  const rejectLabel = isNasMode
+    ? isSplitScreen
+      ? '左图标 1★ 淘汰'
+      : '标 1★ 淘汰'
+    : '左图移入待删';
+  const resolvedUndoLabel = undoLabel ?? '撤销';
   const progressText =
     suspectOrderIndex >= 0
       ? `${suspectOrderIndex + 1} / ${orderedSuspectIds.length}`
       : `${orderedSuspectIds.length}`;
-
-  const suspectStatusBadges = (
-    <>
-      {isCurrentRejected && (
-        <View style={styles.currentStatusReject}>
-          <Text style={styles.currentStatusText}>
-            已标 {isNasMode ? '1★ 淘汰' : '待删'}
-          </Text>
-        </View>
-      )}
-      {isCurrentKept && (
-        <View style={styles.currentStatusKeep}>
-          <Text style={styles.currentStatusText}>{currentKeptBadgeLabel}</Text>
-        </View>
-      )}
-      {isFalsePositive && (
-        <View style={styles.currentStatusFp}>
-          <Text style={styles.currentStatusFpText}>已标误报 · 仅本机</Text>
-        </View>
-      )}
-    </>
-  );
+  const isPrevDisabled = prevNav.boundary === 'at_start' || !prevNav.nextAssetId;
 
   const pendingCountBadge = (
     <View
@@ -842,9 +1067,67 @@ export function CompareReviewStage({
           pendingSuspectCount === 0 && styles.pendingCountBadgeTextDone,
         ]}
       >
-        待复核 {pendingSuspectCount} 张
+        待确认 {pendingSuspectCount} 张
       </Text>
     </View>
+  );
+
+  const leftPaneBadges = (
+    <>
+      <View
+        style={[
+          styles.suspectStateBadge,
+          isCurrentRejected
+            ? styles.suspectStateBadgeRejected
+            : isCurrentDismissed
+              ? styles.suspectStateBadgeDismissed
+              : isCurrentKept
+                ? styles.suspectStateBadgeKept
+                : styles.suspectStateBadgePending,
+        ]}
+      >
+        <View
+          style={[
+            styles.redDot,
+            isCurrentDismissed && { backgroundColor: '#F59E0B' },
+            isCurrentKept && { backgroundColor: '#22C55E' },
+          ]}
+        />
+        <Text style={styles.suspectStateText} numberOfLines={1}>
+          {leftPaneFullLabel}
+        </Text>
+      </View>
+      <View style={styles.suspectBadge}>
+        <Text style={styles.suspectBadgeText} numberOfLines={2}>
+          {cornerBadge.mainText}
+        </Text>
+      </View>
+      {cornerBadge.engineText && (
+        <View style={styles.engineScoreBadge}>
+          <Text style={styles.engineScoreText}>{cornerBadge.engineText}</Text>
+        </View>
+      )}
+    </>
+  );
+
+  const rightPaneBadges = (
+    <>
+      <View style={styles.refBadge}>
+        <View style={styles.greenDot} />
+        <Text style={styles.refBadgeText} numberOfLines={1}>
+          右图 · 参照（不受操作影响）
+          {refSubLabel ? ` · ${refSubLabel}` : ''}
+          {refSharpText ? ` · ${refSharpText}` : ''}
+        </Text>
+      </View>
+      {activeRefIsAlsoSuspect ? (
+        <View style={styles.refWarnBadge}>
+          <Text style={styles.refWarnBadgeText} numberOfLines={1}>
+            ⚠ 相邻参照同样偏糊
+          </Text>
+        </View>
+      ) : null}
+    </>
   );
 
   return (
@@ -852,7 +1135,10 @@ export function CompareReviewStage({
       visible={visible}
       animationType="fade"
       presentationStyle="fullScreen"
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        clearExitTimer();
+        onClose();
+      }}
     >
       <GestureHandlerRootView style={styles.root}>
         {/* 顶栏 */}
@@ -860,7 +1146,11 @@ export function CompareReviewStage({
           <View style={styles.header}>
             <View style={styles.headerLeft}>
               <Pressable
-                onPress={onBackToTriage ?? onClose}
+                onPress={() => {
+                  clearExitTimer();
+                  if (onBackToTriage) onBackToTriage();
+                  else onClose();
+                }}
                 hitSlop={8}
                 accessibilityRole="button"
                 accessibilityLabel={onBackToTriage ? '返回疑点总览' : '关闭对比复核台'}
@@ -877,12 +1167,14 @@ export function CompareReviewStage({
                   <>
                     <View style={styles.headerTitleRow}>
                       <Text style={styles.headerTitle} numberOfLines={1}>
-                        对比复核 · 疑点队列 {progressText}
+                        对比复核 · {progressText}
                       </Text>
                       {pendingCountBadge}
                     </View>
                     <Text style={styles.headerSubtitle} numberOfLines={1}>
-                      左右分屏联动缩放 · 左侧疑点 / 右侧参照
+                      {scopeSummaryText
+                        ? `${scopeSummaryText} · 左右分屏联动缩放`
+                        : '左右分屏联动缩放 · 左侧疑点 / 右侧参照'}
                     </Text>
                   </>
                 ) : (
@@ -911,14 +1203,19 @@ export function CompareReviewStage({
 
               {undoCount > 0 && onUndo && (
                 <Pressable
-                  onPress={onUndo}
+                  onPress={() => {
+                    clearExitTimer();
+                    onUndo();
+                  }}
                   hitSlop={6}
                   accessibilityRole="button"
-                  accessibilityLabel="撤销上一步决策"
+                  accessibilityLabel={resolvedUndoLabel}
                   style={styles.headerPillBtn}
                 >
                   <Ionicons name="arrow-undo" size={14} color={AppTheme.accentWarm} />
-                  <Text style={styles.headerPillText}>撤销</Text>
+                  <Text style={styles.headerPillText} numberOfLines={1}>
+                    {resolvedUndoLabel}
+                  </Text>
                 </Pressable>
               )}
 
@@ -928,7 +1225,10 @@ export function CompareReviewStage({
               />
 
               <Pressable
-                onPress={onClose}
+                onPress={() => {
+                  clearExitTimer();
+                  onClose();
+                }}
                 hitSlop={8}
                 accessibilityRole="button"
                 accessibilityLabel="关闭复核台"
@@ -941,11 +1241,17 @@ export function CompareReviewStage({
 
           {!isSplitScreen && (
             <View style={styles.phoneHeaderQueueRow}>
-              <Text style={styles.phoneQueueText}>疑点队列 {progressText}</Text>
+              <Text style={styles.phoneQueueText}>{progressText}</Text>
               {pendingCountBadge}
-              <Text style={styles.headerSubtitle} numberOfLines={1}>
-                {activeRefAsset ? '· 按住画面看参照' : '· 无可对比照片'}
-              </Text>
+              {scopeSummaryText ? (
+                <Text style={styles.phoneScopeText} numberOfLines={1}>
+                  · {scopeSummaryText}
+                </Text>
+              ) : (
+                <Text style={styles.headerSubtitle} numberOfLines={1}>
+                  {activeRefAsset ? '· 按住画面看参照' : `· ${noRefTitle}`}
+                </Text>
+              )}
             </View>
           )}
         </View>
@@ -977,18 +1283,7 @@ export function CompareReviewStage({
                     </Animated.View>
 
                     <View style={styles.paneBadgeStack} pointerEvents="none">
-                      <View style={styles.suspectBadge}>
-                        <View style={styles.redDot} />
-                        <Text style={styles.suspectBadgeText} numberOfLines={2}>
-                          {cornerBadge.mainText}
-                        </Text>
-                      </View>
-                      {cornerBadge.engineText && (
-                        <View style={styles.engineScoreBadge}>
-                          <Text style={styles.engineScoreText}>{cornerBadge.engineText}</Text>
-                        </View>
-                      )}
-                      {suspectStatusBadges}
+                      {leftPaneBadges}
                     </View>
                   </View>
 
@@ -1006,22 +1301,14 @@ export function CompareReviewStage({
                           />
                         </Animated.View>
                         <View style={styles.paneBadgeStack} pointerEvents="none">
-                          <View style={styles.refBadge}>
-                            <View style={styles.greenDot} />
-                            <Text style={styles.refBadgeText} numberOfLines={1}>
-                              {refModeLabel}
-                              {refSharpText ? ` · ${refSharpText}` : ''}
-                            </Text>
-                          </View>
+                          {rightPaneBadges}
                         </View>
                       </>
                     ) : (
                       <View style={styles.noRefBox}>
                         <Ionicons name="images-outline" size={32} color={AppTheme.textSecondary} />
-                        <Text style={styles.noRefTitle}>无可对比照片</Text>
-                        <Text style={styles.noRefSub}>
-                          当前照片无同组连拍，且前后 10 分钟内无相邻非连拍照片。
-                        </Text>
+                        <Text style={styles.noRefTitle}>{noRefTitle}</Text>
+                        <Text style={styles.noRefSub}>{noRefDesc}</Text>
                       </View>
                     )}
                   </View>
@@ -1054,33 +1341,16 @@ export function CompareReviewStage({
 
                   <View style={styles.paneBadgeStack} pointerEvents="none">
                     {phoneShowingRef ? (
-                      <View style={styles.refBadge}>
-                        <View style={styles.greenDot} />
-                        <Text style={styles.refBadgeText} numberOfLines={1}>
-                          {refModeLabel}
-                          {refSharpText ? ` · ${refSharpText}` : ''}
-                        </Text>
-                      </View>
+                      rightPaneBadges
                     ) : (
                       <>
-                        <View style={styles.suspectBadge}>
-                          <View style={styles.redDot} />
-                          <Text style={styles.suspectBadgeText} numberOfLines={2}>
-                            {cornerBadge.mainText}
-                          </Text>
-                        </View>
-                        {cornerBadge.engineText && (
-                          <View style={styles.engineScoreBadge}>
-                            <Text style={styles.engineScoreText}>{cornerBadge.engineText}</Text>
+                        {leftPaneBadges}
+                        {!activeRefAsset && (
+                          <View style={styles.noRefChip}>
+                            <Text style={styles.noRefChipText}>{noRefTitle}</Text>
                           </View>
                         )}
-                        {suspectStatusBadges}
                       </>
-                    )}
-                    {!activeRefAsset && (
-                      <View style={styles.noRefChip}>
-                        <Text style={styles.noRefChipText}>无可对比照片</Text>
-                      </View>
                     )}
                   </View>
 
@@ -1166,12 +1436,12 @@ export function CompareReviewStage({
           )}
         </View>
 
-        {/* 下方胶片条：五态视觉区分 + 当前左图粗金框 + 图例指引 */}
+        {/* 下方胶片条：与 orderedSuspectIds 同向统一时间序 + 五态区分 + 图例将误报更新为已排除 */}
         {filmstripAssets.length > 0 && (
           <View style={styles.filmstripWrap}>
             <View style={styles.filmstripLegendBar}>
               <Text style={styles.filmstripGuideText}>
-                点疑点切左图 · 点普通图切参照
+                点疑点切左图 · 点普通图切右图参照
               </Text>
               <View style={styles.filmstripLegendItems}>
                 <View style={styles.legendChip}>
@@ -1180,7 +1450,7 @@ export function CompareReviewStage({
                 </View>
                 <View style={styles.legendChip}>
                   <View style={[styles.legendSwatch, { backgroundColor: '#EF4444' }]} />
-                  <Text style={styles.legendText}>疑 未审</Text>
+                  <Text style={styles.legendText}>疑 待审</Text>
                 </View>
                 <View style={styles.legendChip}>
                   <View
@@ -1199,7 +1469,7 @@ export function CompareReviewStage({
                 </View>
                 <View style={styles.legendChip}>
                   <View style={[styles.legendSwatch, { backgroundColor: '#F59E0B' }]} />
-                  <Text style={styles.legendText}>误 误报</Text>
+                  <Text style={styles.legendText}>已排除</Text>
                 </View>
                 <View style={styles.legendChip}>
                   <View style={[styles.legendSwatch, { backgroundColor: '#22C55E' }]} />
@@ -1214,25 +1484,33 @@ export function CompareReviewStage({
               contentContainerStyle={styles.filmstripContent}
             >
               {filmstripAssets.map((item) => {
+                const itemEntry = entryById.get(item.id);
                 const itemMark = resolveCurrentAssetMark({
                   asset: item,
                   pending: pendingMutations[item.id] ?? null,
                   reviewedDecision: reviewedIds[item.id],
                 });
-                const isRejected = itemMark.isRejected;
-                const isKept =
-                  !isRejected &&
-                  (itemMark.decision === 'keep' ||
-                    itemMark.decision === 'favorite' ||
-                    (isNasMode &&
-                      typeof itemMark.starRating === 'number' &&
-                      itemMark.starRating >= 2));
-                const isFP = falsePositiveIds.has(item.id);
+                const isRejected = itemEntry
+                  ? itemEntry.status === 'rejected'
+                  : itemMark.isRejected;
+                const isDismissed = itemEntry
+                  ? itemEntry.status === 'dismissed'
+                  : !isRejected && falsePositiveIds.has(item.id);
+                const isKept = itemEntry
+                  ? itemEntry.status === 'kept'
+                  : !isRejected &&
+                    !isDismissed &&
+                    (itemMark.decision === 'keep' ||
+                      itemMark.decision === 'favorite' ||
+                      (isNasMode &&
+                        typeof itemMark.starRating === 'number' &&
+                        itemMark.starRating >= 2));
+
                 const isInSuspectQueue = orderedSuspectIdSet.has(item.id);
                 const hasSuspectReason =
                   Boolean(assessmentsById[item.id]?.reasons.length) || isInSuspectQueue;
                 const isUnhandledSuspect =
-                  hasSuspectReason && !isRejected && !isKept && !isFP;
+                  hasSuspectReason && !isRejected && !isKept && !isDismissed;
                 const isCurrentSuspect = item.id === suspectAsset.id;
                 const isRefItem = !isCurrentSuspect && activeRefAsset?.id === item.id;
 
@@ -1255,7 +1533,7 @@ export function CompareReviewStage({
                       ? styles.filmThumbRejected
                       : isKept
                         ? styles.filmThumbKept
-                        : isFP
+                        : isDismissed
                           ? styles.filmThumbFp
                           : isUnhandledSuspect
                             ? styles.filmThumbSuspect
@@ -1272,8 +1550,8 @@ export function CompareReviewStage({
                   } else if (isKept) {
                     topTagLabel = `左·${keptShort}`;
                     topTagStyle = styles.filmTagKeep;
-                  } else if (isFP) {
-                    topTagLabel = '左·误';
+                  } else if (isDismissed) {
+                    topTagLabel = '左·除';
                     topTagStyle = styles.filmTagFp;
                     topTagDarkText = true;
                   } else {
@@ -1290,8 +1568,8 @@ export function CompareReviewStage({
                 } else if (isKept) {
                   topTagLabel = keptShort;
                   topTagStyle = styles.filmTagKeep;
-                } else if (isFP) {
-                  topTagLabel = '误';
+                } else if (isDismissed) {
+                  topTagLabel = '除';
                   topTagStyle = styles.filmTagFp;
                   topTagDarkText = true;
                 } else if (isUnhandledSuspect) {
@@ -1304,14 +1582,17 @@ export function CompareReviewStage({
                     ? rejectedShort
                     : isKept
                       ? keptShort
-                      : isFP
-                        ? '误'
+                      : isDismissed
+                        ? '除'
                         : null
                   : null;
 
+                const shouldSelectAsLeftSuspect =
+                  isInSuspectQueue || isUnhandledSuspect;
+
                 const thumbA11yLabel = isCurrentSuspect
                   ? '当前左图'
-                  : isInSuspectQueue
+                  : shouldSelectAsLeftSuspect
                     ? isRefItem
                       ? '当前参照，点击切换为左侧疑点'
                       : '切换为左侧疑点'
@@ -1325,12 +1606,12 @@ export function CompareReviewStage({
                     onPress={() => {
                       if (Platform.OS !== 'web') void Haptics.selectionAsync();
                       if (item.id === suspectAsset.id) return;
-                      if (isInSuspectQueue) {
+                      if (shouldSelectAsLeftSuspect) {
                         onSelectSuspect(item.id);
                       } else {
                         setSelectedRefId(item.id);
                         showToast(
-                          `已切换对比参照 · ${formatAssetShortName(item.filename)}`,
+                          `已切换右图参照 · ${formatAssetShortName(item.filename)}`,
                           'neutral',
                         );
                       }
@@ -1379,7 +1660,7 @@ export function CompareReviewStage({
                           numberOfLines={1}
                           style={[
                             styles.filmSubTagText,
-                            !isRejected && !isKept && isFP && styles.filmTagTextDark,
+                            !isRejected && !isKept && isDismissed && styles.filmTagTextDark,
                           ]}
                         >
                           {refSecondaryStatusLabel}
@@ -1393,7 +1674,7 @@ export function CompareReviewStage({
           </View>
         )}
 
-        {/* 操作栏 */}
+        {/* 底部操作栏 */}
         <View
           style={[
             styles.actionBar,
@@ -1408,7 +1689,7 @@ export function CompareReviewStage({
             />
             <Text style={styles.actionScopeText} numberOfLines={1}>
               {isSplitScreen
-                ? '单张操作仅作用于左侧当前 1 张（可撤销）'
+                ? '单张操作仅作用于左图（右图参照不受影响，可撤销）'
                 : '单张操作仅作用于当前疑点 1 张（可撤销）'}
               {canKeepBestBurst ? ' · 金色按钮作用于整组连拍' : ''}
             </Text>
@@ -1419,10 +1700,40 @@ export function CompareReviewStage({
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.actionRow}
           >
+            {/* 1) ◂ 上一个 */}
+            <Pressable
+              disabled={isPrevDisabled}
+              onPress={handlePrevSuspect}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isPrevDisabled }}
+              accessibilityLabel="上一个疑点"
+              style={({ pressed }) => [
+                styles.actionBtn,
+                styles.actionBtnSubtle,
+                isPrevDisabled && styles.actionBtnDisabled,
+                pressed && !isPrevDisabled && { opacity: 0.82 },
+              ]}
+            >
+              <Ionicons
+                name="chevron-back"
+                size={15}
+                color={isPrevDisabled ? AppTheme.textTertiary : AppTheme.textPrimary}
+              />
+              <Text
+                style={[
+                  styles.actionBtnTextSubtle,
+                  isPrevDisabled && styles.actionBtnTextDisabled,
+                ]}
+              >
+                上一个
+              </Text>
+            </Pressable>
+
+            {/* 2) 左图标 1★ 淘汰 / 左图移入待删 */}
             <Pressable
               onPress={handleRejectSuspect}
               accessibilityRole="button"
-              accessibilityLabel={`${rejectLabel}（仅当前 1 张）`}
+              accessibilityLabel={`${rejectLabel}（仅当前左图 1 张）`}
               style={({ pressed }) => [
                 styles.actionBtn,
                 styles.actionBtnDanger,
@@ -1433,25 +1744,41 @@ export function CompareReviewStage({
               <Text style={styles.actionBtnTextWhite}>{rejectLabel}</Text>
             </Pressable>
 
+            {/* 3) 没问题（排除疑点） / 已排除（恢复待审） */}
             <Pressable
-              onPress={handleKeepSuspect}
+              onPress={handleDismissSuspect}
               accessibilityRole="button"
-              accessibilityLabel="保留当前这 1 张照片"
+              accessibilityLabel={
+                isCurrentDismissed
+                  ? '已排除（恢复待审）'
+                  : '没问题（排除疑点），保持原星标不变'
+              }
               style={({ pressed }) => [
                 styles.actionBtn,
-                styles.actionBtnKeep,
+                isCurrentDismissed ? styles.actionBtnDismissedActive : styles.actionBtnKeep,
                 pressed && { opacity: 0.82 },
               ]}
             >
-              <Ionicons name="checkmark-circle-outline" size={16} color="#FFFFFF" />
-              <Text style={styles.actionBtnTextWhite}>留</Text>
+              <Ionicons
+                name={isCurrentDismissed ? 'refresh-outline' : 'checkmark-circle-outline'}
+                size={16}
+                color={isCurrentDismissed ? '#FFD166' : '#FFFFFF'}
+              />
+              <Text
+                style={
+                  isCurrentDismissed ? styles.actionBtnTextWarm : styles.actionBtnTextWhite
+                }
+              >
+                {isCurrentDismissed ? '已排除（恢复待审）' : '没问题（排除疑点）'}
+              </Text>
             </Pressable>
 
+            {/* 4) 连拍组安全按钮 */}
             {canKeepBestBurst && (
               <Pressable
                 onPress={handleKeepBestRejectOthers}
                 accessibilityRole="button"
-                accessibilityLabel={`留最佳，其余 ${burstRejectCount} 张${isNasMode ? '1★' : '删'}`}
+                accessibilityLabel={`仅留最佳 1 张，其余 ${burstRejectCount} 张标${isNasMode ? ' 1★' : '待删'}`}
                 style={({ pressed }) => [
                   styles.actionBtn,
                   styles.actionBtnBurst,
@@ -1460,11 +1787,13 @@ export function CompareReviewStage({
               >
                 <Ionicons name="sparkles-outline" size={15} color="#090D14" />
                 <Text style={styles.actionBtnTextDark}>
-                  留最佳，其余 {burstRejectCount} 张{isNasMode ? '1★' : '删'}
+                  仅留最佳 1 张，其余 {burstRejectCount} 张标
+                  {isNasMode ? ' 1★' : '待删'}
                 </Text>
               </Pressable>
             )}
 
+            {/* 5) 参照 X/Y ◀ ▶ */}
             {candidateIds.length > 0 &&
               (canCycleRef ? (
                 <View style={styles.refCycleGroup}>
@@ -1500,32 +1829,7 @@ export function CompareReviewStage({
                 </View>
               ))}
 
-            <Pressable
-              onPress={handleToggleFP}
-              accessibilityRole="button"
-              accessibilityLabel={isFalsePositive ? '取消误报标记' : '标记当前 1 张为误报'}
-              style={({ pressed }) => [
-                styles.actionBtn,
-                styles.actionBtnSubtle,
-                isFalsePositive && styles.actionBtnFpActive,
-                pressed && { opacity: 0.82 },
-              ]}
-            >
-              <Ionicons
-                name={isFalsePositive ? 'flag' : 'flag-outline'}
-                size={15}
-                color={isFalsePositive ? '#FFD166' : AppTheme.textSecondary}
-              />
-              <Text
-                style={[
-                  styles.actionBtnTextSubtle,
-                  isFalsePositive && { color: '#FFD166' },
-                ]}
-              >
-                {isFalsePositive ? '已标误报' : '误报'}
-              </Text>
-            </Pressable>
-
+            {/* 6) 下一个 ▸ */}
             <Pressable
               onPress={handleNextSuspect}
               accessibilityRole="button"
@@ -1536,7 +1840,7 @@ export function CompareReviewStage({
                 pressed && { opacity: 0.82 },
               ]}
             >
-              <Text style={styles.actionBtnTextSubtle}>下一个疑点</Text>
+              <Text style={styles.actionBtnTextSubtle}>下一个</Text>
               <Ionicons name="chevron-forward" size={15} color={AppTheme.textPrimary} />
             </Pressable>
           </ScrollView>
@@ -1613,6 +1917,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
+  phoneScopeText: {
+    color: AppTheme.accentWarm,
+    fontSize: 11,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
   pendingCountBadge: {
     paddingHorizontal: 8,
     paddingVertical: 2,
@@ -1651,6 +1961,7 @@ const styles = StyleSheet.create({
   },
   headerPillBtn: {
     height: 32,
+    maxWidth: 132,
     paddingHorizontal: 10,
     borderRadius: 999,
     backgroundColor: 'rgba(255,255,255,0.09)',
@@ -1665,6 +1976,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+    flexShrink: 1,
   },
   stageContainer: {
     flex: 1,
@@ -1708,16 +2020,46 @@ const styles = StyleSheet.create({
     gap: 5,
     alignItems: 'flex-start',
   },
-  suspectBadge: {
+  suspectStateBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 999,
-    backgroundColor: 'rgba(10,12,18,0.86)',
+    backgroundColor: 'rgba(10,12,18,0.88)',
     borderWidth: 1,
-    borderColor: 'rgba(239,68,68,0.65)',
+  },
+  suspectStateBadgePending: {
+    borderColor: 'rgba(239,68,68,0.7)',
+  },
+  suspectStateBadgeRejected: {
+    borderColor: '#EF4444',
+    backgroundColor: 'rgba(127,29,29,0.88)',
+  },
+  suspectStateBadgeDismissed: {
+    borderColor: 'rgba(245,158,11,0.75)',
+  },
+  suspectStateBadgeKept: {
+    borderColor: 'rgba(34,197,94,0.75)',
+  },
+  suspectStateText: {
+    color: '#F9FAFB',
+    fontSize: 11.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  suspectBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(10,12,18,0.84)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(239,68,68,0.55)',
   },
   redDot: {
     width: 7,
@@ -1727,7 +2069,7 @@ const styles = StyleSheet.create({
   },
   suspectBadgeText: {
     color: '#FEE2E2',
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700',
     flexShrink: 1,
   },
@@ -1750,8 +2092,22 @@ const styles = StyleSheet.create({
   },
   refBadgeText: {
     color: '#DCFCE7',
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700',
+    flexShrink: 1,
+  },
+  refWarnBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(245,158,11,0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(245,158,11,0.72)',
+  },
+  refWarnBadgeText: {
+    color: '#FDE68A',
+    fontSize: 11,
+    fontWeight: '800',
   },
   engineScoreBadge: {
     paddingHorizontal: 9,
@@ -1767,34 +2123,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
-  currentStatusReject: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    backgroundColor: '#DC2626',
-  },
-  currentStatusKeep: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    backgroundColor: '#16A34A',
-  },
-  currentStatusFp: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    backgroundColor: '#F59E0B',
-  },
-  currentStatusText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  currentStatusFpText: {
-    color: '#090D14',
-    fontSize: 11,
-    fontWeight: '800',
-  },
   noRefBox: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -1805,6 +2133,7 @@ const styles = StyleSheet.create({
     color: AppTheme.textPrimary,
     fontSize: 15,
     fontWeight: '800',
+    textAlign: 'center',
   },
   noRefSub: {
     color: AppTheme.textSecondary,
@@ -1876,7 +2205,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    maxWidth: 460,
+    maxWidth: 480,
     paddingHorizontal: 13,
     paddingVertical: 8,
     borderRadius: 999,
@@ -2063,7 +2392,7 @@ const styles = StyleSheet.create({
   },
   actionBtn: {
     height: 40,
-    paddingHorizontal: 14,
+    paddingHorizontal: 13,
     borderRadius: 10,
     flexDirection: 'row',
     alignItems: 'center',
@@ -2076,6 +2405,11 @@ const styles = StyleSheet.create({
   actionBtnKeep: {
     backgroundColor: '#16A34A',
   },
+  actionBtnDismissedActive: {
+    backgroundColor: 'rgba(255,209,102,0.18)',
+    borderWidth: 1,
+    borderColor: '#FFD166',
+  },
   actionBtnBurst: {
     backgroundColor: '#FFD166',
   },
@@ -2084,9 +2418,8 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,255,255,0.18)',
   },
-  actionBtnFpActive: {
-    borderColor: '#FFD166',
-    backgroundColor: 'rgba(255,209,102,0.18)',
+  actionBtnDisabled: {
+    opacity: 0.4,
   },
   actionBtnTextWhite: {
     color: '#FFFFFF',
@@ -2098,10 +2431,18 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '800',
   },
+  actionBtnTextWarm: {
+    color: '#FFD166',
+    fontSize: 13,
+    fontWeight: '800',
+  },
   actionBtnTextSubtle: {
     color: AppTheme.textPrimary,
     fontSize: 13,
     fontWeight: '700',
+  },
+  actionBtnTextDisabled: {
+    color: AppTheme.textTertiary,
   },
   refCycleGroup: {
     height: 40,

@@ -7,6 +7,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
+import { router } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import {
   Modal,
@@ -40,6 +41,10 @@ import {
   type QualityScanProgress,
 } from '@/lib/photo-cull/qualityScanPlan';
 import type { QualityEngineMode } from '@/lib/photo-cull/qualityScoring';
+import type {
+  QualityScanRangeMode,
+  QualityScanScopeSummary,
+} from '@/lib/photo-cull/suspectQueueModel';
 import type { PhotoSourceKind } from '@/lib/photo-cull/types';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import { LARGE_IMAGE_CACHE_WARNING_MIN_MB } from '@/lib/storage/storagePolicy';
@@ -50,15 +55,27 @@ export interface QualityScanSheetProps {
   source: PhotoSourceKind;
   scopeLabel?: string;
   totalCount: number;
+  /** 全范围已知总照片数（未全部载入窗口时用于提示「已载入可扫 vs 全范围总数」） */
+  knownTotalCount?: number | null;
+  /** 当前范围是否还有更多分页照片尚未载入内存 */
+  hasMoreAssets?: boolean;
   scannedCount: number;
   /** 可续扫断点 offset（0 < offset < totalCount 时展示「续扫」状态） */
   checkpointOffset?: number | null;
   /** 已知疑点总数（完成后主按钮与辅助按钮展示） */
   suspectCount?: number;
+  /** 当前仍待确认的疑点数（优先用于主按钮与状态提示） */
+  pendingSuspectCount?: number;
+  /** 初筛扫描范围模式（默认 `'window'`） */
+  scanRangeMode?: QualityScanRangeMode;
+  onChangeScanRangeMode?: (mode: QualityScanRangeMode) => void;
+  scopeSummary?: QualityScanScopeSummary;
   engine: QualityEngineMode;
   onChangeEngine: (engine: QualityEngineMode) => void;
-  /** NIMA 模型是否已完成按需下载（Q6 接入前默认 false） */
+  /** NIMA 模型是否已完成按需下载 */
   nimaModelReady?: boolean;
+  /** 打开审片设置页的 NIMA 模型管理区块（未传时默认关闭抽屉并跳 `/settings/cull`） */
+  onOpenModelSettings?: () => void;
   batchSize: QualityScanBatchSize;
   onChangeBatchSize: (batchSize: QualityScanBatchSize) => void;
   keepPreviewCached: boolean;
@@ -92,6 +109,13 @@ const ENGINE_OPTIONS: readonly EngineOption[] = [
   { value: 'compare', label: '双引擎对比', requiresNima: true },
 ];
 
+const SCAN_RANGE_OPTIONS: readonly { value: QualityScanRangeMode; label: string }[] = [
+  { value: 'window', label: '当前滑窗' },
+  { value: 'forward_200', label: '往后 200 张' },
+  { value: 'forward_500', label: '往后 500 张' },
+  { value: 'album_all', label: '全相册' },
+];
+
 function triggerSelectionHaptic() {
   if (Platform.OS !== 'web') {
     void Haptics.selectionAsync();
@@ -114,12 +138,19 @@ export function QualityScanSheet({
   source,
   scopeLabel,
   totalCount,
+  knownTotalCount,
+  hasMoreAssets = false,
   scannedCount,
   checkpointOffset,
   suspectCount = 0,
+  pendingSuspectCount,
+  scanRangeMode = 'window',
+  onChangeScanRangeMode,
+  scopeSummary,
   engine,
   onChangeEngine,
   nimaModelReady = false,
+  onOpenModelSettings,
   batchSize,
   onChangeBatchSize,
   keepPreviewCached,
@@ -156,6 +187,35 @@ export function QualityScanSheet({
   const showUnsupportedBanner = source !== 'demo' && (!isSupported || progress.unsupported === true);
 
   const effectiveTotal = Math.max(totalCount, progress.totalCount);
+  const resolvedKnownTotal =
+    typeof knownTotalCount === 'number' &&
+    Number.isFinite(knownTotalCount) &&
+    knownTotalCount > effectiveTotal
+      ? Math.floor(knownTotalCount)
+      : null;
+  const isPartialLoadedScope = hasMoreAssets || resolvedKnownTotal !== null;
+  const activeRangeMode = scanRangeMode ?? scopeSummary?.rangeMode ?? 'window';
+  const resolvedPendingCount =
+    typeof pendingSuspectCount === 'number'
+      ? Math.max(0, pendingSuspectCount)
+      : suspectCount;
+  const scopeBannerText = scopeSummary
+    ? scopeSummary.activeRangeLabel.startsWith('作用范围')
+      ? scopeSummary.activeRangeLabel
+      : `作用范围：${scopeSummary.activeRangeLabel}`
+    : resolvedKnownTotal !== null
+      ? `作用范围：已载入 ${effectiveTotal} / 共 ${resolvedKnownTotal} 张`
+      : `作用范围：当前范围（${effectiveTotal} 张）`;
+
+  const handleOpenModelSettings = () => {
+    triggerSelectionHaptic();
+    if (onOpenModelSettings) {
+      onOpenModelSettings();
+    } else {
+      onClose();
+      router.push('/settings/cull');
+    }
+  };
   const effectiveScanned =
     isRunning || isPaused || isCompleted || isError
       ? Math.max(0, Math.min(effectiveTotal, progress.scannedCount))
@@ -203,9 +263,13 @@ export function QualityScanSheet({
       return progress.errorMessage || '扫描中断，可点击续扫重试';
     }
     if (isCompleted) {
-      return suspectCount > 0
-        ? `已完成 ${effectiveScanned} 张 · 发现 ${suspectCount} 张疑点`
-        : `已完成 ${effectiveScanned} 张 · 暂无疑点`;
+      if (resolvedPendingCount > 0) {
+        return `已完成 ${effectiveScanned} 张 · ${resolvedPendingCount} 张待确认`;
+      }
+      if (suspectCount > 0) {
+        return `已完成 ${effectiveScanned} 张 · ${suspectCount} 张疑点已全部处理`;
+      }
+      return `已完成 ${effectiveScanned} 张 · 暂无疑点`;
     }
     if (hasResumableCheckpoint) {
       return `检测到上次断点（已扫 ${resumeFromOffset} / ${effectiveTotal}）`;
@@ -238,10 +302,19 @@ export function QualityScanSheet({
         onPress: onResumeScan,
       };
     }
-    if (isCompleted && suspectCount > 0 && onOpenSuspectTriage) {
+    if (isCompleted && resolvedPendingCount > 0 && onOpenSuspectTriage) {
       return {
-        label: `查看疑点总览（${suspectCount}）`,
+        label: `查看待确认疑点（${resolvedPendingCount}）`,
         icon: 'warning-outline',
+        tone: 'green',
+        disabled: false,
+        onPress: onOpenSuspectTriage,
+      };
+    }
+    if (isCompleted && suspectCount > 0 && resolvedPendingCount === 0 && onOpenSuspectTriage) {
+      return {
+        label: `查看疑点总览（${suspectCount} 已处理）`,
+        icon: 'checkmark-circle-outline',
         tone: 'green',
         disabled: false,
         onPress: onOpenSuspectTriage,
@@ -322,9 +395,52 @@ export function QualityScanSheet({
           >
             {/* 统计概览与实时进度 */}
             <View style={styles.groupCard}>
+              <View style={styles.scopeBannerRow}>
+                <Ionicons name="albums-outline" size={13} color={AppTheme.accentWarm} />
+                <Text style={styles.scopeBannerText}>{scopeBannerText}</Text>
+              </View>
+
+              {scopeSummary?.hasExtendedOptions && onChangeScanRangeMode ? (
+                <View style={styles.rangePillsWrap}>
+                  {SCAN_RANGE_OPTIONS.map((opt) => {
+                    const active = opt.value === activeRangeMode;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        disabled={isRunning}
+                        onPress={() => {
+                          if (active || isRunning) return;
+                          triggerSelectionHaptic();
+                          onChangeScanRangeMode(opt.value);
+                        }}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active, disabled: isRunning }}
+                        style={({ pressed }) => [
+                          styles.rangePill,
+                          active && styles.rangePillActive,
+                          isRunning && styles.rangePillDisabled,
+                          pressed && !active && !isRunning && styles.rangePillPressed,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.rangePillText,
+                            active && styles.rangePillTextActive,
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+
               <View style={styles.statRow}>
                 <View style={styles.statCell}>
-                  <Text style={styles.statLabel}>范围张数</Text>
+                  <Text style={styles.statLabel}>
+                    {!scopeSummary && isPartialLoadedScope ? '已载入可扫' : '范围张数'}
+                  </Text>
                   <Text style={styles.statValue}>{effectiveTotal}</Text>
                 </View>
                 <View style={styles.statDivider} />
@@ -366,6 +482,13 @@ export function QualityScanSheet({
                     </Text>
                   ) : null}
                 </View>
+                {!scopeSummary && isPartialLoadedScope ? (
+                  <Text style={styles.scopePartialNote}>
+                    {resolvedKnownTotal !== null
+                      ? `全范围共 ${resolvedKnownTotal} 张，当前针对已载入的 ${effectiveTotal} 张执行端侧初筛（继续滑卡或浏览网格将自动载入更多）。`
+                      : `当前针对已载入窗口的 ${effectiveTotal} 张执行端侧初筛（继续浏览将自动载入后续分页）。`}
+                  </Text>
+                ) : null}
               </View>
             </View>
 
@@ -377,9 +500,19 @@ export function QualityScanSheet({
                   <Text style={styles.sectionTitle}>检测引擎</Text>
                 </View>
                 {!nimaModelReady ? (
-                  <View style={styles.sectionMetaBadge}>
-                    <Text style={styles.sectionMetaText}>Q6 按需下载 NIMA</Text>
-                  </View>
+                  <Pressable
+                    onPress={handleOpenModelSettings}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="前往审片设置安装 NIMA 美学模型"
+                    style={({ pressed }) => [
+                      styles.modelInstallLinkBadge,
+                      pressed && { opacity: 0.76 },
+                    ]}
+                  >
+                    <Ionicons name="download-outline" size={11} color={AppTheme.accent} />
+                    <Text style={styles.modelInstallLinkText}>去设置安装 NIMA 模型</Text>
+                  </Pressable>
                 ) : null}
               </View>
 
@@ -417,7 +550,7 @@ export function QualityScanSheet({
                       </Text>
                       {disabled ? (
                         <Text style={styles.segmentSubBadge} numberOfLines={1}>
-                          Q6 按需下载
+                          需安装模型
                         </Text>
                       ) : null}
                     </Pressable>
@@ -619,7 +752,9 @@ export function QualityScanSheet({
                 </Pressable>
               ) : null}
 
-              {onOpenSuspectTriage && (isCompleted || suspectCount > 0) && primaryAction.tone !== 'green' ? (
+              {onOpenSuspectTriage &&
+              (isCompleted || suspectCount > 0 || resolvedPendingCount > 0) &&
+              primaryAction.tone !== 'green' ? (
                 <Pressable
                   onPress={() => {
                     triggerSelectionHaptic();
@@ -630,7 +765,11 @@ export function QualityScanSheet({
                 >
                   <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
                   <Text style={[styles.secondaryBtnText, { color: AppTheme.accentWarm }]}>
-                    查看疑点总览{suspectCount > 0 ? `（${suspectCount}）` : ''}
+                    {resolvedPendingCount > 0
+                      ? `查看待确认疑点（${resolvedPendingCount}）`
+                      : suspectCount > 0
+                        ? `查看疑点总览（${suspectCount} 已处理）`
+                        : '查看疑点总览'}
                   </Text>
                 </Pressable>
               ) : null}
@@ -751,6 +890,60 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: DesignTokens.border.card,
   },
+  scopeBannerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: DesignTokens.radius.md,
+    backgroundColor: Primitives.amber.softBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Primitives.amber.border,
+  },
+  scopeBannerText: {
+    flex: 1,
+    color: AppTheme.accentWarm,
+    fontSize: 11.5,
+    fontWeight: '700',
+    lineHeight: 16,
+    fontVariant: ['tabular-nums'],
+  },
+  rangePillsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  rangePill: {
+    minHeight: 30,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: DesignTokens.surface.recessed,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.border.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rangePillActive: {
+    backgroundColor: Primitives.amber.softBg,
+    borderColor: Primitives.amber.border,
+  },
+  rangePillDisabled: {
+    opacity: 0.5,
+  },
+  rangePillPressed: {
+    backgroundColor: DesignTokens.surface.pressed,
+  },
+  rangePillText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  rangePillTextActive: {
+    color: AppTheme.accentWarm,
+    fontWeight: '700',
+  },
   statRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -816,6 +1009,27 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+  },
+  scopePartialNote: {
+    color: AppTheme.textTertiary,
+    fontSize: 10.5,
+    lineHeight: 14,
+  },
+  modelInstallLinkBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.sm,
+    backgroundColor: Primitives.blue.softBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Primitives.blue.border,
+  },
+  modelInstallLinkText: {
+    color: AppTheme.accent,
+    fontSize: 10.5,
+    fontWeight: '700',
   },
   sectionTitleRow: {
     flexDirection: 'row',
