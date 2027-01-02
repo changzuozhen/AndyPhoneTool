@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { planFrameThenMoveCamera } from '../src/lib/photo-map-tour/cameraChoreography.ts';
 import {
   computeBearingDeg,
   computeBoundingRegion,
@@ -423,4 +424,101 @@ test('detectCameraHourShiftHint detects +8h and -8h clock misconfigurations', ()
     }),
   ]);
   assert.equal(calibrated.length, 0);
+});
+
+test('planFrameThenMoveCamera handles in-viewport direct move, two-stage framing, arc lift and speed scaling', () => {
+  // 1. 屏内近点：单段直飞，无拉远框入阶段
+  const nearTarget = { lat: 30.261, lon: 120.151 };
+  const direct = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 4_000,
+    toCoord: nearTarget,
+    targetSpanMeters: 1_500,
+    targetPitchDeg: 35,
+    targetHeadingDeg: 45,
+  });
+  assert.equal(direct.framingStage, null);
+  assert.deepEqual(direct.moveStage, {
+    lat: nearTarget.lat,
+    lon: nearTarget.lon,
+    spanMeters: 1_500,
+    pitchDeg: 35,
+    headingDeg: 45,
+    durationMs: 380,
+  });
+
+  // 2. 屏外跨城：先拉远框住 [anchor -> toCoord] 并压平俯仰 <= 22°，再落位到目标
+  const twoStage = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 10_000,
+    fromCoord: HANGZHOU_WEST_LAKE,
+    toCoord: SHANGHAI_BUND,
+    targetSpanMeters: 12_000,
+    targetPitchDeg: 45,
+    targetHeadingDeg: 30,
+  });
+  assert.ok(twoStage.framingStage !== null);
+  const hzShMeters = haversineDistanceMeters(HANGZHOU_WEST_LAKE, SHANGHAI_BUND);
+  assert.ok(twoStage.framingStage.spanMeters > hzShMeters * 1.6);
+  assert.equal(twoStage.framingStage.pitchDeg, 22);
+  assert.equal(twoStage.framingStage.headingDeg, 30);
+  assert.ok(twoStage.framingStage.holdMs !== undefined && twoStage.framingStage.holdMs >= 35);
+  assert.ok(twoStage.framingStage.lat > HANGZHOU_WEST_LAKE.lat && twoStage.framingStage.lat < SHANGHAI_BUND.lat);
+  assert.equal(twoStage.moveStage.lat, SHANGHAI_BUND.lat);
+  assert.equal(twoStage.moveStage.lon, SHANGHAI_BUND.lon);
+  assert.equal(twoStage.moveStage.spanMeters, 12_000);
+  assert.equal(twoStage.moveStage.pitchDeg, 45);
+
+  // fromCoord 距 currentCenter 过远时退回 currentCenter 作为锚点
+  const fallbackAnchor = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 10_000,
+    fromCoord: BEIJING_SUMMER_PALACE,
+    toCoord: SHANGHAI_BUND,
+    targetSpanMeters: 12_000,
+  });
+  assert.ok(fallbackAnchor.framingStage !== null);
+  assert.equal(fallbackAnchor.framingStage.lat, twoStage.framingStage.lat);
+  assert.equal(fallbackAnchor.framingStage.lon, twoStage.framingStage.lon);
+
+  // 3. 屏内但指定跨城航弧最低高度时，强制触发拉远阶段
+  const arcLift = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 4_000,
+    toCoord: nearTarget,
+    targetSpanMeters: 2_000,
+    minFramingSpanMeters: 180_000,
+  });
+  assert.ok(arcLift.framingStage !== null);
+  assert.ok(arcLift.framingStage.spanMeters >= 180_000);
+
+  // 4. 倍速缩放与时长夹紧
+  const fastTwoStage = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 10_000,
+    fromCoord: HANGZHOU_WEST_LAKE,
+    toCoord: SHANGHAI_BUND,
+    targetSpanMeters: 12_000,
+    speedMultiplier: 2,
+  });
+  const ultraFastDirect = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 4_000,
+    toCoord: nearTarget,
+    targetSpanMeters: 1_500,
+    speedMultiplier: 10,
+  });
+  const slowDirect = planFrameThenMoveCamera({
+    currentCenter: HANGZHOU_WEST_LAKE,
+    currentSpanMeters: 4_000,
+    toCoord: nearTarget,
+    targetSpanMeters: 1_500,
+    speedMultiplier: 0.1,
+  });
+  assert.ok(fastTwoStage.framingStage !== null);
+  assert.ok(fastTwoStage.framingStage.durationMs < twoStage.framingStage.durationMs);
+  assert.ok(fastTwoStage.framingStage.holdMs! < twoStage.framingStage.holdMs!);
+  assert.ok(fastTwoStage.moveStage.durationMs < twoStage.moveStage.durationMs);
+  assert.equal(ultraFastDirect.moveStage.durationMs, 140);
+  assert.equal(slowDirect.moveStage.durationMs, 680);
 });

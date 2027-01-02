@@ -317,3 +317,203 @@ test('三级缩放呼吸与 LOD 视口硬预算：默认 <= 48、极端传入上
   assert.ok(nearWithoutInterp.every((m) => !m.isInterpolated));
   assert.ok(nearWithoutInterp.length < nearWithInterp.length);
 });
+
+test('near_frame Z 序尾置、同址 20m 焦点封面胜出与 single 模式停留点收拢', () => {
+  const base = DEMO_TOUR_PLACE_ANCHORS.shBund;
+  const t0 = Date.UTC(2026, 8, 10, 1, 0, 0);
+
+  // 1. Z 序尾置：即使 focusedAssetId 拍摄时间最早也排最后，hoveredAssetId 次之
+  const spacedInputs: RawTourAssetInput[] = [
+    {
+      id: 'early',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'EARLY.JPG',
+      uri: 'demo://early.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0,
+      wgs84: { lat: base.lat, lon: base.lon },
+    },
+    {
+      id: 'mid',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'MID.JPG',
+      uri: 'demo://mid.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + 10 * MIN_MS,
+      wgs84: { lat: base.lat + 0.005, lon: base.lon },
+    },
+    {
+      id: 'late',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'LATE.JPG',
+      uri: 'demo://late.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + 20 * MIN_MS,
+      wgs84: { lat: base.lat + 0.01, lon: base.lon },
+    },
+  ];
+  const spacedGraph = buildPhotoMapTrackGraph(spacedInputs);
+  const spacedRegion = { centerLat: base.lat + 0.005, centerLon: base.lon, spanMeters: 2_500, latDelta: 0.05, lonDelta: 0.05 };
+  const zOrdered = buildViewportLodMarkers(spacedGraph, spacedRegion, {
+    focusedAssetId: 'early',
+    hoveredAssetId: 'mid',
+  });
+  assert.deepEqual(zOrdered.map((m) => m.assetId), ['late', 'mid', 'early']);
+
+  // mid_stack 与 far_cluster 同样保证 focusedAssetId 排在最后一位
+  const midZ = buildViewportLodMarkers(
+    spacedGraph,
+    { centerLat: base.lat + 0.005, centerLon: base.lon, spanMeters: 8_000, latDelta: 0.1, lonDelta: 0.1 },
+    { focusedAssetId: 'early', hoveredAssetId: 'mid' },
+  );
+  assert.equal(midZ[midZ.length - 1].assetId, 'early');
+  assert.equal(midZ[midZ.length - 2].assetId, 'mid');
+
+  const demoGraph = buildPhotoMapTrackGraph(loadDemoMapTourAssets());
+  const earliestDemo = [...demoGraph.points].sort((a, b) => a.effectiveTimeMs - b.effectiveTimeMs)[0];
+  const farZ = buildViewportLodMarkers(
+    demoGraph,
+    { centerLat: earliestDemo.wgs84!.lat, centerLon: earliestDemo.wgs84!.lon, spanMeters: 3_000_000 },
+    { focusedAssetId: earliestDemo.assetId },
+  );
+  assert.ok(farZ.length > 1);
+  assert.equal(farZ[farZ.length - 1].assetId, earliestDemo.assetId);
+
+  // 2. < 20m 同址多张照片在 near_frame 轮流切换 focusedAssetId 时始终由焦点胜出并累加 count
+  const coLocatedInputs: RawTourAssetInput[] = [
+    {
+      id: 'col-low',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'COL_LOW.JPG',
+      uri: 'demo://col-low.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0,
+      rating: 1,
+      cameraModel: 'iPhone 16 Pro',
+      wgs84: { lat: base.lat, lon: base.lon },
+    },
+    {
+      id: 'col-mid',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'COL_MID.JPG',
+      uri: 'demo://col-mid.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + MIN_MS,
+      rating: 3,
+      cameraModel: 'SONY ILCE-7M4',
+      wgs84: { lat: base.lat + 0.00004, lon: base.lon }, // ~4.4m
+    },
+    {
+      id: 'col-high',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'COL_HIGH.JPG',
+      uri: 'demo://col-high.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + 2 * MIN_MS,
+      rating: 5,
+      cameraModel: 'FUJIFILM X-T5',
+      wgs84: { lat: base.lat + 0.00008, lon: base.lon }, // ~8.9m
+    },
+    {
+      id: 'col-far',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'COL_FAR.JPG',
+      uri: 'demo://col-far.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + 3 * MIN_MS,
+      rating: 2,
+      wgs84: { lat: base.lat + 0.0006, lon: base.lon }, // ~66.7m
+    },
+  ];
+  const coGraph = buildPhotoMapTrackGraph(coLocatedInputs);
+  const coRegion = { centerLat: base.lat, centerLon: base.lon, spanMeters: 1_200, latDelta: 0.02, lonDelta: 0.02 };
+
+  for (const targetId of ['col-low', 'col-mid', 'col-high']) {
+    const markers = buildViewportLodMarkers(coGraph, coRegion, {
+      browseMode: 'cruise',
+      focusedAssetId: targetId,
+    });
+    assert.equal(markers.length, 2, `focus ${targetId} should collapse 3 co-located points into 1`);
+    assert.equal(markers[0].assetId, 'col-far');
+    assert.equal(markers[0].count, 1);
+    assert.equal(markers[1].assetId, targetId);
+    assert.equal(markers[1].count, 3);
+    assert.ok(markers[1].deviceCount >= 2);
+  }
+
+  // 3. browseMode: 'single' 将同停留点（含 >=20m 但在同一 StayNode 内）其余照片收拢到焦点卡 count，远点保留
+  const singleInputs: RawTourAssetInput[] = [
+    {
+      id: 'sg-focus',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'SG_1.JPG',
+      uri: 'demo://sg-1.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0,
+      rating: 2,
+      wgs84: { lat: base.lat, lon: base.lon },
+    },
+    {
+      id: 'sg-same-stay',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'SG_2.JPG',
+      uri: 'demo://sg-2.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + MIN_MS,
+      rating: 5,
+      wgs84: { lat: base.lat + 0.0008, lon: base.lon }, // ~89m，同停留点
+    },
+    {
+      id: 'sg-near-40m',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'SG_3.JPG',
+      uri: 'demo://sg-3.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + 2 * MIN_MS,
+      rating: 4,
+      wgs84: { lat: base.lat + 0.0002, lon: base.lon }, // ~22m
+    },
+    {
+      id: 'sg-other-stay',
+      source: 'demo',
+      mediaType: 'photo',
+      filename: 'SG_4.JPG',
+      uri: 'demo://sg-4.JPG',
+      width: 4000,
+      height: 3000,
+      takenAtMs: t0 + 3 * MIN_MS,
+      rating: 4,
+      wgs84: { lat: base.lat + 0.005, lon: base.lon }, // ~556m，独立停留点
+    },
+  ];
+  const singleGraph = buildPhotoMapTrackGraph(singleInputs);
+  const singleMarkers = buildViewportLodMarkers(singleGraph, coRegion, {
+    browseMode: 'single',
+    focusedAssetId: 'sg-focus',
+  });
+  assert.equal(singleMarkers.length, 2);
+  assert.equal(singleMarkers[0].assetId, 'sg-other-stay');
+  assert.equal(singleMarkers[0].count, 1);
+  assert.equal(singleMarkers[1].assetId, 'sg-focus');
+  assert.equal(singleMarkers[1].count, 3);
+});

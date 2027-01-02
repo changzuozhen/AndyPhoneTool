@@ -4,9 +4,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { StageCameraTarget, StageHardwareKeyEvent } from 'photo-map-stage';
 
+import { planFrameThenMoveCamera } from '@/lib/photo-map-tour/cameraChoreography';
 import { sampleCruisePlaybackAt } from '@/lib/photo-map-tour/director';
 import type {
   CruiseScheduleStep,
+  MapViewportRegion,
   PhotoMapBrowseMode,
   SubTrackRadarInfo,
 } from '@/lib/photo-map-tour/types';
@@ -23,6 +25,7 @@ export interface UseTourMotionAndHotkeysParams {
   tMaxMs: number;
   cursorMs: number;
   windowSpanMs: number;
+  viewportRegion: MapViewportRegion;
   is3DEnabled: boolean;
   cruiseSchedule: readonly CruiseScheduleStep[];
   activeRadars: readonly SubTrackRadarInfo[];
@@ -170,11 +173,8 @@ export function useTourMotionAndHotkeys(
     let lastUiCommitTs = 0;
     let lastUiStepId: string | null = null;
     let lastUiFocusId: string | null = null;
-    let lastCamPushTs = 0;
-    let lastCamStepId: string | null = null;
-    let lastCamLat = Number.NaN;
-    let lastCamLon = Number.NaN;
-    let lastCamSpan = Number.NaN;
+    let lastPlannedStepId: string | null = null;
+    let plannedTargetStayStepId: string | null = null;
 
     const tick = (nowTs: number) => {
       const cur = latestRef.current;
@@ -189,8 +189,6 @@ export function useTourMotionAndHotkeys(
       const sampled = sampleCruisePlaybackAt(cur.cruiseSchedule, cruiseElapsedRef.current);
 
       const stepId = sampled.step?.id ?? null;
-      const stepKind = sampled.step?.kind ?? null;
-      const stepChanged = stepId !== lastCamStepId;
       const uiDue =
         sampled.finished ||
         stepId !== lastUiStepId ||
@@ -205,30 +203,46 @@ export function useTourMotionAndHotkeys(
         setCurrentCruiseStep(sampled.step);
 
         let cameraPayload: Omit<StageCameraTarget, 'seq'> | null = null;
-        if (sampled.targetCoord) {
-          const isDwell = stepKind === 'stay_dwell';
-          const movedEnough =
-            !Number.isFinite(lastCamLat) ||
-            Math.abs(sampled.targetCoord.lat - lastCamLat) > 0.00015 ||
-            Math.abs(sampled.targetCoord.lon - lastCamLon) > 0.00015 ||
-            Math.abs(sampled.spanMeters - lastCamSpan) / Math.max(1, lastCamSpan) > 0.06;
-          const shouldPushCam = isDwell
-            ? stepChanged
-            : stepChanged || (movedEnough && nowTs - lastCamPushTs >= 650) || sampled.finished;
+        const step = sampled.step;
+        if (step && step.id !== lastPlannedStepId) {
+          lastPlannedStepId = step.id;
+          const stepIdx = cur.cruiseSchedule.findIndex((s) => s.id === step.id);
+          const prevStep = stepIdx > 0 ? cur.cruiseSchedule[stepIdx - 1] : null;
+          const nextStep =
+            stepIdx >= 0 && stepIdx + 1 < cur.cruiseSchedule.length
+              ? cur.cruiseSchedule[stepIdx + 1]
+              : null;
+          const isTransition =
+            step.kind === 'ground_move' ||
+            step.kind === 'night_skip' ||
+            step.kind === 'flight_hop';
 
-          if (shouldPushCam) {
-            lastCamPushTs = nowTs;
-            lastCamStepId = stepId;
-            lastCamLat = sampled.targetCoord.lat;
-            lastCamLon = sampled.targetCoord.lon;
-            lastCamSpan = sampled.spanMeters;
+          if (isTransition || step.id !== plannedTargetStayStepId) {
+            const destStep = isTransition && nextStep?.kind === 'stay_dwell' ? nextStep : step;
+            const plan = planFrameThenMoveCamera({
+              currentCenter: {
+                lat: cur.viewportRegion.centerLat,
+                lon: cur.viewportRegion.centerLon,
+              },
+              currentSpanMeters: cur.viewportRegion.spanMeters,
+              fromCoord: prevStep?.targetCoord ?? null,
+              toCoord: destStep.targetCoord,
+              targetSpanMeters: destStep.spanMeters,
+              targetPitchDeg: cur.is3DEnabled ? destStep.pitchDeg : 0,
+              targetHeadingDeg: cur.is3DEnabled ? step.headingDeg : 0,
+              speedMultiplier: speedRef.current,
+              minFramingSpanMeters:
+                step.kind === 'flight_hop' ? step.spanMeters : undefined,
+            });
+            plannedTargetStayStepId = destStep.id;
             cameraPayload = {
-              lat: sampled.targetCoord.lat,
-              lon: sampled.targetCoord.lon,
-              spanMeters: sampled.spanMeters,
-              pitchDeg: cur.is3DEnabled ? sampled.pitchDeg : 0,
-              headingDeg: cur.is3DEnabled ? sampled.headingDeg : 0,
-              durationMs: isDwell ? 650 : 620,
+              lat: plan.moveStage.lat,
+              lon: plan.moveStage.lon,
+              spanMeters: plan.moveStage.spanMeters,
+              pitchDeg: plan.moveStage.pitchDeg,
+              headingDeg: plan.moveStage.headingDeg,
+              durationMs: plan.moveStage.durationMs,
+              viaFraming: plan.framingStage ?? undefined,
             };
           }
         }

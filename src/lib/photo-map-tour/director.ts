@@ -6,6 +6,7 @@ import { buildTripChapters, filterGraphForTripChaptersOnly, resolveStayCityName 
 import {
   computeBearingDeg,
   haversineDistanceKm,
+  haversineDistanceMeters,
   projectCoordForMap,
   slerpWgs84,
 } from './coords.ts';
@@ -17,6 +18,7 @@ import {
   type LodMarkerItem,
   type LodZoomTier,
   type MapViewportRegion,
+  type PhotoMapBrowseMode,
   type ProjectedCoord,
   type StayNode,
   type SubTrackRadarInfo,
@@ -215,6 +217,23 @@ function trimCandidatesToBudget<T extends { item: LodMarkerItem; priority: numbe
   return picked.slice(0, budget);
 }
 
+function sortMarkersByZOrder(
+  markers: LodMarkerItem[],
+  focusedAssetId: string | null,
+  hoveredAssetId: string | null,
+): LodMarkerItem[] {
+  const zRank = (item: LodMarkerItem): number => {
+    if (focusedAssetId && item.assetId === focusedAssetId) return 2;
+    if (hoveredAssetId && item.assetId === hoveredAssetId) return 1;
+    return 0;
+  };
+  return markers.sort((a, b) => {
+    const zDiff = zRank(a) - zRank(b);
+    if (zDiff !== 0) return zDiff;
+    return a.takenAtMs !== b.takenAtMs ? a.takenAtMs - b.takenAtMs : a.id.localeCompare(b.id);
+  });
+}
+
 /**
  * 构建当前地图视口与时间窗下的三级 LOD 照片浮标列表（默认 <= 48，硬上限绝不超过 60）。
  */
@@ -226,6 +245,9 @@ export function buildViewportLodMarkers(
     windowEndMs?: number;
     showInterpolated?: boolean;
     focusedAssetId?: string | null;
+    hoveredAssetId?: string | null;
+    browseMode?: PhotoMapBrowseMode;
+    coLocatedCollapseMeters?: number;
     highlightedLaneId?: string | null;
     maxMarkers?: number;
     coordMode?: 'gcj02_auto' | 'wgs84';
@@ -241,6 +263,9 @@ export function buildViewportLodMarkers(
   const showInterpolated = options?.showInterpolated ?? true;
   const coordMode = options?.coordMode ?? 'gcj02_auto';
   const focusedAssetId = options?.focusedAssetId ?? null;
+  const hoveredAssetId = options?.hoveredAssetId ?? null;
+  const browseMode = options?.browseMode;
+  const collapseMeters = options?.coLocatedCollapseMeters ?? 20;
   const highlightedLaneId = options?.highlightedLaneId ?? null;
 
   const activePoints = graph.points.filter((p) => {
@@ -254,13 +279,14 @@ export function buildViewportLodMarkers(
   const tier = resolveLodZoomTier(region.spanMeters);
   const stayById = new Map(graph.stayNodes.map((s) => [s.id, s]));
 
+  const finalize = (candidates: Array<{ item: LodMarkerItem; priority: number }>): LodMarkerItem[] =>
+    sortMarkersByZOrder(trimCandidatesToBudget(candidates, budget), focusedAssetId, hoveredAssetId);
+
   if (tier === 'near_frame') {
-    const candidates: Array<{ item: LodMarkerItem; priority: number }> = [];
-    for (const pt of activePoints) {
+    const buildNearCandidate = (pt: GeoTourPoint, count = 1, deviceCountOverride?: number) => {
       const projected = projectCoordForMap(pt.wgs84!, coordMode);
       const isFocused = focusedAssetId !== null && pt.assetId === focusedAssetId;
-      if (!isFocused && !isCoordInBufferedViewport(projected, region)) continue;
-
+      const isHovered = hoveredAssetId !== null && pt.assetId === hoveredAssetId;
       const stay = pt.stayNodeId ? stayById.get(pt.stayNodeId) : undefined;
       const laneId = pt.laneId ?? stay?.laneId ?? graph.primaryLaneId;
       const interp = isInterpolatedPoint(pt);
@@ -273,8 +299,8 @@ export function buildViewportLodMarkers(
         coord: projected,
         title: pt.placeLabel ?? stay?.placeLabel ?? pt.cityLabel ?? pt.filename,
         subtitle: interp ? '⏱ 轨迹推算' : pt.subtitle,
-        count: 1,
-        deviceCount: stay?.deviceCount ?? 1,
+        count,
+        deviceCount: deviceCountOverride ?? stay?.deviceCount ?? 1,
         rating: pt.rating,
         isInterpolated: interp,
         thumbUri: pt.thumbUri ?? pt.previewUri ?? pt.uri,
@@ -282,12 +308,66 @@ export function buildViewportLodMarkers(
       };
       const priority =
         (isFocused ? 10_000 : 0) +
+        (isHovered ? 2_000 : 0) +
         (highlightedLaneId && laneId === highlightedLaneId ? 500 : 0) +
         pt.rating * 50 +
         (pt.isDedicatedCamera ? 20 : 0);
-      candidates.push({ item, priority });
+      return { item, priority };
+    };
+
+    const focusPt =
+      browseMode === 'single' && focusedAssetId !== null
+        ? activePoints.find((p) => p.assetId === focusedAssetId)
+        : undefined;
+
+    if (focusPt) {
+      let focusCount = 1;
+      let focusDeviceCount = (focusPt.stayNodeId ? stayById.get(focusPt.stayNodeId)?.deviceCount : undefined) ?? 1;
+      const candidates: Array<{ item: LodMarkerItem; priority: number }> = [];
+      for (const pt of activePoints) {
+        if (pt.assetId === focusPt.assetId) continue;
+        const sameStay = Boolean(focusPt.stayNodeId && pt.stayNodeId === focusPt.stayNodeId);
+        if (sameStay || haversineDistanceMeters(focusPt.wgs84!, pt.wgs84!) < 40) {
+          focusCount += 1;
+          const ptDev = (pt.stayNodeId ? stayById.get(pt.stayNodeId)?.deviceCount : undefined) ?? 1;
+          focusDeviceCount = Math.max(focusDeviceCount, ptDev);
+          continue;
+        }
+        const projected = projectCoordForMap(pt.wgs84!, coordMode);
+        if (!isCoordInBufferedViewport(projected, region)) continue;
+        candidates.push(buildNearCandidate(pt));
+      }
+      candidates.push(buildNearCandidate(focusPt, focusCount, focusDeviceCount));
+      return finalize(candidates);
     }
-    return trimCandidatesToBudget(candidates, budget);
+
+    const sortedPoints = [...activePoints].sort((a, b) => {
+      const aFocus = focusedAssetId !== null && a.assetId === focusedAssetId ? 1 : 0;
+      const bFocus = focusedAssetId !== null && b.assetId === focusedAssetId ? 1 : 0;
+      if (aFocus !== bFocus) return bFocus - aFocus;
+      const aHover = hoveredAssetId !== null && a.assetId === hoveredAssetId ? 1 : 0;
+      const bHover = hoveredAssetId !== null && b.assetId === hoveredAssetId ? 1 : 0;
+      if (aHover !== bHover) return bHover - aHover;
+      if (a.rating !== b.rating) return b.rating - a.rating;
+      return b.effectiveTimeMs - a.effectiveTimeMs;
+    });
+
+    const kept: Array<{ item: LodMarkerItem; priority: number; wgs84: Wgs84Coord }> = [];
+    for (const pt of sortedPoints) {
+      const projected = projectCoordForMap(pt.wgs84!, coordMode);
+      const isFocused = focusedAssetId !== null && pt.assetId === focusedAssetId;
+      if (!isFocused && !isCoordInBufferedViewport(projected, region)) continue;
+
+      const host = kept.find((k) => haversineDistanceMeters(k.wgs84, pt.wgs84!) <= collapseMeters);
+      if (host) {
+        host.item.count += 1;
+        const ptDev = (pt.stayNodeId ? stayById.get(pt.stayNodeId)?.deviceCount : undefined) ?? 1;
+        host.item.deviceCount = Math.max(host.item.deviceCount, ptDev);
+        continue;
+      }
+      kept.push({ ...buildNearCandidate(pt), wgs84: pt.wgs84! });
+    }
+    return finalize(kept);
   }
 
   const pointsByStay = new Map<string, GeoTourPoint[]>();
@@ -346,7 +426,7 @@ export function buildViewportLodMarkers(
         Math.min(200, pts.length * 4);
       candidates.push({ item, priority });
     }
-    return trimCandidatesToBudget(candidates, budget);
+    return finalize(candidates);
   }
 
   // far_cluster：按空间网格 + 城市聚合大簇
@@ -430,7 +510,7 @@ export function buildViewportLodMarkers(
     candidates.push({ item, priority });
   }
 
-  return trimCandidatesToBudget(candidates, budget);
+  return finalize(candidates);
 }
 
 /**

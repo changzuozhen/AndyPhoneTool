@@ -384,6 +384,32 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
     transform = .identity
   }
 
+  override func didMoveToSuperview() {
+    super.didMoveToSuperview()
+    applyZOrderAndFront()
+  }
+
+  private func applyZOrderAndFront() {
+    guard let item = currentItem ?? (annotation as? PhotoStageMarkerAnnotation)?.item else { return }
+    let itemSelected = item.isSelected ?? false
+    let itemHighlighted = item.isHighlighted ?? false
+    if itemSelected {
+      zPriority = .max
+      layer.zPosition = 10_000
+    } else if itemHighlighted {
+      zPriority = MKAnnotationViewZPriority(rawValue: 950)
+      layer.zPosition = 9_000
+    } else {
+      zPriority = item.tier == "near_frame" ? .defaultSelected : .defaultUnselected
+      layer.zPosition = item.tier == "near_frame"
+        ? CGFloat(200 + min(50, max(0, item.rating) * 5))
+        : (item.tier == "mid_stack" ? 150 : 100)
+    }
+    if itemSelected || itemHighlighted {
+      superview?.bringSubviewToFront(self)
+    }
+  }
+
   func configure(with item: StageMarkerItemRecord) {
     currentItem = item
     generation &+= 1
@@ -394,7 +420,7 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
     let isHighlighted = item.isHighlighted ?? false
     let isActive = isSelected || isHighlighted
 
-    zPriority = isActive ? .max : (item.tier == "near_frame" ? .defaultSelected : .defaultUnselected)
+    applyZOrderAndFront()
 
     backCardB.transform = .identity
     backCardC.transform = .identity
@@ -505,6 +531,15 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
         starBadge.text = "★\(min(5, item.rating))"
         starBadge.frame = CGRect(x: 6, y: 41, width: 24, height: 14)
       }
+
+      if item.count > 1 {
+        countCapsule.isHidden = false
+        countCapsule.text = "×\(min(99, item.count))"
+        countCapsule.backgroundColor = accent
+        countCapsule.textColor = UIColor(red: 0.03, green: 0.06, blue: 0.11, alpha: 1.0)
+        countCapsule.frame = CGRect(x: 34, y: 41, width: 22, height: 14)
+        countCapsule.layer.cornerRadius = 7
+      }
     }
 
     primaryCard.layer.cornerRadius = cornerRadius
@@ -528,8 +563,11 @@ final class PhotoMarkerAnnotationView: MKAnnotationView {
       primaryCard.layer.borderColor = (isActive ? accent : UIColor.white.withAlphaComponent(0.24)).cgColor
     }
 
-    updateHighlightPulse(isHighlighted: isHighlighted, cardFrame: cardFrame, cornerRadius: cornerRadius, accent: accent)
-    transform = isSelected ? CGAffineTransform(scaleX: 1.06, y: 1.06) : .identity
+    primaryCard.layer.shadowColor = (isSelected ? accent : UIColor.black).cgColor
+    primaryCard.layer.shadowOpacity = isSelected ? 0.72 : 0.46
+    primaryCard.layer.shadowRadius = isSelected ? 10 : 7
+    updateHighlightPulse(isHighlighted: isSelected || isHighlighted, cardFrame: cardFrame, cornerRadius: cornerRadius, accent: accent)
+    transform = isSelected ? CGAffineTransform(scaleX: 1.08, y: 1.08) : .identity
 
     let primaryUri = item.thumbUri ?? item.stackThumbUris?.first
     PhotoThumbnailLoader.shared.load(uri: primaryUri, title: item.title, colorHex: item.colorHex) { [weak self] img in

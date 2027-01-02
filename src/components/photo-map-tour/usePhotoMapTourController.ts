@@ -11,6 +11,7 @@ import type {
   StageCameraTarget, StageHoverEvent, StageMarkerEvent, StagePulseCoord, StageRegionChangeEvent,
 } from 'photo-map-stage';
 
+import { planFrameThenMoveCamera } from '@/lib/photo-map-tour/cameraChoreography';
 import { computeBoundingRegion, projectCoordForMap } from '@/lib/photo-map-tour/coords';
 import { stepTimeWindowWidth } from '@/lib/photo-map-tour/director';
 import { TRACK_LANE_PALETTE } from '@/lib/photo-map-tour/trackGraph';
@@ -42,6 +43,9 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
   const [viewportRegion, setViewportRegion] = useState<MapViewportRegion>({
     centerLat: 31.2, centerLon: 120.6, spanMeters: 600_000,
   });
+  const viewportRegionRef = useRef(viewportRegion);
+  viewportRegionRef.current = viewportRegion;
+  const lastFocusedCoordRef = useRef<{ lat: number; lon: number } | null>(null);
   const [cameraCommand, setCameraCommand] = useState<StageCameraTarget | null>(null);
   const cameraSeqRef = useRef(1);
 
@@ -87,6 +91,12 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       const initialPt = activeGraph.points[0];
       setFocusedAssetId(initialPt.assetId);
       setCursorMs(initialPt.effectiveTimeMs);
+      if (initialPt.wgs84) {
+        const proj = projectCoordForMap(initialPt.wgs84, 'gcj02_auto');
+        lastFocusedCoordRef.current = { lat: proj.lat, lon: proj.lon };
+      } else {
+        lastFocusedCoordRef.current = null;
+      }
       setViewportRegion(boundingRegion);
       pushCamera({
         lat: boundingRegion.centerLat,
@@ -101,6 +111,12 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       const fallbackPt = activeGraph.points[0];
       setFocusedAssetId(fallbackPt.assetId);
       setCursorMs(fallbackPt.effectiveTimeMs);
+      if (fallbackPt.wgs84) {
+        const proj = projectCoordForMap(fallbackPt.wgs84, 'gcj02_auto');
+        lastFocusedCoordRef.current = { lat: proj.lat, lon: proj.lon };
+      } else {
+        lastFocusedCoordRef.current = null;
+      }
     }
   }, [activeGraph.points, boundingRegion, focusedAssetId, nasScope, pushCamera, source]);
 
@@ -111,15 +127,33 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       setCursorMs(pt.effectiveTimeMs);
       if (pt.wgs84) {
         const proj = projectCoordForMap(pt.wgs84, 'gcj02_auto');
-        pushCamera({
-          lat: proj.lat,
-          lon: proj.lon,
-          spanMeters: customSpanMeters ?? (prefs.browseMode === 'single' ? 1_400 : Math.min(viewportRegion.spanMeters, 12_000)),
-          durationMs: 420,
+        const curRegion = viewportRegionRef.current;
+        const targetSpan =
+          customSpanMeters ??
+          (prefs.browseMode === 'single' ? 1_400 : Math.min(curRegion.spanMeters, 12_000));
+        const plan = planFrameThenMoveCamera({
+          currentCenter: { lat: curRegion.centerLat, lon: curRegion.centerLon },
+          currentSpanMeters: curRegion.spanMeters,
+          fromCoord: lastFocusedCoordRef.current,
+          toCoord: proj,
+          targetSpanMeters: targetSpan,
+          targetPitchDeg: prefs.is3DEnabled ? 42 : 0,
         });
+        lastFocusedCoordRef.current = { lat: proj.lat, lon: proj.lon };
+        pushCamera({
+          lat: plan.moveStage.lat,
+          lon: plan.moveStage.lon,
+          spanMeters: plan.moveStage.spanMeters,
+          pitchDeg: plan.moveStage.pitchDeg,
+          headingDeg: plan.moveStage.headingDeg,
+          durationMs: plan.moveStage.durationMs,
+          viaFraming: plan.framingStage ?? undefined,
+        });
+      } else {
+        lastFocusedCoordRef.current = null;
       }
     },
-    [prefs.browseMode, pushCamera, viewportRegion.spanMeters],
+    [prefs.browseMode, prefs.is3DEnabled, pushCamera],
   );
 
   const switchBrowseMode = useCallback(
@@ -304,6 +338,7 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
     tMaxMs: activeGraph.tMaxMs,
     cursorMs,
     windowSpanMs,
+    viewportRegion,
     is3DEnabled: prefs.is3DEnabled,
     cruiseSchedule,
     activeRadars,
@@ -413,6 +448,7 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       const foundLod = lodMarkers.find((item) => item.id === m.id);
       if (foundLod?.tier === 'far_cluster' && pt?.wgs84) {
         const proj = projectCoordForMap(pt.wgs84, 'gcj02_auto');
+        lastFocusedCoordRef.current = { lat: proj.lat, lon: proj.lon };
         setFocusedAssetId(pt.assetId);
         setCursorMs(pt.effectiveTimeMs);
         pushCamera({ lat: proj.lat, lon: proj.lon, spanMeters: 16_000, durationMs: 420 });
@@ -421,6 +457,12 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
       if (pt) {
         setFocusedAssetId(pt.assetId);
         setCursorMs(pt.effectiveTimeMs);
+        if (pt.wgs84) {
+          const proj = projectCoordForMap(pt.wgs84, 'gcj02_auto');
+          lastFocusedCoordRef.current = { lat: proj.lat, lon: proj.lon };
+        } else {
+          lastFocusedCoordRef.current = null;
+        }
         if (!isDesktopWorkbench || !rightDockOpen) {
           setSpotPreviewMode('spot_card');
         }
@@ -442,7 +484,10 @@ export function usePhotoMapTourController(isDesktopWorkbench: boolean) {
         (p) => p.effectiveTimeMs >= chapter.startMs && p.effectiveTimeMs <= chapter.endMs && p.wgs84,
       );
       if (chapterPts.length > 0) {
-        setFocusedAssetId(chapter.coverAssetId ?? chapterPts[0].assetId);
+        const focusPt = chapterPts.find((p) => p.assetId === chapter.coverAssetId) ?? chapterPts[0];
+        setFocusedAssetId(focusPt.assetId);
+        const focusProj = projectCoordForMap(focusPt.wgs84!, 'gcj02_auto');
+        lastFocusedCoordRef.current = { lat: focusProj.lat, lon: focusProj.lon };
         const box = computeBoundingRegion(
           chapterPts.map((p) => projectCoordForMap(p.wgs84!, 'gcj02_auto')),
         );

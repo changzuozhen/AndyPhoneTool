@@ -116,6 +116,29 @@ struct StageViewportInsetsRecord: Record {
   var right: Double = 0.0
 }
 
+struct StageCameraFramingRecord: Record {
+  @Field
+  var lat: Double = 0.0
+
+  @Field
+  var lon: Double = 0.0
+
+  @Field
+  var spanMeters: Double = 5000.0
+
+  @Field
+  var pitchDeg: Double?
+
+  @Field
+  var headingDeg: Double?
+
+  @Field
+  var durationMs: Double?
+
+  @Field
+  var holdMs: Double?
+}
+
 struct StageCameraTargetRecord: Record {
   @Field
   var lat: Double = 0.0
@@ -137,6 +160,9 @@ struct StageCameraTargetRecord: Record {
 
   @Field
   var seq: Int?
+
+  @Field
+  var viaFraming: StageCameraFramingRecord?
 }
 
 public final class PhotoMapStageModule: Module {

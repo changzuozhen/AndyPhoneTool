@@ -162,8 +162,18 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
     const [camera, setCamera] = useState(initialCam);
     const hasCustomCameraRef = useRef(false);
     const lastCameraSeqRef = useRef<number | undefined>(undefined);
+    const viaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const hoveredIdRef = useRef<string | null>(null);
     const [failedThumbs, setFailedThumbs] = useState<Record<string, true>>({});
+
+    const clearViaTimer = useCallback(() => {
+      if (viaTimerRef.current !== null) {
+        clearTimeout(viaTimerRef.current);
+        viaTimerRef.current = null;
+      }
+    }, []);
+
+    useEffect(() => () => clearViaTimer(), [clearViaTimer]);
 
     const emitRegion = useCallback(
       (next: { lat: number; lon: number; spanMeters: number }) => {
@@ -185,16 +195,33 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
 
     const applyTarget = useCallback(
       (target: StageCameraTarget) => {
+        clearViaTimer();
         hasCustomCameraRef.current = true;
         const next = {
           lat: clamp(target.lat, -85, 85),
           lon: clamp(target.lon, -180, 180),
           spanMeters: clamp(target.spanMeters, CLAMP_MIN_SPAN, CLAMP_MAX_SPAN),
         };
+        if (target.viaFraming) {
+          const via = {
+            lat: clamp(target.viaFraming.lat, -85, 85),
+            lon: clamp(target.viaFraming.lon, -180, 180),
+            spanMeters: clamp(target.viaFraming.spanMeters, CLAMP_MIN_SPAN, CLAMP_MAX_SPAN),
+          };
+          setCamera(via);
+          emitRegion(via);
+          const waitMs = clamp((target.viaFraming.durationMs ?? 390) + (target.viaFraming.holdMs ?? 80), 60, 1600);
+          viaTimerRef.current = setTimeout(() => {
+            viaTimerRef.current = null;
+            setCamera(next);
+            emitRegion(next);
+          }, waitMs);
+          return;
+        }
         setCamera(next);
         emitRegion(next);
       },
-      [emitRegion],
+      [clearViaTimer, emitRegion],
     );
 
     useImperativeHandle(ref, () => ({ setCameraTarget: applyTarget }), [applyTarget]);
@@ -267,6 +294,7 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
         PanResponder.create({
           onMoveShouldSetPanResponder: (_, g) => Math.hypot(g.dx, g.dy) > 5,
           onPanResponderGrant: () => {
+            clearViaTimer();
             hasCustomCameraRef.current = true;
             gestureAnchorRef.current = panStartRef.current;
             onUserGestureInterrupt?.({ nativeEvent: { reason: 'pan' } });
@@ -285,11 +313,12 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
             emitRegion(next);
           },
         }),
-      [layout.width, layout.height, emitRegion, onUserGestureInterrupt],
+      [layout.width, layout.height, clearViaTimer, emitRegion, onUserGestureInterrupt],
     );
 
     const zoomBy = useCallback(
       (factor: number, reason: string) => {
+        clearViaTimer();
         hasCustomCameraRef.current = true;
         onUserGestureInterrupt?.({ nativeEvent: { reason } });
         setCamera((prev) => {
@@ -301,7 +330,7 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
           return next;
         });
       },
-      [emitRegion, onUserGestureInterrupt],
+      [clearViaTimer, emitRegion, onUserGestureInterrupt],
     );
 
     const onLayout = useCallback((e: LayoutChangeEvent) => {
@@ -401,7 +430,13 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
         })()
       : null;
 
-    const markerNodes = markers.map((m) => {
+    const sortedMarkers = [...markers].sort(
+      (a, b) =>
+        (Number(a.isSelected ?? false) * 2 + Number(a.isHighlighted ?? false)) -
+        (Number(b.isSelected ?? false) * 2 + Number(b.isHighlighted ?? false)),
+    );
+
+    const markerNodes = sortedMarkers.map((m) => {
       const pos = project({ lat: m.lat, lon: m.lon });
       const canRenderRaster =
         Boolean(m.thumbUri) &&
@@ -434,7 +469,8 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
               borderColor: isActive ? accent : 'rgba(255,255,255,0.22)',
               borderStyle: m.isInterpolated ? 'dashed' : 'solid',
               borderWidth: isActive ? 2 : 1.2,
-              zIndex: isActive ? 30 : m.tier === 'near_frame' ? 20 : 10,
+              zIndex: m.isSelected ? 50 : m.isHighlighted ? 40 : m.tier === 'near_frame' ? 20 : 10,
+              transform: m.isSelected ? [{ scale: 1.08 }] : undefined,
             },
           ],
         },
@@ -464,11 +500,11 @@ const PhotoMapStageFallback = forwardRef<PhotoMapStageHandle, PhotoMapStageProps
                 h(Text, { style: [styles.posterChar, { color: accent }] }, initial),
               ),
         ),
-        m.tier === 'mid_stack' && m.count > 1
+        (m.tier === 'mid_stack' || m.tier === 'near_frame') && m.count > 1
           ? h(
               View,
               { style: [styles.stackCountPill, { backgroundColor: accent }] },
-              h(Text, { style: styles.countText }, `×${m.count}`),
+              h(Text, { style: styles.countText }, `×${Math.min(99, m.count)}`),
             )
           : null,
         m.tier === 'far_cluster'

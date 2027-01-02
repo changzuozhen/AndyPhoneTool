@@ -34,9 +34,10 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
   private var pulseAnnotation: PhotoPulseAnnotation?
 
   private var lastCameraCommandSeq: Int?
-  private var lastAppliedCamera: StageCameraTargetRecord?
   private var pendingCameraTarget: StageCameraTargetRecord?
   private var hasAppliedInitialFit: Bool = false
+  private var cameraAnimGeneration: UInt64 = 0
+  private var pendingCameraWorkItems: [DispatchWorkItem] = []
 
   private var programmaticMoveDeadline: CFTimeInterval = 0
   private var didEmitInterruptInCurrentGesture: Bool = false
@@ -265,6 +266,11 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
       mapView.addAnnotations(toAdd)
       autoFitInitialBoundsIfNeeded()
     }
+
+    promoteActiveAnnotationViewsToFront()
+    DispatchQueue.main.async { [weak self] in
+      self?.promoteActiveAnnotationViewsToFront()
+    }
   }
 
   func setPulseCoord(_ pulse: StagePulseCoordRecord?) {
@@ -300,6 +306,53 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
     applyCameraTarget(command, checkDeclarativeSeq: true)
   }
 
+  private func cancelPendingCameraAnimations() {
+    cameraAnimGeneration &+= 1
+    for item in pendingCameraWorkItems {
+      item.cancel()
+    }
+    pendingCameraWorkItems.removeAll()
+  }
+
+  private func scheduleCameraStep(
+    after delay: TimeInterval,
+    gen: UInt64,
+    action: @escaping (PhotoMapStageView) -> Void
+  ) {
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.cameraAnimGeneration == gen else { return }
+      action(self)
+    }
+    pendingCameraWorkItems.append(work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: work)
+  }
+
+  private func promoteActiveAnnotationViewsToFront() {
+    var highlightedAnns: [PhotoStageMarkerAnnotation] = []
+    var selectedAnns: [PhotoStageMarkerAnnotation] = []
+    for ann in annotationsById.values {
+      let isSelected = ann.item.isSelected ?? false
+      let isHighlighted = ann.item.isHighlighted ?? false
+      if isSelected {
+        selectedAnns.append(ann)
+      } else if isHighlighted {
+        highlightedAnns.append(ann)
+      }
+    }
+    for ann in highlightedAnns {
+      if let view = mapView.view(for: ann) {
+        view.layer.zPosition = 9_000
+        view.superview?.bringSubviewToFront(view)
+      }
+    }
+    for ann in selectedAnns {
+      if let view = mapView.view(for: ann) {
+        view.layer.zPosition = 10_000
+        view.superview?.bringSubviewToFront(view)
+      }
+    }
+  }
+
   func applyCameraTarget(_ target: StageCameraTargetRecord, checkDeclarativeSeq: Bool) {
     if checkDeclarativeSeq, let seq = target.seq {
       if seq == lastCameraCommandSeq {
@@ -322,40 +375,114 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
     let center = CLLocationCoordinate2D(latitude: lat, longitude: lon)
     guard CLLocationCoordinate2DIsValid(center) else { return }
 
+    cancelPendingCameraAnimations()
+    let gen = cameraAnimGeneration
+
     let distance = max(240.0, spanMeters * 1.82)
     let defaultPitch = (is3DModeEnabled && spanMeters < 1_800_000.0) ? 45.0 : 0.0
     let pitch = min(70.0, max(0.0, target.pitchDeg ?? defaultPitch))
     let heading = target.headingDeg ?? mapView.camera.heading
     let durationSec = max(0.0, min(4.0, (target.durationMs ?? 520.0) / 1000.0))
-
-    if let prev = lastAppliedCamera {
-      let prevLat = min(85.0, max(-85.0, prev.lat.isFinite ? prev.lat : 0.0))
-      let prevLon = min(180.0, max(-180.0, prev.lon.isFinite ? prev.lon : 0.0))
-      let prevSpan = min(35_000_000.0, max(120.0, prev.spanMeters.isFinite ? prev.spanMeters : 5_000.0))
-      let prevPitch = min(70.0, max(0.0, prev.pitchDeg ?? defaultPitch))
-      let spanRatio = abs(spanMeters - prevSpan) / max(1.0, prevSpan)
-      if abs(lat - prevLat) < 0.00008 &&
-         abs(lon - prevLon) < 0.00008 &&
-         spanRatio < 0.04 &&
-         abs(pitch - prevPitch) < 1.5 {
-        return
-      }
-    }
-    lastAppliedCamera = target
-
-    let camera = MKMapCamera(
+    let finalCamera = MKMapCamera(
       lookingAtCenter: center,
       fromDistance: distance,
       pitch: CGFloat(pitch),
       heading: CLLocationDirection(heading)
     )
 
-    programmaticMoveDeadline = CACurrentMediaTime() + max(0.35, durationSec + 0.30)
+    if let via = target.viaFraming {
+      let viaLat = min(85.0, max(-85.0, via.lat.isFinite ? via.lat : lat))
+      let viaLon = min(180.0, max(-180.0, via.lon.isFinite ? via.lon : lon))
+      let viaSpan = min(35_000_000.0, max(120.0, via.spanMeters.isFinite ? via.spanMeters : spanMeters))
+      let viaCenter = CLLocationCoordinate2D(latitude: viaLat, longitude: viaLon)
+      let viaPitch = min(24.0, max(0.0, via.pitchDeg ?? defaultPitch))
+      let frameCamera = MKMapCamera(
+        lookingAtCenter: CLLocationCoordinate2DIsValid(viaCenter) ? viaCenter : center,
+        fromDistance: max(240.0, viaSpan * 1.82),
+        pitch: CGFloat(viaPitch),
+        heading: CLLocationDirection(via.headingDeg ?? heading)
+      )
+      let viaDur = min(1.2, max(0.14, (via.durationMs ?? 390.0) / 1000.0))
+      let holdSec = min(0.35, max(0.02, (via.holdMs ?? 80.0) / 1000.0))
+      let opts: UIView.AnimationOptions = [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction]
+
+      if viaSpan > spanMeters * 2.15 {
+        let panSpan = max(spanMeters, viaSpan * 0.62)
+        let panPitch = min(32.0, max(0.0, (viaPitch + pitch) * 0.5))
+        let panCamera = MKMapCamera(
+          lookingAtCenter: center,
+          fromDistance: max(240.0, panSpan * 1.82),
+          pitch: CGFloat(panPitch),
+          heading: CLLocationDirection(heading)
+        )
+        let panDur = max(0.18, durationSec * 0.58)
+        let settleDur = max(0.18, durationSec * 0.48)
+        programmaticMoveDeadline = CACurrentMediaTime() + viaDur + holdSec + panDur + settleDur + 0.35
+        UIView.animate(withDuration: viaDur, delay: 0, options: opts) { self.mapView.camera = frameCamera }
+        scheduleCameraStep(after: viaDur + holdSec, gen: gen) { view in
+          UIView.animate(withDuration: panDur, delay: 0, options: opts) { view.mapView.camera = panCamera }
+        }
+        scheduleCameraStep(after: viaDur + holdSec + panDur, gen: gen) { view in
+          view.animateCameraStep(finalCamera, duration: settleDur, gen: gen)
+        }
+      } else {
+        let settleDur = max(0.18, durationSec)
+        programmaticMoveDeadline = CACurrentMediaTime() + viaDur + holdSec + settleDur + 0.35
+        UIView.animate(withDuration: viaDur, delay: 0, options: opts) { self.mapView.camera = frameCamera }
+        scheduleCameraStep(after: viaDur + holdSec, gen: gen) { view in
+          view.animateCameraStep(finalCamera, duration: settleDur, gen: gen)
+        }
+      }
+      return
+    }
+
+    let curRegion = mapView.region
+    let curCam = mapView.camera
+    if curRegion.center.latitude.isFinite, curRegion.center.longitude.isFinite {
+      let cosLat = max(0.15, cos(curRegion.center.latitude * .pi / 180.0))
+      let regionSpan = max(50.0, max(curRegion.span.latitudeDelta * 111_320.0, curRegion.span.longitudeDelta * 111_320.0 * cosLat))
+      let camSpan = curCam.centerCoordinateDistance > 0 ? (curCam.centerCoordinateDistance / 1.82) : regionSpan
+      let spanRatio = min(
+        abs(spanMeters - camSpan) / max(1.0, camSpan),
+        abs(spanMeters - regionSpan) / max(1.0, regionSpan)
+      )
+      if abs(lat - curCam.centerCoordinate.latitude) < 0.00008 &&
+         abs(lon - curCam.centerCoordinate.longitude) < 0.00008 &&
+         spanRatio < 0.04 &&
+         abs(pitch - Double(curCam.pitch)) < 1.5 {
+        return
+      }
+    }
+
+    programmaticMoveDeadline = CACurrentMediaTime() + max(0.35, durationSec + 0.35)
     if durationSec <= 0.05 {
-      mapView.setCamera(camera, animated: false)
+      mapView.setCamera(finalCamera, animated: false)
       emitRegionChange(force: true)
     } else {
-      mapView.setCamera(camera, animated: true)
+      animateCameraStep(finalCamera, duration: durationSec, gen: gen)
+    }
+  }
+
+  private func animateCameraStep(_ camera: MKMapCamera, duration: TimeInterval, gen: UInt64) {
+    let startedAt = CACurrentMediaTime()
+    UIView.animate(
+      withDuration: duration,
+      delay: 0,
+      options: [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction]
+    ) {
+      self.mapView.camera = camera
+    } completion: { [weak self] _ in
+      guard let self, self.cameraAnimGeneration == gen else { return }
+      let elapsed = CACurrentMediaTime() - startedAt
+      if elapsed >= duration * 0.82 {
+        self.pendingCameraWorkItems.removeAll()
+        self.emitRegionChange(force: true)
+      } else {
+        self.scheduleCameraStep(after: max(0.02, duration - elapsed), gen: gen) { view in
+          view.pendingCameraWorkItems.removeAll()
+          view.emitRegionChange(force: true)
+        }
+      }
     }
   }
 
@@ -431,6 +558,12 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
     }
 
     return nil
+  }
+
+  public func mapView(_ mapView: MKMapView, didAdd views: [MKAnnotationView]) {
+    if !views.isEmpty {
+      promoteActiveAnnotationViewsToFront()
+    }
   }
 
   public func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
@@ -563,9 +696,10 @@ public final class PhotoMapStageView: ExpoView, MKMapViewDelegate, UIGestureReco
   }
 
   private func emitGestureInterruptIfNeeded(reason: String) {
+    cancelPendingCameraAnimations()
+    programmaticMoveDeadline = 0
     guard !didEmitInterruptInCurrentGesture else { return }
     didEmitInterruptInCurrentGesture = true
-    programmaticMoveDeadline = 0
     onUserGestureInterrupt(["reason": reason])
   }
 

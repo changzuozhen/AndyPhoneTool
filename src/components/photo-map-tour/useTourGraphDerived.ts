@@ -164,11 +164,15 @@ export function useTourGraphDerived(params: UseTourGraphDerivedParams) {
         windowEndMs,
         showInterpolated: prefs.showInterpolatedMarkers,
         focusedAssetId,
+        hoveredAssetId,
+        browseMode: prefs.browseMode,
         highlightedLaneId: soloLaneId ?? primaryLaneId,
       }),
     [
       activeGraph,
       focusedAssetId,
+      hoveredAssetId,
+      prefs.browseMode,
       prefs.showInterpolatedMarkers,
       primaryLaneId,
       soloLaneId,
@@ -185,26 +189,32 @@ export function useTourGraphDerived(params: UseTourGraphDerivedParams) {
 
   const stageMarkers = useMemo<StageMarkerItem[]>(
     () =>
-      lodMarkers.map((m) => ({
-        id: m.id,
-        stayNodeId: m.stayNodeId,
-        assetId: m.assetId,
-        laneId: m.laneId,
-        tier: m.tier,
-        lat: m.coord.lat,
-        lon: m.coord.lon,
-        title: m.title,
-        subtitle: m.subtitle,
-        count: m.count,
-        deviceCount: m.deviceCount,
-        rating: m.rating,
-        isInterpolated: m.isInterpolated,
-        isSelected: m.assetId === focusedAssetId,
-        isHighlighted: m.assetId === hoveredAssetId,
-        thumbUri: m.thumbUri,
-        stackThumbUris: m.stackThumbUris,
-        colorHex: laneColorMap.get(m.laneId) ?? TRACK_LANE_PALETTE[0],
-      })),
+      lodMarkers
+        .map((m) => ({
+          id: m.id,
+          stayNodeId: m.stayNodeId,
+          assetId: m.assetId,
+          laneId: m.laneId,
+          tier: m.tier,
+          lat: m.coord.lat,
+          lon: m.coord.lon,
+          title: m.title,
+          subtitle: m.subtitle,
+          count: m.count,
+          deviceCount: m.deviceCount,
+          rating: m.rating,
+          isInterpolated: m.isInterpolated,
+          isSelected: m.assetId === focusedAssetId,
+          isHighlighted: m.assetId === hoveredAssetId,
+          thumbUri: m.thumbUri,
+          stackThumbUris: m.stackThumbUris,
+          colorHex: laneColorMap.get(m.laneId) ?? TRACK_LANE_PALETTE[0],
+        }))
+        .sort(
+          (a, b) =>
+            (a.isSelected ? 2 : a.isHighlighted ? 1 : 0) -
+            (b.isSelected ? 2 : b.isHighlighted ? 1 : 0),
+        ),
     [focusedAssetId, hoveredAssetId, laneColorMap, lodMarkers],
   );
 

@@ -48,6 +48,16 @@ export interface StageViewportInsets {
   right: number;
 }
 
+export interface StageCameraFramingStep {
+  lat: number;
+  lon: number;
+  spanMeters: number;
+  pitchDeg?: number;
+  headingDeg?: number;
+  durationMs?: number;
+  holdMs?: number;
+}
+
 export interface StageCameraTarget {
   lat: number;
   lon: number;
@@ -56,6 +66,7 @@ export interface StageCameraTarget {
   headingDeg?: number;
   durationMs?: number;
   seq?: number;
+  viaFraming?: StageCameraFramingStep;
 }
 
 export interface StageRegionChangeEvent {
