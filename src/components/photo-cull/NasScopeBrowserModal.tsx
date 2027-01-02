@@ -377,7 +377,13 @@ export function NasScopeBrowserModal({
                       {album.name}
                     </Text>
                     <Text style={styles.rowSub}>
-                      {album.itemCount} 项{album.type === 'condition' ? ' · 条件相册' : ''}
+                      {album.itemCount} 项
+                      {album.type === 'condition' ? ' · 条件相册' : ''}
+                      {album.sharedWithMe
+                        ? ' · 与我共享'
+                        : album.shared
+                          ? ' · 共享'
+                          : ''}
                     </Text>
                   </View>
                   <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />

@@ -447,10 +447,15 @@ function buildPendingMutationFromSyncRating(
   existingPending?: PendingMutation,
 ): PendingMutation {
   const existingAsset = existingPending?.asset;
+  const ownerPatch =
+    typeof draft.ownerUserId === 'number' && draft.ownerUserId > 0
+      ? { ownerUserId: draft.ownerUserId }
+      : {};
   const asset: CullAsset =
     existingAsset && existingAsset.id === draft.assetId
       ? {
           ...existingAsset,
+          ...(existingAsset.ownerUserId === undefined ? ownerPatch : {}),
           synologyItemIds:
             existingAsset.synologyItemIds && existingAsset.synologyItemIds.length > 0
               ? existingAsset.synologyItemIds
@@ -468,6 +473,7 @@ function buildPendingMutationFromSyncRating(
           fileSize: 0,
           synologyItemIds: [...draft.itemIds],
           rating: 0,
+          ...ownerPatch,
         };
 
   return {

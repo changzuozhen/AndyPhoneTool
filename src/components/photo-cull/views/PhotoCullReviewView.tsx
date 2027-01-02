@@ -31,6 +31,7 @@ import {
   formatCompactSize,
   formatDurationSec,
   formatNasStarLabel,
+  isCrossUserPersonalAsset,
   shouldOfferPostCommitCleanup,
   type AnnotatedReviewEntry,
   type NasStarCounts,
@@ -100,6 +101,7 @@ export interface PhotoCullReviewViewProps {
   postCommitStarBatchDone: boolean;
   postCommitOneStarAssets: CullAsset[];
   committedOneStarAssets: CullAsset[];
+  currentFotoUserId?: number | null;
   onOpenOneStarCleanup: (targets: CullAsset[]) => void;
   mapAssetUri: (asset: CullAsset) => CullAsset;
   submitting: boolean;
@@ -155,6 +157,7 @@ export function PhotoCullReviewView({
   postCommitStarBatchDone,
   postCommitOneStarAssets,
   committedOneStarAssets,
+  currentFotoUserId = null,
   onOpenOneStarCleanup,
   mapAssetUri,
   submitting,
@@ -197,6 +200,11 @@ export function PhotoCullReviewView({
     reviewSourceMode,
   ]);
 
+  const hasCrossUserCleanupTarget = useMemo(
+    () => syncedOneStarCandidates.some((a) => isCrossUserPersonalAsset(a, currentFotoUserId)),
+    [currentFotoUserId, syncedOneStarCandidates],
+  );
+
   const showOneStarCleanupBanner =
     isNasMode &&
     !isStarOnlyGuardActive &&
@@ -206,7 +214,8 @@ export function PhotoCullReviewView({
         committedOneStarCount: syncedOneStarCandidates.length,
         starOnlyGuard: isStarOnlyGuardActive,
       })) ||
-      reviewTab === 'star_1');
+      reviewTab === 'star_1' ||
+      hasCrossUserCleanupTarget);
 
   const headerTitle = multiSelectMode
     ? `已选 ${selectedEntries.length} 张`
@@ -510,7 +519,9 @@ export function PhotoCullReviewView({
             >
               <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
               <Text style={styles.stageTwoEntryText}>
-                前往清理已上云 1★ 淘汰原片（{syncedOneStarCandidates.length} 张 · 二次确认）
+                {hasCrossUserCleanupTarget
+                  ? `前往清理 1★ / 跨库待删原片（${syncedOneStarCandidates.length} 张 · 二次确认）`
+                  : `前往清理已上云 1★ 淘汰原片（${syncedOneStarCandidates.length} 张 · 二次确认）`}
               </Text>
               <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
             </Pressable>

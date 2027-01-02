@@ -177,6 +177,15 @@ async function withFileStationRetry<T>(
   }
 }
 
+export async function runWithFileStationSession<T>(
+  cfgOverride: NasServerConfig | undefined,
+  op: (ctx: { cfg: NasServerConfig; baseUrl: string; sid: string }) => Promise<T>,
+): Promise<T> {
+  const cfg = await resolveTargetConfig(cfgOverride);
+  const baseUrl = buildNasBaseUrl(cfg);
+  return withFileStationRetry(cfg, (sid) => op({ cfg, baseUrl, sid }));
+}
+
 export async function ensureNasFolder(
   folderPath: string,
   cfgOverride?: NasServerConfig,

@@ -32,6 +32,11 @@ import {
   type NasStarCounts,
   type SynologyApiVersionEntry,
 } from './cullEngine';
+import { isCrossUserPersonalCleanupGroup } from './crossUserAdminCleanup';
+import {
+  deleteCrossUserPersonalGroupsViaFileStation,
+  mergeNasDeleteResults,
+} from './nasAdminCrossUserDeleteRuntime';
 import { normalizeFolderJoinPath } from './duplicateCleanupPlan';
 import { analyzeNasPageRawDuplicates } from './duplicateDiagnostics';
 import { clearSynologyMetadataCapabilityCache } from './synologyMetadataStrategy';
@@ -68,6 +73,7 @@ const FOTO_API_INFO_QUERY = [
   'SYNO.Foto.Browse.Folder',
   'SYNO.FotoTeam.Browse.Folder',
   'SYNO.Foto.Browse.Album',
+  'SYNO.Foto.Sharing.Misc',
   'SYNO.Foto.UserInfo',
   'SYNO.Foto.Download',
   'SYNO.FotoTeam.Download',
@@ -81,6 +87,7 @@ const apiInfoInFlightByBaseUrl = new Map<
   Promise<Record<string, SynologyApiVersionEntry> | null>
 >();
 const videoMetaUnsupportedEndpoints = new Set<string>();
+const fotoUserIdCache = new Map<string, number>();
 
 function buildVideoMetaEndpointKey(baseUrl: string, itemApi: string): string {
   return `${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}::${itemApi}`;
@@ -90,6 +97,7 @@ export function clearFotoApiInfoCache(): void {
   apiInfoCacheByBaseUrl.clear();
   apiInfoInFlightByBaseUrl.clear();
   videoMetaUnsupportedEndpoints.clear();
+  fotoUserIdCache.clear();
   clearSynologyMetadataCapabilityCache();
 }
 
@@ -276,35 +284,39 @@ export async function listNasPersonalAlbums(
   const api = 'SYNO.Foto.Browse.Album';
   const apiInfo = await getFotoApiInfoMap(baseUrl);
   const version = negotiateSynologyApiVersion(apiInfo, api, 4, 1);
-  const resp = await postSynologyForm<{ list?: SynoAlbumNodeRaw[] }>(
-    baseUrl,
-    '/webapi/entry.cgi',
-    {
-      api,
-      version,
-      method: 'list',
-      offset: String(options.offset ?? 0),
-      limit: String(options.limit ?? 100),
-      _sid: sid,
-    },
-  );
+  const offset = options.offset ?? 0;
+  const limit = options.limit ?? 100;
+  const sharingVer = negotiateSynologyApiVersion(apiInfo, 'SYNO.Foto.Sharing.Misc', 1, 1);
+  const [resp, sharedWithMeResp] = await Promise.all([
+    postSynologyForm<{ list?: SynoAlbumNodeRaw[] }>(baseUrl, '/webapi/entry.cgi', {
+      api, version, method: 'list', offset: String(offset), limit: String(limit), ['_sid']: sid,
+    }),
+    offset === 0
+      ? postSynologyForm<{ list?: SynoAlbumNodeRaw[] }>(baseUrl, '/webapi/entry.cgi', {
+          api: 'SYNO.Foto.Sharing.Misc', version: sharingVer, method: 'list_shared_with_me',
+          offset: '0', limit: String(limit), ['_sid']: sid,
+        }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
   if (!resp.success) {
     const code = resp.error?.code ?? -1;
-    throw new SynologyApiError(
-      code,
-      mapSynologyError(code, 'foto', resp.error?.errors),
-      resp.error?.errors,
-    );
+    throw new SynologyApiError(code, mapSynologyError(code, 'foto', resp.error?.errors), resp.error?.errors);
   }
-
-  return (resp.data?.list ?? []).map((al) => ({
-    id: al.id,
-    name: al.name,
-    itemCount: al.item_count ?? 0,
-    passphrase: al.passphrase || undefined,
-    type: al.type,
-    shared: al.shared,
+  const albums: NasAlbumEntry[] = (resp.data?.list ?? []).map((al) => ({
+    id: al.id, name: al.name, itemCount: al.item_count ?? 0,
+    passphrase: al.passphrase || undefined, type: al.type, shared: al.shared,
   }));
+  const seenIds = new Set(albums.map((a) => a.id));
+  for (const al of sharedWithMeResp?.success ? (sharedWithMeResp.data?.list ?? []) : []) {
+    if (typeof al.id === 'number' && al.id > 0 && al.name && !seenIds.has(al.id)) {
+      seenIds.add(al.id);
+      albums.push({
+        id: al.id, name: al.name, itemCount: al.item_count ?? 0,
+        passphrase: al.passphrase || undefined, type: al.type, shared: true, sharedWithMe: true,
+      });
+    }
+  }
+  return albums;
 }
 
 export async function resolvePhotosFolderId(
@@ -1559,6 +1571,15 @@ export async function getCurrentFotoUserId(
   }
 }
 
+export async function getCachedCurrentFotoUserId(cfg: NasServerConfig, sid: string): Promise<number | null> {
+  if (!sid) return null;
+  const key = `${buildNasBaseUrl(cfg)}::${sid}`;
+  if (fotoUserIdCache.has(key)) return fotoUserIdCache.get(key)!;
+  const uid = await getCurrentFotoUserId(cfg, sid);
+  if (uid !== null) fotoUserIdCache.set(key, uid);
+  return uid;
+}
+
 /**
  * 浅层 BFS 解析指定空间目标 folderId 的可读目录路径。
  */
@@ -1702,6 +1723,8 @@ export async function deleteNasPhotoGroups(
   sid: string,
   groups: readonly NasCleanupGroupItem[],
   options?: {
+    currentFotoUserId?: number | null;
+    albumPassphrase?: string;
     onSessionExpiredRelogin?: () => Promise<string | null>;
     onProgress?: (info: { done: number; total: number; currentTitle: string }) => void;
     abortSignal?: { aborted: boolean };
@@ -1711,6 +1734,16 @@ export async function deleteNasPhotoGroups(
   let activeSid = sid;
   let refreshedSid: string | undefined;
   let reloginAttempted = false;
+  const effectiveUid =
+    options?.currentFotoUserId !== undefined
+      ? options.currentFotoUserId
+      : await getCachedCurrentFotoUserId(cfg, activeSid);
+  const regularGroups: NasCleanupGroupItem[] = [];
+  const crossUserGroups: NasCleanupGroupItem[] = [];
+  for (const g of groups) {
+    if (isCrossUserPersonalCleanupGroup(g, effectiveUid)) crossUserGroups.push(g);
+    else regularGroups.push(g);
+  }
 
   let succeededCount = 0;
   let succeededFileCount = 0;
@@ -1720,12 +1753,12 @@ export async function deleteNasPhotoGroups(
   const failedGroups: NasDeleteFailureItem[] = [];
   let aborted = false;
 
-  for (let idx = 0; idx < groups.length; idx += 1) {
+  for (let idx = 0; idx < regularGroups.length; idx += 1) {
     if (options?.abortSignal?.aborted) {
       aborted = true;
       break;
     }
-    const g = groups[idx];
+    const g = regularGroups[idx];
     options?.onProgress?.({ done: idx, total: groups.length, currentTitle: g.title });
     if (g.itemIds.length === 0) {
       failedCount += 1;
@@ -1808,7 +1841,7 @@ export async function deleteNasPhotoGroups(
     }
   }
 
-  return {
+  const baseResult: DeleteNasPhotoGroupsResult = {
     succeededCount,
     succeededFileCount,
     freedBytes,
@@ -1818,4 +1851,17 @@ export async function deleteNasPhotoGroups(
     refreshedSid,
     aborted,
   };
+  if (crossUserGroups.length > 0 && !aborted) {
+    const crossRes = await deleteCrossUserPersonalGroupsViaFileStation(cfg, activeSid, crossUserGroups, {
+      currentFotoUserId: effectiveUid,
+      albumPassphrase: options?.albumPassphrase,
+      onSessionExpiredRelogin: options?.onSessionExpiredRelogin,
+      onProgress: options?.onProgress
+        ? (p) => options.onProgress!({ ...p, done: regularGroups.length + p.done, total: groups.length })
+        : undefined,
+      abortSignal: options?.abortSignal,
+    });
+    return mergeNasDeleteResults(baseResult, crossRes);
+  }
+  return baseResult;
 }

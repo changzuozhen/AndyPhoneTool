@@ -2,6 +2,7 @@
  * 相册滑卡整理领域模块 4：复核角标、Undo 文案格式化、已标/待同步分类汇总与 NAS 1★ 清理清单领域。
  * 约束：零 RN / Expo 依赖，供 App 与 `node --test` 共用。
  */
+import { isCrossUserPersonalAsset } from './crossUserAdminCleanup.ts';
 import {
   DECISION_LABELS,
   DEFAULT_FAVORITE_ALBUM,
@@ -631,6 +632,7 @@ export function extractCommittedOneStarNasAssets(
 export function buildNasCleanupManifest(
   candidates: readonly CullAsset[],
   selectedIds?: ReadonlySet<string> | Record<string, boolean>,
+  options?: { currentFotoUserId?: number | null },
 ): NasCleanupManifest {
   const isSelected = (id: string): boolean => {
     if (!selectedIds) return true;
@@ -656,6 +658,7 @@ export function buildNasCleanupManifest(
     const space: SynologyPhotosSpace = asset.id.startsWith('syno:personal:')
       ? 'personal'
       : 'shared';
+    const crossUserPersonal = isCrossUserPersonalAsset(asset, options?.currentFotoUserId);
 
     groups.push({
       assetId: asset.id,
@@ -666,6 +669,7 @@ export function buildNasCleanupManifest(
       itemIds,
       files,
       totalBytes: groupBytes,
+      ...(crossUserPersonal ? { isCrossUserPersonal: true, isOtherOwner: true } : {}),
     });
     totalFileCount += files.length;
     totalBytes += groupBytes;

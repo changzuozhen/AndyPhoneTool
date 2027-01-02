@@ -58,6 +58,7 @@ interface Props {
   progress?: { done: number; total: number; currentTitle: string } | null;
   onAbort?: () => void;
   titleText?: string;
+  currentFotoUserId?: number | null;
 }
 
 export function NasOneStarCleanupModal({
@@ -77,6 +78,7 @@ export function NasOneStarCleanupModal({
   progress = null,
   onAbort,
   titleText = '阶段二 · 清理 1★ 淘汰照片',
+  currentFotoUserId = null,
 }: Props) {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
@@ -108,7 +110,7 @@ export function NasOneStarCleanupModal({
   }, [candidates, initialUnselectedIds, visible]);
 
   const manifest = useMemo(() => {
-    const built = buildNasCleanupManifest(candidates, selectedMap);
+    const built = buildNasCleanupManifest(candidates, selectedMap, { currentFotoUserId });
     if (conflictMetaByAssetId) {
       for (const g of built.groups) {
         const meta = conflictMetaByAssetId[g.assetId];
@@ -119,7 +121,11 @@ export function NasOneStarCleanupModal({
       }
     }
     return built;
-  }, [candidates, conflictMetaByAssetId, selectedMap]);
+  }, [candidates, conflictMetaByAssetId, currentFotoUserId, selectedMap]);
+  const hasCrossUserPersonal = useMemo(
+    () => manifest.groups.some((g) => Boolean(g.isCrossUserPersonal)),
+    [manifest.groups],
+  );
 
   const allSelected = candidates.length > 0 && manifest.groupCount === candidates.length;
   const confirmEnabled = canConfirmNasCleanup({
@@ -210,6 +216,9 @@ export function NasOneStarCleanupModal({
               <Text style={styles.warningBold}>已启用 DSM 回收站</Text>
               时才会将文件移入回收站；若未启用回收站，删除操作将
               <Text style={styles.warningBold}>不可逆且永久清除原文件</Text>。
+              {hasCrossUserPersonal
+                ? ' 其中他人个人空间照片将通过管理员 FileStation (/homes) 跨库物理删除原文件，请确认 DSM homes 共享文件夹已开启回收站。'
+                : ''}
             </Text>
           </View>
 
@@ -262,7 +271,9 @@ export function NasOneStarCleanupModal({
               </View>
             ) : (
               candidates.map((cand) => {
-                const singleManifest = buildNasCleanupManifest([cand]);
+                const singleManifest = buildNasCleanupManifest([cand], undefined, {
+                  currentFotoUserId,
+                });
                 const group = singleManifest.groups[0];
                 if (!group) return null;
                 const checked = Boolean(selectedMap[cand.id]);
@@ -321,7 +332,11 @@ export function NasOneStarCleanupModal({
                               ? '共享 · '
                               : ''}
                           {group.subtitle} · 合计 {formatBytes(group.totalBytes)}
-                          {meta?.isOtherOwner ? ' · 非本人' : ''}
+                          {group.isCrossUserPersonal
+                            ? ' · 他人个人空间（跨库物理删）'
+                            : meta?.isOtherOwner
+                              ? ' · 非本人'
+                              : ''}
                         </Text>
                       </View>
                       {onRescueThreeStar && (!starOnlyGuard || allowRescueWhenGuarded) ? (
@@ -333,14 +348,20 @@ export function NasOneStarCleanupModal({
                           disabled={busy}
                           hitSlop={6}
                           accessibilityRole="button"
-                          accessibilityLabel={`救回 ${group.title} 为 3★ 入库`}
+                          accessibilityLabel={
+                            group.isCrossUserPersonal
+                              ? `将 ${group.title} 移出待删清单`
+                              : `救回 ${group.title} 为 3★ 入库`
+                          }
                           style={({ pressed }) => [
                             styles.rescueThreeStarBtn,
                             pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
                           ]}
                         >
                           <Ionicons name="arrow-undo" size={11} color={AppTheme.success} />
-                          <Text style={styles.rescueThreeStarText}>救回3★</Text>
+                          <Text style={styles.rescueThreeStarText}>
+                            {group.isCrossUserPersonal ? '移出待删' : '救回3★'}
+                          </Text>
                         </Pressable>
                       ) : null}
                     </View>

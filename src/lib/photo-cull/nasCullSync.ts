@@ -66,6 +66,7 @@ export interface SyncableNasPendingRating {
   itemIds: number[];
   decision: CullDecision;
   rating: number;
+  ownerUserId?: number;
   updatedAt: number;
   clearedAt?: number;
 }
@@ -589,6 +590,7 @@ export function sanitizePendingNasRatingForSync(raw: unknown): SyncableNasPendin
     typeof c.rating === 'number' && Number.isFinite(c.rating)
       ? Math.min(5, Math.max(0, Math.floor(c.rating)))
       : fallbackRating;
+  const ownerUserId = toOptionalFiniteNonNegInt(c.ownerUserId);
 
   return {
     assetId,
@@ -596,6 +598,7 @@ export function sanitizePendingNasRatingForSync(raw: unknown): SyncableNasPendin
     itemIds,
     decision,
     rating,
+    ...(ownerUserId !== undefined && ownerUserId > 0 ? { ownerUserId } : {}),
     updatedAt,
     ...(clearedAt !== undefined && clearedAt > 0 ? { clearedAt } : {}),
   };
@@ -675,6 +678,7 @@ export function buildSyncablePendingNasRatings(
         itemIds: rawIds,
         decision: mut.decision,
         rating,
+        ownerUserId: mut.asset?.ownerUserId,
         updatedAt: mut.createdAt,
       });
       if (!clean) continue;

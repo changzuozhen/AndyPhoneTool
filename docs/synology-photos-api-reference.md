@@ -86,6 +86,9 @@
 15. **视频串流候选（`Download` vs `Streaming`）、`unit_id` 回退与 `video_meta` 降级**
     - 播放视频时按路由择优：`lan`/`direct` 优先 `Download` → `Streaming`，`relay` 优先 `Streaming` → `Download`；缩略图/封面结合 `additional.thumbnail` 的 `sm`/`m`/`xl` 就绪状态，按 `unit_id` → `itemId` 组织回退链。
     - `Browse.Item.get` 请求 `video_meta` 提取时长时若遇 DSM `120`，需缓存并自动降级后续请求字段。
+16. **跨用户共享相册他人个人空间隔离限制与管理员 `FileStation (/homes)` 跨库物理删除**
+    - 共享相册中其他成员从各自个人空间上传的条目（`syno:personal:` 且 `owner_user_id > 0 && owner_user_id !== currentFotoUserId`），受 DSM 个人空间隔离保护，即使管理员账号调用 `SYNO.Foto.Browse.Item` `set`（标星）或 `delete`（删除）也会被服务端拒绝；相册列表可通过 `SYNO.Foto.Sharing.Misc`（`method=list_shared_with_me`）合并「与我共享」相册。
+    - 管理员跨库物理清理通道：待删淘汰标记在前端分流保留本地/同步草稿（不发必败 `set` 请求），确认清理后改走管理员 `FileStation` 会话探测 `/homes/<user>/Photos`（遇 `403`/`407`/`408` 严格 fail closed），结合 `(ownerUserId, folderId)` 目录缓存与 `SYNO.FileStation.Search` 定位文件，并强制通过四重防误删门禁（仅限 `/homes/<user>/Photos/...` 且排除 `#recycle`/`@eaDir`/`#snapshot`/`.SYNOPPSDB`；文件名与字节大小 `>0` 精确相等；多副本 fail closed 跳过；同词干主副文件必须同用户同父目录）后调用 `SYNO.FileStation.Delete`（`recursive='false'`，支持同步 `delete` 与 `102/103/400` 回退异步 `start` + `status`）。
 
 ---
 

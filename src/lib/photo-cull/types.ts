@@ -30,6 +30,7 @@ export interface NasAlbumEntry {
   passphrase?: string;
   type?: string;
   shared?: boolean;
+  sharedWithMe?: boolean;
 }
 
 export type CullScopeId =
@@ -125,6 +126,7 @@ export interface NasCleanupGroupItem {
   totalBytes: number;
   siblingConflict?: 'none' | 'zero_star' | 'high_star';
   isOtherOwner?: boolean;
+  isCrossUserPersonal?: boolean;
 }
 
 export interface NasCleanupManifest {

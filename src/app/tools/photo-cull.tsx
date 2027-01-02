@@ -113,7 +113,7 @@ import {
   type DeckCompletionActionId,
   DEFAULT_FAVORITE_ALBUM,
   type DeckQuickFilterMode,
-  extractCommittedOneStarNasAssets,
+  extractStageTwoCleanupNasAssets,
   filterAssetsByScope,
   filterNasAssetsByRating,
   filterPendingByTab,
@@ -124,11 +124,13 @@ import {
   formatLastActionLabel,
   formatNasStarLabel,
   getDeckQuickFilterLabel,
+  isCrossUserPersonalAsset,
   matchesAnnotatedReviewFilter,
   matchesDeckQuickFilter,
   matchesPendingScopeFilter,
   mergePaginatedAssets,
   type NasStarCounts,
+  partitionNasPendingForRatingSync,
   reconcileLocalPersistedReviewedIds,
   reconcileNasCleanupCandidates,
   reconcileReviewedIds,
@@ -355,6 +357,7 @@ import {
   deleteNasPhotoGroups,
   type DeleteNasPhotoGroupsResult,
   fetchNasPhotoAssetsPage,
+  getCachedCurrentFotoUserId,
   NAS_PAGE_SIZE,
   NasFolderNotFoundError,
   NasSharedSpaceRestrictedError,
@@ -806,6 +809,9 @@ export default function PhotoCullScreen() {
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [lastCleanupResult, setLastCleanupResult] =
     useState<DeleteNasPhotoGroupsResult | null>(null);
+  const [currentFotoUserId, setCurrentFotoUserId] = useState<number | null>(null);
+  const currentFotoUserIdRef = useRef<number | null>(null);
+  currentFotoUserIdRef.current = currentFotoUserId;
 
   const [localCapsules, setLocalCapsules] = useState<QuickCapsule[]>(DEFAULT_LOCAL_CAPSULES);
   const [localPerm, setLocalPerm] = useState<'unknown' | 'all' | 'limited' | 'denied'>('unknown');
@@ -6661,68 +6667,88 @@ export default function PhotoCullScreen() {
           setNasCommitFailedCount(synoItems.length);
           failureNotes.push(`NAS 未登录，保留待同步星标 ${synoItems.length} 张`);
         } else {
-          const updatesPayload = synoItems.map((m) => {
-            const rating =
-              m.starRating ??
-              (m.decision === 'trash' ? 1 : m.decision === 'favorite' ? 5 : 3);
-            const itemSpace: SynologyPhotosSpace = m.assetId.startsWith('syno:personal:')
-              ? 'personal'
-              : 'shared';
-            return {
-              assetId: m.assetId,
-              space: itemSpace,
-              itemIds: m.asset.synologyItemIds ?? [],
-              rating,
-            };
-          });
-          const ratingByAssetId = new Map(
-            updatesPayload.map((u) => [u.assetId, u.rating] as const),
-          );
-          const res = await updateNasPhotoRatings(nasCfg, fotoSid, updatesPayload, {
-            defaultSpace: nasSpace,
-            onSessionExpiredRelogin: async () => {
-              const relogin = await trySilentRelogin(nasCfg, 'Foto');
-              if (relogin.ok) {
-                setFotoSid(relogin.sid);
-                return relogin.sid;
-              }
-              if (relogin.reason === 'two_factor_required') {
-                enterNasOtpStep(
-                  relogin.deviceTokenExpired
-                    ? '此设备的可信状态已失效，请输入 6 位验证码后重试提交星标'
-                    : '相册会话已过期，请输入 6 位验证码后重试提交星标',
-                );
-              }
-              return null;
-            },
-          });
-          if (res.refreshedSid) {
-            setFotoSid(res.refreshedSid);
+          const effectiveUid =
+            currentFotoUserId ?? (await getCachedCurrentFotoUserId(nasCfg, fotoSid));
+          const { syncableToFoto, crossUserTrash, crossUserNonTrash } =
+            partitionNasPendingForRatingSync(synoItems, effectiveUid);
+          if (crossUserTrash.length > 0) {
+            const byAssetId = new Map(allAssets.map((a) => [a.id, a] as const));
+            const crossAssets = crossUserTrash.map((m) => ({
+              ...(byAssetId.get(m.assetId) ?? m.asset),
+              rating: 1,
+            }));
+            setPostCommitStarBatchDone(true);
+            setPostCommitOneStarAssets((prev) => {
+              const byId = new Map(prev.map((a) => [a.id, a] as const));
+              for (const a of crossAssets) byId.set(a.id, a);
+              return [...byId.values()];
+            });
+            successNotes.push(
+              `他人个人空间待删 ${crossUserTrash.length} 张已就绪，请点击「前往清理」执行管理员跨库删除`,
+            );
           }
-          if (res.succeededAssetIds.length > 0) {
-            committedIds.push(...res.succeededAssetIds);
-            const synoItemById = new Map(synoItems.map((m) => [m.assetId, m.asset] as const));
-            for (const id of res.succeededAssetIds) {
-              const r = ratingByAssetId.get(id);
-              if (typeof r === 'number') {
-                committedNasRatings.set(id, r);
-                if (r === 1) {
-                  const baseAsset = synoItemById.get(id);
-                  if (baseAsset) {
-                    justCommittedOneStar.push({ ...baseAsset, rating: 1 });
+          if (crossUserNonTrash.length > 0) {
+            successNotes.push(
+              `保留他人个人空间本地标记 ${crossUserNonTrash.length} 张（群晖不支持跨户写星标）`,
+            );
+          }
+          if (syncableToFoto.length > 0) {
+            const updatesPayload = syncableToFoto.map((m) => ({
+              assetId: m.assetId,
+              space: (m.assetId.startsWith('syno:personal:') ? 'personal' : 'shared') as SynologyPhotosSpace,
+              itemIds: m.asset.synologyItemIds ?? [],
+              rating: m.starRating ?? (m.decision === 'trash' ? 1 : m.decision === 'favorite' ? 5 : 3),
+            }));
+            const ratingByAssetId = new Map(updatesPayload.map((u) => [u.assetId, u.rating] as const));
+            const res = await updateNasPhotoRatings(nasCfg, fotoSid, updatesPayload, {
+              defaultSpace: nasSpace,
+              onSessionExpiredRelogin: async () => {
+                const relogin = await trySilentRelogin(nasCfg, 'Foto');
+                if (relogin.ok) {
+                  setFotoSid(relogin.sid);
+                  return relogin.sid;
+                }
+                if (relogin.reason === 'two_factor_required') {
+                  enterNasOtpStep(
+                    relogin.deviceTokenExpired
+                      ? '此设备的可信状态已失效，请输入 6 位验证码后重试提交星标'
+                      : '相册会话已过期，请输入 6 位验证码后重试提交星标',
+                  );
+                }
+                return null;
+              },
+            });
+            if (res.refreshedSid) setFotoSid(res.refreshedSid);
+            if (res.succeededAssetIds.length > 0) {
+              committedIds.push(...res.succeededAssetIds);
+              const synoItemById = new Map(syncableToFoto.map((m) => [m.assetId, m.asset] as const));
+              for (const id of res.succeededAssetIds) {
+                const r = ratingByAssetId.get(id);
+                if (typeof r === 'number') {
+                  committedNasRatings.set(id, r);
+                  if (r === 1 && synoItemById.get(id)) {
+                    justCommittedOneStar.push({ ...synoItemById.get(id)!, rating: 1 });
                   }
                 }
               }
             }
-          }
-          if (res.succeededCount > 0) {
-            setPostCommitStarBatchDone(true);
-            setPostCommitOneStarAssets(justCommittedOneStar);
-            successNotes.push(`同步群晖星标 ${res.succeededCount} 张（未删除原文件）`);
-          }
-          if (res.failedCount > 0) {
-            setNasCommitFailedCount(res.failedCount);
-            failureNotes.push(`群晖星标失败 ${res.failedCount} 张，已保留可一键重试`);
+            if (res.succeededCount > 0) {
+              setPostCommitStarBatchDone(true);
+              setPostCommitOneStarAssets((prev) => {
+                const byId = new Map(prev.map((a) => [a.id, a] as const));
+                for (const a of justCommittedOneStar) byId.set(a.id, a);
+                return [...byId.values()];
+              });
+              successNotes.push(`同步群晖星标 ${res.succeededCount} 张（未删除原文件）`);
+            }
+            if (res.failedCount > 0) {
+              setNasCommitFailedCount(res.failedCount);
+              failureNotes.push(`群晖星标失败 ${res.failedCount} 张，已保留可一键重试`);
+            } else {
+              setNasCommitFailedCount(0);
+            }
+          } else {
+            setNasCommitFailedCount(0);
           }
         }
       }
@@ -6779,7 +6805,7 @@ export default function PhotoCullScreen() {
           );
         }
       }
-      return failSummary === '' && committedIds.length > 0;
+      return failSummary === '' && (committedIds.length > 0 || okSummary.length > 0);
     } finally {
       setSubmitting(false);
     }
@@ -6874,9 +6900,17 @@ export default function PhotoCullScreen() {
     () => Object.values(deckState.pendingMutations).sort((a, b) => b.createdAt - a.createdAt),
     [deckState.pendingMutations],
   );
+  useEffect(() => {
+    if (!isNasMode || !fotoSid || !nasCfg.host) { setCurrentFotoUserId(null); return; }
+    let cancelled = false;
+    void getCachedCurrentFotoUserId(nasCfg, fotoSid).then((uid) => {
+      if (!cancelled) setCurrentFotoUserId(uid);
+    });
+    return () => { cancelled = true; };
+  }, [fotoSid, isNasMode, nasCfg]);
   const committedOneStarAssets = useMemo(
-    () => extractCommittedOneStarNasAssets(allAssets, activeSourcePending),
-    [activeSourcePending, allAssets],
+    () => extractStageTwoCleanupNasAssets(allAssets, activeSourcePending, currentFotoUserId),
+    [activeSourcePending, allAssets, currentFotoUserId],
   );
 
   const openOneStarCleanup = useCallback(
@@ -6905,6 +6939,8 @@ export default function PhotoCullScreen() {
       setErrorMsg(null);
       try {
         const res = await deleteNasPhotoGroups(nasCfg, fotoSid, groups, {
+          currentFotoUserId,
+          albumPassphrase: nasSelectedAlbum?.passphrase,
           onSessionExpiredRelogin: async () => {
             const relogin = await trySilentRelogin(nasCfg, 'Foto');
             if (relogin.ok) {
@@ -6934,18 +6970,8 @@ export default function PhotoCullScreen() {
           setCleanupCandidates(remainingCandidates);
           setPostCommitOneStarAssets((prev) => prev.filter((a) => !removedSet.has(a.id)));
           setAllAssets((prev) => prev.filter((a) => !removedSet.has(a.id)));
-          setOwnedDeck((prev) => {
-            if (prev.source !== 'synology') return prev;
-            const nextAssets = prev.deck.assets.filter((a) => !removedSet.has(a.id));
-            return {
-              ...prev,
-              deck: {
-                ...prev.deck,
-                assets: nextAssets,
-                currentIndex: Math.min(prev.deck.currentIndex, nextAssets.length),
-              },
-            };
-          });
+          dispatchDeck({ type: 'COMMIT_PENDING_SUCCESS', committedIds: res.succeededAssetIds });
+          dispatchDeck({ type: 'REMOVE_DELETED_ASSETS', removedIds: res.succeededAssetIds });
           setCommitNotice(
             `已清理 ${res.succeededCount} 张（${res.succeededFileCount} 个文件），释放 ${formatBytes(res.freedBytes)}`,
           );
@@ -6973,10 +6999,13 @@ export default function PhotoCullScreen() {
     },
     [
       cleanupCandidates,
+      currentFotoUserId,
+      dispatchDeck,
       enterNasOtpStep,
       fotoSid,
       isStarOnlyGuardActive,
       nasCfg,
+      nasSelectedAlbum?.passphrase,
       openNasModal,
     ],
   );
@@ -7146,11 +7175,19 @@ export default function PhotoCullScreen() {
       starOnlyGuard={isStarOnlyGuardActive}
       busy={cleanupBusy}
       lastResult={lastCleanupResult}
+      currentFotoUserId={currentFotoUserId}
       mapAssetUri={mapAssetUri}
       onExecuteCleanup={handleExecuteNasCleanup}
       onRescueThreeStar={(asset) => {
         if (Platform.OS !== 'web') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        }
+        if (isCrossUserPersonalAsset(asset, currentFotoUserId)) {
+          dispatchDeck({ type: 'UNMARK_ASSET', assetId: asset.id, isNasCloudRated: false });
+          setCleanupCandidates((prev) => prev.filter((it) => it.id !== asset.id));
+          setPostCommitOneStarAssets((prev) => prev.filter((it) => it.id !== asset.id));
+          setCommitNotice(`已将「${asset.groupStem || asset.filename}」移出待删清单`);
+          return;
         }
         handleRetagAsset(
           {
@@ -8059,23 +8096,24 @@ export default function PhotoCullScreen() {
 
       cloudSyncInFlightRef.current = true;
       setCloudSyncBusy(true);
+      let syncableCount = nasPending.length;
       try {
-        const updatesPayload = nasPending.map((m) => {
-          const rating =
-            m.starRating ??
-            (m.decision === 'trash' ? 1 : m.decision === 'favorite' ? 5 : 3);
-          const itemSpace: SynologyPhotosSpace = m.assetId.startsWith('syno:personal:')
-            ? 'personal'
-            : 'shared';
-          return {
-            assetId: m.assetId,
-            space: itemSpace,
-            itemIds: m.asset.synologyItemIds ?? [],
-            rating,
-          };
-        });
+        const effectiveUid =
+          currentFotoUserIdRef.current ?? (await getCachedCurrentFotoUserId(currentCfg, currentSid));
+        const { syncableToFoto } = partitionNasPendingForRatingSync(nasPending, effectiveUid);
+        syncableCount = syncableToFoto.length;
+        if (syncableToFoto.length === 0) {
+          setCloudSyncFailedCount(0);
+          return;
+        }
+        const updatesPayload = syncableToFoto.map((m) => ({
+          assetId: m.assetId,
+          space: (m.assetId.startsWith('syno:personal:') ? 'personal' : 'shared') as SynologyPhotosSpace,
+          itemIds: m.asset.synologyItemIds ?? [],
+          rating: m.starRating ?? (m.decision === 'trash' ? 1 : m.decision === 'favorite' ? 5 : 3),
+        }));
         const metaById = new Map(
-          nasPending.map((m, idx) => [
+          syncableToFoto.map((m, idx) => [
             m.assetId,
             {
               starRating: updatesPayload[idx].rating,
@@ -8174,7 +8212,7 @@ export default function PhotoCullScreen() {
         setCloudSyncFailedCount(res.failedCount);
         setNasCommitFailedCount(res.failedCount);
       } catch {
-        setCloudSyncFailedCount((prev) => Math.max(prev, nasPending.length));
+        setCloudSyncFailedCount((prev) => Math.max(prev, syncableCount));
       } finally {
         cloudSyncInFlightRef.current = false;
         setCloudSyncBusy(false);
@@ -13169,6 +13207,7 @@ export default function PhotoCullScreen() {
         postCommitStarBatchDone={postCommitStarBatchDone}
         postCommitOneStarAssets={postCommitOneStarAssets}
         committedOneStarAssets={committedOneStarAssets}
+        currentFotoUserId={currentFotoUserId}
         onOpenOneStarCleanup={openOneStarCleanup}
         mapAssetUri={mapAssetUri}
         submitting={submitting}
