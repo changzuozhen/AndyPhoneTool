@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
@@ -651,4 +653,31 @@ test('classifyHandoffReceiveError maps local network errno=65/51/1, refused, tim
   assert.equal(unknown.autoRetryOnForeground, false);
   assert.equal(unknown.technicalDetail.includes('203.0.113.9'), false);
   assert.match(unknown.technicalDetail, /<局域网地址>/);
+});
+
+test('DeviceHandoffModal UI source enforces camera permission recovery, masked LAN hint, ActionButton, and symmetrical completion exits', () => {
+  const modalPath = fileURLToPath(
+    new URL('../src/components/handoff/DeviceHandoffModal.tsx', import.meta.url),
+  );
+  const src = readFileSync(modalPath, 'utf8');
+
+  // 1. Upgraded from legacy PrimaryButton to standard ActionButton
+  assert.equal(src.includes("from '@/components/PrimaryButton'"), false);
+  assert.equal(src.includes("ActionButton"), true);
+
+  // 2. Permanent camera denial recovery path via canAskAgain + Linking.openSettings()
+  assert.equal(src.includes('canAskAgain'), true);
+  assert.equal(src.includes('Linking.openSettings()'), true);
+  assert.equal(src.includes('打开系统设置'), true);
+
+  // 3. No raw LAN candidate IP display or user-facing aph1:// / aph2:// jargon
+  assert.equal(src.includes('广播地址：'), false);
+  assert.equal(src.includes('局域网加密通道已就绪'), true);
+  assert.equal(src.includes('识别 aph2:// / aph1://'), false);
+  assert.equal(src.includes('离线口令单码（aph1://）'), false);
+
+  // 4. Symmetrical post-import exits (stay on current page + photo-cull + nas-download)
+  assert.equal(src.includes('完成并返回当前页'), true);
+  assert.equal(src.includes('/tools/photo-cull'), true);
+  assert.equal(src.includes('/tools/nas-download'), true);
 });

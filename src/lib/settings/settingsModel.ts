@@ -4,12 +4,16 @@
  * 约束：零 React Native / expo-* 依赖，仅 import type，零无扩展名相对运行时导入，供 App 与 node --test 共用。
  */
 import type { PhotoCullPrefs } from '../photo-cull/types';
+import type {
+  MAX_IMAGE_CACHE_MB,
+  MIN_IMAGE_CACHE_MB,
+} from '../storage/storagePolicy';
 import type { ImageCachePresetMb } from '../storage/storageTypes';
 
 export const PIN_EXIF_HUD_STORAGE_KEY = 'andyphonetool.photo_cull.pin_exif_hud.v1';
 
-const MIN_CUSTOM_QUOTA_MB = 32;
-const MAX_CUSTOM_QUOTA_MB = 2048;
+export const MIN_CUSTOM_QUOTA_MB: typeof MIN_IMAGE_CACHE_MB = 32;
+export const MAX_CUSTOM_QUOTA_MB: typeof MAX_IMAGE_CACHE_MB = 8192;
 const BYTES_PER_MB = 1024 * 1024;
 
 export interface StorageQuotaPresetOption {
@@ -25,6 +29,8 @@ export const STORAGE_QUOTA_PRESET_OPTIONS: readonly StorageQuotaPresetOption[] =
   { mb: 512, label: '512 MB', tag: '默认推荐', recommended: true },
   { mb: 1024, label: '1 GB', tag: '大相册' },
   { mb: 2048, label: '2 GB', tag: '连拍极速' },
+  { mb: 4096, label: '4 GB', tag: '初筛推荐' },
+  { mb: 8192, label: '8 GB', tag: '超大库' },
 ];
 
 export function formatStorageQuotaMbLabel(mb: number): string {
@@ -38,13 +44,14 @@ export function formatStorageQuotaMbLabel(mb: number): string {
 export function parseCustomQuotaMbInput(
   raw: string,
 ): { ok: true; mb: number; wasClamped: boolean } | { ok: false; error: string } {
+  const rangeError = `请输入有效整数（${MIN_CUSTOM_QUOTA_MB}–${MAX_CUSTOM_QUOTA_MB} MB）`;
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
-    return { ok: false, error: '请输入有效整数（32–2048 MB）' };
+    return { ok: false, error: rangeError };
   }
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    return { ok: false, error: '请输入有效整数（32–2048 MB）' };
+    return { ok: false, error: rangeError };
   }
   const clamped = Math.min(MAX_CUSTOM_QUOTA_MB, Math.max(MIN_CUSTOM_QUOTA_MB, parsed));
   return {
@@ -218,8 +225,26 @@ const SETTINGS_QUICK_JUMP_KEYWORDS: readonly string[] = [
   '性能',
   '监控',
   '帧率',
+  '掉帧',
   '传感器',
   '轮询',
+  '穿透',
+  '扫码',
+  '接续',
+  '免验',
+  '动态码',
+  '证书',
+  '日志',
+  '脱敏',
+  '初筛',
+  '时间基准',
+  '纪念日',
+  '月龄',
+  '2fa',
+  'nas',
+  'hud',
+  'nima',
+  'exif',
   'fps',
   'perf',
   'icon',

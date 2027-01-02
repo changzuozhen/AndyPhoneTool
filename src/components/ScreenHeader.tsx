@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { type Href, router } from 'expo-router';
 import type { ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -6,11 +7,20 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppTheme } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 
+export function safeNavigateBack(fallbackRoute: Href = '/'): void {
+  if (router.canGoBack()) {
+    router.back();
+  } else {
+    router.replace(fallbackRoute);
+  }
+}
+
 type ScreenHeaderProps = {
   title: string;
-  onBack: () => void;
+  onBack?: () => void;
   rightSlot?: ReactNode;
   variant?: 'default' | 'overlay';
+  dismissVariant?: 'back' | 'close';
   maxWidth?: number | 'full';
 };
 
@@ -19,13 +29,16 @@ export function ScreenHeader({
   onBack,
   rightSlot,
   variant = 'default',
+  dismissVariant = 'back',
   maxWidth,
 }: ScreenHeaderProps) {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
   const isOverlay = variant === 'overlay';
+  const isClose = dismissVariant === 'close';
   const resolvedMaxWidth =
     maxWidth === 'full' ? undefined : (maxWidth ?? layout.contentMaxWidth);
+  const handleBack = onBack ?? (() => safeNavigateBack());
 
   return (
     <View
@@ -56,14 +69,14 @@ export function ScreenHeader({
               isOverlay && styles.iconButtonOverlay,
               pressed && styles.iconButtonPressed,
             ]}
-            onPress={onBack}
+            onPress={handleBack}
             hitSlop={8}
             accessibilityRole="button"
-            accessibilityLabel="返回"
+            accessibilityLabel={isClose ? '关闭' : '返回'}
           >
             <Ionicons
-              name="chevron-back"
-              size={24}
+              name={isClose ? 'close' : 'chevron-back'}
+              size={isClose ? 22 : 24}
               color={isOverlay ? '#fff' : AppTheme.textPrimary}
             />
           </Pressable>

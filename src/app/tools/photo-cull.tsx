@@ -7,7 +7,6 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { type Href, Stack, useFocusEffect, useRouter } from 'expo-router';
@@ -18,18 +17,10 @@ import {
   Alert,
   AppState,
   BackHandler,
-  FlatList,
-  Keyboard,
-  KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
-  ScrollView,
-  type ScrollViewInstance,
   StyleSheet,
   Text,
-  TextInput,
-  type TextInputInstance,
   useWindowDimensions,
   View,
 } from 'react-native';
@@ -45,24 +36,17 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { FloatingDebugOverlay } from '@/components/diagnostics/FloatingDebugOverlay';
 import { DeviceHandoffModal } from '@/components/handoff/DeviceHandoffModal';
-import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
+import { NasLogoutConfirmModal } from '@/components/NasLoginStatusCards';
+import { NasConnectionLoginModal } from '@/components/synology/NasConnectionLoginModal';
 import {
-  NasCertTrustCard,
-  NasLoginErrorBox,
-  NasLogoutConfirmModal,
-  NasOtpStepSection,
-  NasSessionStatusBar,
-} from '@/components/NasLoginStatusCards';
-import { NasPasswordInput } from '@/components/NasPasswordInput';
-import { PrimaryButton } from '@/components/PrimaryButton';
-import { ResponsiveContainer } from '@/components/ResponsiveContainer';
-import { ScreenHeader } from '@/components/ScreenHeader';
+  DeckCompletionSummaryCard,
+} from '@/components/photo-cull/views/DeckCompletionSummaryCard';
+import { PhotoCullHomeView } from '@/components/photo-cull/views/PhotoCullHomeView';
+import { PhotoCullReviewView } from '@/components/photo-cull/views/PhotoCullReviewView';
 import {
   LiquidGlassContainer,
   LiquidGlassSurface,
-  SegmentedControl,
 } from '@/components/ui';
 import { AssetPreviewModal } from '@/components/photo-cull/AssetPreviewModal';
 import { BurstFilmstrip } from '@/components/photo-cull/BurstFilmstrip';
@@ -100,6 +84,7 @@ import {
   type SwipeDeckCardHandle,
 } from '@/components/photo-cull/SwipeDeckCard';
 import { ZoomMinimap } from '@/components/photo-cull/ZoomMinimap';
+import { photoCullStyles as styles } from '@/components/photo-cull/styles';
 import { AppLayout, AppTheme } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
@@ -114,15 +99,18 @@ import {
 } from '@/lib/diagnostics/diagnosticExport';
 import {
   buildAllAnnotatedEntries,
+  buildDeckCompletionSummaryModel,
   buildEffectiveReviewedMap,
   computeAnnotatedTabCounts,
   computeLocalCommitMutations,
   computeMonthSlices,
   computePendingTabCounts,
   computeScopeCounts,
+  countTopUndoBatchSize,
   createInitialDeckState,
   cullDeckReducer,
   cycleZoomLockMode,
+  type DeckCompletionActionId,
   DEFAULT_FAVORITE_ALBUM,
   type DeckQuickFilterMode,
   extractCommittedOneStarNasAssets,
@@ -133,10 +121,8 @@ import {
   formatAssetMetaLine,
   formatCompactSize,
   formatCompactUndoAction,
-  formatDurationSec,
   formatLastActionLabel,
   formatNasStarLabel,
-  getCapsuleMonogram,
   getDeckQuickFilterLabel,
   matchesAnnotatedReviewFilter,
   matchesDeckQuickFilter,
@@ -150,10 +136,14 @@ import {
   resolveBurstGroupRejectOthersIds,
   resolveCurrentAssetMark,
   resolveNasThumbConcurrency,
+  resolvePostDecisionFilteredIndex,
   runWithConcurrencyLimit,
-  shouldOfferPostCommitCleanup,
   type AnnotatedReviewEntry,
 } from '@/lib/photo-cull/cullEngine';
+import {
+  usePhotoCullReviewScanner,
+  type ReviewNasAnnotatedState,
+} from '@/lib/photo-cull/hooks/usePhotoCullReviewScanner';
 import {
   analyzePoolCrossPageDuplicates,
   analyzeReviewListDuplicates,
@@ -186,7 +176,12 @@ import {
   upsertRecentNasScope,
   upsertResumeBookmark,
 } from '@/lib/photo-cull/cullPersistence';
-import { computeCullAnnotationBreakdown } from '@/lib/photo-cull/cullProgressMetrics';
+import {
+  computeCullAnnotationBreakdown,
+  formatDeckExitQueuePill,
+  formatDeckTopPositionPill,
+  type DeckExitQueueIconRole,
+} from '@/lib/photo-cull/cullProgressMetrics';
 import type { HandoffApplySummary } from '@/lib/handoff/handoffRuntime';
 import {
   pullAndMergeNasCullSync,
@@ -259,10 +254,16 @@ import {
   recordPersistedFaceResult,
   registerFaceMemoryCacheResetHook,
 } from '@/lib/photo-cull/faceIndexStore';
-import { cycleFaceIndex, matchFaceAcrossFrames } from '@/lib/photo-cull/faceZoomMath';
+import {
+  computeFaceFocusTransform,
+  cycleFaceIndex,
+  matchFaceAcrossFrames,
+} from '@/lib/photo-cull/faceZoomMath';
 import {
   type GestureGuideTab,
+  hasSeenDeckGestureGuide,
   hasSeenFaceInspectGuide,
+  markDeckGestureGuideSeen,
   markFaceInspectGuideSeen,
   resolveInitialGuideTab,
   shouldAutoShowFaceInspectGuide,
@@ -279,6 +280,8 @@ import { inferStepDirection } from '@/lib/photo-cull/slidingWindowPrefetch';
 import {
   computeAdaptiveStageLayout,
   computeZoomMinimapPlacement,
+  DOCK_RIGHT_RAIL_MIN_WIDTH,
+  DOCK_RIGHT_RAIL_RATIO,
   RIGHT_RAIL_WIDTH,
   ZOOM_MINIMAP_TRIGGER_SCALE,
   type DockPlacement,
@@ -330,10 +333,7 @@ import {
   loadStorageCachePolicy,
   subscribeStorageCachePolicy,
 } from '@/lib/storage/storageInspector';
-import {
-  formatBytesHuman,
-  resolveImageViewCachePolicy,
-} from '@/lib/storage/storagePolicy';
+import { resolveImageViewCachePolicy } from '@/lib/storage/storagePolicy';
 import {
   commitLocalFavoritesAndAlbums,
   commitLocalTrashBatch,
@@ -355,13 +355,11 @@ import {
   deleteNasPhotoGroups,
   type DeleteNasPhotoGroupsResult,
   fetchNasPhotoAssetsPage,
-  fetchNasRatingCountsByStar,
   NAS_PAGE_SIZE,
   NasFolderNotFoundError,
   NasSharedSpaceRestrictedError,
   resolveNasThumbnailUriIfPinned,
   resolveNasVisionCacheUri,
-  scanNasAlbumAnnotatedAssets,
   updateNasPhotoRatings,
 } from '@/lib/photo-cull/nasPhotosProvider';
 import type {
@@ -396,54 +394,23 @@ import {
   type ManualZoomAnchor,
 } from '@/lib/photo-cull/zoomMath';
 import VisionFaceDetector from 'vision-face-detector';
+import { formatBytes } from '@/lib/synology/formEncoding';
 import {
-  classifyNasNetworkError,
-  detectSuspiciousNasHost,
-  evaluateAutoClipboardOtp,
-  extractOtpFromClipboard,
-  formatBytes,
-  normalizeNasServerEndpoint,
-  sanitizeOtpCode,
-} from '@/lib/synology/formEncoding';
-import {
-  clearPinnedCertFingerprint,
-  clearStoredDeviceIdForConfig,
   DEFAULT_NAS_CONFIG,
-  getPinnedCertFingerprint,
   getStoredDeviceIdForConfig,
   getStoredPassword,
   getStoredSid,
   loadNasConfig,
-  loginSynologySession,
-  logoutSynologySession,
-  pinCertFingerprint,
   resolveQuickConnectConfig,
   saveNasConfig,
-  subscribeNasAuthChanges,
   SynologyApiError,
   SynologyNetworkError,
-  SynologyOtpInvalidError,
-  SynologyTlsUntrustedError,
   SynologyTwoFactorRequiredError,
   tryReconnectQuickConnect,
   trySilentRelogin,
   type NasServerConfig,
 } from '@/lib/synology/nasKeychain';
-import {
-  formatQuickConnectRouteLabel,
-  looksLikeQuickConnectInput,
-  normalizeQuickConnectId,
-} from '@/lib/synology/quickConnectLogic';
-import { launchSynologySecureSignIn } from '@/lib/synology/secureSignInLauncher';
-
-const PHOTO_CULL_NAS_ACCESSORY_IDS = {
-  qcId: 'photo-cull-nas-qcid-kb',
-  host: 'photo-cull-nas-host-kb',
-  port: 'photo-cull-nas-port-kb',
-  account: 'photo-cull-nas-account-kb',
-  password: 'photo-cull-nas-password-kb',
-  otp: 'photo-cull-nas-otp-kb',
-} as const;
+import { useSynologyAuthController } from '@/lib/synology/useSynologyAuthController';
 
 const DECK_QUICK_FILTER_ORDER: readonly DeckQuickFilterMode[] = [
   'all',
@@ -752,7 +719,19 @@ export default function PhotoCullScreen() {
   const [auditStageState, setAuditStageState] = useState<{
     open: boolean;
     initialAssetId: string | null;
+    overrideEntries?: AnnotatedReviewEntry[] | null;
+    overrideFilterLabel?: string | null;
+    returnToCleanupModal?: boolean;
   }>({ open: false, initialAssetId: null });
+  const auditModalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (auditModalTimerRef.current) {
+        clearTimeout(auditModalTimerRef.current);
+      }
+    },
+    [],
+  );
   const [exitSheetOpen, setExitSheetOpen] = useState(false);
   const [resumedBannerText, setResumedBannerText] = useState<string | null>(null);
   const bookmarkSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -865,10 +844,75 @@ export default function PhotoCullScreen() {
   const infoResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const photoInfoRequestSeqRef = useRef(0);
 
-  // 群晖 NAS 相册会话（QuickConnect / 直连 + 两段式 OTP + 可信设备 device_id，无目录/空间输入强绑定）
-  const [nasCfg, setNasCfg] = useState<NasServerConfig>(DEFAULT_NAS_CONFIG);
-  const [fotoSid, setFotoSid] = useState<string | null>(null);
-  const [nasModalOpen, setNasModalOpen] = useState(false);
+  // 群晖 NAS 相册会话（复用共享 useSynologyAuthController + NasConnectionLoginModal）
+  const onNasLoginSuccessRef = useRef<
+    | ((params: {
+        prevConfig: NasServerConfig;
+        nextConfig: NasServerConfig;
+        sid: string;
+        deviceTrusted: boolean;
+      }) => Promise<void>)
+    | null
+  >(null);
+  const onNasLogoutSuccessRef = useRef<
+    ((params: { clearedDeviceTrust: boolean }) => Promise<void> | void) | null
+  >(null);
+  const nasAuth = useSynologyAuthController({
+    sessionName: 'Foto',
+    moduleLabel: '相册滑卡整理',
+    hydrateOnMount: false,
+    onLoginSuccess: async (params) => {
+      await onNasLoginSuccessRef.current?.(params);
+    },
+    onAuthError: (message) => {
+      setErrorMsg(message);
+    },
+    onExternalSessionCleared: () => {
+      fotoSidRef.current = null;
+      setResolvedNasUris({});
+      setServerTotalItemCount(null);
+      clearFotoApiInfoCache();
+      if (sourceRef.current === 'synology') {
+        clearCandidatePoolRef.current?.(
+          'synology',
+          activeNasServerKeyRef.current,
+          'nas_folder',
+          null,
+          nasRatingFilterRef.current,
+        );
+        setViewMode((prev) => (prev === 'home' ? prev : 'home'));
+        setErrorMsg('NAS 会话已在全局设置中退出，请重新登录');
+      }
+    },
+    onLogoutSuccess: async (params) => {
+      await onNasLogoutSuccessRef.current?.(params);
+    },
+  });
+  const {
+    config: nasCfg,
+    setConfig: setNasCfg,
+    sid: fotoSid,
+    setSid: setFotoSid,
+    loginOpen: nasModalOpen,
+    openLoginModal: openNasModal,
+    closeLoginModal: closeNasModal,
+    enterOtpStep: enterNasOtpStep,
+    accountInput,
+    hasTrustedDevice,
+    setHasTrustedDevice,
+    logoutModalOpen,
+    setLogoutModalOpen,
+    openLogoutModal,
+    logoutClearDeviceTrust,
+    setLogoutClearDeviceTrust,
+    logoutBusy,
+    authBusy,
+    pinnedFingerprint,
+    canQuickNasLogin,
+    nasSessionConnectionLabel,
+    syncFormInputsFromConfig,
+    handleQuickNasLogin,
+  } = nasAuth;
   const [handoffModalState, setHandoffModalState] = useState<{
     open: boolean;
     mode: 'send' | 'receive';
@@ -895,92 +939,24 @@ export default function PhotoCullScreen() {
     label: string;
     needsPassphrase: boolean;
   } | null>(null);
-  const [homeNasStarCounts, setHomeNasStarCounts] = useState<{
-    scopeKey: string;
-    counts: NasStarCounts;
+  const reviewScannerSettersRef = useRef<{
+    setHomeNasStarCounts: React.Dispatch<
+      React.SetStateAction<{ scopeKey: string; counts: NasStarCounts } | null>
+    >;
+    setReviewNasAnnotated: React.Dispatch<React.SetStateAction<ReviewNasAnnotatedState>>;
   } | null>(null);
-  const [reviewNasAnnotated, setReviewNasAnnotated] = useState<{
-    scopeKey: string;
-    assets: CullAsset[];
-    nextOffset: number;
-    hasMore: boolean;
-    loading: boolean;
-    loadingMore: boolean;
-    scanned: number;
-    total: number | null;
-    starCounts: NasStarCounts | null;
-    mode: 'idle' | 'server_filter' | 'album_scan';
-    cancelled: boolean;
-    error: string | null;
-  }>({
-    scopeKey: '',
-    assets: [],
-    nextOffset: 0,
-    hasMore: false,
-    loading: false,
-    loadingMore: false,
-    scanned: 0,
-    total: null,
-    starCounts: null,
-    mode: 'idle',
-    cancelled: false,
-    error: null,
-  });
-  const reviewScanCancelRef = useRef<{ cancelled: boolean }>({ cancelled: false });
-  const reviewLoadEpochRef = useRef<number>(0);
   const syncAppStateRef = useRef(AppState.currentState);
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const prevViewModeForGcRef = useRef(viewMode);
-  const [nasLoginStep, setNasLoginStep] = useState<'credentials' | 'otp'>('credentials');
-  const [connectionMode, setConnectionMode] = useState<'direct' | 'quickconnect'>('direct');
-  const [qcIdInput, setQcIdInput] = useState('');
-  const [resolvingStage, setResolvingStage] = useState<string | null>(null);
-  const [hostInput, setHostInput] = useState('');
-  const [portInput, setPortInput] = useState('5001');
-  const [schemeInput, setSchemeInput] = useState<'https' | 'http'>('https');
-  const [accountInput, setAccountInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [otpInput, setOtpInput] = useState('');
-  const [rememberDevice, setRememberDevice] = useState(true);
-  const [hasTrustedDevice, setHasTrustedDevice] = useState(false);
-  const [otpRequiredNotice, setOtpRequiredNotice] = useState<string | null>(null);
-  const [clipboardHasContent, setClipboardHasContent] = useState(false);
-  const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
-  const [secureSignInNotice, setSecureSignInNotice] = useState<string | null>(null);
-  const [logoutModalOpen, setLogoutModalOpen] = useState(false);
-  const [logoutClearDeviceTrust, setLogoutClearDeviceTrust] = useState(true);
-  const [logoutBusy, setLogoutBusy] = useState(false);
-  const logoutBusyRef = useRef(false);
-  logoutBusyRef.current = logoutBusy;
-  const [authBusy, setAuthBusy] = useState(false);
-  const [nasModalError, setNasModalError] = useState<string | null>(null);
-  const [nasErrorDetail, setNasErrorDetail] = useState<string | null>(null);
-  const [nasCanSwitchHttp, setNasCanSwitchHttp] = useState(false);
-  const [pendingCertTrust, setPendingCertTrust] = useState<SynologyTlsUntrustedError | null>(null);
-  const [pinnedFingerprint, setPinnedFingerprint] = useState<string | null>(null);
   const [resolvedNasUris, setResolvedNasUris] = useState<Record<string, string>>({});
   const silentReloginInFlightRef = useRef(false);
   const qcReresolveInFlightRef = useRef(false);
-  const resolvedQcCfgRef = useRef<NasServerConfig | null>(null);
-  const preJumpClipboardRef = useRef<string | null>(null);
-  const lastAutoSubmittedOtpRef = useRef<string | null>(null);
-  const prevAppStateRef = useRef(AppState.currentState);
-  const authBusyRef = useRef(authBusy);
-  authBusyRef.current = authBusy;
-  const handleNasLoginRef = useRef<
-    ((override?: { scheme?: 'https' | 'http'; port?: number; otpCode?: string; skipResolve?: boolean }) => Promise<void>) | null
-  >(null);
-
-  const nasScrollRef = useRef<ScrollViewInstance>(null);
-  const qcIdInputRef = useRef<TextInputInstance>(null);
-  const hostInputRef = useRef<TextInputInstance>(null);
-  const portInputRef = useRef<TextInputInstance>(null);
-  const accountInputRef = useRef<TextInputInstance>(null);
-  const passwordInputRef = useRef<TextInputInstance>(null);
-  const otpInputRef = useRef<TextInputInstance>(null);
-  const iosAccessoryId = (id: string) => (Platform.OS === 'ios' ? id : undefined);
+  useEffect(() => {
+    if (!pinnedFingerprint) {
+      setResolvedNasUris((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    }
+  }, [pinnedFingerprint]);
 
   // 拖拽进度共享值、HUD 动态零遮挡退避、左右边缘轻点 ~220ms 微闪浮标共享值、边界提示与撤回胶囊微动（UI 线程）
   const dragX = useSharedValue(0);
@@ -1268,39 +1244,11 @@ export default function PhotoCullScreen() {
     const unsubTimeAnchors = subscribeTimeAnchorConfig((incoming) => {
       setTimeAnchorConfig(incoming);
     });
-    const unsubNasAuth = subscribeNasAuthChanges(() => {
-      void getStoredSid('Foto')
-        .then((nextSid) => {
-          const prevSid = fotoSidRef.current;
-          if (!nextSid && prevSid) {
-            fotoSidRef.current = null;
-            setFotoSid(null);
-            setResolvedNasUris({});
-            setServerTotalItemCount(null);
-            clearFotoApiInfoCache();
-            if (!logoutBusyRef.current && sourceRef.current === 'synology') {
-              clearCandidatePoolRef.current?.(
-                'synology',
-                activeNasServerKeyRef.current,
-                'nas_folder',
-                null,
-                nasRatingFilterRef.current,
-              );
-              setViewMode((prev) => (prev === 'home' ? prev : 'home'));
-              setErrorMsg('NAS 会话已在全局设置中退出，请重新登录');
-            }
-          } else if (nextSid && nextSid !== prevSid) {
-            setFotoSid(nextSid);
-          }
-        })
-        .catch(() => {});
-    });
     return () => {
       unsubUiPrefs();
       unsubDeckDisplay();
       unsubCapsules();
       unsubTimeAnchors();
-      unsubNasAuth();
     };
   }, [applyGlobalUiPrefsIfChanged]);
 
@@ -1327,6 +1275,15 @@ export default function PhotoCullScreen() {
         void loadTimeAnchorConfig()
           .then((cfg) => {
             setTimeAnchorConfig(cfg);
+          })
+          .catch(() => {});
+        void Promise.all([
+          hasSeenFaceInspectGuide(AsyncStorage),
+          hasSeenDeckGestureGuide(AsyncStorage),
+        ])
+          .then(([seenFace, seenDeck]) => {
+            setGuideHasSeen(seenFace);
+            setDeckGuideHasSeen(seenDeck);
           })
           .catch(() => {});
       }
@@ -1396,122 +1353,7 @@ export default function PhotoCullScreen() {
     transform: [{ scale: undoPillScale.value }],
   }));
 
-  const clearNasModalErrors = useCallback(() => {
-    setNasModalError(null);
-    setNasErrorDetail(null);
-    setNasCanSwitchHttp(false);
-  }, []);
 
-  const checkClipboardForOtp = useCallback(async () => {
-    try {
-      const has = await Clipboard.hasStringAsync();
-      setClipboardHasContent(has);
-    } catch {
-      setClipboardHasContent(false);
-    }
-  }, []);
-
-  const snapshotClipboardBaseline = useCallback(async () => {
-    try {
-      const has = await Clipboard.hasStringAsync();
-      setClipboardHasContent(has);
-      preJumpClipboardRef.current = has ? await Clipboard.getStringAsync() : '';
-    } catch {
-      preJumpClipboardRef.current = '';
-      setClipboardHasContent(false);
-    }
-  }, []);
-
-  const enterNasOtpStep = useCallback(
-    (notice?: string) => {
-      setNasLoginStep('otp');
-      setOtpInput('');
-      setOtpRequiredNotice(notice ?? null);
-      setClipboardNotice(null);
-      setSecureSignInNotice(null);
-      lastAutoSubmittedOtpRef.current = null;
-      clearNasModalErrors();
-      setPendingCertTrust(null);
-      setNasModalOpen(true);
-      void snapshotClipboardBaseline();
-      setTimeout(() => otpInputRef.current?.focus(), 180);
-    },
-    [clearNasModalErrors, snapshotClipboardBaseline],
-  );
-
-  const openNasModal = useCallback(() => {
-    clearNasModalErrors();
-    setPendingCertTrust(null);
-    setShowPassword(false);
-    setNasLoginStep('credentials');
-    setResolvingStage(null);
-    setOtpInput('');
-    setOtpRequiredNotice(null);
-    setClipboardNotice(null);
-    setSecureSignInNotice(null);
-    setNasModalOpen(true);
-  }, [clearNasModalErrors]);
-
-  const closeNasModal = useCallback(() => {
-    Keyboard.dismiss();
-    setShowPassword(false);
-    setPendingCertTrust(null);
-    setNasLoginStep('credentials');
-    setResolvingStage(null);
-    setOtpInput('');
-    setOtpRequiredNotice(null);
-    setClipboardNotice(null);
-    setSecureSignInNotice(null);
-    preJumpClipboardRef.current = null;
-    lastAutoSubmittedOtpRef.current = null;
-    setNasModalOpen(false);
-  }, []);
-
-  useEffect(() => {
-    if (!nasModalOpen || nasLoginStep !== 'otp') return;
-    prevAppStateRef.current = AppState.currentState;
-    void checkClipboardForOtp();
-    const sub = AppState.addEventListener('change', (nextState) => {
-      const prevState = prevAppStateRef.current;
-      prevAppStateRef.current = nextState;
-      if (prevState === 'active' && nextState !== 'active') {
-        if (preJumpClipboardRef.current === null) {
-          void snapshotClipboardBaseline();
-        }
-        return;
-      }
-      if (prevState !== 'active' && nextState === 'active') {
-        void (async () => {
-          try {
-            const has = await Clipboard.hasStringAsync();
-            setClipboardHasContent(has);
-            if (!has) return;
-            const currentRaw = await Clipboard.getStringAsync();
-            const evaluated = evaluateAutoClipboardOtp({
-              baselineRaw: preJumpClipboardRef.current,
-              currentRaw,
-              lastAutoSubmittedOtp: lastAutoSubmittedOtpRef.current,
-              authBusy: authBusyRef.current,
-            });
-            if (evaluated.shouldAutoSubmit && evaluated.otpCode) {
-              preJumpClipboardRef.current = currentRaw;
-              lastAutoSubmittedOtpRef.current = evaluated.otpCode;
-              setOtpInput(evaluated.otpCode);
-              clearNasModalErrors();
-              setClipboardNotice('已自动读取新增的 6 位验证码，正在自动登录…');
-              logActionEvent('nas.auth.otp_auto_clipboard', '切回前台识别新增 6 位 OTP 并自动提交');
-              if (handleNasLoginRef.current) {
-                void handleNasLoginRef.current({ otpCode: evaluated.otpCode, skipResolve: true });
-              }
-            }
-          } catch {
-            // 剪贴板读取失败时静默保持手动输入能力
-          }
-        })();
-      }
-    });
-    return () => sub.remove();
-  }, [checkClipboardForOtp, clearNasModalErrors, nasLoginStep, nasModalOpen, snapshotClipboardBaseline]);
 
   const activeNasServerKey = useMemo(() => buildNasPendingServerKey(nasCfg), [nasCfg]);
   const activeNasServerKeyRef = useRef(activeNasServerKey);
@@ -1833,7 +1675,7 @@ export default function PhotoCullScreen() {
         fallbackAsset ??
         allAssetsRef.current.find((a) => a.id === assetId) ??
         qualityExtendedAssetsByIdRef.current[assetId];
-      setReviewNasAnnotated((prev) => {
+      reviewScannerSettersRef.current?.setReviewNasAnnotated((prev) => {
         const exists = prev.assets.some((a) => a.id === assetId);
         if (!exists && revertedRating <= 0) return prev;
         const nextAssets =
@@ -1852,7 +1694,7 @@ export default function PhotoCullScreen() {
           starCounts: null,
         };
       });
-      setHomeNasStarCounts(null);
+      reviewScannerSettersRef.current?.setHomeNasStarCounts(null);
       setPostCommitOneStarAssets((prev) => {
         if (revertedRating === 1) {
           const existing = prev.find((a) => a.id === assetId);
@@ -1892,11 +1734,35 @@ export default function PhotoCullScreen() {
           const itemSpace: SynologyPhotosSpace = lastEntry.assetId.startsWith('syno:personal:')
             ? 'personal'
             : 'shared';
+          const fallbackBaseAsset =
+            lastEntry.newPending?.asset ??
+            lastEntry.prevPending?.asset ??
+            allAssetsRef.current.find((a) => a.id === lastEntry.assetId) ??
+            qualityExtendedAssetsByIdRef.current[lastEntry.assetId] ??
+            null;
           applyNasLocalRatingRollback(
             lastEntry.assetId,
             revertedRating,
-            lastEntry.newPending?.asset ?? lastEntry.prevPending?.asset ?? null,
+            fallbackBaseAsset,
           );
+          const compensateUndoCloudFailure = () => {
+            if (fallbackBaseAsset) {
+              const safeStar: 0 | 1 | 3 | 4 | 5 =
+                revertedRating === 1 ||
+                revertedRating === 3 ||
+                revertedRating === 4 ||
+                revertedRating === 5
+                  ? revertedRating
+                  : 0;
+              dispatchDeck({
+                type: 'RETAG_ASSET',
+                assetId: lastEntry.assetId,
+                asset: { ...fallbackBaseAsset, rating: safeStar },
+                target: { kind: 'nas_star', starRating: safeStar },
+              });
+            }
+            setCloudSyncFailedCount((c) => Math.max(1, c));
+          };
           const activeCfg = nasCfg;
           const activeSid = fotoSid;
           void updateNasPhotoRatings(
@@ -1924,6 +1790,9 @@ export default function PhotoCullScreen() {
           )
             .then((res) => {
               if (res.refreshedSid) setFotoSid(res.refreshedSid);
+              if (res.failedCount > 0 || res.succeededCount === 0) {
+                compensateUndoCloudFailure();
+              }
               logActionEvent('cull.nas.undo_cloud_revert', '撤销已上云星标并同步回退群晖评分', {
                 meta: {
                   revertedRating,
@@ -1932,11 +1801,13 @@ export default function PhotoCullScreen() {
                 },
               });
             })
-            .catch(() => {});
+            .catch(() => {
+              compensateUndoCloudFailure();
+            });
         }
       }
     },
-    [applyNasLocalRatingRollback, fotoSid, nasCfg, nasSpace],
+    [applyNasLocalRatingRollback, dispatchDeck, fotoSid, nasCfg, nasSpace],
   );
 
   const syncQualityUndoMeta = useCallback(() => {
@@ -1960,20 +1831,35 @@ export default function PhotoCullScreen() {
         currentIndex: curDeck.currentIndex,
       },
     });
-    const wasAlreadyCloudSynced = Boolean(
-      lastEntry &&
-        lastEntry.source === 'synology' &&
-        lastEntry.decision &&
-        lastEntry.decision !== 'skip' &&
-        !(lastEntry.assetId in curDeck.pendingMutations),
-    );
+    const entriesToUndo: HistoryEntry[] = [];
+    if (lastEntry?.batchId) {
+      for (let i = curDeck.history.length - 1; i >= 0; i -= 1) {
+        const candidate = curDeck.history[i];
+        if (!candidate || candidate.batchId !== lastEntry.batchId) break;
+        entriesToUndo.push(candidate);
+      }
+    } else if (lastEntry) {
+      entriesToUndo.push(lastEntry);
+    }
     pendingCapsuleRef.current = null;
     if (Platform.OS !== 'web') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     }
     dispatchDeck({ type: 'UNDO' });
-    if (lastEntry) {
-      revertSideEffectsForUndoneEntry(lastEntry, wasAlreadyCloudSynced);
+    const simPending: Record<string, PendingMutation> = { ...curDeck.pendingMutations };
+    for (const entry of entriesToUndo) {
+      const wasAlreadyCloudSynced = Boolean(
+        entry.source === 'synology' &&
+          entry.decision &&
+          entry.decision !== 'skip' &&
+          !(entry.assetId in simPending),
+      );
+      revertSideEffectsForUndoneEntry(entry, wasAlreadyCloudSynced);
+      if (entry.prevPending) {
+        simPending[entry.assetId] = entry.prevPending;
+      } else {
+        delete simPending[entry.assetId];
+      }
     }
     if (qualityUndoBatchesRef.current.length > 0) {
       const topBatch = qualityUndoBatchesRef.current[qualityUndoBatchesRef.current.length - 1];
@@ -1987,68 +1873,7 @@ export default function PhotoCullScreen() {
     }
   }, [dispatchDeck, revertSideEffectsForUndoneEntry, syncQualityUndoMeta]);
 
-  // Web / 桌面浏览器滑卡快捷键（仅在滑卡台、无弹窗、非输入态下生效）
-  useEffect(() => {
-    if (Platform.OS !== 'web' || viewMode !== 'deck') return;
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-
-    const hasOpenOverlay =
-      Boolean(previewState) ||
-      photoInfoModalOpen ||
-      exitSheetOpen ||
-      nasModalOpen ||
-      logoutModalOpen ||
-      cleanupModalOpen ||
-      progressGridOpen ||
-      presetModalState.open ||
-      scopeBrowserState.open ||
-      resetConfirmOpen;
-    if (hasOpenOverlay) return;
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
-      const tag = target?.tagName?.toUpperCase();
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
-        return;
-      }
-
-      if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        topCardRef.current?.triggerSwipe('trash');
-      } else if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        topCardRef.current?.triggerSwipe('keep');
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        topCardRef.current?.triggerSwipe('favorite');
-      } else if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        topCardRef.current?.triggerSwipe('skip');
-      } else if (event.key === 'z' || event.key === 'Z') {
-        event.preventDefault();
-        handleUndo();
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [
-    cleanupModalOpen,
-    exitSheetOpen,
-    handleUndo,
-    logoutModalOpen,
-    nasModalOpen,
-    photoInfoModalOpen,
-    presetModalState.open,
-    previewState,
-    progressGridOpen,
-    resetConfirmOpen,
-    scopeBrowserState.open,
-    viewMode,
-  ]);
+  // Web / 桌面浏览器滑卡快捷键移至下方（完整覆盖全部浮层门禁与手势模式适配）
 
   const handleRescuePending = useCallback(
     (assetId: string) => {
@@ -2061,12 +1886,13 @@ export default function PhotoCullScreen() {
   );
 
   const handleRetagAsset = useCallback(
-    (entry: AnnotatedReviewEntry, target: RetagTarget) => {
+    (entry: AnnotatedReviewEntry, target: RetagTarget, batchId?: string) => {
       dispatchDeck({
         type: 'RETAG_ASSET',
         assetId: entry.assetId,
         asset: entry.asset,
         target,
+        ...(batchId ? { batchId } : {}),
       });
 
       if (target.kind === 'nas_star') {
@@ -2079,7 +1905,7 @@ export default function PhotoCullScreen() {
             ? { ...prev, [entry.assetId]: { ...prev[entry.assetId], rating: nextStar } }
             : prev,
         );
-        setReviewNasAnnotated((prev) => {
+        reviewScannerSettersRef.current?.setReviewNasAnnotated((prev) => {
           const exists = prev.assets.some((a) => a.id === entry.assetId);
           if (!exists && nextStar <= 0) return prev;
           const nextAssets =
@@ -2096,7 +1922,7 @@ export default function PhotoCullScreen() {
             starCounts: null,
           };
         });
-        setHomeNasStarCounts(null);
+        reviewScannerSettersRef.current?.setHomeNasStarCounts(null);
         setPostCommitOneStarAssets((prev) => {
           if (nextStar === 1) {
             const exists = prev.some((a) => a.id === entry.assetId);
@@ -3031,7 +2857,12 @@ export default function PhotoCullScreen() {
   const preserveFaceInspectAcrossStepRef = useRef(false);
   const prevFaceInspectAssetIdRef = useRef<string | null>(null);
   const [guideHasSeen, setGuideHasSeen] = useState(false);
+  const [deckGuideHasSeen, setDeckGuideHasSeen] = useState(false);
   const [guideHydrated, setGuideHydrated] = useState(false);
+  const everUsedZoomLockRef = useRef(false);
+  if (deckState.zoomLocked || zoomLockMode !== 'off') {
+    everUsedZoomLockRef.current = true;
+  }
   const [guideModalState, setGuideModalState] = useState<{
     open: boolean;
     tab: GestureGuideTab;
@@ -3423,10 +3254,14 @@ export default function PhotoCullScreen() {
 
   useEffect(() => {
     let mounted = true;
-    void hasSeenFaceInspectGuide(AsyncStorage)
-      .then((seen) => {
+    void Promise.all([
+      hasSeenFaceInspectGuide(AsyncStorage),
+      hasSeenDeckGestureGuide(AsyncStorage),
+    ])
+      .then(([seenFace, seenDeck]) => {
         if (mounted) {
-          setGuideHasSeen(seen);
+          setGuideHasSeen(seenFace);
+          setDeckGuideHasSeen(seenDeck);
         }
       })
       .catch(() => {})
@@ -3439,6 +3274,30 @@ export default function PhotoCullScreen() {
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (
+      viewMode === 'deck' &&
+      guideHydrated &&
+      !deckGuideHasSeen &&
+      deckState.assets.length > 0 &&
+      !guideModalState.open
+    ) {
+      setDeckGuideHasSeen(true);
+      void markDeckGestureGuideSeen(AsyncStorage);
+      setGuideModalState({
+        open: true,
+        tab: 'deck_1x',
+        autoTriggered: true,
+      });
+    }
+  }, [
+    deckGuideHasSeen,
+    deckState.assets.length,
+    guideHydrated,
+    guideModalState.open,
+    viewMode,
+  ]);
 
   useEffect(() => {
     const wasActive = wasFaceInspectActiveRef.current;
@@ -3539,13 +3398,7 @@ export default function PhotoCullScreen() {
           await saveNasConfig(effectiveCfg);
         }
         setNasCfg(effectiveCfg);
-        setConnectionMode(effectiveCfg.connectionMode ?? 'direct');
-        setQcIdInput(effectiveCfg.quickConnectId ?? '');
-        setHostInput(effectiveCfg.host);
-        setPortInput(String(effectiveCfg.port));
-        setSchemeInput(effectiveCfg.scheme);
-        setAccountInput(effectiveCfg.account);
-        if (pass) setPasswordInput(pass);
+        syncFormInputsFromConfig(effectiveCfg, pass);
         if (sid) setFotoSid(sid);
         const trustedDid = await getStoredDeviceIdForConfig(effectiveCfg).catch(() => null);
         setHasTrustedDevice(Boolean(trustedDid));
@@ -5843,13 +5696,7 @@ export default function PhotoCullScreen() {
           setSortOrder(hydrated.prefs.sortOrder);
           setAutoSyncNasRatings(hydrated.prefs.autoSyncNasRatings ?? true);
           setNasCfg(cfg);
-          setConnectionMode(cfg.connectionMode ?? 'direct');
-          setQcIdInput(cfg.quickConnectId ?? '');
-          setHostInput(cfg.host);
-          setPortInput(String(cfg.port));
-          setSchemeInput(cfg.scheme);
-          setAccountInput(cfg.account);
-          if (pass) setPasswordInput(pass);
+          syncFormInputsFromConfig(cfg, pass);
           setFotoSid(sid);
           const trustedDid = await getStoredDeviceIdForConfig(cfg).catch(() => null);
           setHasTrustedDevice(Boolean(trustedDid));
@@ -6192,6 +6039,33 @@ export default function PhotoCullScreen() {
     viewMode,
   ]);
 
+  const handleRecenterCurrentFace = useCallback(() => {
+    if (!currentDeckAsset || currentAssetFaces.length === 0) return;
+    const safeIdx =
+      ((faceInspectState.faceIndex % currentAssetFaces.length) + currentAssetFaces.length) %
+      currentAssetFaces.length;
+    const activeFace = currentAssetFaces[safeIdx];
+    if (!activeFace) return;
+    const probe = latestLayoutProbeRef.current;
+    const target = computeFaceFocusTransform({
+      face: activeFace,
+      viewportW: probe.viewportW || screenWidth,
+      viewportH: probe.viewportH || screenHeight,
+      imageW: currentDeckAsset.width || 1000,
+      imageH: currentDeckAsset.height || 1000,
+      fitMode: probe.effectiveFit || 'contain',
+    });
+    topCardRef.current?.setViewportTransform?.(target.scale, target.panX, target.panY, true);
+    showBoundaryNotice('已重新对焦至人脸中心', 900);
+  }, [
+    currentAssetFaces,
+    currentDeckAsset,
+    faceInspectState.faceIndex,
+    screenHeight,
+    screenWidth,
+    showBoundaryNotice,
+  ]);
+
   const handleFloatingFacePillMainPress = useCallback(() => {
     const totalFaces = currentAssetFaces.length;
     if (totalFaces === 0) {
@@ -6267,35 +6141,25 @@ export default function PhotoCullScreen() {
       dispatchDeck(decideAction);
 
       const activeFilter = deckQuickFilterRef.current;
-      if (activeFilter === 'unreviewed' || activeFilter === 'rejected') {
+      if (activeFilter !== 'all') {
         const predicted = cullDeckReducer(curDeck, decideAction);
-        const curNext = predicted.assets[predicted.currentIndex];
-        const nextMatches =
-          Boolean(curNext) &&
-          matchesDeckQuickFilter({
-            asset: curNext,
-            pending: predicted.pendingMutations[curNext.id] ?? null,
-            reviewedDecision: predicted.reviewedIds[curNext.id],
-            isSessionSkipped: predicted.sessionSkippedIds.includes(curNext.id),
-            filterMode: activeFilter,
-            suspectAssetIds: pendingSuspectAssetIdsRef.current,
-          });
-        if (!nextMatches) {
-          const nextIdx = findNextFilteredIndex({
-            assets: predicted.assets,
-            startIndex: curDeck.currentIndex,
-            delta: 1,
-            filterMode: activeFilter,
-            pendingMutations: predicted.pendingMutations,
-            reviewedIds: predicted.reviewedIds,
-            sessionSkippedIds: predicted.sessionSkippedIds,
-            suspectAssetIds: pendingSuspectAssetIdsRef.current,
-            wrap: false,
-          });
-          if (nextIdx >= 0) {
-            dispatchDeck({ type: 'JUMP_TO_INDEX', index: nextIdx });
-          } else {
-            showBoundaryNotice('当前筛选已全部处理完', 1600);
+        const postNav = resolvePostDecisionFilteredIndex({
+          assets: predicted.assets,
+          decidedIndex: curDeck.currentIndex,
+          predictedIndex: predicted.currentIndex,
+          filterMode: activeFilter,
+          pendingMutations: predicted.pendingMutations,
+          reviewedIds: predicted.reviewedIds,
+          sessionSkippedIds: predicted.sessionSkippedIds,
+          suspectAssetIds: pendingSuspectAssetIdsRef.current,
+          falsePositiveIds: qualityFalsePositiveIdsRef.current,
+        });
+        if (postNav.exhausted) {
+          showBoundaryNotice('当前筛选已全部处理完', 1600);
+        } else if (postNav.targetIndex >= 0 && postNav.targetIndex !== predicted.currentIndex) {
+          dispatchDeck({ type: 'JUMP_TO_INDEX', index: postNav.targetIndex });
+          if (postNav.wrapped) {
+            showBoundaryNotice('已回绕至前序匹配照片', 1200);
           }
         }
       }
@@ -6439,118 +6303,7 @@ export default function PhotoCullScreen() {
     [dispatchDeck, faceInspectState.active, handleLoadEarlierAssets, showBoundaryNotice],
   );
 
-  const refreshTrustStatus = useCallback(
-    async (
-      rawMode: 'direct' | 'quickconnect',
-      rawQcId: string,
-      rawHost: string,
-      rawPort: string,
-      rawScheme: 'https' | 'http',
-      rawAccount: string,
-    ) => {
-      const cleanAcc = rawAccount.trim();
-      if (rawMode === 'quickconnect') {
-        const qcId = normalizeQuickConnectId(rawQcId);
-        const did =
-          qcId && cleanAcc
-            ? await getStoredDeviceIdForConfig({
-                ...DEFAULT_NAS_CONFIG,
-                connectionMode: 'quickconnect',
-                quickConnectId: qcId,
-                account: cleanAcc,
-              })
-            : null;
-        setHasTrustedDevice(Boolean(did));
-        setPinnedFingerprint(null);
-        return;
-      }
-      const fallbackPort = Number(rawPort) || (rawScheme === 'https' ? 5001 : 5000);
-      const normalized = normalizeNasServerEndpoint(rawHost, rawScheme, fallbackPort);
-      if (!normalized.host) {
-        setPinnedFingerprint(null);
-        setHasTrustedDevice(false);
-        return;
-      }
-      const [fp, did] = await Promise.all([
-        normalized.scheme === 'https'
-          ? getPinnedCertFingerprint(normalized.host, normalized.port)
-          : Promise.resolve(null),
-        cleanAcc
-          ? getStoredDeviceIdForConfig({
-              ...DEFAULT_NAS_CONFIG,
-              connectionMode: 'direct',
-              scheme: normalized.scheme,
-              host: normalized.host,
-              port: normalized.port,
-              account: cleanAcc,
-            })
-          : Promise.resolve(null),
-      ]);
-      setPinnedFingerprint(fp);
-      setHasTrustedDevice(Boolean(did));
-    },
-    [],
-  );
 
-  useEffect(() => {
-    if (!nasModalOpen) return;
-    void refreshTrustStatus(
-      connectionMode,
-      qcIdInput,
-      hostInput,
-      portInput,
-      schemeInput,
-      accountInput,
-    );
-  }, [accountInput, connectionMode, hostInput, nasModalOpen, portInput, qcIdInput, refreshTrustStatus, schemeInput]);
-
-  const suspiciousHostHint = useMemo(
-    () => detectSuspiciousNasHost(hostInput, accountInput),
-    [accountInput, hostInput],
-  );
-
-  const canOfferQuickConnectSwitch = useMemo(
-    () => connectionMode === 'direct' && looksLikeQuickConnectInput(hostInput),
-    [connectionMode, hostInput],
-  );
-
-  const nasEndpointSummary = useMemo(() => {
-    if (connectionMode === 'quickconnect' && resolvedQcCfgRef.current) {
-      const r = resolvedQcCfgRef.current;
-      return `QC: ${r.quickConnectId}（${formatQuickConnectRouteLabel(r.resolvedRoute)}） · ${accountInput.trim()}`;
-    }
-    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
-    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
-    return `${normalized.scheme}://${normalized.host}:${normalized.port} · ${accountInput.trim()}`;
-  }, [accountInput, connectionMode, hostInput, portInput, schemeInput]);
-
-  const handleOpenSecureSignIn = async () => {
-    setSecureSignInNotice(null);
-    await snapshotClipboardBaseline();
-    logActionEvent('nas.auth.launch_secure_signin', '从相册模块点击拉起 Secure SignIn', {
-      meta: { platform: Platform.OS, module: 'Foto' },
-    });
-    const res = await launchSynologySecureSignIn();
-    if (!res.ok) {
-      setSecureSignInNotice(res.message ?? '未能拉起群晖 Secure SignIn');
-    }
-  };
-
-  const handlePasteOtpFromClipboard = async () => {
-    try {
-      const text = await Clipboard.getStringAsync();
-      const extracted = extractOtpFromClipboard(text);
-      if (extracted) {
-        setOtpInput(extracted);
-        clearNasModalErrors();
-        setClipboardNotice('已从剪贴板填入 6 位验证码，点击下方验证');
-      } else {
-        setClipboardNotice('剪贴板中未识别到 6 位数字验证码，请先在 Secure SignIn 复制验证码');
-      }
-    } catch {
-      setClipboardNotice('无法读取剪贴板，请手动输入 6 位验证码');
-    }
-  };
 
   // 针对已信任自签名 HTTPS 证书的群晖相册，按用途分别预取主卡高清图与网格缩略图到本地缓存
   const mapAssetUri = useCallback(
@@ -6711,364 +6464,94 @@ export default function PhotoCullScreen() {
     viewMode,
   ]);
 
-  const handleNasLogin = async (override?: {
-    scheme?: 'https' | 'http';
-    port?: number;
-    otpCode?: string;
-    skipResolve?: boolean;
-  }) => {
-    Keyboard.dismiss();
-    const cleanAcc = accountInput.trim();
-    const effectiveOtp =
-      override?.otpCode !== undefined
-        ? sanitizeOtpCode(override.otpCode)
-        : nasLoginStep === 'otp'
-          ? sanitizeOtpCode(otpInput)
-          : '';
-    if (nasLoginStep === 'otp' && override?.otpCode === undefined && effectiveOtp.length !== 6) {
-      setNasModalError('请输入或粘贴完整的 6 位数字验证码');
-      return;
-    }
-
-    let nextCfg: NasServerConfig;
-    if (connectionMode === 'quickconnect') {
-      const qcId = normalizeQuickConnectId(qcIdInput);
-      if (!qcId || !cleanAcc || !passwordInput) {
-        const msg = '请填写 QuickConnect ID、账号与密码';
-        setPendingCertTrust(null);
-        clearNasModalErrors();
-        setNasModalError(msg);
-        setErrorMsg(msg);
-        return;
-      }
-      setQcIdInput(qcId);
-      setAuthBusy(true);
-      clearNasModalErrors();
-      setPendingCertTrust(null);
-      setErrorMsg(null);
-      try {
-        if (
-          (override?.skipResolve || nasLoginStep === 'otp') &&
-          resolvedQcCfgRef.current &&
-          resolvedQcCfgRef.current.quickConnectId === qcId
-        ) {
-          nextCfg = {
-            ...resolvedQcCfgRef.current,
-            account: cleanAcc,
-          };
-        } else {
-          setResolvingStage('正在查询 QuickConnect 目录服务器...');
-          nextCfg = await resolveQuickConnectConfig(
-            {
-              ...nasCfg,
-              connectionMode: 'quickconnect',
-              quickConnectId: qcId,
-              account: cleanAcc,
-            },
-            (stage) => setResolvingStage(stage),
-          );
-          resolvedQcCfgRef.current = nextCfg;
-          setSchemeInput(nextCfg.scheme);
-          setHostInput(nextCfg.host);
-          setPortInput(String(nextCfg.port));
-        }
-        setResolvingStage('正在验证账号...');
-      } catch (resolveErr) {
-        const msg = resolveErr instanceof Error ? resolveErr.message : String(resolveErr);
-        setResolvingStage(null);
-        setAuthBusy(false);
-        setNasModalError(msg);
-        setErrorMsg(msg);
-        return;
-      }
-    } else {
-      const targetScheme = override?.scheme ?? schemeInput;
-      const fallbackPort =
-        override?.port ?? (Number(portInput) || (targetScheme === 'https' ? 5001 : 5000));
-      const normalized = normalizeNasServerEndpoint(hostInput, targetScheme, fallbackPort);
-      const effectiveScheme = override?.scheme ?? normalized.scheme;
-      const effectivePort = override?.port ?? normalized.port;
-      if (!normalized.host || !cleanAcc || !passwordInput) {
-        const msg = '请填写 NAS 地址、账号与密码';
-        setPendingCertTrust(null);
-        clearNasModalErrors();
-        setNasModalError(msg);
-        setErrorMsg(msg);
-        return;
-      }
-      setSchemeInput(effectiveScheme);
-      setHostInput(normalized.host);
-      setPortInput(String(effectivePort));
-      setAuthBusy(true);
-      clearNasModalErrors();
-      setPendingCertTrust(null);
-      setErrorMsg(null);
-      nextCfg = {
-        ...nasCfg,
-        connectionMode: 'direct',
-        quickConnectId: '',
-        resolvedRoute: undefined,
-        scheme: effectiveScheme,
-        host: normalized.host,
-        port: effectivePort,
-        account: cleanAcc,
-      };
-    }
-
-    try {
-      const prevServerKey = activeNasServerKey;
-      const nextServerKey = buildNasPendingServerKey(nextCfg);
-      const res = await loginSynologySession(nextCfg, passwordInput, 'Foto', {
-        otpCode: effectiveOtp || undefined,
-        rememberDevice,
-      });
-      await saveNasConfig(nextCfg);
-      setNasCfg(nextCfg);
-      setFotoSid(res.sid);
-      setHasTrustedDevice(res.deviceTrusted);
-      setOtpInput('');
-      setNasLoginStep('credentials');
-      setResolvingStage(null);
-      setOtpRequiredNotice(null);
-      setClipboardNotice(null);
-      setShowPassword(false);
-      clearNasModalErrors();
-      setPendingCertTrust(null);
-      setResolvedNasUris({});
-      setNasModalOpen(false);
-      const resolved = resolvePostLoginNasScope({
-        prevServerKey,
-        nextServerKey,
-        currentContext: {
-          nasSpace,
-          nasBrowseMode,
-          nasFolder: nasSelectedFolder,
-          nasAlbum: nasSelectedAlbum,
-          nasRatingFilter,
-          activePresetId,
-          scope,
-          monthKey: activeMonthKey,
-        },
-        savedLastSession: latestPersistedLastSessionRef.current,
-        cameraPresets,
-      });
-      setSource('synology');
-      setScope(resolved.scope);
-      setActiveMonthKey(resolved.monthKey);
-      setNasSpace(resolved.space);
-      setNasBrowseMode(resolved.browseMode);
-      setNasSelectedFolder(resolved.folder);
-      setNasSelectedAlbum(resolved.album);
-      setNasRatingFilter(resolved.ratingFilter);
-      setActivePresetId(resolved.activePreset?.id ?? null);
-      setReviewTab('all');
-      await refreshSource('synology', {
-        cfg: nextCfg,
-        sid: res.sid,
-        space: resolved.space,
-        browseMode: resolved.browseMode,
-        folderPath: resolved.folder?.path ?? '',
-        folderId: resolved.folder?.id,
-        album: resolved.album,
-        ratingFilter: resolved.ratingFilter,
-        enableStemGrouping: resolved.activePreset?.enableStemGrouping ?? true,
-        presetForError: resolved.activePreset,
-        resetPoolBeforeFetch: true,
-        resetScopeToRoot: !resolved.preserved,
-        scopeOverride: resolved.scope,
-        monthKeyOverride: resolved.monthKey,
-      });
-    } catch (err) {
-      if (err instanceof SynologyTlsUntrustedError) {
-        setNasLoginStep('credentials');
-        setPendingCertTrust(err);
-        setNasModalError(err.message);
-        setErrorMsg(err.message);
-      } else if (err instanceof SynologyTwoFactorRequiredError) {
-        setHasTrustedDevice(false);
-        enterNasOtpStep(err.message);
-      } else if (err instanceof SynologyOtpInvalidError) {
-        setNasLoginStep('otp');
-        setNasModalError(err.message);
-        setErrorMsg(err.message);
-      } else if (err instanceof SynologyApiError && err.code === 400) {
-        setNasLoginStep('credentials');
-        setNasModalError(err.message);
-        setErrorMsg(err.message);
-      } else if (err instanceof SynologyNetworkError) {
-        const hostPrefix =
-          connectionMode === 'direct' ? detectSuspiciousNasHost(nextCfg.host, cleanAcc) : null;
-        const msg = hostPrefix ? `${hostPrefix}\n\n${err.message}` : err.message;
-        setPendingCertTrust(null);
-        setNasModalError(msg);
-        setNasErrorDetail(err.diagnosticDetail);
-        setNasCanSwitchHttp(connectionMode === 'direct' && err.canSwitchToHttp);
-        setErrorMsg(err.message);
-      } else {
-        const msg = err instanceof Error ? err.message : String(err);
-        setPendingCertTrust(null);
-        setNasModalError(msg);
-        setNasCanSwitchHttp(
-          connectionMode === 'direct' &&
-            nextCfg.scheme === 'https' &&
-            classifyNasNetworkError({ errorMessage: msg, scheme: nextCfg.scheme }).canSwitchToHttp,
-        );
-        setErrorMsg(msg);
-      }
-    } finally {
-      setResolvingStage(null);
-      setAuthBusy(false);
-    }
-  };
-
-  const handleTrustCertAndLogin = async () => {
-    if (!pendingCertTrust) return;
-    await pinCertFingerprint(
-      pendingCertTrust.host,
-      pendingCertTrust.port,
-      pendingCertTrust.fingerprint,
-    );
-    setPinnedFingerprint(pendingCertTrust.fingerprint);
-    setPendingCertTrust(null);
-    await handleNasLogin({ otpCode: '', skipResolve: true });
-  };
-
-  const handleSwitchHttpAndLogin = async () => {
-    const nextPort = portInput === '5001' || !portInput.trim() ? 5000 : Number(portInput) || 5000;
-    setConnectionMode('direct');
-    setSchemeInput('http');
-    setPortInput(String(nextPort));
-    setPendingCertTrust(null);
-    await handleNasLogin({ scheme: 'http', port: nextPort, otpCode: '' });
-  };
-
-  const handleClearPinnedCert = async () => {
-    const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
-    const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
-    if (!normalized.host) return;
-    await clearPinnedCertFingerprint(normalized.host, normalized.port);
-    setPinnedFingerprint(null);
+  onNasLoginSuccessRef.current = async ({ prevConfig, nextConfig, sid: nextSid }) => {
     setResolvedNasUris({});
+    const prevServerKey = buildNasPendingServerKey(prevConfig);
+    const nextServerKey = buildNasPendingServerKey(nextConfig);
+    const resolved = resolvePostLoginNasScope({
+      prevServerKey,
+      nextServerKey,
+      currentContext: {
+        nasSpace,
+        nasBrowseMode,
+        nasFolder: nasSelectedFolder,
+        nasAlbum: nasSelectedAlbum,
+        nasRatingFilter,
+        activePresetId,
+        scope,
+        monthKey: activeMonthKey,
+      },
+      savedLastSession: latestPersistedLastSessionRef.current,
+      cameraPresets,
+    });
+    setSource('synology');
+    setScope(resolved.scope);
+    setActiveMonthKey(resolved.monthKey);
+    setNasSpace(resolved.space);
+    setNasBrowseMode(resolved.browseMode);
+    setNasSelectedFolder(resolved.folder);
+    setNasSelectedAlbum(resolved.album);
+    setNasRatingFilter(resolved.ratingFilter);
+    setActivePresetId(resolved.activePreset?.id ?? null);
+    setReviewTab('all');
+    await refreshSource('synology', {
+      cfg: nextConfig,
+      sid: nextSid,
+      space: resolved.space,
+      browseMode: resolved.browseMode,
+      folderPath: resolved.folder?.path ?? '',
+      folderId: resolved.folder?.id,
+      album: resolved.album,
+      ratingFilter: resolved.ratingFilter,
+      enableStemGrouping: resolved.activePreset?.enableStemGrouping ?? true,
+      presetForError: resolved.activePreset,
+      resetPoolBeforeFetch: true,
+      resetScopeToRoot: !resolved.preserved,
+      scopeOverride: resolved.scope,
+      monthKeyOverride: resolved.monthKey,
+    });
   };
 
-  const handleClearTrustedDevice = async () => {
-    const cleanAcc = accountInput.trim();
-    if (!cleanAcc) return;
-    if (connectionMode === 'quickconnect') {
-      const qcId = normalizeQuickConnectId(qcIdInput);
-      if (!qcId) return;
-      await clearStoredDeviceIdForConfig({
-        ...DEFAULT_NAS_CONFIG,
-        connectionMode: 'quickconnect',
-        quickConnectId: qcId,
-        account: cleanAcc,
-      });
-    } else {
-      const fallbackPort = Number(portInput) || (schemeInput === 'https' ? 5001 : 5000);
-      const normalized = normalizeNasServerEndpoint(hostInput, schemeInput, fallbackPort);
-      if (!normalized.host) return;
-      await clearStoredDeviceIdForConfig({
-        ...DEFAULT_NAS_CONFIG,
-        connectionMode: 'direct',
-        scheme: normalized.scheme,
-        host: normalized.host,
-        port: normalized.port,
-        account: cleanAcc,
-      });
-    }
-    setHasTrustedDevice(false);
+  onNasLogoutSuccessRef.current = () => {
+    setResolvedNasUris({});
+    void clearPersistedFaceIndex({ sourcePrefix: 'syno:' });
+    faceQueueRef.current?.removeByPrefix('syno:');
+    setFaceDetectionMap((prev) => {
+      const next: Record<string, FaceDetectionResult> = {};
+      let removed = false;
+      for (const [key, val] of Object.entries(prev)) {
+        if (key.startsWith('syno:')) {
+          removed = true;
+        } else {
+          next[key] = val;
+        }
+      }
+      return removed ? next : prev;
+    });
+    metadataCacheRef.current.clear();
+    prefetchControllerRef.current?.reset();
+    setPostCommitStarBatchDone(false);
+    setPostCommitOneStarAssets([]);
+    setCleanupCandidates([]);
+    setCleanupModalOpen(false);
+    setPreviewState(null);
+    setMissingPresetInfo(null);
+    setErrorMsg(null);
+    clearCandidatePool('synology', activeNasServerKey, 'nas_folder', null, nasRatingFilter);
+    setViewMode((prev) => (prev === 'home' ? prev : 'home'));
+    refreshQuickCacheUsage({ force: true });
+    setCommitNotice('已安全退出 NAS 会话并清理本地图片缓存（账号密码已保留）');
   };
-
-  const handleOtpSubmit = () => {
-    Keyboard.dismiss();
-    const hasEndpoint =
-      connectionMode === 'quickconnect' ? Boolean(qcIdInput.trim()) : Boolean(hostInput.trim());
-    if (!authBusy && hasEndpoint && accountInput.trim() && passwordInput) {
-      void handleNasLogin();
-    }
-  };
-
-  handleNasLoginRef.current = handleNasLogin;
-
-  const canQuickNasLogin = useMemo(() => {
-    const hasEndpoint =
-      connectionMode === 'quickconnect' ? Boolean(qcIdInput.trim()) : Boolean(hostInput.trim());
-    return Boolean(hasEndpoint && accountInput.trim() && passwordInput);
-  }, [accountInput, connectionMode, hostInput, qcIdInput, passwordInput]);
-
-  const handleQuickNasLogin = useCallback(() => {
-    if (authBusy) return;
-    openNasModal();
-    void handleNasLoginRef.current?.({ otpCode: '' });
-  }, [authBusy, openNasModal]);
 
   const handleConfirmNasLogout = useCallback(async () => {
-    if (logoutBusy) return;
-    Keyboard.dismiss();
-    setLogoutBusy(true);
-    try {
-      requestEpochRef.current += 1;
-      setLoading(false);
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
-      clearFotoApiInfoCache();
-      await logoutSynologySession(nasCfg, 'Foto', {
-        sid: fotoSid,
-        clearDeviceTrust: logoutClearDeviceTrust,
-        clearImageCache: true,
-      });
-      setFotoSid(null);
-      if (logoutClearDeviceTrust) {
-        setHasTrustedDevice(false);
-      }
-      setResolvedNasUris({});
-      void clearPersistedFaceIndex({ sourcePrefix: 'syno:' });
-      faceQueueRef.current?.removeByPrefix('syno:');
-      setFaceDetectionMap((prev) => {
-        const next: Record<string, FaceDetectionResult> = {};
-        let removed = false;
-        for (const [key, val] of Object.entries(prev)) {
-          if (key.startsWith('syno:')) {
-            removed = true;
-          } else {
-            next[key] = val;
-          }
-        }
-        return removed ? next : prev;
-      });
-      metadataCacheRef.current.clear();
-      prefetchControllerRef.current?.reset();
-      setPostCommitStarBatchDone(false);
-      setPostCommitOneStarAssets([]);
-      setCleanupCandidates([]);
-      setCleanupModalOpen(false);
-      setPreviewState(null);
-      setMissingPresetInfo(null);
-      setErrorMsg(null);
-      clearCandidatePool(
-        'synology',
-        activeNasServerKey,
-        'nas_folder',
-        null,
-        nasRatingFilter,
-      );
-      setLogoutModalOpen(false);
-      setNasModalOpen(false);
-      setViewMode((prev) => (prev === 'home' ? prev : 'home'));
-      refreshQuickCacheUsage({ force: true });
-      setCommitNotice('已安全退出 NAS 会话并清理本地图片缓存（账号密码已保留）');
-    } finally {
-      setLogoutBusy(false);
-    }
-  }, [
-    activeNasServerKey,
-    clearCandidatePool,
-    fotoSid,
-    logoutBusy,
-    logoutClearDeviceTrust,
-    nasCfg,
-    nasRatingFilter,
-  ]);
+    if (nasAuth.logoutBusy) return;
+    requestEpochRef.current += 1;
+    setLoading(false);
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    clearFotoApiInfoCache();
+    await nasAuth.handleConfirmLogout();
+  }, [nasAuth]);
 
   const handleAddAlbumCapsule = async (albumName: string) => {
     const clean = albumName.trim();
@@ -7334,338 +6817,49 @@ export default function PhotoCullScreen() {
       source,
     ],
   );
-  const starTabFetchedRef = useRef<Set<string>>(new Set());
-
-  const cancelNasAlbumAnnotatedScan = useCallback(() => {
-    reviewScanCancelRef.current.cancelled = true;
-    setReviewNasAnnotated((prev) =>
-      prev.mode === 'album_scan' && prev.loading
-        ? { ...prev, loading: false, cancelled: true }
-        : prev,
-    );
-  }, []);
-
-  const loadNasReviewAnnotatedPage = useCallback(
-    async (opts: { reset?: boolean; starFilter?: number }) => {
-      if (!isNasMode || !nasCfg.host.trim() || !fotoSid) return;
-      if (effectiveNasScopeBrowseMode === 'album') return;
-      const targetScopeKey = reviewBaseScopeKey;
-      const loadEpoch = opts.reset ? reviewLoadEpochRef.current + 1 : reviewLoadEpochRef.current;
-      if (opts.reset) {
-        reviewLoadEpochRef.current = loadEpoch;
-      }
-      const isSpecificStar = typeof opts.starFilter === 'number' && opts.starFilter >= 1 && opts.starFilter <= 5;
-      const offset = opts.reset || isSpecificStar ? 0 : reviewNasAnnotated.nextOffset;
-      const ratingValues = isSpecificStar ? [opts.starFilter!] : [1, 2, 3, 4, 5];
-
-      setReviewNasAnnotated((prev) => ({
-        ...prev,
-        scopeKey: targetScopeKey,
-        mode: 'server_filter',
-        loading: opts.reset ? true : prev.loading,
-        loadingMore: !opts.reset,
-        cancelled: false,
-        error: null,
-        ...(opts.reset
-          ? { assets: [], nextOffset: 0, hasMore: false, scanned: 0, total: null }
-          : {}),
-      }));
-
-      try {
-        const countsPromise =
-          opts.reset && !isSpecificStar
-            ? fetchNasRatingCountsByStar(nasCfg, fotoSid, {
-                space: effectiveNasScopeSpace,
-                browseMode: effectiveNasScopeBrowseMode,
-                folderId: effectiveNasScopeFolderId,
-                folderPath: effectiveNasScopeFolderPath || undefined,
-              })
-            : null;
-        const page = await executeNasPageFetchWithRecovery(nasCfg, fotoSid, {
-          space: effectiveNasScopeSpace,
-          browseMode: effectiveNasScopeBrowseMode,
-          folderId: effectiveNasScopeFolderId,
-          folderPath: effectiveNasScopeFolderPath || undefined,
-          sortOrder,
-          offset,
-          limit: 200,
-          enableStemGrouping: activePreset?.enableStemGrouping ?? true,
-          includeTotalCount: opts.reset && !isSpecificStar,
-          ratingValues,
-        });
-        const counts = countsPromise ? await countsPromise : null;
-        if (loadEpoch !== reviewLoadEpochRef.current) return;
-        if (counts) {
-          setHomeNasStarCounts({ scopeKey: targetScopeKey, counts });
-        }
-        setReviewNasAnnotated((prev) => {
-          const baseAssets = opts.reset && !isSpecificStar ? [] : prev.assets;
-          const byId = new Map<string, CullAsset>();
-          for (const a of baseAssets) byId.set(a.id, a);
-          for (const a of page.assets) byId.set(a.id, a);
-          return {
-            scopeKey: targetScopeKey,
-            assets: [...byId.values()],
-            nextOffset: isSpecificStar ? prev.nextOffset : page.nextOffset,
-            hasMore: isSpecificStar ? prev.hasMore : page.hasMore,
-            loading: false,
-            loadingMore: false,
-            scanned: byId.size,
-            total:
-              counts?.totalRated ??
-              (isSpecificStar ? prev.total : page.totalCount ?? prev.total),
-            starCounts: counts ?? prev.starCounts,
-            mode: 'server_filter',
-            cancelled: false,
-            error: null,
-          };
-        });
-      } catch (err) {
-        if (loadEpoch !== reviewLoadEpochRef.current) return;
-        setReviewNasAnnotated((prev) => ({
-          ...prev,
-          scopeKey: targetScopeKey,
-          loading: false,
-          loadingMore: false,
-          error: err instanceof Error ? err.message : String(err),
-        }));
-      }
-    },
-    [
-      activePreset?.enableStemGrouping,
-      effectiveNasScopeBrowseMode,
-      effectiveNasScopeFolderId,
-      effectiveNasScopeFolderPath,
-      effectiveNasScopeSpace,
-      executeNasPageFetchWithRecovery,
-      fotoSid,
-      isNasMode,
-      nasCfg,
-      reviewBaseScopeKey,
-      reviewNasAnnotated.nextOffset,
-      sortOrder,
-    ],
-  );
-
-  const startNasAlbumAnnotatedScan = useCallback(async () => {
-    if (!isNasMode || !nasCfg.host.trim() || !fotoSid) return;
-    if (effectiveNasScopeBrowseMode !== 'album' || !effectiveNasScopeAlbum) return;
-    reviewScanCancelRef.current.cancelled = true;
-    const cancelToken = { cancelled: false };
-    reviewScanCancelRef.current = cancelToken;
-    const loadEpoch = reviewLoadEpochRef.current + 1;
-    reviewLoadEpochRef.current = loadEpoch;
-    const targetScopeKey = reviewBaseScopeKey;
-
-    setReviewNasAnnotated({
-      scopeKey: targetScopeKey,
-      assets: [],
-      nextOffset: 0,
-      hasMore: false,
-      loading: true,
-      loadingMore: false,
-      scanned: 0,
-      total: effectiveNasScopeAlbum.itemCount > 0 ? effectiveNasScopeAlbum.itemCount : null,
-      starCounts: null,
-      mode: 'album_scan',
-      cancelled: false,
-      error: null,
-    });
-
-    try {
-      const result = await scanNasAlbumAnnotatedAssets(nasCfg, fotoSid, {
-        albumId: effectiveNasScopeAlbum.id,
-        albumName: effectiveNasScopeAlbum.name,
-        albumPassphrase: effectiveNasScopeAlbum.passphrase,
-        sortOrder,
-        enableStemGrouping: true,
-        limitPerPage: 500,
-        signal: cancelToken,
-        onProgress: ({ scanned, total }) => {
-          if (loadEpoch !== reviewLoadEpochRef.current) return;
-          setReviewNasAnnotated((prev) =>
-            prev.scopeKey === targetScopeKey
-              ? { ...prev, scanned, total: total ?? prev.total }
-              : prev,
-          );
-        },
-      });
-      if (loadEpoch !== reviewLoadEpochRef.current) return;
-      setReviewNasAnnotated({
-        scopeKey: targetScopeKey,
-        assets: result.assets,
-        nextOffset: result.scannedRawCount,
-        hasMore: false,
-        loading: false,
-        loadingMore: false,
-        scanned: result.scannedRawCount,
-        total: result.totalRawCount,
-        starCounts: result.starCounts,
-        mode: 'album_scan',
-        cancelled: result.cancelled,
-        error: null,
-      });
-      setHomeNasStarCounts({ scopeKey: targetScopeKey, counts: result.starCounts });
-    } catch (err) {
-      if (loadEpoch !== reviewLoadEpochRef.current) return;
-      setReviewNasAnnotated((prev) => ({
-        ...prev,
-        scopeKey: targetScopeKey,
-        loading: false,
-        loadingMore: false,
-        error: err instanceof Error ? err.message : String(err),
-      }));
-    }
-  }, [
-    effectiveNasScopeAlbum,
-    effectiveNasScopeBrowseMode,
-    fotoSid,
+  const {
+    setHomeNasStarCounts,
+    reviewNasAnnotated,
+    setReviewNasAnnotated,
+    activeNasStarCounts,
+    cancelNasAlbumAnnotatedScan,
+    loadNasReviewAnnotatedPage,
+    startNasAlbumAnnotatedScan,
+  } = usePhotoCullReviewScanner({
+    storageHydrated,
     isNasMode,
     nasCfg,
+    fotoSid,
+    viewMode,
+    reviewSourceMode,
+    reviewTab,
     reviewBaseScopeKey,
-    sortOrder,
-  ]);
-
-  // 范围变化时取消旧扫描并重置复查全量缓存
-  useEffect(() => {
-    reviewScanCancelRef.current.cancelled = true;
-    reviewLoadEpochRef.current += 1;
-    starTabFetchedRef.current.clear();
-    setReviewNasAnnotated({
-      scopeKey: reviewBaseScopeKey,
-      assets: [],
-      nextOffset: 0,
-      hasMore: false,
-      loading: false,
-      loadingMore: false,
-      scanned: 0,
-      total: null,
-      starCounts: null,
-      mode: 'idle',
-      cancelled: false,
-      error: null,
-    });
-    setHomeNasStarCounts((prev) => (prev?.scopeKey === reviewBaseScopeKey ? prev : null));
-  }, [reviewBaseScopeKey]);
-
-  // 整理台加载时间线/文件夹的精确云端星级分布（并行 1★–5★ count_with_filter，跳过相册）
-  useEffect(() => {
-    if (!storageHydrated || !isNasMode || !nasCfg.host.trim() || !fotoSid) return;
-    if (effectiveNasScopeBrowseMode === 'album') return;
-    if (homeNasStarCounts?.scopeKey === reviewBaseScopeKey) return;
-    let alive = true;
-    void fetchNasRatingCountsByStar(nasCfg, fotoSid, {
-      space: effectiveNasScopeSpace,
-      browseMode: effectiveNasScopeBrowseMode,
-      folderId: effectiveNasScopeFolderId,
-      folderPath: effectiveNasScopeFolderPath || undefined,
-    }).then((counts) => {
-      if (!alive || !counts) return;
-      setHomeNasStarCounts({ scopeKey: reviewBaseScopeKey, counts });
-    });
-    return () => {
-      alive = false;
-    };
-  }, [
+    effectiveNasScopeSpace,
     effectiveNasScopeBrowseMode,
     effectiveNasScopeFolderId,
     effectiveNasScopeFolderPath,
-    effectiveNasScopeSpace,
-    fotoSid,
-    homeNasStarCounts?.scopeKey,
-    isNasMode,
-    nasCfg,
-    reviewBaseScopeKey,
-    storageHydrated,
-  ]);
+    effectiveNasScopeAlbum,
+    enableStemGrouping: activePreset?.enableStemGrouping ?? true,
+    sortOrder,
+    executeNasPageFetchWithRecovery,
+  });
+  reviewScannerSettersRef.current = { setHomeNasStarCounts, setReviewNasAnnotated };
 
-  // 进入复查页「全部已标」时自动拉取服务端全量星标（时间线/目录走 list_with_filter，相册走 limit=500 扫描）
-  useEffect(() => {
-    if (viewMode !== 'review' || reviewSourceMode !== 'annotated') return;
-    if (!isNasMode || !nasCfg.host.trim() || !fotoSid) return;
-    if (
-      reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
-      (reviewNasAnnotated.mode !== 'idle' || reviewNasAnnotated.loading)
-    ) {
-      return;
-    }
-    if (effectiveNasScopeBrowseMode === 'album') {
-      void startNasAlbumAnnotatedScan();
-    } else {
-      void loadNasReviewAnnotatedPage({ reset: true });
-    }
-  }, [
-    effectiveNasScopeBrowseMode,
-    fotoSid,
-    isNasMode,
-    loadNasReviewAnnotatedPage,
-    nasCfg.host,
-    reviewBaseScopeKey,
-    reviewNasAnnotated.loading,
-    reviewNasAnnotated.mode,
-    reviewNasAnnotated.scopeKey,
-    reviewSourceMode,
-    startNasAlbumAnnotatedScan,
-    viewMode,
-  ]);
-
-  // 复查页切到特定星级 Tab 且该星级云端总数 > 已加载数时，直查该星级（如一键拉全 46 张 2★）
-  useEffect(() => {
-    if (viewMode !== 'review' || reviewSourceMode !== 'annotated' || !isNasMode) return;
-    if (effectiveNasScopeBrowseMode === 'album') return;
-    if (reviewNasAnnotated.scopeKey !== reviewBaseScopeKey || reviewNasAnnotated.loading) return;
-    const starMatch = reviewTab.match(/^star_([1-5])$/);
-    if (!starMatch) return;
-    const star = Number(starMatch[1]);
-    const fetchKey = `${reviewBaseScopeKey}|${star}`;
-    if (starTabFetchedRef.current.has(fetchKey)) return;
-    const sc = reviewNasAnnotated.starCounts;
-    const serverStarCount = sc
-      ? star === 1
-        ? sc.star1
-        : star === 2
-          ? sc.star2
-          : star === 3
-            ? sc.star3
-            : star === 4
-              ? sc.star4
-              : sc.star5
-      : 0;
-    if (serverStarCount <= 0) return;
-    const loadedForStar = reviewNasAnnotated.assets.filter((a) => (a.rating ?? 0) === star).length;
-    if (loadedForStar >= serverStarCount) return;
-    starTabFetchedRef.current.add(fetchKey);
-    void loadNasReviewAnnotatedPage({ reset: false, starFilter: star });
-  }, [
-    effectiveNasScopeBrowseMode,
-    isNasMode,
-    loadNasReviewAnnotatedPage,
-    reviewBaseScopeKey,
-    reviewNasAnnotated.assets,
-    reviewNasAnnotated.loading,
-    reviewNasAnnotated.scopeKey,
-    reviewNasAnnotated.starCounts,
-    reviewSourceMode,
-    reviewTab,
-    viewMode,
-  ]);
-
-  const activeNasStarCounts = useMemo<NasStarCounts | null>(() => {
-    if (!isNasMode) return null;
-    if (reviewNasAnnotated.scopeKey === reviewBaseScopeKey && reviewNasAnnotated.starCounts) {
-      return reviewNasAnnotated.starCounts;
-    }
-    if (homeNasStarCounts?.scopeKey === reviewBaseScopeKey) {
-      return homeNasStarCounts.counts;
-    }
-    return null;
-  }, [
-    homeNasStarCounts,
-    isNasMode,
-    reviewBaseScopeKey,
-    reviewNasAnnotated.scopeKey,
-    reviewNasAnnotated.starCounts,
-  ]);
+  const handleBatchRetagSelected = useCallback(
+    (entries: AnnotatedReviewEntry[], target: RetagTarget) => {
+      if (entries.length === 0) return;
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+      const batchId = entries.length > 1 ? `review-batch-${Date.now()}` : undefined;
+      for (const entry of entries) {
+        handleRetagAsset(entry, target, batchId);
+      }
+      setMultiSelectMode(false);
+      setSelectedReviewIds({});
+    },
+    [handleRetagAsset],
+  );
   const activeReviewTabs = useMemo(() => {
     if (!isNasMode) return LOCAL_REVIEW_TABS;
     return NAS_REVIEW_TABS.filter((tab) => {
@@ -7931,7 +7125,13 @@ export default function PhotoCullScreen() {
       onFotoSidRefreshed={(sid) => setFotoSid(sid)}
       onOtpRequired={(msg) => enterNasOtpStep(msg)}
       onOpenNasLogin={openNasModal}
-      onOpenPendingReview={() => setViewMode('review')}
+      onOpenPendingReview={() => {
+        setGlobalOneStarOpen(false);
+        setReviewSourceMode('pending');
+        setReviewTab('all');
+        setReviewReturnView('home');
+        setViewMode('review');
+      }}
       onAssetsDeleted={handleGlobalOneStarDeleted}
       onAssetRatingUpdated={handleGlobalOneStarRatingUpdated}
       onSummaryUpdate={handleGlobalOneStarSummaryUpdate}
@@ -7968,7 +7168,27 @@ export default function PhotoCullScreen() {
         setCommitNotice(`已将「${asset.groupStem || asset.filename}」救回为 3★ 入库并移出待清理池`);
       }}
       onPreviewAsset={(asset) => {
-        setAuditStageState({ open: true, initialAssetId: asset.id });
+        const auditOverrideEntries: AnnotatedReviewEntry[] = cleanupCandidates.map((cand) => ({
+          assetId: cand.id,
+          asset: cand,
+          decision: 'trash',
+          starRating: cand.rating ?? 1,
+          isPendingSync: false,
+          isCloudSynced: true,
+          updatedAt: cand.createdAt,
+        }));
+        setCleanupModalOpen(false);
+        if (auditModalTimerRef.current) clearTimeout(auditModalTimerRef.current);
+        auditModalTimerRef.current = setTimeout(() => {
+          auditModalTimerRef.current = null;
+          setAuditStageState({
+            open: true,
+            initialAssetId: asset.id,
+            overrideEntries: auditOverrideEntries,
+            overrideFilterLabel: '1★ 待清理核对',
+            returnToCleanupModal: true,
+          });
+        }, 150);
       }}
       onClose={() => {
         if (!cleanupBusy) {
@@ -8593,10 +7813,6 @@ export default function PhotoCullScreen() {
       updatedAt: item.createdAt,
     }));
   }, [filteredAnnotatedEntries, filteredReviewItems, reviewSourceMode]);
-  const selectedReviewList = useMemo(
-    () => filteredReviewItems.filter((it) => selectedReviewIds[it.assetId]),
-    [filteredReviewItems, selectedReviewIds],
-  );
   const activeCapsules = source === 'synology' ? NAS_STAR_CAPSULES : localCapsules;
   const undoCount = deckState.history.length;
   const lastHistoryEntry = undoCount > 0 ? deckState.history[undoCount - 1] : null;
@@ -8607,6 +7823,108 @@ export default function PhotoCullScreen() {
   const compactUndoAction = useMemo(
     () => (lastHistoryEntry ? formatCompactUndoAction(lastHistoryEntry) : ''),
     [lastHistoryEntry],
+  );
+  const topUndoBatchSize = useMemo(
+    () => countTopUndoBatchSize(deckState.history),
+    [deckState.history],
+  );
+  const deckCompletionModel = useMemo(
+    () =>
+      buildDeckCompletionSummaryModel({
+        source,
+        deckAssets: deckState.assets,
+        loadedAssets: allAssets,
+        pendingMutations: deckState.pendingMutations,
+        reviewedIds: deckState.reviewedIds,
+        sessionSkippedIds: deckState.sessionSkippedIds,
+        trashBytes,
+        hasMoreAssets,
+        starOnlyGuard: isStarOnlyGuardActive,
+      }),
+    [
+      allAssets,
+      deckState.assets,
+      deckState.pendingMutations,
+      deckState.reviewedIds,
+      deckState.sessionSkippedIds,
+      hasMoreAssets,
+      isStarOnlyGuardActive,
+      source,
+      trashBytes,
+    ],
+  );
+  const handleCompletionCardAction = useCallback(
+    (actionId: DeckCompletionActionId) => {
+      switch (actionId) {
+        case 'review_skipped': {
+          const skippedSet = new Set(deckState.sessionSkippedIds);
+          const firstIdx = deckState.assets.findIndex((a) =>
+            matchesDeckQuickFilter({
+              asset: a,
+              pending: deckState.pendingMutations[a.id] ?? null,
+              reviewedDecision: deckState.reviewedIds[a.id] ?? null,
+              isSessionSkipped: skippedSet.has(a.id),
+              filterMode: 'unreviewed',
+            }),
+          );
+          setDeckQuickFilter('unreviewed');
+          if (firstIdx >= 0) {
+            dispatchDeck({ type: 'JUMP_TO_INDEX', index: firstIdx });
+          } else {
+            dispatchDeck({ type: 'JUMP_TO_INDEX', index: 0 });
+          }
+          break;
+        }
+        case 'load_more':
+          void handleLoadMoreAssetsRef.current();
+          break;
+        case 'sync_nas_now':
+          void handleCommitBatch({ silentAlertOnSuccess: true });
+          break;
+        case 'audit_trash_or_one_star':
+          setReviewSourceMode(isNasMode ? 'annotated' : 'pending');
+          setReviewTab(isNasMode ? 'star_1' : 'trash');
+          setReviewReturnView('deck');
+          setViewMode('review');
+          break;
+        case 'open_one_star_cleanup': {
+          const targets =
+            committedOneStarAssets.length > 0 ? committedOneStarAssets : postCommitOneStarAssets;
+          openOneStarCleanup(targets);
+          break;
+        }
+        case 'view_favorites':
+          setReviewSourceMode('annotated');
+          setReviewTab(isNasMode ? 'star_5' : 'favorite');
+          setReviewReturnView('deck');
+          setViewMode('review');
+          break;
+        case 'view_all_annotated':
+          setReviewSourceMode(
+            isNasMode ? 'annotated' : pendingItems.length > 0 ? 'pending' : 'annotated',
+          );
+          setReviewTab('all');
+          setReviewReturnView('deck');
+          setViewMode('review');
+          break;
+        case 'back_home':
+          setViewMode('home');
+          break;
+      }
+    },
+    [
+      committedOneStarAssets,
+      deckState.assets,
+      deckState.pendingMutations,
+      deckState.reviewedIds,
+      deckState.sessionSkippedIds,
+      dispatchDeck,
+      handleCommitBatch,
+      isNasMode,
+      openOneStarCleanup,
+      pendingItems.length,
+      postCommitOneStarAssets,
+    ],
   );
 
   // 底栏动作按钮随拖拽实时高亮缩放（UI 线程）
@@ -8677,18 +7995,6 @@ export default function PhotoCullScreen() {
     setSelectedReviewIds((prev) => ({ ...prev, [assetId]: !prev[assetId] }));
   };
 
-  const handleBatchRescue = () => {
-    const ids = selectedReviewList.map((it) => it.assetId);
-    if (ids.length === 0) return;
-    if (Platform.OS !== 'web') {
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    }
-    dispatchDeck({ type: 'RESCUE_BATCH', assetIds: ids });
-    setSelectedReviewIds({});
-    setMultiSelectMode(false);
-    setCommitNotice(`已批量撤回 ${ids.length} 张变更`);
-  };
-
   const handleFilmstripSelect = (assetId: string, inDeck: boolean) => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
@@ -8706,30 +8012,7 @@ export default function PhotoCullScreen() {
     }
   };
 
-  const nasSessionConnectionLabel = useMemo(() => {
-    if (nasCfg.connectionMode === 'quickconnect' && nasCfg.quickConnectId) {
-      return `QC: ${nasCfg.quickConnectId} · ${formatQuickConnectRouteLabel(nasCfg.resolvedRoute)}`;
-    }
-    if (nasCfg.host) {
-      return `${nasCfg.scheme.toUpperCase()} · ${nasCfg.host}:${nasCfg.port}`;
-    }
-    if (connectionMode === 'quickconnect' && qcIdInput.trim()) {
-      return `QC: ${normalizeQuickConnectId(qcIdInput) || qcIdInput.trim()}`;
-    }
-    return hostInput.trim() ? `${schemeInput.toUpperCase()} · ${hostInput.trim()}:${portInput || '5001'}` : '未配置连接';
-  }, [
-    connectionMode,
-    hostInput,
-    nasCfg.connectionMode,
-    nasCfg.host,
-    nasCfg.port,
-    nasCfg.quickConnectId,
-    nasCfg.resolvedRoute,
-    nasCfg.scheme,
-    portInput,
-    qcIdInput,
-    schemeInput,
-  ]);
+
 
   const nasSessionScopeLabel = useMemo(() => {
     if (activePreset) return `预设「${activePreset.name}」`;
@@ -8862,6 +8145,9 @@ export default function PhotoCullScreen() {
               setCloudSyncedSessionCount((c) => c + syncedItems.length);
             }
 
+            if (syncedOneStarAssets.length > 0) {
+              setPostCommitStarBatchDone(true);
+            }
             if (syncedOneStarAssets.length > 0 || nonOneStarIds.size > 0) {
               setPostCommitOneStarAssets((prev) => {
                 const byId = new Map(prev.map((a) => [a.id, a] as const));
@@ -9239,13 +8525,190 @@ export default function PhotoCullScreen() {
     });
   }, [clearManualZoomAnchor, currentAssetFaces, dispatchDeck, faceInspectState.faceIndex, source, zoomLockMode]);
 
+  const exitSheetOpenedWithPendingRef = useRef(false);
   const handleRequestExitDeck = useCallback(() => {
     if (Object.keys(deckState.pendingMutations).length > 0) {
+      exitSheetOpenedWithPendingRef.current = true;
       setExitSheetOpen(true);
     } else {
       setViewMode('home');
     }
   }, [deckState.pendingMutations]);
+
+  useEffect(() => {
+    if (!exitSheetOpen) {
+      exitSheetOpenedWithPendingRef.current = false;
+      return;
+    }
+    if (
+      isNasMode &&
+      !submitting &&
+      exitSheetOpenedWithPendingRef.current &&
+      pendingItems.length === 0
+    ) {
+      exitSheetOpenedWithPendingRef.current = false;
+      setExitSheetOpen(false);
+      setCommitNotice('☁️ 星标草稿已自动同步上云');
+      setViewMode('home');
+    }
+  }, [exitSheetOpen, isNasMode, pendingItems.length, submitting]);
+
+  // Web / 外接键盘主舞台盲审快捷键（覆盖全部弹窗/Q7 浮层门禁，动态适配四向 / Phoom 上滑手势）
+  useEffect(() => {
+    if (Platform.OS !== 'web' || viewMode !== 'deck') return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+
+    const hasOpenOverlay =
+      Boolean(previewState) ||
+      photoInfoModalOpen ||
+      exitSheetOpen ||
+      displaySheetOpen ||
+      auditStageState.open ||
+      guideModalState.open ||
+      nasModalOpen ||
+      logoutModalOpen ||
+      cleanupModalOpen ||
+      globalOneStarOpen ||
+      dupCleanupOpen ||
+      progressGridOpen ||
+      qualityScanSheetOpen ||
+      suspectTriageOpen ||
+      compareReviewState.open ||
+      timeAnchorModalState.open ||
+      handoffModalState.open ||
+      presetModalState.open ||
+      scopeBrowserState.open ||
+      resetConfirmOpen;
+    if (hasOpenOverlay) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        if (gestureMode === 'phoom_up') {
+          handleDeckStepRelative(-1);
+        } else {
+          topCardRef.current?.triggerSwipe('trash');
+        }
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        if (gestureMode === 'phoom_up') {
+          handleDeckStepRelative(1);
+        } else {
+          topCardRef.current?.triggerSwipe('keep');
+        }
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe(gestureMode === 'phoom_up' ? 'trash' : 'favorite');
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe('skip');
+      } else if (event.key === '[') {
+        event.preventDefault();
+        handleDeckStepRelative(-1);
+      } else if (event.key === ']') {
+        event.preventDefault();
+        handleDeckStepRelative(1);
+      } else if (event.key === '1') {
+        event.preventDefault();
+        topCardRef.current?.triggerSwipe('trash');
+      } else if (event.key === '3') {
+        event.preventDefault();
+        if (isNasMode) {
+          handleCapsulePress(NAS_STAR_CAPSULES[1]);
+        } else {
+          topCardRef.current?.triggerSwipe('keep');
+        }
+      } else if (event.key === '4') {
+        event.preventDefault();
+        if (isNasMode) {
+          handleCapsulePress(NAS_STAR_CAPSULES[2]);
+        } else {
+          topCardRef.current?.triggerSwipe('favorite');
+        }
+      } else if (event.key === '5') {
+        event.preventDefault();
+        if (isNasMode) {
+          handleCapsulePress(NAS_STAR_CAPSULES[3]);
+        } else {
+          topCardRef.current?.triggerSwipe('favorite');
+        }
+      } else if (event.key === '0') {
+        event.preventDefault();
+        handleUnmarkCurrent();
+      } else if (event.key === 'f' || event.key === 'F') {
+        event.preventDefault();
+        if (faceInspectState.active) {
+          handleExitFaceInspect();
+        } else {
+          handleFloatingFacePillMainPress();
+        }
+      } else if (event.key === 'i' || event.key === 'I') {
+        event.preventDefault();
+        if (currentDeckAsset) {
+          handleOpenPhotoInfoFromDeck(currentDeckAsset);
+        }
+      } else if (event.key === '?') {
+        event.preventDefault();
+        setGuideModalState({
+          open: true,
+          tab: resolveInitialGuideTab(
+            faceInspectState.active,
+            Boolean(manualZoomAnchor && manualZoomAnchor.scale > 1.05),
+          ),
+          autoTriggered: false,
+        });
+      } else if (event.key === 'z' || event.key === 'Z') {
+        event.preventDefault();
+        handleUndo();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [
+    auditStageState.open,
+    cleanupModalOpen,
+    compareReviewState.open,
+    currentDeckAsset,
+    displaySheetOpen,
+    dupCleanupOpen,
+    exitSheetOpen,
+    faceInspectState.active,
+    gestureMode,
+    globalOneStarOpen,
+    guideModalState.open,
+    handleCapsulePress,
+    handleDeckStepRelative,
+    handleExitFaceInspect,
+    handleFloatingFacePillMainPress,
+    handleOpenPhotoInfoFromDeck,
+    handleUndo,
+    handleUnmarkCurrent,
+    handoffModalState.open,
+    isNasMode,
+    logoutModalOpen,
+    manualZoomAnchor,
+    nasModalOpen,
+    photoInfoModalOpen,
+    presetModalState.open,
+    previewState,
+    progressGridOpen,
+    qualityScanSheetOpen,
+    resetConfirmOpen,
+    scopeBrowserState.open,
+    suspectTriageOpen,
+    timeAnchorModalState.open,
+    viewMode,
+  ]);
 
   const handleSyncAndExitDeck = useCallback(() => {
     void handleCommitBatch({ silentAlertOnSuccess: true }).then((ok) => {
@@ -9606,6 +9069,50 @@ export default function PhotoCullScreen() {
     />
   );
 
+  const auditStageModalElement = (
+    <CullAuditStageModal
+      visible={auditStageState.open}
+      source={source}
+      filterLabel={
+        auditStageState.overrideFilterLabel ??
+        activeReviewTabs.find((t) => t.id === reviewTab)?.label ??
+        '已标注'
+      }
+      entries={auditStageState.overrideEntries ?? activeReviewDisplayEntries}
+      initialAssetId={auditStageState.initialAssetId}
+      undoCount={undoCount}
+      mapAssetUri={mapAssetUri}
+      onRetag={(entry, target) => {
+        handleRetagAsset(entry, target);
+        if (
+          auditStageState.returnToCleanupModal &&
+          target.kind === 'nas_star' &&
+          target.starRating !== 1
+        ) {
+          setCleanupCandidates((prev) => prev.filter((it) => it.id !== entry.assetId));
+        }
+      }}
+      onUndo={handleUndo}
+      onOpenInfo={handleOpenPhotoInfoFromPreview}
+      onJumpToDeck={(assetId) => {
+        setAuditStageState({ open: false, initialAssetId: null });
+        dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
+        setViewMode('deck');
+      }}
+      onClose={() => {
+        const shouldReopenCleanup = Boolean(auditStageState.returnToCleanupModal);
+        setAuditStageState({ open: false, initialAssetId: null });
+        if (shouldReopenCleanup) {
+          if (auditModalTimerRef.current) clearTimeout(auditModalTimerRef.current);
+          auditModalTimerRef.current = setTimeout(() => {
+            auditModalTimerRef.current = null;
+            setCleanupModalOpen(true);
+          }, 150);
+        }
+      }}
+    />
+  );
+
   // 智能初筛 Q4–Q7 弹窗组（单原生 Modal 互斥切换，零嵌套 Modal）
   const suspectModalsElement = (
     <>
@@ -9658,6 +9165,20 @@ export default function PhotoCullScreen() {
             suspectAssetId: assetId,
           }))
         }
+        onJumpToDeck={(assetId) => {
+          setSuspectTriageOpen(false);
+          const inDeck = deckState.assets.some((a) => a.id === assetId);
+          if (inDeck) {
+            if (deckQuickFilter !== 'all') {
+              setDeckQuickFilter('all');
+            }
+            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
+            setViewMode('deck');
+          } else {
+            setViewMode('deck');
+            showBoundaryNotice('该照片位于扩展扫描范围，主舞台向后翻页加载后可定位', 2200);
+          }
+        }}
         onBackToTriage={() => {
           setCompareReviewState((prev) => ({ ...prev, open: false }));
           setSuspectTriageOpen(true);
@@ -9737,7 +9258,6 @@ export default function PhotoCullScreen() {
           isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
         })
       : null;
-
     const currentAssetMark = currentAsset
       ? resolveCurrentAssetMark({
           asset: currentAsset,
@@ -9746,6 +9266,11 @@ export default function PhotoCullScreen() {
           isSessionSkipped: deckState.sessionSkippedIds.includes(currentAsset.id),
         })
       : null;
+    const currentHasEffectiveMark = Boolean(
+      currentAssetMark &&
+        ((currentAssetMark.decision !== null && currentAssetMark.decision !== 'skip') ||
+          (typeof currentAssetMark.starRating === 'number' && currentAssetMark.starRating > 0)),
+    );
     const isTrashActive = Boolean(currentAssetMark?.isRejected);
     const isSkipActive = Boolean(
       currentAssetMark &&
@@ -9819,33 +9344,51 @@ export default function PhotoCullScreen() {
       : { totalInGroup: 0, otherIds: [], unrejectedOtherIds: [] };
     const handleRejectRestOfBurst = () => {
       const ids = burstRejectInfo.unrejectedOtherIds;
-      if (ids.length === 0) return;
+      if (ids.length === 0 || !currentAsset) return;
       const count = ids.length;
       const executeBatch = () => {
-        const now = Date.now();
+        const batchId = `burst-keep-best-${Date.now()}`;
+        if (!currentHasEffectiveMark) {
+          handleRetagAsset(
+            buildRetagEntry(currentAsset),
+            isNasMode
+              ? { kind: 'nas_star', starRating: 3 }
+              : { kind: 'local_decision', decision: 'keep' },
+            batchId,
+          );
+        }
+        const rejectTarget: RetagTarget = isNasMode
+          ? { kind: 'nas_star', starRating: 1 }
+          : { kind: 'local_decision', decision: 'trash' };
         for (const id of ids) {
           const targetAsset =
             allAssets.find((a) => a.id === id) ??
             deckState.assets.find((a) => a.id === id);
           if (!targetAsset) continue;
-          dispatchDeck({
-            type: 'RETAG_ASSET',
-            assetId: id,
-            asset: targetAsset,
-            target: isNasMode
-              ? { kind: 'nas_star', starRating: 1 }
-              : { kind: 'local_decision', decision: 'trash' },
-            now,
-          });
+          handleRetagAsset(buildRetagEntry(targetAsset), rejectTarget, batchId);
+        }
+        if (currentAsset.burstGroupId) {
+          let nextIdx = -1;
+          for (let i = deckState.currentIndex + 1; i < deckState.assets.length; i += 1) {
+            if (deckState.assets[i]?.burstGroupId !== currentAsset.burstGroupId) {
+              nextIdx = i;
+              break;
+            }
+          }
+          if (nextIdx >= 0) {
+            dispatchDeck({ type: 'JUMP_TO_INDEX', index: nextIdx });
+          } else if (deckState.currentIndex + 1 < deckState.assets.length) {
+            dispatchDeck({ type: 'JUMP_TO_INDEX', index: deckState.currentIndex + 1 });
+          }
         }
         if (Platform.OS !== 'web') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
         showBoundaryNotice(
           isNasMode
-            ? `已将其余 ${count} 张标 1★ 淘汰`
-            : `已将其余 ${count} 张标为待删`,
-          1800,
+            ? `已保留当前张并淘汰其余 ${count} 张（1★ · 可一键撤回整组）`
+            : `已保留当前张并将同组其余 ${count} 张移入待删池（可一键撤回整组）`,
+          2000,
         );
       };
       if (Platform.OS === 'web') {
@@ -9853,14 +9396,14 @@ export default function PhotoCullScreen() {
         return;
       }
       Alert.alert(
-        isNasMode ? `其余 ${count} 张标 1★ 淘汰？` : `其余 ${count} 张标为待删？`,
+        isNasMode ? `留此张 · 其余 ${count} 张标 1★ 淘汰？` : `留此张 · 其余 ${count} 张标待删？`,
         isNasMode
-          ? '当前照片保留不改动，同连拍/相似组中尚未标 1★ 的其余照片将标记为 1★ 淘汰（可随时撤销）。'
-          : '当前照片保留不改动，同连拍/相似组中尚未标待删的其余照片将标记为待删（结算前可随时撤销）。',
+          ? '当前照片若未标星将自动标为 3★ 入库（已有星标保持不变），同组其余未淘汰照片标为 1★ 淘汰并自动跳至下一组（支持单步整组撤销）。'
+          : '当前照片若未标记将自动标为保留（已有标记保持不变），同组其余未淘汰照片移入待删暂存池并自动跳至下一组（支持单步整组撤销）。',
         [
           { text: '取消', style: 'cancel' },
           {
-            text: isNasMode ? `标 ${count} 张 1★` : `标 ${count} 张待删`,
+            text: isNasMode ? `留此并标 ${count} 张 1★` : `留此并标 ${count} 张待删`,
             style: 'destructive',
             onPress: executeBatch,
           },
@@ -10030,15 +9573,104 @@ export default function PhotoCullScreen() {
         : nasPendingCount > 0
           ? 'pending'
           : 'ok';
-    const hasPendingOrErrorCloudSync =
-      isNasMode && (cloudSyncBusy || cloudSyncFailedCount > 0 || nasPendingCount > 0);
     const showTopBarModeChip =
       deckDisplay.topBarMode === 'full' && deckDisplay.showTopModeChip;
     const showTopBarCloudSyncPill =
-      isNasMode && (deckDisplay.topBarMode === 'full' || hasPendingOrErrorCloudSync);
+      isNasMode &&
+      (deckDisplay.topBarMode === 'full' ||
+        cloudSyncFailedCount > 0 ||
+        (!autoSyncNasRatings && nasPendingCount > 0));
+    const currentBurstGroupSize =
+      currentAsset?.burstGroupId
+        ? deckState.assets.reduce(
+            (acc, a) => (a.burstGroupId === currentAsset.burstGroupId ? acc + 1 : acc),
+            0,
+          )
+        : 0;
     const showTopBarZoomLockPill =
-      (deckDisplay.topBarMode === 'full' || deckState.zoomLocked) &&
-      deckDisplay.showZoomLockBadge;
+      deckDisplay.showZoomLockBadge &&
+      (deckDisplay.topBarMode === 'full' ||
+        deckState.zoomLocked ||
+        everUsedZoomLockRef.current ||
+        currentAssetFaces.length > 0 ||
+        currentBurstGroupSize >= 2);
+    const showTopBarHelpBtn = deckDisplay.topBarMode === 'full' || layout.isWide;
+    const handleOpenDeckGuideDirect = () => {
+      if (Platform.OS !== 'web') void Haptics.selectionAsync();
+      setGuideModalState({
+        open: true,
+        tab: resolveInitialGuideTab(
+          faceInspectState.active,
+          Boolean(manualZoomAnchor && manualZoomAnchor.scale > 1.05),
+        ),
+        autoTriggered: false,
+      });
+    };
+    const topPositionPillModel = formatDeckTopPositionPill({
+      currentIndex: deckState.currentIndex,
+      deckTotalCount: total,
+      windowStartOffset,
+      knownTotalCount: qualityAlbumTotalCount,
+      hasMoreAssets,
+      filterActive: deckQuickFilter !== 'all',
+      filterLabel: deckQuickFilter !== 'all' ? quickFilterLabel : null,
+    });
+    const localTrashPendingCount = isNasMode
+      ? 0
+      : pendingItems.filter((it) => it.decision === 'trash').length;
+    const localArchivePendingCount = isNasMode
+      ? 0
+      : Math.max(0, pendingItems.length - localTrashPendingCount);
+    const exitQueuePillModel = formatDeckExitQueuePill({
+      source,
+      annotatedCount: currentAnnotatedCount,
+      pendingDraftCount: isNasMode ? nasPendingCount : pendingItems.length,
+      localTrashCount: localTrashPendingCount,
+      localArchiveCount: localArchivePendingCount,
+      nasSyncState:
+        cloudSyncFailedCount > 0 ? 'error' : cloudSyncBusy ? 'syncing' : 'idle',
+    });
+    const resolveExitQueueIconName = (
+      role: DeckExitQueueIconRole,
+    ): React.ComponentProps<typeof Ionicons>['name'] => {
+      switch (role) {
+        case 'trash':
+          return 'trash-outline';
+        case 'albums':
+          return 'albums-outline';
+        case 'check':
+          return 'checkmark-circle-outline';
+        case 'cloud_done':
+          return 'cloud-done-outline';
+        case 'cloud_sync':
+          return 'sync-outline';
+        case 'cloud_upload':
+          return 'cloud-upload-outline';
+        case 'cloud_alert':
+          return 'alert-circle-outline';
+      }
+    };
+    const exitQueueIconName = resolveExitQueueIconName(exitQueuePillModel.iconRole);
+    const exitQueueToneColor =
+      exitQueuePillModel.tone === 'danger'
+        ? AppTheme.danger
+        : exitQueuePillModel.tone === 'warm'
+          ? AppTheme.accentWarm
+          : exitQueuePillModel.tone === 'accent'
+            ? AppTheme.accent
+            : exitQueuePillModel.tone === 'success'
+              ? AppTheme.success
+              : AppTheme.textSecondary;
+    const exitQueueToneStyle =
+      exitQueuePillModel.tone === 'danger'
+        ? styles.liveTrashPillDanger
+        : exitQueuePillModel.tone === 'warm'
+          ? styles.liveTrashPillActive
+          : exitQueuePillModel.tone === 'accent'
+            ? styles.liveTrashPillAccent
+            : exitQueuePillModel.tone === 'success'
+              ? styles.liveTrashPillSuccess
+              : null;
 
     const showResumeBanner = Boolean(resumedBannerText) && deckDisplay.showResumeBanner;
     const showCloudAutoJumpBanner =
@@ -10078,6 +9710,7 @@ export default function PhotoCullScreen() {
           config={deckDisplay}
           onPatchConfig={handlePatchDeckDisplay}
           onSelectPreset={handleSelectDeckPreset}
+          gestureMode={gestureMode}
           gestureModeLabel={gestureModeLabel}
           onToggleGestureMode={() => {
             setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
@@ -10127,31 +9760,15 @@ export default function PhotoCullScreen() {
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
-        <CullAuditStageModal
-          visible={auditStageState.open}
-          source={source}
-          filterLabel={
-            activeReviewTabs.find((t) => t.id === reviewTab)?.label ?? '已标注'
-          }
-          entries={activeReviewDisplayEntries}
-          initialAssetId={auditStageState.initialAssetId}
-          undoCount={undoCount}
-          mapAssetUri={mapAssetUri}
-          onRetag={handleRetagAsset}
-          onUndo={handleUndo}
-          onOpenInfo={handleOpenPhotoInfoFromPreview}
-          onJumpToDeck={(assetId) => {
-            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
-            setViewMode('deck');
-          }}
-          onClose={() => setAuditStageState({ open: false, initialAssetId: null })}
-        />
+        {auditStageModalElement}
         {photoInfoOverlayElement}
         <DeckExitConfirmSheet
           visible={exitSheetOpen}
           isNasMode={isNasMode}
           pendingCount={pendingItems.length}
           annotatedCount={annotationBreakdown.loadedAnnotatedCount}
+          localTrashCount={localTrashPendingCount}
+          localArchiveCount={localArchivePendingCount}
           trashBytes={trashBytes}
           scopeTitle={activeScopeTitle}
           progressLabel={
@@ -10264,6 +9881,9 @@ export default function PhotoCullScreen() {
         (currentBurstCount >= 2 ||
           (deckDisplay.filmstripMode === 'always' && deckState.assets.length >= 2));
 
+      const willUseRightRail =
+        vpW > vpH * DOCK_RIGHT_RAIL_RATIO && vpW >= DOCK_RIGHT_RAIL_MIN_WIDTH;
+      const hasLocalAlbumDock = !isNasMode && albumDockOpen;
       const adaptiveLayout = computeAdaptiveStageLayout({
         viewportW: vpW,
         viewportH: vpH,
@@ -10284,6 +9904,8 @@ export default function PhotoCullScreen() {
         showUndoChip: deckDisplay.showUndoChip,
         showMetaFooter: deckDisplay.showMetaFooter,
         showExifHud: deckDisplay.showExifHud,
+        hasTopQuickFilterRow: !willUseRightRail,
+        hasLocalAlbumDock,
         fitMode: floatingCurrentFit,
         hudChromeMode: deckDisplay.hudChromeMode,
       });
@@ -10370,6 +9992,8 @@ export default function PhotoCullScreen() {
         metaMode: adaptiveLayout.metaMode,
         hasFacePill: deckDisplay.showFacePill && Boolean(currentAsset),
         hasResetZoomPill: isZoomedForMinimap || faceInspectState.active,
+        hasTopQuickFilterRow: !isRightRail,
+        hasLocalAlbumDock,
         previousCorner: prevMinimapCornerRef.current,
       });
       if (floatingMinimapPlacement.visible) {
@@ -10625,13 +10249,16 @@ export default function PhotoCullScreen() {
                   isTop={true}
                   deckRole="current"
                   reviewBadge={currentReviewBadge}
+                  hasEffectiveMark={currentHasEffectiveMark}
                   rejectVisualMode={deckDisplay.rejectVisualMode}
                   onUnmarkCurrent={handleUnmarkCurrent}
                   contentFit={floatingCurrentFit}
                   stageSideInset={0}
                   stageBorderless={true}
                   showCardBadges={deckDisplay.showCardBadges}
-                  topOverlayInset={insets.top + (hudVisible && !hudEvading ? 48 : 8)}
+                  topOverlayInset={
+                    insets.top + (hudVisible && !hudEvading ? (!isRightRail ? 88 : 48) : 8)
+                  }
                   topOverlayLeftInset={insets.left}
                   topOverlayRightInset={insets.right}
                   bottomOverlayInset={0}
@@ -10670,7 +10297,9 @@ export default function PhotoCullScreen() {
                   pinnedSha256={pinnedFingerprint}
                   onVideoFrameCached={handleVideoFrameCached}
                 />
-                {renderCurrentSuspectCardBadge(insets.top + 88)}
+                {renderCurrentSuspectCardBadge(
+                  insets.top + (hudVisible && !hudEvading ? (!isRightRail ? 124 : 88) : 48),
+                )}
                 {edgeFlashElements}
                 {boundaryNotice && (
                   <View
@@ -10696,74 +10325,20 @@ export default function PhotoCullScreen() {
                 <Text style={styles.emptyDesc}>正在从相册读取对应位置与缩略图…</Text>
               </View>
             ) : (
-              <View
-                style={[
-                  styles.emptyCard,
-                  {
-                    marginTop: insets.top + 64,
-                    marginBottom: insets.bottom + 24,
-                  },
-                ]}
-              >
-                <Ionicons name="checkmark-done-circle" size={54} color={AppTheme.accentWarm} />
-                <Text style={styles.emptyTitle}>本切片已整理完毕</Text>
-                <Text style={styles.emptyDesc}>
-                  {isNasMode
-                    ? `待同步星标 ${pendingItems.length} 张 · 仅标星不删除原文件`
-                    : `待结算 ${pendingItems.length} 张 · 预计释放 ${formatBytes(trashBytes)}`}
-                </Text>
-                {lastHistoryEntry && (
-                  <Text style={styles.emptyLastAction} numberOfLines={1}>
-                    最近：{lastActionSummary}
-                  </Text>
-                )}
-                <PrimaryButton
-                  label={
-                    isNasMode
-                      ? `前往待同步星标 (${pendingItems.length})`
-                      : `前往待结算队列 (${pendingItems.length})`
-                  }
-                  onPress={() => {
-                    setReviewReturnView('deck');
-                    setViewMode('review');
-                  }}
-                />
-                {hasMoreAssets && (
-                  <Pressable
-                    onPress={() => void handleLoadMoreAssets()}
-                    disabled={loadingMore}
-                    style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
-                  >
-                    {loadingMore ? (
-                      <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-                    ) : (
-                      <Ionicons
-                        name="cloud-download-outline"
-                        size={17}
-                        color={AppTheme.accentWarm}
-                      />
-                    )}
-                    <Text style={styles.emptyUndoBtnText}>
-                      {loadingMore
-                        ? '正在加载下一页...'
-                        : `继续加载下一批（已载入 ${allAssets.length} 张）`}
-                    </Text>
-                  </Pressable>
-                )}
-                {undoCount > 0 && (
-                  <Pressable
-                    onPress={handleUndo}
-                    accessibilityRole="button"
-                    accessibilityLabel={`撤销上一步：${lastActionSummary}`}
-                    style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
-                  >
-                    <Ionicons name="arrow-undo" size={17} color={AppTheme.accentWarm} />
-                    <Text style={styles.emptyUndoBtnText}>
-                      {undoCount > 1 ? `撤销上一步 (共 ${undoCount} 步)` : '撤销上一步'}
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
+              <DeckCompletionSummaryCard
+                model={deckCompletionModel}
+                lastActionSummary={lastHistoryEntry ? lastActionSummary : undefined}
+                undoCount={undoCount}
+                topUndoBatchSize={topUndoBatchSize}
+                loadingMore={loadingMore}
+                submitting={submitting}
+                onAction={handleCompletionCardAction}
+                onUndo={handleUndo}
+                containerStyle={{
+                  marginTop: insets.top + 64,
+                  marginBottom: insets.bottom + 24,
+                }}
+              />
             )}
           </View>
 
@@ -10923,7 +10498,7 @@ export default function PhotoCullScreen() {
                         setProgressGridOpen(true);
                       }}
                       accessibilityRole="button"
-                      accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
+                      accessibilityLabel={`打开全屏缩略图进度定位，${topPositionPillModel.accessibilityLabel}`}
                       style={({ pressed }) => [
                         styles.floatingProgressBtn,
                         pressed && { opacity: 0.78 },
@@ -10931,12 +10506,36 @@ export default function PhotoCullScreen() {
                     >
                       <Ionicons name="grid-outline" size={12} color="#FFD166" />
                       <Text style={styles.deckProgressChipText} numberOfLines={1}>
-                        {progressDisplay.chipLabel}
+                        {topPositionPillModel.positionText}
                       </Text>
-                      <View style={styles.deckProgressChipSep} />
-                      <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
-                        已标 {currentAnnotatedCount}
-                      </Text>
+                      {topPositionPillModel.subLabel && (
+                        <>
+                          <View style={styles.deckProgressChipSep} />
+                          <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
+                            {topPositionPillModel.subLabel}
+                          </Text>
+                        </>
+                      )}
+                    </Pressable>
+                  </LiquidGlassSurface>
+                )}
+                {showTopBarHelpBtn && (
+                  <LiquidGlassSurface
+                    overlapsPhoto={adaptiveLayout.overlapsPhoto.topHeader}
+                    borderRadius={999}
+                    animateStyle
+                    style={styles.floatingTopPillGlass}
+                  >
+                    <Pressable
+                      onPress={handleOpenDeckGuideDirect}
+                      accessibilityRole="button"
+                      accessibilityLabel="手势与键盘快捷键说明 (?)"
+                      style={({ pressed }) => [
+                        styles.floatingSettingsBtn,
+                        pressed && { opacity: 0.72 },
+                      ]}
+                    >
+                      <Ionicons name="help-circle-outline" size={18} color={AppTheme.textPrimary} />
                     </Pressable>
                   </LiquidGlassSurface>
                 )}
@@ -11391,24 +10990,20 @@ export default function PhotoCullScreen() {
                       }
                     }}
                     accessibilityRole="button"
-                    accessibilityLabel={
-                      isNasMode
-                        ? `打开待同步星标队列，${annotationBreakdown.labels.deckCornerPrimaryText}`
-                        : `打开待结算队列，${annotationBreakdown.labels.deckCornerPrimaryText}`
-                    }
+                    accessibilityLabel={exitQueuePillModel.accessibilityLabel}
                     style={({ pressed }) => [
                       styles.floatingRailPendingBtn,
-                      pendingItems.length > 0 && styles.liveTrashPillActive,
+                      exitQueueToneStyle,
                       pressed && { opacity: 0.72 },
                     ]}
                   >
                     <Ionicons
-                      name={isNasMode ? 'star-outline' : 'trash-outline'}
+                      name={exitQueueIconName}
                       size={14}
-                      color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                      color={exitQueueToneColor}
                     />
                     <Text style={styles.floatingRailPendingCount} numberOfLines={1}>
-                      {pendingItems.length}
+                      {isNasMode ? currentAnnotatedCount : pendingItems.length}
                     </Text>
                   </Pressable>
                 </LiquidGlassSurface>
@@ -11793,7 +11388,7 @@ export default function PhotoCullScreen() {
                                     adjustsFontSizeToFit
                                     minimumFontScale={0.75}
                                   >
-                                    {isNasMode ? '1★淘汰' : '删除'}
+                                    {isNasMode ? '1★淘汰' : '待删'}
                                   </Text>
                                 )}
                               </Pressable>
@@ -12106,37 +11701,31 @@ export default function PhotoCullScreen() {
                           }
                         }}
                         accessibilityRole="button"
-                        accessibilityLabel={
-                          isNasMode
-                            ? `打开待同步星标队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}，长按可立即同步`
-                            : `打开待结算队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}${trashBytes > 0 ? `，预计释放 ${formatCompactSize(trashBytes)}` : ''}`
-                        }
+                        accessibilityLabel={exitQueuePillModel.accessibilityLabel}
                         style={({ pressed }) => [
                           styles.liveTrashPill,
                           styles.floatingLiveTrashPill,
                           floatingCompactLabels && styles.liveTrashPillCompact,
-                          pendingItems.length > 0 && styles.liveTrashPillActive,
+                          exitQueueToneStyle,
                           pressed && { opacity: 0.78 },
                         ]}
                       >
                         <View style={styles.liveTrashTextCol}>
                           <Text style={styles.liveTrashCount} numberOfLines={1}>
-                            {annotationBreakdown.labels.deckCornerPrimaryText}
+                            {exitQueuePillModel.primaryText}
                           </Text>
                           {!floatingCompactLabels && (
                             <Text style={styles.liveTrashBytes} numberOfLines={1}>
                               {!isNasMode && trashBytes > 0
-                                ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
-                                : annotationBreakdown.labels.deckCornerSubText}
+                                ? `${exitQueuePillModel.secondaryText} · ${formatCompactSize(trashBytes)}`
+                                : exitQueuePillModel.secondaryText}
                             </Text>
                           )}
                         </View>
                         <Ionicons
-                          name={isNasMode ? 'star-outline' : 'trash-outline'}
+                          name={exitQueueIconName}
                           size={15}
-                          color={
-                            pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary
-                          }
+                          color={exitQueueToneColor}
                         />
                         <Ionicons name="chevron-forward" size={13} color={AppTheme.textSecondary} />
                       </Pressable>
@@ -12206,6 +11795,7 @@ export default function PhotoCullScreen() {
                   dragY={dragY}
                   onPressMain={handleFloatingFacePillMainPress}
                   onPressClose={handleExitFaceInspect}
+                  onRecenterCurrentFace={handleRecenterCurrentFace}
                   onToggleFaceTrackLock={
                     source === 'demo' || VisionFaceDetector.isSupported()
                       ? handleToggleFaceTrackFromPill
@@ -12409,6 +11999,7 @@ export default function PhotoCullScreen() {
       metaMode: 'hidden',
       hasFacePill: deckDisplay.showFacePill && Boolean(currentAsset),
       hasResetZoomPill: isZoomedForMinimap || faceInspectState.active,
+      hasLocalAlbumDock: !isNasMode && albumDockOpen,
       previousCorner: prevMinimapCornerRef.current,
     });
     if (dockedMinimapPlacement.visible) {
@@ -12503,17 +12094,21 @@ export default function PhotoCullScreen() {
                   setProgressGridOpen(true);
                 }}
                 accessibilityRole="button"
-                accessibilityLabel={`打开全屏缩略图进度定位，当前 ${progressDisplay.chipLabel}，已标 ${currentAnnotatedCount} 张`}
+                accessibilityLabel={`打开全屏缩略图进度定位，${topPositionPillModel.accessibilityLabel}`}
                 style={styles.deckProgressChip}
               >
                 <Ionicons name="grid-outline" size={12} color={AppTheme.accentWarm} />
                 <Text style={styles.deckProgressChipText} numberOfLines={1}>
-                  {progressDisplay.chipLabel}
+                  {topPositionPillModel.positionText}
                 </Text>
-                <View style={styles.deckProgressChipSep} />
-                <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
-                  已标 {currentAnnotatedCount}
-                </Text>
+                {topPositionPillModel.subLabel && (
+                  <>
+                    <View style={styles.deckProgressChipSep} />
+                    <Text style={styles.deckProgressChipAnnotated} numberOfLines={1}>
+                      {topPositionPillModel.subLabel}
+                    </Text>
+                  </>
+                )}
               </Pressable>
             )}
             {showTopBarZoomLockPill && (
@@ -12541,6 +12136,16 @@ export default function PhotoCullScreen() {
                     <Text style={styles.zoomLockText}>{deckState.zoomScale.toFixed(1)}x</Text>
                   )
                 )}
+              </Pressable>
+            )}
+            {showTopBarHelpBtn && (
+              <Pressable
+                onPress={handleOpenDeckGuideDirect}
+                accessibilityRole="button"
+                accessibilityLabel="手势与键盘快捷键说明 (?)"
+                style={styles.slimIconBtn}
+              >
+                <Ionicons name="help-circle-outline" size={18} color={AppTheme.textPrimary} />
               </Pressable>
             )}
             <Pressable
@@ -12678,6 +12283,7 @@ export default function PhotoCullScreen() {
                 isTop={true}
                 deckRole="current"
                 reviewBadge={currentReviewBadge}
+                hasEffectiveMark={currentHasEffectiveMark}
                 rejectVisualMode={deckDisplay.rejectVisualMode}
                 onUnmarkCurrent={handleUnmarkCurrent}
                 contentFit={currentEffectiveFit}
@@ -12746,6 +12352,7 @@ export default function PhotoCullScreen() {
                     dragY={dragY}
                     onPressMain={handleFloatingFacePillMainPress}
                     onPressClose={handleExitFaceInspect}
+                    onRecenterCurrentFace={handleRecenterCurrentFace}
                     onToggleFaceTrackLock={
                       source === 'demo' || VisionFaceDetector.isSupported()
                         ? handleToggleFaceTrackFromPill
@@ -12906,62 +12513,16 @@ export default function PhotoCullScreen() {
               <Text style={styles.emptyDesc}>正在从相册读取对应位置与缩略图…</Text>
             </View>
           ) : (
-            <View style={styles.emptyCard}>
-              <Ionicons name="checkmark-done-circle" size={54} color={AppTheme.accentWarm} />
-              <Text style={styles.emptyTitle}>本切片已整理完毕</Text>
-              <Text style={styles.emptyDesc}>
-                {isNasMode
-                  ? `待同步星标 ${pendingItems.length} 张 · 仅标星不删除原文件`
-                  : `待结算 ${pendingItems.length} 张 · 预计释放 ${formatBytes(trashBytes)}`}
-              </Text>
-              {lastHistoryEntry && (
-                <Text style={styles.emptyLastAction} numberOfLines={1}>
-                  最近：{lastActionSummary}
-                </Text>
-              )}
-              <PrimaryButton
-                label={
-                  isNasMode
-                    ? `前往待同步星标 (${pendingItems.length})`
-                    : `前往待结算队列 (${pendingItems.length})`
-                }
-                onPress={() => {
-                  setReviewReturnView('deck');
-                  setViewMode('review');
-                }}
-              />
-              {hasMoreAssets && (
-                <Pressable
-                  onPress={() => void handleLoadMoreAssets()}
-                  disabled={loadingMore}
-                  style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
-                >
-                  {loadingMore ? (
-                    <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-                  ) : (
-                    <Ionicons name="cloud-download-outline" size={17} color={AppTheme.accentWarm} />
-                  )}
-                  <Text style={styles.emptyUndoBtnText}>
-                    {loadingMore
-                      ? '正在加载下一页...'
-                      : `继续加载下一批（已载入 ${allAssets.length} 张）`}
-                  </Text>
-                </Pressable>
-              )}
-              {undoCount > 0 && (
-                <Pressable
-                  onPress={handleUndo}
-                  accessibilityRole="button"
-                  accessibilityLabel={`撤销上一步：${lastActionSummary}`}
-                  style={({ pressed }) => [styles.emptyUndoBtn, pressed && { opacity: 0.78 }]}
-                >
-                  <Ionicons name="arrow-undo" size={17} color={AppTheme.accentWarm} />
-                  <Text style={styles.emptyUndoBtnText}>
-                    {undoCount > 1 ? `撤销上一步 (共 ${undoCount} 步)` : '撤销上一步'}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
+            <DeckCompletionSummaryCard
+              model={deckCompletionModel}
+              lastActionSummary={lastHistoryEntry ? lastActionSummary : undefined}
+              undoCount={undoCount}
+              topUndoBatchSize={topUndoBatchSize}
+              loadingMore={loadingMore}
+              submitting={submitting}
+              onAction={handleCompletionCardAction}
+              onUndo={handleUndo}
+            />
           )}
           </View>
         </View>
@@ -13187,7 +12748,7 @@ export default function PhotoCullScreen() {
                             adjustsFontSizeToFit
                             minimumFontScale={0.75}
                           >
-                            {isNasMode ? '1★淘汰' : '删除'}
+                            {isNasMode ? '1★淘汰' : '待删'}
                           </Text>
                         )}
                       </Pressable>
@@ -13501,776 +13062,124 @@ export default function PhotoCullScreen() {
                   }
                 }}
                 accessibilityRole="button"
-                accessibilityLabel={
-                  isNasMode
-                    ? `打开待同步星标队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}，长按可立即同步`
-                    : `打开待结算队列，${annotationBreakdown.labels.deckCornerPrimaryText}，${annotationBreakdown.labels.deckCornerSubText}${trashBytes > 0 ? `，预计释放 ${formatCompactSize(trashBytes)}` : ''}`
-                }
+                accessibilityLabel={exitQueuePillModel.accessibilityLabel}
                 style={({ pressed }) => [
                   styles.liveTrashPill,
                   dockedCompactLabels && styles.liveTrashPillCompact,
-                  pendingItems.length > 0 && styles.liveTrashPillActive,
+                  exitQueueToneStyle,
                   pressed && { opacity: 0.78 },
                 ]}
               >
                 <View style={styles.liveTrashTextCol}>
                   <Text style={styles.liveTrashCount} numberOfLines={1}>
-                    {annotationBreakdown.labels.deckCornerPrimaryText}
+                    {exitQueuePillModel.primaryText}
                   </Text>
                   {!dockedCompactLabels && (
                     <Text style={styles.liveTrashBytes} numberOfLines={1}>
                       {!isNasMode && trashBytes > 0
-                        ? `${annotationBreakdown.labels.deckCornerSubText} · ${formatCompactSize(trashBytes)}`
-                        : annotationBreakdown.labels.deckCornerSubText}
+                        ? `${exitQueuePillModel.secondaryText} · ${formatCompactSize(trashBytes)}`
+                        : exitQueuePillModel.secondaryText}
                     </Text>
                   )}
                 </View>
                 <Ionicons
-                  name={isNasMode ? 'star-outline' : 'trash-outline'}
+                  name={exitQueueIconName}
                   size={15}
-                  color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
+                  color={exitQueueToneColor}
                 />
                 <Ionicons name="chevron-forward" size={13} color={AppTheme.textSecondary} />
               </Pressable>
             </View>
             {Platform.OS === 'web' && (
               <Text style={styles.webShortcutHint}>
-                快捷键：← 淘汰 · → 保留 · ↑ 精选 · ↓ 跳过 · Z 撤销
+                {gestureMode === 'phoom_up'
+                  ? '快捷键：↑ 淘汰 · ↓ 跳过 · ←/→ 切图 · 1/3/5/0 直标 · F 验脸 · ? 帮助 · Z 撤销'
+                  : '快捷键：← 淘汰 · → 保留 · ↑ 精选 · ↓ 跳过 · [/] 切图 · 1/3/5/0 直标 · ? 帮助 · Z 撤销'}
               </Text>
             )}
           </View>
           );
         })()}
 
-        <DeckDisplaySheet
-          visible={displaySheetOpen}
-          onClose={() => setDisplaySheetOpen(false)}
-          config={deckDisplay}
-          onPatchConfig={handlePatchDeckDisplay}
-          onSelectPreset={handleSelectDeckPreset}
-          gestureModeLabel={gestureModeLabel}
-          onToggleGestureMode={() => {
-            setGestureMode((m) => (m === 'four_way' ? 'phoom_up' : 'four_way'));
-            emitLocalSyncDomainEdited('photoCullPrefs');
-          }}
-          zoomLockLabel={zoomLockLabel}
-          onCycleZoomLock={handleCycleZoomLock}
-          cloudSyncLabel={isNasMode ? cloudSyncLabel : undefined}
-          cloudSyncTone={cloudSyncTone}
-          onPressCloudSync={
-            isNasMode
-              ? () => {
-                  setDisplaySheetOpen(false);
-                  handleCloudSyncPress();
-                }
-              : undefined
-          }
-          onOpenGestureGuide={handleOpenGestureGuideFromSheet}
-          timeAnchorConfig={timeAnchorConfig}
-          presetTimeAnchorId={activePreset?.timeAnchorId ?? null}
-          presetTimeAnchorLabel={presetTimeAnchorLabel}
-          onChangeTimeAnchorOverride={handleChangeTimeAnchorOverride}
-          onChangeTimeAnchorOverYearMode={handleChangeTimeAnchorOverYearMode}
-          onAddTimeAnchor={() => {
-            setDisplaySheetOpen(false);
-            openTimeAnchorModalDeferred({ editing: null, returnToDisplaySheet: true });
-          }}
-          onEditTimeAnchor={(anchor) => {
-            setDisplaySheetOpen(false);
-            openTimeAnchorModalDeferred({ editing: anchor, returnToDisplaySheet: true });
-          }}
-          isNasMode={isNasMode}
-        />
-
-        <AssetPreviewModal
-          visible={previewState?.mode === 'asset'}
-          asset={previewState?.mode === 'asset' ? mapAssetUri(previewState.asset) : null}
-          reviewedDecision={
-            previewState?.mode === 'asset' ? reviewedIds[previewState.asset.id] : undefined
-          }
-          nasCfg={nasCfg}
-          fotoSid={fotoSid}
-          nasSpace={activePreset?.space ?? nasSpace}
-          passphrase={nasSelectedAlbum?.passphrase}
-          pinnedSha256={pinnedFingerprint}
-          onVideoFrameCached={handleVideoFrameCached}
-          onOpenInfo={handleOpenPhotoInfoFromPreview}
-          onClose={() => setPreviewState(null)}
-        />
-        <CullAuditStageModal
-          visible={auditStageState.open}
-          source={source}
-          filterLabel={
-            activeReviewTabs.find((t) => t.id === reviewTab)?.label ?? '已标注'
-          }
-          entries={activeReviewDisplayEntries}
-          initialAssetId={auditStageState.initialAssetId}
-          undoCount={undoCount}
-          mapAssetUri={mapAssetUri}
-          onRetag={handleRetagAsset}
-          onUndo={handleUndo}
-          onOpenInfo={handleOpenPhotoInfoFromPreview}
-          onJumpToDeck={(assetId) => {
-            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
-            setViewMode('deck');
-          }}
-          onClose={() => setAuditStageState({ open: false, initialAssetId: null })}
-        />
-        {photoInfoOverlayElement}
-        <DeckExitConfirmSheet
-          visible={exitSheetOpen}
-          isNasMode={isNasMode}
-          pendingCount={pendingItems.length}
-          annotatedCount={annotationBreakdown.loadedAnnotatedCount}
-          trashBytes={trashBytes}
-          scopeTitle={activeScopeTitle}
-          progressLabel={
-            total > 0
-              ? `第 ${Math.min(deckState.currentIndex + 1, total)}/${total} 张`
-              : '已完成本页'
-          }
-          hasRemainingCards={deckState.currentIndex < total}
-          submitting={submitting}
-          onSyncAndExit={handleSyncAndExitDeck}
-          onSyncAndContinueDeck={handleSyncAndContinueDeck}
-          onSaveDraftAndExit={handleSaveDraftAndExitDeck}
-          onCancel={() => {
-            if (!submitting) setExitSheetOpen(false);
-          }}
-        />
-        <CullGestureGuideOverlay
-          visible={guideModalState.open}
-          initialTab={guideModalState.tab}
-          gestureMode={gestureMode}
-          isNasMode={isNasMode}
-          faceCount={currentAssetFaces.length}
-          autoTriggered={guideModalState.autoTriggered}
-          onClose={() => setGuideModalState((prev) => ({ ...prev, open: false }))}
-        />
-        {progressGridModalElement}
-        {suspectModalsElement}
+        {deckModalsElement}
       </View>
     );
   }
 
-  // === 视图 3：待结算网格复查页（Phoom 多选 + 大图预览） ===
+  // === 视图 3：待结算 / 全部已标网格复查页 ===
   if (viewMode === 'review') {
-    const allFilteredSelected =
-      filteredReviewItems.length > 0 &&
-      selectedReviewList.length === filteredReviewItems.length;
     const remainingDeckCount = Math.max(0, deckState.assets.length - deckState.currentIndex);
-
     return (
-      <View style={[styles.rootDark, { paddingBottom: insets.bottom }]}>
-        <Stack.Screen options={{ headerShown: false }} />
-        <ScreenHeader
-          title={
-            multiSelectMode
-              ? `已选 ${selectedReviewList.length} 张`
-              : isNasMode
-                ? `待同步星标 (${pendingItems.length})`
-                : `待结算 (${pendingItems.length})`
+      <PhotoCullReviewView
+        layout={layout}
+        reviewColumns={reviewColumns}
+        reviewCellSize={reviewCellSize}
+        isNasMode={isNasMode}
+        isStarOnlyGuardActive={isStarOnlyGuardActive}
+        reviewSourceMode={reviewSourceMode}
+        onChangeReviewSourceMode={(mode) => {
+          setReviewSourceMode(mode);
+          setMultiSelectMode(false);
+          setSelectedReviewIds({});
+        }}
+        reviewTab={reviewTab}
+        onChangeReviewTab={(nextTab) => {
+          setReviewTab(nextTab);
+          setMultiSelectMode(false);
+          setSelectedReviewIds({});
+        }}
+        activeReviewTabs={activeReviewTabs}
+        reviewTabCounts={reviewTabCounts}
+        annotatedAllCount={annotatedTabCounts.all}
+        activeReviewDisplayEntries={activeReviewDisplayEntries}
+        pendingItems={pendingItems}
+        trashBytes={trashBytes}
+        multiSelectMode={multiSelectMode}
+        onSetMultiSelectMode={setMultiSelectMode}
+        selectedReviewIds={selectedReviewIds}
+        onSetSelectedReviewIds={setSelectedReviewIds}
+        onToggleSelectReview={handleToggleSelectReview}
+        onBatchRetagSelected={handleBatchRetagSelected}
+        undoCount={undoCount}
+        lastHistoryEntry={lastHistoryEntry}
+        lastActionSummary={lastActionSummary}
+        onUndo={handleUndo}
+        onBack={handleReviewBack}
+        onOpenAuditAtAsset={(assetId) => setAuditStageState({ open: true, initialAssetId: assetId })}
+        commitNotice={commitNotice}
+        errorMsg={errorMsg}
+        floatingDebugEnabled={floatingDebugEnabled}
+        onCopyDiagnostics={handleCopyInlineDiagnostics}
+        onExportDiagnostics={handleExportInlineDiagnostics}
+        remoteScopeSwitchOffer={remoteScopeSwitchOffer}
+        onFollowRemoteScope={() => {
+          if (remoteScopeSwitchOffer) {
+            applyRemoteSessionToLocal(remoteScopeSwitchOffer, cameraPresets, {
+              switchToHome: true,
+            });
           }
-          onBack={handleReviewBack}
-          rightSlot={
-            <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
-              {filteredReviewItems.length > 0 && (
-                <Pressable
-                  onPress={() => {
-                    if (multiSelectMode) {
-                      setMultiSelectMode(false);
-                      setSelectedReviewIds({});
-                    } else {
-                      setMultiSelectMode(true);
-                    }
-                  }}
-                  style={[styles.selectModeBtn, multiSelectMode && styles.selectModeBtnActive]}
-                >
-                  <Text
-                    style={[
-                      styles.selectModeText,
-                      multiSelectMode && { color: '#090D14' },
-                    ]}
-                  >
-                    {multiSelectMode ? '完成' : '多选'}
-                  </Text>
-                </Pressable>
-              )}
-              {undoCount > 0 && (
-                <Pressable
-                  onPress={handleUndo}
-                  accessibilityRole="button"
-                  accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
-                  style={[styles.slimIconBtn, styles.iconBtnUndoReady]}
-                >
-                  <Ionicons name="arrow-undo" size={16} color={AppTheme.accentWarm} />
-                </Pressable>
-              )}
-            </View>
-          }
-        />
-
-        <ResponsiveContainer style={styles.reviewTopMeta}>
-          <SegmentedControl
-            size="sm"
-            tone="warm"
-            value={reviewSourceMode}
-            onChange={(next) => {
-              setReviewSourceMode(next);
-              setSelectedReviewIds({});
-              setMultiSelectMode(false);
-            }}
-            options={[
-              {
-                value: 'annotated',
-                label: '全部已标',
-                count: annotatedTabCounts.all,
-                icon: 'checkmark-done-outline',
-              },
-              {
-                value: 'pending',
-                label: isNasMode ? '待同步' : '待提交',
-                count: pendingItems.length,
-                icon: isNasMode ? 'cloud-upload-outline' : 'layers-outline',
-              },
-            ]}
-          />
-          <View style={styles.reviewHeadlineRow}>
-            {isNasMode ? (
-              <Text style={styles.reviewFreedHeadline}>
-                {reviewSourceMode === 'annotated' ? '已标 ' : '待同步星标 '}
-                <Text style={{ color: AppTheme.accentWarm }}>
-                  {activeReviewDisplayEntries.length} 张
-                </Text>
-                <Text style={{ color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                  {reviewSourceMode === 'annotated'
-                    ? ' · 含☁️已上云与待同步'
-                    : ' · 不删除原文件'}
-                </Text>
-              </Text>
-            ) : (
-              <Text style={styles.reviewFreedHeadline}>
-                {reviewSourceMode === 'annotated' ? (
-                  <>
-                    已标注 <Text style={{ color: AppTheme.accentWarm }}>{activeReviewDisplayEntries.length} 张</Text>
-                  </>
-                ) : (
-                  <>
-                    预计清理 <Text style={{ color: AppTheme.accentWarm }}>{formatBytes(trashBytes)}</Text>
-                  </>
-                )}
-              </Text>
-            )}
-            {activeReviewDisplayEntries.length > 0 && !multiSelectMode ? (
-              <Pressable
-                onPress={() => {
-                  if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
-                  setAuditStageState({
-                    open: true,
-                    initialAssetId: activeReviewDisplayEntries[0].assetId,
-                  });
-                }}
-                hitSlop={6}
-                accessibilityRole="button"
-                accessibilityLabel={`逐张核对当前 ${activeReviewDisplayEntries.length} 张照片`}
-                style={({ pressed }) => [
-                  styles.auditStartBtn,
-                  pressed && { opacity: 0.8, transform: [{ scale: 0.97 }] },
-                ]}
-              >
-                <Ionicons name="play" size={12} color="#090D14" />
-                <Text style={styles.auditStartBtnText}>逐张核对</Text>
-              </Pressable>
-            ) : null}
-          </View>
-          <Text style={styles.reviewSubHint}>
-            {multiSelectMode
-              ? '点选缩略图批量撤回'
-              : '点击进连续核对舞台（左右划切图 · 双指放大 · 一键纠错）· 长按多选'}
-          </Text>
-        </ResponsiveContainer>
-
-        {/* Phoom 分段筛选 Tab */}
-        <ResponsiveContainer>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.reviewTabsRow}
-            style={styles.reviewTabsScroll}
-          >
-            {activeReviewTabs.map((tab) => {
-              const active = reviewTab === tab.id;
-              const count = reviewTabCounts[tab.id];
-              return (
-                <Pressable
-                  key={tab.id}
-                  onPress={() => {
-                    setReviewTab(tab.id);
-                    setSelectedReviewIds({});
-                  }}
-                  style={[styles.reviewTabPill, active && styles.reviewTabPillActive]}
-                >
-                  <Text style={[styles.reviewTabLabel, active && styles.reviewTabLabelActive]}>
-                    {tab.label}
-                  </Text>
-                  <Text style={[styles.reviewTabCount, active && styles.reviewTabCountActive]}>
-                    {count}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </ResponsiveContainer>
-
-        {(commitNotice ||
-          errorMsg ||
-          remoteScopeSwitchOffer ||
-          (isNasMode && postCommitStarBatchDone) ||
-          (isNasMode &&
-            reviewSourceMode === 'annotated' &&
-            reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
-            (reviewNasAnnotated.loading ||
-              reviewNasAnnotated.cancelled ||
-              reviewNasAnnotated.error))) && (
-          <ResponsiveContainer style={styles.reviewBannersInner}>
-            {remoteScopeSwitchOffer && (
-              <View style={[styles.cloudAutoJumpBanner, { marginHorizontal: 0, marginTop: 0 }]}>
-                <Ionicons name="swap-horizontal" size={15} color={AppTheme.accentWarm} />
-                <Text style={styles.cloudAutoJumpText} numberOfLines={2}>
-                  {`${remoteScopeSwitchOffer.deviceLabel} 已切换至${remoteScopeSwitchOffer.label}`}
-                </Text>
-                <Pressable
-                  onPress={() =>
-                    applyRemoteSessionToLocal(remoteScopeSwitchOffer, cameraPresets, {
-                      switchToHome: true,
-                    })
-                  }
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="跟随切换评审范围"
-                  style={styles.cloudAutoJumpUndoBtn}
-                >
-                  <Text style={styles.cloudAutoJumpUndoText}>跟随切换</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => setRemoteScopeSwitchOffer(null)}
-                  hitSlop={8}
-                  accessibilityLabel="忽略切换提示"
-                >
-                  <Ionicons name="close" size={14} color={AppTheme.textSecondary} />
-                </Pressable>
-              </View>
-            )}
-            {isNasMode &&
-              reviewSourceMode === 'annotated' &&
-              reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
-              (reviewNasAnnotated.loading ||
-                reviewNasAnnotated.cancelled ||
-                reviewNasAnnotated.error) && (
-                <View style={styles.reviewScanCard}>
-                  <View style={styles.reviewScanHeaderRow}>
-                    {reviewNasAnnotated.loading ? (
-                      <ActivityIndicator size="small" color={AppTheme.accent} />
-                    ) : (
-                      <Ionicons
-                        name={reviewNasAnnotated.error ? 'alert-circle' : 'pause-circle'}
-                        size={15}
-                        color={reviewNasAnnotated.error ? AppTheme.danger : AppTheme.accentWarm}
-                      />
-                    )}
-                    <Text style={styles.reviewScanText} numberOfLines={2}>
-                      {reviewNasAnnotated.mode === 'album_scan'
-                        ? reviewNasAnnotated.loading
-                          ? `正在扫描相册已标照片 · 已扫 ${reviewNasAnnotated.scanned}${reviewNasAnnotated.total ? ` / ${reviewNasAnnotated.total}` : ''}（找到 ${reviewNasAnnotated.assets.length} 张）`
-                          : reviewNasAnnotated.error
-                            ? `相册扫描失败：${reviewNasAnnotated.error}`
-                            : `已取消扫描（已扫 ${reviewNasAnnotated.scanned}${reviewNasAnnotated.total ? ` / ${reviewNasAnnotated.total}` : ''}）`
-                        : reviewNasAnnotated.loading
-                          ? '正在从群晖加载全部已标星照片…'
-                          : `加载云端已标照片失败：${reviewNasAnnotated.error}`}
-                    </Text>
-                    {reviewNasAnnotated.mode === 'album_scan' && reviewNasAnnotated.loading ? (
-                      <Pressable
-                        onPress={cancelNasAlbumAnnotatedScan}
-                        hitSlop={6}
-                        style={styles.reviewScanActionBtn}
-                      >
-                        <Text style={styles.reviewScanActionText}>取消</Text>
-                      </Pressable>
-                    ) : (
-                      <Pressable
-                        onPress={() =>
-                          reviewNasAnnotated.mode === 'album_scan'
-                            ? void startNasAlbumAnnotatedScan()
-                            : void loadNasReviewAnnotatedPage({ reset: true })
-                        }
-                        hitSlop={6}
-                        style={styles.reviewScanActionBtn}
-                      >
-                        <Text style={styles.reviewScanActionText}>
-                          {reviewNasAnnotated.mode === 'album_scan' ? '重新扫描' : '重试'}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-                  {reviewNasAnnotated.mode === 'album_scan' && reviewNasAnnotated.loading ? (
-                    <View style={styles.reviewScanTrack}>
-                      <View
-                        style={[
-                          styles.reviewScanFill,
-                          {
-                            width: `${
-                              reviewNasAnnotated.total && reviewNasAnnotated.total > 0
-                                ? Math.min(
-                                    100,
-                                    Math.round(
-                                      (reviewNasAnnotated.scanned / reviewNasAnnotated.total) * 100,
-                                    ),
-                                  )
-                                : 12
-                            }%`,
-                          },
-                        ]}
-                      />
-                    </View>
-                  ) : null}
-                </View>
-              )}
-            {commitNotice && (
-              <View style={styles.successBanner}>
-                <Ionicons name="checkmark-circle" size={15} color={AppTheme.success} />
-                <Text style={styles.successBannerText}>{commitNotice}</Text>
-              </View>
-            )}
-            {isNasMode && postCommitStarBatchDone && isStarOnlyGuardActive && (
-              <View style={styles.guardSafeBanner}>
-                <Ionicons name="shield-checkmark" size={16} color={AppTheme.success} />
-                <Text style={styles.guardSafeText}>
-                  已完成星标标记，等待下游归档流程处理
-                </Text>
-              </View>
-            )}
-            {isNasMode &&
-              postCommitStarBatchDone &&
-              shouldOfferPostCommitCleanup({
-                committedOneStarCount: postCommitOneStarAssets.length,
-                starOnlyGuard: isStarOnlyGuardActive,
-              }) && (
-                <Pressable
-                  onPress={() => openOneStarCleanup(postCommitOneStarAssets)}
-                  style={({ pressed }) => [
-                    styles.stageTwoEntryCard,
-                    pressed && { opacity: 0.82 },
-                  ]}
-                >
-                  <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
-                  <Text style={styles.stageTwoEntryText}>
-                    前往清理 1★ 淘汰照片（{postCommitOneStarAssets.length} 张）
-                  </Text>
-                  <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
-                </Pressable>
-              )}
-            {errorMsg && (
-              <View style={styles.dangerBanner}>
-                <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
-                <Text style={styles.dangerBannerText}>{errorMsg}</Text>
-                {!floatingDebugEnabled && (
-                  <>
-                    <Pressable
-                      onPress={handleCopyInlineDiagnostics}
-                      hitSlop={6}
-                      style={styles.dangerGhostBtn}
-                    >
-                      <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={handleExportInlineDiagnostics}
-                      hitSlop={6}
-                      style={styles.dangerRetryBtn}
-                    >
-                      <Text style={styles.dangerRetryBtnText}>导出日志</Text>
-                    </Pressable>
-                  </>
-                )}
-              </View>
-            )}
-          </ResponsiveContainer>
-        )}
-
-        <FlatList
-          key={`review-grid-${reviewColumns}-${reviewSourceMode}`}
-          data={activeReviewDisplayEntries}
-          keyExtractor={(it) => it.assetId}
-          numColumns={reviewColumns}
-          style={[
-            layout.isWide && {
-              maxWidth: layout.contentMaxWidth,
-              width: '100%',
-              alignSelf: 'center',
-            },
-          ]}
-          contentContainerStyle={styles.reviewGrid}
-          columnWrapperStyle={activeReviewDisplayEntries.length > 0 ? { gap: 3 } : undefined}
-          onEndReachedThreshold={0.45}
-          onEndReached={() => {
-            if (
-              isNasMode &&
-              reviewSourceMode === 'annotated' &&
-              reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
-              reviewNasAnnotated.mode === 'server_filter' &&
-              reviewNasAnnotated.hasMore &&
-              !reviewNasAnnotated.loading &&
-              !reviewNasAnnotated.loadingMore
-            ) {
-              void loadNasReviewAnnotatedPage({ reset: false });
-            }
-          }}
-          ListFooterComponent={
-            isNasMode &&
-            reviewSourceMode === 'annotated' &&
-            reviewNasAnnotated.scopeKey === reviewBaseScopeKey &&
-            reviewNasAnnotated.mode === 'server_filter' &&
-            (reviewNasAnnotated.hasMore || reviewNasAnnotated.loadingMore) ? (
-              <View style={styles.reviewFooterMoreWrap}>
-                <Pressable
-                  disabled={reviewNasAnnotated.loadingMore}
-                  onPress={() => void loadNasReviewAnnotatedPage({ reset: false })}
-                  style={({ pressed }) => [
-                    styles.reviewFooterMoreBtn,
-                    pressed && { opacity: 0.8 },
-                  ]}
-                >
-                  {reviewNasAnnotated.loadingMore ? (
-                    <ActivityIndicator size="small" color={AppTheme.accent} />
-                  ) : null}
-                  <Text style={styles.reviewFooterMoreText}>
-                    {reviewNasAnnotated.loadingMore
-                      ? '正在加载更多已标照片…'
-                      : `已载入 ${reviewNasAnnotated.assets.length}${
-                          activeNasStarCounts ? ` / ${activeNasStarCounts.totalRated}` : '+'
-                        } 张 · 点击加载更多`}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : undefined
-          }
-          ListEmptyComponent={
-            <View style={styles.emptyReviewBox}>
-              <Ionicons name="images-outline" size={38} color={AppTheme.textSecondary} />
-              <Text style={styles.emptyDesc}>
-                {reviewSourceMode === 'annotated'
-                  ? '当前分类下暂无已标注照片'
-                  : pendingItems.length === 0
-                    ? '当前没有待提交的删除、精选或星标记录'
-                    : '当前筛选分类下暂无记录'}
-              </Text>
-            </View>
-          }
-          renderItem={({ item }) => {
-            const isSelected = Boolean(selectedReviewIds[item.assetId]);
-            const durationText =
-              item.asset.mediaType === 'video' ? formatDurationSec(item.asset.durationSec) : '';
-            const badgeColor =
-              typeof item.starRating === 'number'
-                ? item.starRating === 1
-                  ? AppTheme.danger
-                  : item.starRating === 2
-                    ? '#EAB308'
-                    : item.starRating === 3
-                      ? AppTheme.success
-                      : item.starRating === 4
-                        ? AppTheme.accent
-                        : AppTheme.accentWarm
-                : item.decision === 'trash'
-                  ? AppTheme.danger
-                  : item.targetAlbumName
-                    ? AppTheme.accent
-                    : item.decision === 'keep'
-                      ? AppTheme.success
-                      : AppTheme.accentWarm;
-            const rawLabel =
-              typeof item.starRating === 'number'
-                ? formatNasStarLabel(item.starRating)
-                : item.decision === 'trash'
-                  ? '待删'
-                  : item.targetAlbumName || (item.decision === 'keep' ? '保留' : '精选');
-            const badgeLabel =
-              isNasMode && item.isCloudSynced
-                ? `☁️ ${rawLabel}`
-                : isNasMode && item.isPendingSync
-                  ? `待·${rawLabel}`
-                  : rawLabel;
-            const mappedAsset = mapAssetUri(item.asset);
-
-            return (
-              <Pressable
-                onPress={() => {
-                  if (multiSelectMode) {
-                    handleToggleSelectReview(item.assetId);
-                  } else {
-                    setAuditStageState({ open: true, initialAssetId: item.assetId });
-                  }
-                }}
-                onLongPress={() => {
-                  if (Platform.OS !== 'web') {
-                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                  }
-                  setMultiSelectMode(true);
-                  setSelectedReviewIds((prev) => ({ ...prev, [item.assetId]: true }));
-                }}
-                style={[
-                  styles.reviewCell,
-                  { width: reviewCellSize, height: reviewCellSize },
-                ]}
-              >
-                {mappedAsset.thumbUri || mappedAsset.uri ? (
-                  <Image
-                    source={{ uri: mappedAsset.thumbUri || mappedAsset.uri }}
-                    style={[styles.cellImg, isSelected && { opacity: 0.45 }]}
-                    contentFit="cover"
-                    cachePolicy={resolveImageViewCachePolicy(mappedAsset.thumbUri || mappedAsset.uri)}
-                  />
-                ) : (
-                  <View style={[styles.cellPlaceholder, isSelected && { opacity: 0.45 }]}>
-                    <Ionicons name="cloud-outline" size={22} color={AppTheme.textSecondary} />
-                    <Text style={styles.cellPlaceholderText} numberOfLines={2}>
-                      远端待同步
-                    </Text>
-                  </View>
-                )}
-                <View style={[styles.cellBadge, { backgroundColor: badgeColor }]}>
-                  <Text style={styles.cellBadgeText} numberOfLines={1}>
-                    {badgeLabel}
-                  </Text>
-                </View>
-
-                <View style={styles.cellBottomMeta} pointerEvents="none">
-                  {durationText ? (
-                    <Text style={styles.cellBottomText}>{durationText}</Text>
-                  ) : (
-                    <Text style={styles.cellBottomText}>
-                      {formatCompactSize(item.asset.fileSize, item.asset.fileSizeEstimated)}
-                    </Text>
-                  )}
-                </View>
-
-                {multiSelectMode && (
-                  <View
-                    style={[
-                      styles.selectCircle,
-                      isSelected && styles.selectCircleActive,
-                    ]}
-                  >
-                    {isSelected && <Ionicons name="checkmark" size={13} color="#090D14" />}
-                  </View>
-                )}
-              </Pressable>
-            );
-          }}
-        />
-
-        {(undoCount > 0 || pendingItems.length > 0 || remainingDeckCount > 0) && (
-          <View style={styles.reviewFooter}>
-            <ResponsiveContainer style={styles.reviewFooterInner}>
-            {multiSelectMode ? (
-              <View style={styles.batchBar}>
-                <Pressable
-                  onPress={() => {
-                    if (allFilteredSelected) {
-                      setSelectedReviewIds({});
-                    } else {
-                      const next: Record<string, boolean> = {};
-                      for (const it of filteredReviewItems) next[it.assetId] = true;
-                      setSelectedReviewIds(next);
-                    }
-                  }}
-                  style={styles.batchGhostBtn}
-                >
-                  <Text style={styles.batchGhostText}>
-                    {allFilteredSelected ? '取消全选' : '全选本类'}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={handleBatchRescue}
-                  disabled={selectedReviewList.length === 0}
-                  style={[
-                    styles.batchPrimaryBtn,
-                    selectedReviewList.length === 0 && { opacity: 0.35 },
-                  ]}
-                >
-                  <Ionicons name="arrow-undo" size={16} color="#090D14" />
-                  <Text style={styles.batchPrimaryText}>
-                    撤回所选 ({selectedReviewList.length})
-                  </Text>
-                </Pressable>
-              </View>
-            ) : (
-              <>
-                {lastHistoryEntry && (
-                  <Pressable
-                    onPress={handleUndo}
-                    accessibilityRole="button"
-                    accessibilityLabel={`撤销最近操作：${lastActionSummary}`}
-                    style={({ pressed }) => [styles.reviewUndoBanner, pressed && { opacity: 0.82 }]}
-                  >
-                    <View style={styles.undoBannerLeft}>
-                      <Ionicons name="arrow-undo-circle" size={18} color={AppTheme.accentWarm} />
-                      <Text style={styles.undoBannerSummary} numberOfLines={1} ellipsizeMode="tail">
-                        最近：{lastActionSummary}
-                      </Text>
-                    </View>
-                    <View style={styles.undoBannerCta}>
-                      <Text style={styles.undoBannerCtaText}>
-                        {undoCount > 1 ? `撤销 (${undoCount})` : '撤销'}
-                      </Text>
-                    </View>
-                  </Pressable>
-                )}
-                {pendingItems.length > 0 ? (
-                  <PrimaryButton
-                    label={
-                      submitting
-                        ? isNasMode
-                          ? '正在同步星标...'
-                          : '正在提交...'
-                        : isNasMode && nasCommitFailedCount > 0
-                          ? `一键重试失败（${pendingItems.length} 张 · 不删除原文件）`
-                          : isNasMode
-                            ? `同步提交星标（${pendingItems.length} 张 · 不删除原文件）`
-                            : `一次性确认提交 (${pendingItems.length} 张)`
-                    }
-                    onPress={() => void handleCommitBatch()}
-                    disabled={submitting}
-                  />
-                ) : (
-                  remainingDeckCount > 0 && (
-                    <View style={styles.batchBar}>
-                      <Pressable
-                        onPress={() => setViewMode('home')}
-                        style={styles.batchGhostBtn}
-                      >
-                        <Text style={styles.batchGhostText}>返回整理台</Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => setViewMode('deck')}
-                        style={styles.batchPrimaryBtn}
-                      >
-                        <Ionicons name="play" size={16} color="#090D14" />
-                        <Text style={styles.batchPrimaryText}>
-                          继续评审（剩余 {remainingDeckCount} 张）
-                        </Text>
-                      </Pressable>
-                    </View>
-                  )
-                )}
-              </>
-            )}
-            </ResponsiveContainer>
-          </View>
-        )}
-
-        <AssetPreviewModal
-          visible={previewState?.mode === 'review'}
+        }}
+        onDismissRemoteScope={() => setRemoteScopeSwitchOffer(null)}
+        reviewBaseScopeKey={reviewBaseScopeKey}
+        reviewNasAnnotated={reviewNasAnnotated}
+        activeNasStarCounts={activeNasStarCounts}
+        onCancelAlbumScan={cancelNasAlbumAnnotatedScan}
+        onRestartAlbumScan={() => void startNasAlbumAnnotatedScan()}
+        onReloadServerAnnotated={(reset) => void loadNasReviewAnnotatedPage({ reset })}
+        postCommitStarBatchDone={postCommitStarBatchDone}
+        postCommitOneStarAssets={postCommitOneStarAssets}
+        committedOneStarAssets={committedOneStarAssets}
+        onOpenOneStarCleanup={openOneStarCleanup}
+        mapAssetUri={mapAssetUri}
+        submitting={submitting}
+        nasCommitFailedCount={nasCommitFailedCount}
+        onCommitBatch={() => void handleCommitBatch()}
+        remainingDeckCount={remainingDeckCount}
+        onNavigateViewMode={(mode) => setViewMode(mode)}
+        modalsSlot={
+          <>
+            <AssetPreviewModal
+              visible={previewState?.mode === 'review'}
           asset={previewState?.mode === 'review' ? mapAssetUri(previewState.asset) : null}
           pendingItem={
             previewState?.mode === 'review'
@@ -14314,25 +13223,7 @@ export default function PhotoCullScreen() {
           onOpenInfo={handleOpenPhotoInfoFromPreview}
           onClose={() => setPreviewState(null)}
         />
-        <CullAuditStageModal
-          visible={auditStageState.open}
-          source={source}
-          filterLabel={
-            activeReviewTabs.find((t) => t.id === reviewTab)?.label ?? '已标注'
-          }
-          entries={activeReviewDisplayEntries}
-          initialAssetId={auditStageState.initialAssetId}
-          undoCount={undoCount}
-          mapAssetUri={mapAssetUri}
-          onRetag={handleRetagAsset}
-          onUndo={handleUndo}
-          onOpenInfo={handleOpenPhotoInfoFromPreview}
-          onJumpToDeck={(assetId) => {
-            dispatchDeck({ type: 'JUMP_TO_ASSET', assetId });
-            setViewMode('deck');
-          }}
-          onClose={() => setAuditStageState({ open: false, initialAssetId: null })}
-        />
+        {auditStageModalElement}
         {photoInfoOverlayElement}
         <NasLogoutConfirmModal
         visible={logoutModalOpen}
@@ -14346,1610 +13237,179 @@ export default function PhotoCullScreen() {
         }}
         onConfirm={() => void handleConfirmNasLogout()}
       />
-      {cleanupModalElement}
-      </View>
+            {cleanupModalElement}
+          </>
+        }
+      />
     );
   }
 
   // === 视图 1：Phoom Collections 整理台首页 ===
   const visibleSmartScopes = SCOPES.filter(
-    (sc) => sc.id !== 'all' && (sc.id !== 'nas_folder' || source === 'synology' || scopeCounts.nas_folder > 0),
+    (sc) =>
+      sc.id !== 'all' &&
+      (sc.id !== 'nas_folder' || source === 'synology' || scopeCounts.nas_folder > 0),
   );
+  const scannedQualityCount = Object.keys(effectiveQualityIndex).filter((id) =>
+    qualityCombinedAssets.some((a) => a.id === id),
+  ).length;
 
   return (
-    <View style={styles.rootDark}>
-      <Stack.Screen options={{ headerShown: false }} />
-      <ScreenHeader
-        title="相册整理"
-        onBack={() => router.back()}
-        rightSlot={
-          <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Pressable
-              onPress={() => router.push('/settings' as Href)}
-              accessibilityRole="button"
-              accessibilityLabel="打开全局设置"
-              style={styles.slimIconBtn}
-            >
-              <Ionicons name="settings-outline" size={16} color={AppTheme.textPrimary} />
-            </Pressable>
-            <Pressable
-              onPress={openNasModal}
-              accessibilityRole="button"
-              accessibilityLabel="连接群晖 NAS"
-              style={styles.slimIconBtn}
-            >
-              <Ionicons
-                name={fotoSid ? 'server' : 'server-outline'}
-                size={16}
-                color={fotoSid ? AppTheme.success : AppTheme.accentWarm}
-              />
-            </Pressable>
-            <Pressable
-              onPress={() =>
-                void refreshSource(undefined, {
-                  resetPoolBeforeFetch: true,
-                })
-              }
-              accessibilityRole="button"
-              accessibilityLabel="刷新相册"
-              style={styles.slimIconBtn}
-            >
-              {loading ? (
-                <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-              ) : (
-                <Ionicons name="refresh" size={16} color={AppTheme.accentWarm} />
-              )}
-            </Pressable>
-          </View>
+    <PhotoCullHomeView
+      layout={layout}
+      source={source}
+      isNasMode={isNasMode}
+      gestureMode={gestureMode}
+      sortOrder={sortOrder}
+      loading={loading}
+      loadingMore={loadingMore}
+      submitting={submitting}
+      hasMoreAssets={hasMoreAssets}
+      allAssetsCount={allAssets.length}
+      errorMsg={errorMsg}
+      commitNotice={commitNotice}
+      floatingDebugEnabled={floatingDebugEnabled}
+      nasCfg={nasCfg}
+      nasAccountDisplay={nasCfg.account || accountInput}
+      fotoSid={fotoSid}
+      hasTrustedDevice={hasTrustedDevice}
+      canQuickNasLogin={canQuickNasLogin}
+      authBusy={authBusy}
+      nasSessionConnectionLabel={nasSessionConnectionLabel}
+      nasSessionScopeLabel={nasSessionScopeLabel}
+      nasSpace={nasSpace}
+      nasBrowseMode={nasBrowseMode}
+      nasSelectedFolder={nasSelectedFolder}
+      nasSelectedAlbum={nasSelectedAlbum}
+      nasRatingFilter={nasRatingFilter}
+      recentNasScopes={recentNasScopes}
+      cameraPresets={cameraPresets}
+      activePreset={activePreset}
+      isStarOnlyGuardActive={isStarOnlyGuardActive}
+      timeAnchorConfig={timeAnchorConfig}
+      globalOneStarBadgeCount={globalOneStarBadgeCount}
+      committedOneStarAssets={committedOneStarAssets}
+      reviewStarOneCount={reviewTabCounts.star_1}
+      missingPresetInfo={missingPresetInfo}
+      localPerm={localPerm}
+      annotationBreakdown={annotationBreakdown}
+      activeNasStarCounts={activeNasStarCounts}
+      nasPrimaryDeckCount={nasPrimaryDeckCount}
+      scopeCounts={scopeCounts}
+      visibleSmartScopes={visibleSmartScopes}
+      monthSlices={monthSlices}
+      activeCapsules={activeCapsules}
+      pendingItems={pendingItems}
+      trashBytes={trashBytes}
+      maxImageCacheMb={storagePolicy.maxImageCacheMb}
+      quickCacheUsage={quickCacheUsage}
+      suspectCount={pendingSuspectAssetIds.size}
+      scannedQualityCount={scannedQualityCount}
+      resetConfirmOpen={resetConfirmOpen}
+      activePrimaryPoolCount={activePrimaryPool.length}
+      activePrimaryResumeIndex={activePrimaryResumeIndex}
+      activePrimaryScope={activePrimaryScope}
+      onSourceSwitch={handleSourceSwitch}
+      onOpenHandoffModal={(mode) => setHandoffModalState({ open: true, mode })}
+      onOpenNasLogin={openNasModal}
+      onQuickNasLogin={handleQuickNasLogin}
+      onOpenLogoutModal={openLogoutModal}
+      onRefreshCurrentSource={(resetScopeToRoot) =>
+        void refreshSource(resetScopeToRoot ? (isNasMode ? 'synology' : undefined) : undefined, {
+          resetPoolBeforeFetch: true,
+          ...(resetScopeToRoot ? { resetScopeToRoot: true } : {}),
+        })
+      }
+      onOpenGlobalOneStarCenter={() => {
+        if (!fotoSid || !nasCfg.host) {
+          openNasModal();
+          return;
         }
+        setGlobalOneStarOpen(true);
+      }}
+      onOpenDupCleanup={() => {
+        if (!fotoSid || !nasCfg.host) {
+          openNasModal();
+          return;
+        }
+        setDupCleanupOpen(true);
+      }}
+      onNasSpaceSwitch={handleNasSpaceSwitch}
+      onActivatePreset={handleActivatePreset}
+      onOpenScopeBrowser={(initialTab, pickForPresetOnly) => {
+        if (!fotoSid || !nasCfg.host) {
+          openNasModal();
+          return;
+        }
+        setScopeBrowserState({ open: true, initialTab, pickForPresetOnly });
+      }}
+      onNasRatingFilterChange={handleNasRatingFilterChange}
+      onSelectRecentNasScope={handleSelectRecentNasScope}
+      onOpenNewPresetModal={() =>
+        setPresetModalState({
+          open: true,
+          editing: null,
+          initialDraft: {
+            space: nasSpace,
+            folderPath:
+              nasBrowseMode === 'folder' && nasSelectedFolder
+                ? nasSelectedFolder.path
+                : '/camera-inbox',
+          },
+        })
+      }
+      onOpenEditPresetModal={(preset) => setPresetModalState({ open: true, editing: preset })}
+      onTogglePinPreset={handleTogglePinPreset}
+      onOpenOneStarCleanup={openOneStarCleanup}
+      onExpandLimitedLibrary={() => {
+        void openLimitedLibraryPicker().then(() => refreshSource('local'));
+      }}
+      onCopyDiagnostics={handleCopyInlineDiagnostics}
+      onExportDiagnostics={handleExportInlineDiagnostics}
+      onOpenScopeDeck={(nextScope, monthKey) => openScopeDeck(nextScope, monthKey ?? null)}
+      onOpenAnnotatedReviewTab={(tab) => {
+        setReviewSourceMode('annotated');
+        setReviewTab(tab);
+        setReviewReturnView('home');
+        setViewMode('review');
+      }}
+      onOpenPendingReview={() => {
+        setReviewSourceMode(pendingItems.length > 0 ? 'pending' : 'annotated');
+        setReviewTab('all');
+        setReviewReturnView('home');
+        setViewMode('review');
+      }}
+      onToggleSortOrder={handleToggleSortOrder}
+      onOpenProgressGrid={handleOpenProgressGridFromHome}
+      onOpenQualityEntry={
+        pendingSuspectAssetIds.size > 0 ? handleOpenSuspectTriage : handleOpenQualityScanSheet
+      }
+      onOpenQualityScanSheet={handleOpenQualityScanSheet}
+      onLoadMoreAssets={() => void handleLoadMoreAssets()}
+      onResetPress={handleResetPress}
+      onCancelResetConfirm={() => setResetConfirmOpen(false)}
+      onConfirmResetReviewed={performResetReviewed}
+      onStickySyncPress={() => {
+        if (isNasMode) {
+          void handleCommitBatch({ silentAlertOnSuccess: true });
+        } else {
+          setReviewSourceMode('pending');
+          setReviewTab('all');
+          setReviewReturnView('home');
+          setViewMode('review');
+        }
+      }}
+      modalsSlot={
+        <>
+          <NasConnectionLoginModal
+        auth={nasAuth}
+        accessoryIdPrefix="photo-cull-login"
+        title="连接群晖 Synology Photos"
+        hintText="凭据加密存放在本机系统钥匙串（与 NAS 下载器共享），连接后可在整理台随时切换共享/个人空间、文件夹与相册。"
+        submitLabel="连接群晖 NAS"
+        logoutLabel="退出相册会话"
+        accentTone="warm"
       />
-
-      <ScrollView
-        contentContainerStyle={[
-          styles.homeScroll,
-          { paddingBottom: Math.max(insets.bottom + 94, 112) },
-        ]}
-      >
-        <ResponsiveContainer
-          maxWidth={Math.min(layout.contentMaxWidth, 980)}
-          style={styles.homeScrollInner}
-        >
-        {/* 数据源切换条 */}
-        <View style={styles.sourceBar}>
-          {[
-            { id: 'local' as const, label: '本机相册' },
-            { id: 'synology' as const, label: 'NAS 相册' },
-            { id: 'demo' as const, label: '演示沙盒' },
-          ].map((opt) => (
-            <Pressable
-              key={opt.id}
-              onPress={() => handleSourceSwitch(opt.id)}
-              style={[styles.sourceBtn, source === opt.id && styles.sourceBtnActive]}
-            >
-              <Text style={[styles.sourceText, source === opt.id && styles.sourceTextActive]}>
-                {opt.label}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-
-        <View style={styles.handoffEntryRow}>
-          <Pressable
-            onPress={() => setHandoffModalState({ open: true, mode: 'send' })}
-            accessibilityRole="button"
-            accessibilityLabel="跨端扫码同步"
-            style={({ pressed }) => [styles.handoffEntryPill, pressed && { opacity: 0.8 }]}
-          >
-            <Ionicons name="qr-code-outline" size={14} color={AppTheme.accent} />
-            <Text style={styles.handoffEntryText}>跨端扫码同步</Text>
-            <Ionicons name="chevron-forward" size={13} color={AppTheme.textSecondary} />
-          </Pressable>
-          <Pressable
-            onPress={() => setHandoffModalState({ open: true, mode: 'receive' })}
-            accessibilityRole="button"
-            accessibilityLabel="扫码接续此设备"
-            style={({ pressed }) => [styles.handoffScanPill, pressed && { opacity: 0.8 }]}
-          >
-            <Ionicons name="scan-outline" size={14} color={AppTheme.accentWarm} />
-            <Text style={styles.handoffScanText}>扫码接续</Text>
-          </Pressable>
-        </View>
-
-        {source === 'synology' && (
-          <NasSessionStatusBar
-            connected={Boolean(fotoSid && nasCfg.host)}
-            account={nasCfg.account || accountInput}
-            connectionLabel={nasSessionConnectionLabel}
-            scopeOrStatusLabel={nasSessionScopeLabel}
-            deviceTrusted={hasTrustedDevice}
-            canQuickLogin={canQuickNasLogin}
-            busy={authBusy}
-            accentColor={AppTheme.accentWarm}
-            accentTextColor="#090D14"
-            onPressQuickLogin={handleQuickNasLogin}
-            onPressSettings={openNasModal}
-            onPressLogout={() => {
-              setLogoutClearDeviceTrust(true);
-              setLogoutModalOpen(true);
-            }}
-          />
-        )}
-
-        {source === 'synology' && (
-          <View style={styles.nasSpacePanel}>
-            {/* 全局 1★ 清理中心入口（跨个人与共享空间直查 rating=1，不受单预设护栏隐藏） */}
-            <Pressable
-              onPress={() => {
-                if (!fotoSid || !nasCfg.host) {
-                  openNasModal();
-                  return;
-                }
-                setGlobalOneStarOpen(true);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="打开全局 1★ 清理中心"
-              style={({ pressed }) => [
-                styles.stageTwoEntryCard,
-                pressed && { opacity: 0.82 },
-              ]}
-            >
-              <Ionicons name="trash-bin-outline" size={16} color={AppTheme.danger} />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.stageTwoEntryText}>
-                  全局 1★ 清理中心
-                  {globalOneStarBadgeCount !== null ? `（${globalOneStarBadgeCount} 组）` : ''}
-                </Text>
-                <Text style={styles.stageTwoEntrySub}>
-                  跨个人与共享空间 · 服务端直查 rating=1 · 展开副文件二次确认
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
-            </Pressable>
-
-            {/* 重复照片扫描与偏好去重入口（先扫目录差异与建议，按偏好标 1★，再走阶段二安全清理） */}
-            <Pressable
-              onPress={() => {
-                if (!fotoSid || !nasCfg.host) {
-                  openNasModal();
-                  return;
-                }
-                setDupCleanupOpen(true);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="打开重复照片扫描与去重建议"
-              style={({ pressed }) => [
-                styles.stageTwoEntryCard,
-                { borderColor: AppTheme.accentWarm },
-                pressed && { opacity: 0.82 },
-              ]}
-            >
-              <Ionicons name="copy-outline" size={16} color={AppTheme.accentWarm} />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.stageTwoEntryText, { color: AppTheme.accentWarm }]}>
-                  重复照片扫描与去重建议
-                </Text>
-                <Text style={styles.stageTwoEntrySub}>
-                  扫描跨目录重复 · 目录差异对比 · 按偏好标 1★ 再二次确认清理
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={15} color={AppTheme.accentWarm} />
-            </Pressable>
-
-            {/* 场景一：空间切换 × 时间线/目录树/个人相册 × 状态筛选 */}
-            <View style={styles.segRow}>
-              {[
-                { id: 'shared' as const, label: '共享空间' },
-                { id: 'personal' as const, label: '个人空间' },
-              ].map((sp) => {
-                const currentSp = activePreset ? activePreset.space : nasSpace;
-                const active = currentSp === sp.id;
-                return (
-                  <Pressable
-                    key={sp.id}
-                    onPress={() => handleNasSpaceSwitch(sp.id)}
-                    style={[styles.segBtn, active && styles.segActive]}
-                  >
-                    <Text style={[styles.segText, active && { color: '#090D14' }]}>
-                      {sp.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-              <Pressable
-                onPress={() =>
-                  void refreshSource('synology', {
-                    resetPoolBeforeFetch: true,
-                    resetScopeToRoot: true,
-                  })
-                }
-                disabled={loading}
-                hitSlop={6}
-                accessibilityRole="button"
-                accessibilityLabel="强制刷新当前 NAS 评审范围"
-                style={[styles.nasInlineRefreshBtn, loading && { opacity: 0.6 }]}
-              >
-                {loading ? (
-                  <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-                ) : (
-                  <Ionicons name="refresh" size={15} color={AppTheme.accentWarm} />
-                )}
-              </Pressable>
-            </View>
-
-            <View style={styles.segRow}>
-              <Pressable
-                onPress={() => handleActivatePreset(null)}
-                style={[
-                  styles.nasModePill,
-                  !activePreset && nasBrowseMode === 'timeline' && styles.nasModePillActive,
-                ]}
-              >
-                <Ionicons
-                  name="time-outline"
-                  size={14}
-                  color={
-                    !activePreset && nasBrowseMode === 'timeline'
-                      ? AppTheme.accentWarm
-                      : AppTheme.textSecondary
-                  }
-                />
-                <Text
-                  style={[
-                    styles.nasModePillText,
-                    !activePreset && nasBrowseMode === 'timeline' && { color: AppTheme.accentWarm },
-                  ]}
-                >
-                  全库时间线
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => {
-                  if (!fotoSid || !nasCfg.host) {
-                    openNasModal();
-                    return;
-                  }
-                  setScopeBrowserState({
-                    open: true,
-                    initialTab: 'folder',
-                    pickForPresetOnly: false,
-                  });
-                }}
-                style={[
-                  styles.nasModePill,
-                  !activePreset && nasBrowseMode === 'folder' && styles.nasModePillActive,
-                ]}
-              >
-                <Ionicons
-                  name="folder-open-outline"
-                  size={14}
-                  color={
-                    !activePreset && nasBrowseMode === 'folder'
-                      ? AppTheme.accentWarm
-                      : AppTheme.textSecondary
-                  }
-                />
-                <Text
-                  style={[
-                    styles.nasModePillText,
-                    !activePreset && nasBrowseMode === 'folder' && { color: AppTheme.accentWarm },
-                  ]}
-                  numberOfLines={1}
-                >
-                  {!activePreset && nasBrowseMode === 'folder' && nasSelectedFolder
-                    ? nasSelectedFolder.path
-                    : '目录树'}
-                </Text>
-              </Pressable>
-
-              {((activePreset ? activePreset.space : nasSpace) === 'personal') && (
-                <Pressable
-                  onPress={() => {
-                    if (!fotoSid || !nasCfg.host) {
-                      openNasModal();
-                      return;
-                    }
-                    setScopeBrowserState({
-                      open: true,
-                      initialTab: 'album',
-                      pickForPresetOnly: false,
-                    });
-                  }}
-                  style={[
-                    styles.nasModePill,
-                    !activePreset && nasBrowseMode === 'album' && styles.nasModePillActive,
-                  ]}
-                >
-                  <Ionicons
-                    name="albums-outline"
-                    size={14}
-                    color={
-                      !activePreset && nasBrowseMode === 'album'
-                        ? AppTheme.accentWarm
-                        : AppTheme.textSecondary
-                    }
-                  />
-                  <Text
-                    style={[
-                      styles.nasModePillText,
-                      !activePreset && nasBrowseMode === 'album' && { color: AppTheme.accentWarm },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {!activePreset && nasBrowseMode === 'album' && nasSelectedAlbum
-                      ? nasSelectedAlbum.name
-                      : '相册'}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-
-            {/* 状态筛选器（服务端 rating 唯一进度事实源） */}
-            <View style={styles.segRow}>
-              {(
-                [
-                  { id: 'unrated', label: '0★ 未标星' },
-                  { id: 'all', label: '全部' },
-                  { id: 'one_star', label: '1★ 待清理' },
-                ] as const
-              ).map((flt) => {
-                const active = nasRatingFilter === flt.id;
-                return (
-                  <Pressable
-                    key={flt.id}
-                    onPress={() => handleNasRatingFilterChange(flt.id)}
-                    style={[styles.nasFilterChip, active && styles.nasFilterChipActive]}
-                  >
-                    <Text
-                      style={[
-                        styles.nasFilterChipText,
-                        active && { color: AppTheme.accentWarm, fontWeight: '800' },
-                      ]}
-                    >
-                      {flt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* 最近审过的目录 / 相册横向快切胶囊 */}
-            {recentNasScopes.length > 0 && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.recentScopesRow}
-                style={styles.recentScopesScroll}
-              >
-                <Text style={styles.recentScopesLabel}>最近：</Text>
-                {recentNasScopes.map((entry) => {
-                  const isCurrent =
-                    !activePreset &&
-                    ((entry.browseMode === 'album' &&
-                      nasBrowseMode === 'album' &&
-                      nasSelectedAlbum?.id === entry.album?.id) ||
-                      (entry.browseMode === 'folder' &&
-                        nasBrowseMode === 'folder' &&
-                        nasSpace === entry.space &&
-                        nasSelectedFolder?.path === entry.folder?.path));
-                  return (
-                    <Pressable
-                      key={entry.key}
-                      onPress={() => handleSelectRecentNasScope(entry)}
-                      style={({ pressed }) => [
-                        styles.recentScopeChip,
-                        isCurrent && styles.recentScopeChipActive,
-                        pressed && { opacity: 0.78 },
-                      ]}
-                    >
-                      <Ionicons
-                        name={entry.browseMode === 'album' ? 'albums-outline' : 'folder-outline'}
-                        size={12}
-                        color={isCurrent ? AppTheme.accentWarm : AppTheme.textSecondary}
-                      />
-                      <Text
-                        style={[
-                          styles.recentScopeChipText,
-                          isCurrent && { color: AppTheme.accentWarm, fontWeight: '800' },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {entry.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            )}
-
-            {/* 场景二：相机评审预设列表（新建 / 编辑 / 置顶 / 一键直达沉浸滑卡） */}
-            <View style={styles.presetSectionHeader}>
-              <Text style={styles.presetSectionTitle}>相机评审预设</Text>
-              <Pressable
-                onPress={() =>
-                  setPresetModalState({
-                    open: true,
-                    editing: null,
-                    initialDraft: {
-                      space: nasSpace,
-                      folderPath:
-                        nasBrowseMode === 'folder' && nasSelectedFolder
-                          ? nasSelectedFolder.path
-                          : '/camera-inbox',
-                    },
-                  })
-                }
-                hitSlop={6}
-                style={styles.presetAddBtn}
-              >
-                <Ionicons name="add" size={14} color={AppTheme.accentWarm} />
-                <Text style={styles.presetAddBtnText}>新建预设</Text>
-              </Pressable>
-            </View>
-
-            {cameraPresets.length === 0 ? (
-              <Pressable
-                onPress={() =>
-                  setPresetModalState({
-                    open: true,
-                    editing: null,
-                    initialDraft: { space: nasSpace, folderPath: '/camera-inbox' },
-                  })
-                }
-                style={styles.presetEmptyCard}
-              >
-                <Ionicons name="camera-outline" size={18} color={AppTheme.accentWarm} />
-                <Text style={styles.presetEmptyText}>
-                  配置常用相机导入收件箱（如 /camera-inbox），一键开启 RAW+JPG 成组仅标星快筛
-                </Text>
-              </Pressable>
-            ) : (
-              <View style={styles.groupedCard}>
-                {cameraPresets.map((preset, idx) => {
-                  const active = activePreset?.id === preset.id;
-                  return (
-                    <React.Fragment key={preset.id}>
-                      {idx > 0 && <View style={styles.rowDivider} />}
-                      <View style={[styles.presetRow, active && styles.presetRowActive]}>
-                        <Pressable
-                          onPress={() => handleActivatePreset(preset)}
-                          style={styles.presetRowMain}
-                        >
-                          <View
-                            style={[
-                              styles.rowIconBox,
-                              {
-                                borderColor: active
-                                  ? AppTheme.accentWarm
-                                  : 'rgba(255,179,71,0.3)',
-                              },
-                            ]}
-                          >
-                            <Ionicons
-                              name={preset.pinned ? 'pin' : 'camera-outline'}
-                              size={16}
-                              color={AppTheme.accentWarm}
-                            />
-                          </View>
-                          <View style={styles.rowTextCol}>
-                            <Text style={styles.rowTitle} numberOfLines={1}>
-                              {preset.name}
-                            </Text>
-                            <Text style={styles.rowDesc} numberOfLines={1}>
-                              {preset.space === 'shared' ? '共享' : '个人'} · {preset.folderPath}
-                              {preset.enableStemGrouping ? ' · 成组' : ''}
-                              {preset.starOnlyGuard ? ' · 仅标星保护' : ''}
-                              {preset.timeAnchorId
-                                ? (() => {
-                                    const bound = timeAnchorConfig.anchors.find(
-                                      (a) => a.id === preset.timeAnchorId,
-                                    );
-                                    return bound ? ` · ${bound.emoji}${bound.label}` : '';
-                                  })()
-                                : ''}
-                            </Text>
-                          </View>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => handleTogglePinPreset(preset.id)}
-                          hitSlop={6}
-                          accessibilityRole="button"
-                          accessibilityLabel={preset.pinned ? '取消置顶' : '置顶预设'}
-                          style={styles.presetActionIcon}
-                        >
-                          <Ionicons
-                            name={preset.pinned ? 'star' : 'star-outline'}
-                            size={15}
-                            color={preset.pinned ? AppTheme.accentWarm : AppTheme.textSecondary}
-                          />
-                        </Pressable>
-                        <Pressable
-                          onPress={() => setPresetModalState({ open: true, editing: preset })}
-                          hitSlop={6}
-                          accessibilityRole="button"
-                          accessibilityLabel={`编辑预设 ${preset.name}`}
-                          style={styles.presetActionIcon}
-                        >
-                          <Ionicons
-                            name="options-outline"
-                            size={16}
-                            color={AppTheme.textSecondary}
-                          />
-                        </Pressable>
-                      </View>
-                    </React.Fragment>
-                  );
-                })}
-              </View>
-            )}
-
-            {activePreset?.starOnlyGuard && (
-              <View style={styles.guardSafeBanner}>
-                <Ionicons name="shield-checkmark-outline" size={15} color={AppTheme.success} />
-                <Text style={styles.guardSafeText}>
-                  相机预设 · 仅标星安全模式（不会直接删除原文件）
-                </Text>
-              </View>
-            )}
-
-            {nasRatingFilter === 'one_star' && !isStarOnlyGuardActive && (
-              committedOneStarAssets.length > 0 ? (
-                <Pressable
-                  onPress={() => openOneStarCleanup(committedOneStarAssets)}
-                  style={({ pressed }) => [
-                    styles.stageTwoEntryCard,
-                    pressed && { opacity: 0.82 },
-                  ]}
-                >
-                  <Ionicons name="trash-outline" size={16} color={AppTheme.danger} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.stageTwoEntryText}>
-                      前往清理 1★ 淘汰照片（{committedOneStarAssets.length} 张）
-                    </Text>
-                    <Text style={styles.stageTwoEntrySub}>
-                      展开成组 RAW/JPG/XML 文件清单并经二次确认后清理
-                    </Text>
-                  </View>
-                  <Ionicons name="chevron-forward" size={15} color={AppTheme.danger} />
-                </Pressable>
-              ) : (
-                reviewTabCounts.star_1 > 0 && (
-                  <View style={styles.warnNoticeBox}>
-                    <Ionicons name="information-circle-outline" size={16} color={AppTheme.accentWarm} />
-                    <Text style={styles.noticeText}>
-                      当前有 {reviewTabCounts.star_1} 张 1★ 草稿尚未写回群晖，请先进入待同步星标提交后再执行清理。
-                    </Text>
-                  </View>
-                )
-              )
-            )}
-
-            {missingPresetInfo && (
-              <View style={styles.missingFolderCard}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Ionicons name="alert-circle-outline" size={16} color={AppTheme.accentWarm} />
-                  <Text style={styles.missingFolderTitle}>{missingPresetInfo.message}</Text>
-                </View>
-                <View style={{ flexDirection: 'row', gap: 8 }}>
-                  <Pressable
-                    onPress={() =>
-                      setPresetModalState({
-                        open: true,
-                        editing: missingPresetInfo.preset,
-                      })
-                    }
-                    style={styles.inlineActionBtn}
-                  >
-                    <Text style={styles.inlineActionBtnText}>编辑预设路径</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => {
-                      if (!fotoSid || !nasCfg.host) {
-                        openNasModal();
-                        return;
-                      }
-                      setScopeBrowserState({
-                        open: true,
-                        initialTab: 'folder',
-                        pickForPresetOnly: false,
-                      });
-                    }}
-                    style={styles.inlineActionBtn}
-                  >
-                    <Text style={styles.inlineActionBtnText}>浏览目录树重选</Text>
-                  </Pressable>
-                </View>
-              </View>
-            )}
-          </View>
-        )}
-
-        {source === 'local' && localPerm === 'limited' && (
-          <Pressable
-            onPress={() => {
-              void openLimitedLibraryPicker().then(() => refreshSource('local'));
-            }}
-            style={styles.warnNoticeBox}
-          >
-            <Ionicons name="images-outline" size={16} color={AppTheme.accentWarm} />
-            <Text style={styles.noticeText}>当前为受限照片权限，点此扩展允许访问的照片范围</Text>
-          </Pressable>
-        )}
-
-        {commitNotice && (
-          <View style={styles.successBanner}>
-            <Ionicons name="checkmark-circle" size={15} color={AppTheme.success} />
-            <Text style={styles.successBannerText}>{commitNotice}</Text>
-          </View>
-        )}
-
-        {errorMsg && (
-          <View style={styles.dangerBanner}>
-            <Ionicons name="alert-circle" size={15} color={AppTheme.danger} />
-            <Text style={styles.dangerBannerText}>{errorMsg}</Text>
-            {!floatingDebugEnabled && (
-              <>
-                <Pressable
-                  onPress={handleCopyInlineDiagnostics}
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="复制运行诊断报告"
-                  style={({ pressed }) => [
-                    styles.dangerGhostBtn,
-                    pressed && { opacity: 0.75 },
-                  ]}
-                >
-                  <Text style={styles.dangerGhostBtnText}>复制诊断</Text>
-                </Pressable>
-                <Pressable
-                  onPress={handleExportInlineDiagnostics}
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="导出运行诊断日志"
-                  style={({ pressed }) => [
-                    styles.dangerGhostBtn,
-                    pressed && { opacity: 0.75 },
-                  ]}
-                >
-                  <Text style={styles.dangerGhostBtnText}>导出日志</Text>
-                </Pressable>
-              </>
-            )}
-            <Pressable
-              onPress={() =>
-                void refreshSource(undefined, {
-                  resetPoolBeforeFetch: true,
-                  resetScopeToRoot: true,
-                })
-              }
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="重试加载当前评审范围"
-              style={({ pressed }) => [
-                styles.dangerRetryBtn,
-                pressed && { opacity: 0.75 },
-              ]}
-            >
-              <Text style={styles.dangerRetryBtnText}>重试</Text>
-            </Pressable>
-          </View>
-        )}
-
-        {/* 主角优先卡：未整理 (Unsorted) / 未标星待审 + 待结算入口 */}
-        <View style={styles.heroCard}>
-          <Pressable
-            onPress={() => openScopeDeck(isNasMode ? 'nas_folder' : 'all')}
-            style={({ pressed }) => [styles.heroRow, pressed && { opacity: 0.8 }]}
-          >
-            <View style={styles.heroIconBox}>
-              <Ionicons
-                name={isNasMode ? 'star-half' : 'sparkles'}
-                size={22}
-                color={AppTheme.accentWarm}
-              />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.heroTitle}>
-                {isNasMode
-                  ? nasRatingFilter === 'one_star'
-                    ? '1★ 待清理条目'
-                    : nasRatingFilter === 'all'
-                      ? '全部照片与成组媒体'
-                      : '未标星待审 (0★)'
-                  : '未整理 (Unsorted)'}
-              </Text>
-              <Text style={styles.heroSubtitle}>
-                {loading
-                  ? isNasMode
-                    ? '正在从群晖加载当前评审范围…'
-                    : '正在加载媒体库…'
-                  : annotationBreakdown.labels.scopeScaleText}
-              </Text>
-              {!loading && annotationBreakdown.labels.multiFileNoteText && (
-                <Text style={styles.heroMultiFileNote} numberOfLines={1}>
-                  {annotationBreakdown.labels.multiFileNoteText}
-                </Text>
-              )}
-            </View>
-            {loading ? (
-              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-            ) : (
-              <View style={styles.heroCountCol}>
-                <Text style={styles.heroCount}>
-                  {isNasMode ? nasPrimaryDeckCount : scopeCounts.all}
-                </Text>
-                <Text style={styles.heroCountCaption}>待审张数</Text>
-              </View>
-            )}
-            <Ionicons name="chevron-forward" size={18} color={AppTheme.textSecondary} />
-          </Pressable>
-
-          {!loading && annotationBreakdown.loadedPhotoCount > 0 && (
-            <>
-              <View style={styles.heroDivider} />
-              <View style={styles.heroBreakdownSection}>
-                <View style={styles.heroBreakdownHeader}>
-                  <Text style={styles.heroBreakdownLeft} numberOfLines={1}>
-                    已标注 {annotationBreakdown.loadedAnnotatedCount} 张
-                    {isNasMode &&
-                      (annotationBreakdown.syncedOrPersistedAnnotatedCount > 0 ||
-                        annotationBreakdown.pendingDraftCount > 0) && (
-                        <Text style={styles.heroBreakdownCloudMeta}>
-                          {`（☁️ 已上云 ${annotationBreakdown.syncedOrPersistedAnnotatedCount} · 待上云 ${annotationBreakdown.pendingDraftCount}）`}
-                        </Text>
-                      )}
-                  </Text>
-                  <Text style={styles.heroBreakdownRight} numberOfLines={1}>
-                    待标注 {annotationBreakdown.loadedUnannotatedCount}
-                    {hasMoreAssets ? '+' : ''} 张
-                  </Text>
-                </View>
-
-                <View style={styles.heroProgressTrack}>
-                  <View
-                    style={[
-                      styles.heroProgressFill,
-                      {
-                        width: `${Math.min(
-                          100,
-                          Math.max(0, Math.round(annotationBreakdown.loadedAnnotationRatio * 100)),
-                        )}%`,
-                      },
-                    ]}
-                  />
-                </View>
-
-                {(annotationBreakdown.loadedAnnotatedCount > 0 ||
-                  (isNasMode && (activeNasStarCounts?.totalRated ?? 0) > 0)) && (
-                  <View style={styles.heroChipRow}>
-                    {(isNasMode
-                      ? (() => {
-                          const s5 = activeNasStarCounts?.star5 ?? annotationBreakdown.nasStars.star5;
-                          const s4 = activeNasStarCounts?.star4 ?? annotationBreakdown.nasStars.star4;
-                          const s3 = activeNasStarCounts?.star3 ?? annotationBreakdown.nasStars.star3;
-                          const s2 = activeNasStarCounts?.star2 ?? annotationBreakdown.nasStars.star2;
-                          const s1 = activeNasStarCounts?.star1 ?? annotationBreakdown.nasStars.star1;
-                          return [
-                            {
-                              key: 'star5',
-                              reviewTab: 'star_5' as ReviewFilterId,
-                              label: `★5 精选 ${s5}`,
-                              count: s5,
-                              color: AppTheme.accentWarm,
-                              bg: 'rgba(255,179,71,0.14)',
-                              border: 'rgba(255,179,71,0.42)',
-                            },
-                            {
-                              key: 'star4',
-                              reviewTab: 'star_4' as ReviewFilterId,
-                              label: `★4 优选 ${s4}`,
-                              count: s4,
-                              color: AppTheme.accent,
-                              bg: 'rgba(77,163,255,0.14)',
-                              border: 'rgba(77,163,255,0.42)',
-                            },
-                            {
-                              key: 'star3',
-                              reviewTab: 'star_3' as ReviewFilterId,
-                              label: `★3 入库 ${s3}`,
-                              count: s3,
-                              color: AppTheme.success,
-                              bg: 'rgba(74,222,128,0.14)',
-                              border: 'rgba(74,222,128,0.42)',
-                            },
-                            {
-                              key: 'star2',
-                              reviewTab: 'star_2' as ReviewFilterId,
-                              label: `★2 待定 ${s2}`,
-                              count: s2,
-                              color: '#EAB308',
-                              bg: 'rgba(234,179,8,0.14)',
-                              border: 'rgba(234,179,8,0.42)',
-                            },
-                            {
-                              key: 'star1',
-                              reviewTab: 'star_1' as ReviewFilterId,
-                              label: `1★ 淘汰 ${s1}`,
-                              count: s1,
-                              color: AppTheme.danger,
-                              bg: 'rgba(255,107,107,0.14)',
-                              border: 'rgba(255,107,107,0.42)',
-                            },
-                          ];
-                        })()
-                      : [
-                          {
-                            key: 'keep',
-                            reviewTab: 'keep' as ReviewFilterId,
-                            label: `保留 ${annotationBreakdown.localDecisions.keep}`,
-                            count: annotationBreakdown.localDecisions.keep,
-                            color: AppTheme.success,
-                            bg: 'rgba(74,222,128,0.14)',
-                            border: 'rgba(74,222,128,0.42)',
-                          },
-                          {
-                            key: 'favorite',
-                            reviewTab: 'favorite' as ReviewFilterId,
-                            label: `精选 ${annotationBreakdown.localDecisions.favorite}`,
-                            count: annotationBreakdown.localDecisions.favorite,
-                            color: AppTheme.accentWarm,
-                            bg: 'rgba(255,179,71,0.14)',
-                            border: 'rgba(255,179,71,0.42)',
-                          },
-                          {
-                            key: 'trash',
-                            reviewTab: 'trash' as ReviewFilterId,
-                            label: `待删 ${annotationBreakdown.localDecisions.trash}`,
-                            count: annotationBreakdown.localDecisions.trash,
-                            color: AppTheme.danger,
-                            bg: 'rgba(255,107,107,0.14)',
-                            border: 'rgba(255,107,107,0.42)',
-                          },
-                        ]
-                    )
-                      .filter((chip) => chip.count > 0)
-                      .map((chip) => (
-                        <Pressable
-                          key={chip.key}
-                          onPress={() => {
-                            if (Platform.OS !== 'web') {
-                              void Haptics.selectionAsync().catch(() => {});
-                            }
-                            setReviewSourceMode('annotated');
-                            setReviewTab(chip.reviewTab);
-                            setReviewReturnView('home');
-                            setViewMode('review');
-                          }}
-                          hitSlop={5}
-                          accessibilityRole="button"
-                          accessibilityLabel={`查看并核对 ${chip.label}`}
-                          style={({ pressed }) => [
-                            styles.heroStatChip,
-                            { backgroundColor: chip.bg, borderColor: chip.border },
-                            pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
-                          ]}
-                        >
-                          <Text style={[styles.heroStatChipText, { color: chip.color }]}>
-                            {chip.label}
-                          </Text>
-                          <Ionicons name="chevron-forward" size={11} color={chip.color} />
-                        </Pressable>
-                      ))}
-                  </View>
-                )}
-              </View>
-            </>
-          )}
-
-          <View style={styles.heroDivider} />
-
-          <View style={styles.heroBottomRow}>
-            <Pressable
-              onPress={() => {
-                setReviewReturnView('home');
-                setViewMode('review');
-              }}
-              style={styles.heroPendingPill}
-            >
-              <Ionicons
-                name={isNasMode ? 'star-outline' : 'trash-outline'}
-                size={15}
-                color={pendingItems.length > 0 ? AppTheme.accentWarm : AppTheme.textSecondary}
-              />
-              <Text style={styles.heroPendingText}>
-                {isNasMode
-                  ? `待同步星标 ${pendingItems.length} 张`
-                  : `待结算 ${pendingItems.length} 张 · ${formatBytes(trashBytes)}`}
-              </Text>
-              <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
-            </Pressable>
-
-            <View style={styles.sortToggle}>
-              {(
-                [
-                  { id: 'newest', label: '最新' },
-                  { id: 'oldest', label: '最早' },
-                ] as const
-              ).map((opt) => (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => handleToggleSortOrder(opt.id)}
-                  style={[styles.sortChip, sortOrder === opt.id && styles.sortChipActive]}
-                >
-                  <Text
-                    style={[
-                      styles.sortChipText,
-                      sortOrder === opt.id && { color: AppTheme.accentWarm },
-                    ]}
-                  >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-
-          <View style={styles.heroDivider} />
-          <Pressable
-            onPress={handleOpenProgressGridFromHome}
-            accessibilityRole="button"
-            accessibilityLabel="全屏缩略图进度定位"
-            style={({ pressed }) => [styles.heroGridLocateRow, pressed && { opacity: 0.78 }]}
-          >
-            <Ionicons name="grid-outline" size={15} color={AppTheme.accentWarm} />
-            <Text style={styles.heroGridLocateText}>全屏缩略图进度定位</Text>
-            <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
-          </Pressable>
-        </View>
-
-        {(() => {
-          const limitBytes = storagePolicy.maxImageCacheMb * 1024 * 1024;
-          const usageRatio = limitBytes > 0 ? quickCacheUsage.totalBytes / limitBytes : 0;
-          const anomalyCount =
-            quickCacheUsage.duplicateImgCount + quickCacheUsage.orphanTmpCount;
-          const showWarn = usageRatio > 0.85 || anomalyCount > 0;
-          return (
-            <Pressable
-              onPress={() => router.push('/tools/storage-center' as Href)}
-              accessibilityRole="button"
-              accessibilityLabel="打开本地存储治理"
-              style={({ pressed }) => [
-                styles.storageQuotaStrip,
-                showWarn && styles.storageQuotaStripWarn,
-                pressed && { opacity: 0.8 },
-              ]}
-            >
-              <Ionicons
-                name={showWarn ? 'warning-outline' : 'layers-outline'}
-                size={15}
-                color={showWarn ? AppTheme.accentWarm : AppTheme.success}
-              />
-              <Text style={styles.storageQuotaText} numberOfLines={1}>
-                本地图片缓存 {formatBytesHuman(quickCacheUsage.totalBytes)} /{' '}
-                {storagePolicy.maxImageCacheMb} MB
-              </Text>
-              {showWarn && (
-                <View style={styles.storageQuotaWarnBadge}>
-                  <Text style={styles.storageQuotaWarnBadgeText}>
-                    {anomalyCount > 0
-                      ? `${anomalyCount} 项异常`
-                      : `${Math.round(usageRatio * 100)}%`}
-                  </Text>
-                </View>
-              )}
-              <View style={styles.storageQuotaCta}>
-                <Text style={styles.storageQuotaCtaText}>存储治理</Text>
-                <Ionicons name="chevron-forward" size={13} color={AppTheme.accentWarm} />
-              </View>
-            </Pressable>
-          );
-        })()}
-
-        {hasMoreAssets && (
-          <Pressable
-            onPress={() => void handleLoadMoreAssets()}
-            disabled={loadingMore}
-            style={({ pressed }) => [styles.loadMoreCard, pressed && { opacity: 0.78 }]}
-          >
-            {loadingMore ? (
-              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-            ) : (
-              <Ionicons name="cloud-download-outline" size={16} color={AppTheme.accentWarm} />
-            )}
-            <Text style={styles.loadMoreText}>
-              {loadingMore
-                ? '正在加载下一批媒体...'
-                : `加载更多媒体（已载入 ${allAssets.length} 张照片，滑卡末尾亦自动续载）`}
-            </Text>
-          </Pressable>
-        )}
-
-        {/* 智能分类 grouped list（Phoom Collections 样式） */}
-        <Text style={styles.groupHeader}>智能分类</Text>
-        <View style={styles.groupedCard}>
-          {visibleSmartScopes.map((sc, idx) => {
-            const count = scopeCounts[sc.id];
-            return (
-              <React.Fragment key={sc.id}>
-                {idx > 0 && <View style={styles.rowDivider} />}
-                <Pressable
-                  onPress={() => openScopeDeck(sc.id)}
-                  style={({ pressed }) => [styles.listRow, pressed && styles.listRowPressed]}
-                >
-                  <View style={[styles.rowIconBox, { borderColor: `${sc.tint}44` }]}>
-                    <Ionicons
-                      name={sc.icon as React.ComponentProps<typeof Ionicons>['name']}
-                      size={17}
-                      color={sc.tint}
-                    />
-                  </View>
-                  <View style={styles.rowTextCol}>
-                    <Text style={styles.rowTitle}>{sc.title}</Text>
-                    <Text style={styles.rowDesc}>{sc.desc}</Text>
-                  </View>
-                  <Text style={[styles.rowCount, count === 0 && { opacity: 0.45 }]}>{count}</Text>
-                  <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
-                </Pressable>
-              </React.Fragment>
-            );
-          })}
-        </View>
-
-        {/* 按月份整理切片 */}
-        {monthSlices.length > 0 && (
-          <>
-            <Text style={styles.groupHeader}>按月份整理</Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.monthRow}
-            >
-              {monthSlices.map((ms) => (
-                <Pressable
-                  key={ms.key}
-                  onPress={() => openScopeDeck('all', ms.key)}
-                  style={({ pressed }) => [styles.monthCard, pressed && { opacity: 0.78 }]}
-                >
-                  <Text style={styles.monthLabel}>{ms.label}</Text>
-                  <Text style={styles.monthCount}>
-                    待筛 {ms.unreviewed} / {ms.total}
-                  </Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-          </>
-        )}
-
-        {/* NAS 改为单行紧凑手势提示条减少纵向占用；本机/演示保留快捷相册 Monogram 列表 */}
-        {isNasMode ? (
-          <View style={styles.nasCompactRuleStrip}>
-            <Ionicons name="hand-left-outline" size={14} color={AppTheme.accentWarm} />
-            <Text style={styles.nasCompactRuleText}>
-              手势：左 1★淘汰 · 右 3★入库 · 上 5★精选 · 底栏 4★优选 · 下跳过
-            </Text>
-          </View>
-        ) : (
-          <>
-            <Text style={styles.groupHeader}>常用相册胶囊</Text>
-            <View style={styles.groupedCard}>
-              {activeCapsules.map((cap, idx) => (
-                <React.Fragment key={cap.id}>
-                  {idx > 0 && <View style={styles.rowDivider} />}
-                  <Pressable
-                    onPress={() => openScopeDeck('all')}
-                    style={({ pressed }) => [styles.listRow, pressed && styles.listRowPressed]}
-                  >
-                    <View style={[styles.monogramCircle, { borderColor: `${cap.accentColor}88` }]}>
-                      <Text style={[styles.monogramCircleText, { color: cap.accentColor }]}>
-                        {getCapsuleMonogram(cap.label)}
-                      </Text>
-                    </View>
-                    <View style={styles.rowTextCol}>
-                      <Text style={styles.rowTitle}>{cap.label}</Text>
-                      <Text style={styles.rowDesc}>
-                        {cap.targetAlbumName
-                          ? `点击归入系统相册「${cap.targetAlbumName}」`
-                          : `写回群晖 ${cap.starRating}★ 星标`}
-                      </Text>
-                    </View>
-                    <Ionicons name="chevron-forward" size={16} color={AppTheme.textSecondary} />
-                  </Pressable>
-                </React.Fragment>
-              ))}
-            </View>
-          </>
-        )}
-
-        {!isNasMode &&
-          (resetConfirmOpen ? (
-            <View style={styles.resetConfirmBox}>
-              <Text style={styles.resetConfirmText}>
-                确定清空本机已审保留进度吗？（待结算草稿队列仍保留）
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <Pressable onPress={() => setResetConfirmOpen(false)} style={styles.resetCancelBtn}>
-                  <Text style={styles.resetText}>取消</Text>
-                </Pressable>
-                <Pressable onPress={performResetReviewed} style={styles.resetDangerBtn}>
-                  <Text style={styles.resetDangerText}>确定重置</Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : (
-            <Pressable onPress={handleResetPress} style={styles.resetBtn}>
-              <Text style={styles.resetText}>重置本机已审记录</Text>
-            </Pressable>
-          ))}
-        </ResponsiveContainer>
-      </ScrollView>
-
-      {/* 整理台首页底部常驻拇指浮岛：左一键同步草稿 / 右一键续审或开评 */}
-      <View
-        style={[
-          styles.stickyResumeBar,
-          { paddingBottom: Math.max(insets.bottom + 6, 14) },
-        ]}
-      >
-        <ResponsiveContainer
-          maxWidth={Math.min(layout.contentMaxWidth, 980)}
-          style={styles.stickyResumeInner}
-        >
-        {pendingItems.length > 0 && (
-          <Pressable
-            onPress={() => {
-              if (isNasMode) {
-                void handleCommitBatch({ silentAlertOnSuccess: true });
-              } else {
-                setReviewReturnView('home');
-                setViewMode('review');
-              }
-            }}
-            disabled={submitting}
-            accessibilityRole="button"
-            accessibilityLabel={
-              isNasMode
-                ? `一键同步 ${pendingItems.length} 张星标草稿`
-                : `前往待结算队列，共 ${pendingItems.length} 张`
-            }
-            style={({ pressed }) => [
-              styles.stickySyncBtn,
-              submitting && { opacity: 0.6 },
-              pressed && !submitting && { opacity: 0.8 },
-            ]}
-          >
-            {submitting ? (
-              <ActivityIndicator size="small" color={AppTheme.accentWarm} />
-            ) : (
-              <Ionicons
-                name={isNasMode ? 'cloud-upload-outline' : 'layers-outline'}
-                size={16}
-                color={AppTheme.accentWarm}
-              />
-            )}
-            <Text style={styles.stickySyncText} numberOfLines={1}>
-              {isNasMode ? `同步 ${pendingItems.length} 张` : `结算 ${pendingItems.length} 张`}
-            </Text>
-          </Pressable>
-        )}
-
-        <Pressable
-          onPress={() => {
-            if (isNasMode && (!fotoSid || !nasCfg.host)) {
-              openNasModal();
-              return;
-            }
-            if (activePrimaryPool.length === 0 && pendingItems.length > 0) {
-              setReviewReturnView('home');
-              setViewMode('review');
-              return;
-            }
-            openScopeDeck(activePrimaryScope);
-          }}
-          disabled={loading && activePrimaryPool.length === 0}
-          accessibilityRole="button"
-          accessibilityLabel="开始或继续评审"
-          style={({ pressed }) => [
-            styles.stickyResumeBtn,
-            (loading && activePrimaryPool.length === 0) && { opacity: 0.6 },
-            pressed && { opacity: 0.86 },
-          ]}
-        >
-          {loading && activePrimaryPool.length === 0 ? (
-            <ActivityIndicator size="small" color="#090D14" />
-          ) : (
-            <Ionicons name="play" size={16} color="#090D14" />
-          )}
-          <Text style={styles.stickyResumeText} numberOfLines={1}>
-            {isNasMode && (!fotoSid || !nasCfg.host)
-              ? '先连接群晖 NAS'
-              : loading && activePrimaryPool.length === 0
-                ? '正在加载当前范围...'
-                : activePrimaryPool.length > 0
-                  ? activePrimaryResumeIndex > 0
-                    ? `继续评审 · 第 ${activePrimaryResumeIndex + 1}/${activePrimaryPool.length} 张`
-                    : `开始评审（待审 ${activePrimaryPool.length} 张）`
-                  : pendingItems.length > 0
-                    ? `前往同步草稿 (${pendingItems.length})`
-                    : '当前范围暂无待审照片'}
-          </Text>
-        </Pressable>
-        </ResponsiveContainer>
-      </View>
-
-      {/* 群晖相册配置弹窗（严格保留 KeyboardAvoidingView + ScrollView + 1:1 唯一 KeyboardDoneAccessory） */}
-      <Modal visible={nasModalOpen} transparent animationType="slide" onRequestClose={closeNasModal}>
-        <View style={styles.modalBackdrop}>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={Keyboard.dismiss}
-            accessible={false}
-          />
-          <KeyboardAvoidingView
-            style={styles.modalKav}
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-            pointerEvents="box-none"
-          >
-            <View
-              style={[
-                styles.modalCardWrap,
-                {
-                  paddingTop: Math.max(insets.top + 12, 20),
-                  paddingBottom: Math.max(insets.bottom + 12, 20),
-                },
-              ]}
-              pointerEvents="box-none"
-            >
-              <View style={[styles.modalCard, { maxWidth: layout.modalMaxWidth }]}>
-                <View style={styles.modalHeader}>
-                  <Text style={styles.modalTitle}>连接群晖 Synology Photos</Text>
-                  <View style={styles.modalHeaderActions}>
-                    <Pressable
-                      onPress={Keyboard.dismiss}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel="收起键盘"
-                      style={({ pressed }) => [styles.dismissKbBtn, pressed && { opacity: 0.72 }]}
-                    >
-                      <Ionicons name="chevron-down" size={14} color={AppTheme.textSecondary} />
-                      <Text style={styles.dismissKbText}>收起键盘</Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={closeNasModal}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel="关闭弹窗"
-                      style={({ pressed }) => [styles.modalCloseBtn, pressed && { opacity: 0.72 }]}
-                    >
-                      <Ionicons name="close" size={18} color={AppTheme.textSecondary} />
-                    </Pressable>
-                  </View>
-                </View>
-
-                <ScrollView
-                  ref={nasScrollRef}
-                  style={styles.modalScroll}
-                  contentContainerStyle={styles.modalScrollContent}
-                  keyboardShouldPersistTaps="handled"
-                  keyboardDismissMode="on-drag"
-                  showsVerticalScrollIndicator={false}
-                >
-                  {nasLoginStep === 'otp' ? (
-                    <NasOtpStepSection
-                      endpointSummary={nasEndpointSummary}
-                      noticeText={otpRequiredNotice}
-                      otpValue={otpInput}
-                      onChangeOtp={(text) => {
-                        setOtpInput(sanitizeOtpCode(text));
-                        clearNasModalErrors();
-                        setClipboardNotice(null);
-                      }}
-                      otpInputRef={otpInputRef}
-                      inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.otp)}
-                      onFocusOtp={() => {
-                        setTimeout(() => nasScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                      }}
-                      onSubmitOtp={handleOtpSubmit}
-                      clipboardHasContent={clipboardHasContent}
-                      clipboardNotice={clipboardNotice}
-                      onPasteFromClipboard={() => void handlePasteOtpFromClipboard()}
-                      onOpenSecureSignIn={() => void handleOpenSecureSignIn()}
-                      secureSignInNotice={secureSignInNotice}
-                      rememberDevice={rememberDevice}
-                      onToggleRememberDevice={() => setRememberDevice((v) => !v)}
-                      errorMessage={nasModalError}
-                      diagnosticDetail={nasErrorDetail}
-                      busy={authBusy}
-                      submitLabel="验证并连接"
-                      accentColor={AppTheme.accentWarm}
-                      onBack={() => {
-                        setNasLoginStep('credentials');
-                        clearNasModalErrors();
-                        setClipboardNotice(null);
-                      }}
-                    />
-                  ) : (
-                    <>
-                      <View style={styles.segRow}>
-                        {[
-                          { id: 'quickconnect' as const, label: 'QuickConnect' },
-                          { id: 'direct' as const, label: '直连 IP / 域名' },
-                        ].map((m) => (
-                          <Pressable
-                            key={m.id}
-                            onPress={() => {
-                              setConnectionMode(m.id);
-                              clearNasModalErrors();
-                              setPendingCertTrust(null);
-                            }}
-                            style={[styles.segBtn, connectionMode === m.id && styles.segActive]}
-                          >
-                            <Text style={[styles.segText, connectionMode === m.id && { color: '#090D14' }]}>
-                              {m.label}
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-
-                      {connectionMode === 'quickconnect' ? (
-                        <>
-                          <View style={styles.fieldGroup}>
-                            <Text style={styles.fieldLabel}>QuickConnect ID</Text>
-                            <TextInput
-                              ref={qcIdInputRef}
-                              value={qcIdInput}
-                              onChangeText={(text) => {
-                                setQcIdInput(text);
-                                clearNasModalErrors();
-                                setPendingCertTrust(null);
-                              }}
-                              placeholder="如 my-nas 或 https://quickconnect.to/my-nas"
-                              placeholderTextColor={AppTheme.textSecondary}
-                              autoCapitalize="none"
-                              autoCorrect={false}
-                              spellCheck={false}
-                              textContentType="none"
-                              autoComplete="off"
-                              importantForAutofill="no"
-                              returnKeyType="next"
-                              submitBehavior="submit"
-                              inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.qcId)}
-                              onSubmitEditing={() => accountInputRef.current?.focus()}
-                              style={styles.input}
-                            />
-                            <Text style={styles.qcHintText}>
-                              在家自动优先局域网高速直连，外出自动切换群晖中继。
-                            </Text>
-                          </View>
-                        </>
-                      ) : (
-                        <>
-                          <View style={styles.segRow}>
-                            {(['https', 'http'] as const).map((s) => (
-                              <Pressable
-                                key={s}
-                                onPress={() => {
-                                  setSchemeInput(s);
-                                  clearNasModalErrors();
-                                  setPendingCertTrust(null);
-                                  if (portInput === '5001' || portInput === '5000') {
-                                    setPortInput(s === 'https' ? '5001' : '5000');
-                                  }
-                                }}
-                                style={[styles.segBtn, schemeInput === s && styles.segActive]}
-                              >
-                                <Text style={[styles.segText, schemeInput === s && { color: '#090D14' }]}>
-                                  {s.toUpperCase()}
-                                </Text>
-                              </Pressable>
-                            ))}
-                          </View>
-
-                          <View style={styles.fieldGroup}>
-                            <Text style={styles.fieldLabel}>NAS 地址（局域网 IP 或域名）</Text>
-                            <TextInput
-                              ref={hostInputRef}
-                              value={hostInput}
-                              onChangeText={(text) => {
-                                setHostInput(text);
-                                clearNasModalErrors();
-                                setPendingCertTrust(null);
-                              }}
-                              placeholder="如 192.168.1.10 或 nas.local（勿填账号）"
-                              placeholderTextColor={AppTheme.textSecondary}
-                              autoCapitalize="none"
-                              autoCorrect={false}
-                              spellCheck={false}
-                              keyboardType="url"
-                              textContentType="none"
-                              autoComplete="off"
-                              importantForAutofill="no"
-                              returnKeyType="next"
-                              submitBehavior="submit"
-                              inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.host)}
-                              onSubmitEditing={() => portInputRef.current?.focus()}
-                              style={styles.input}
-                            />
-                            {suspiciousHostHint && (
-                              <View style={styles.hostWarnBoxCol}>
-                                <View style={styles.hostWarnRow}>
-                                  <Ionicons name="warning-outline" size={14} color={AppTheme.accentWarm} />
-                                  <Text style={styles.hostWarnText}>{suspiciousHostHint}</Text>
-                                </View>
-                                {canOfferQuickConnectSwitch && (
-                                  <Pressable
-                                    onPress={() => {
-                                      const parsedId = normalizeQuickConnectId(hostInput);
-                                      if (parsedId) setQcIdInput(parsedId);
-                                      setConnectionMode('quickconnect');
-                                      clearNasModalErrors();
-                                      setPendingCertTrust(null);
-                                    }}
-                                    style={styles.inlineActionBtn}
-                                  >
-                                    <Text style={styles.inlineActionBtnText}>改用 QuickConnect 模式登录</Text>
-                                  </Pressable>
-                                )}
-                              </View>
-                            )}
-                          </View>
-
-                          <View style={styles.fieldGroup}>
-                            <Text style={styles.fieldLabel}>端口</Text>
-                            <TextInput
-                              ref={portInputRef}
-                              value={portInput}
-                              onChangeText={(text) => {
-                                setPortInput(text);
-                                clearNasModalErrors();
-                                setPendingCertTrust(null);
-                              }}
-                              placeholder={schemeInput === 'https' ? '5001' : '5000'}
-                              placeholderTextColor={AppTheme.textSecondary}
-                              keyboardType="number-pad"
-                              textContentType="none"
-                              autoComplete="off"
-                              importantForAutofill="no"
-                              returnKeyType="next"
-                              submitBehavior="submit"
-                              inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.port)}
-                              onSubmitEditing={() => accountInputRef.current?.focus()}
-                              style={styles.input}
-                            />
-                          </View>
-                        </>
-                      )}
-
-                      <View style={styles.fieldGroup}>
-                        <Text style={styles.fieldLabel}>DSM 账号</Text>
-                        <TextInput
-                          ref={accountInputRef}
-                          value={accountInput}
-                          onChangeText={(text) => {
-                            setAccountInput(text);
-                            clearNasModalErrors();
-                          }}
-                          placeholder="请输入 DSM 账号"
-                          placeholderTextColor={AppTheme.textSecondary}
-                          autoCapitalize="none"
-                          autoCorrect={false}
-                          spellCheck={false}
-                          textContentType="username"
-                          autoComplete="username"
-                          returnKeyType="next"
-                          submitBehavior="submit"
-                          inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.account)}
-                          onSubmitEditing={() => passwordInputRef.current?.focus()}
-                          style={styles.input}
-                        />
-                      </View>
-
-                      <View style={styles.fieldGroup}>
-                        <Text style={styles.fieldLabel}>DSM 密码</Text>
-                        <NasPasswordInput
-                          ref={passwordInputRef}
-                          value={passwordInput}
-                          onChangeText={(text) => {
-                            setPasswordInput(text);
-                            clearNasModalErrors();
-                          }}
-                          visible={showPassword}
-                          onToggleVisible={() => setShowPassword((v) => !v)}
-                          accentColor={AppTheme.accentWarm}
-                          placeholder="请输入 DSM 密码"
-                          returnKeyType="done"
-                          submitBehavior="blurAndSubmit"
-                          inputAccessoryViewID={iosAccessoryId(PHOTO_CULL_NAS_ACCESSORY_IDS.password)}
-                          onFocus={() => {
-                            setTimeout(() => nasScrollRef.current?.scrollToEnd({ animated: true }), 120);
-                          }}
-                          onSubmitEditing={() => void handleNasLogin({ otpCode: '' })}
-                        />
-                      </View>
-
-                      {pendingCertTrust && (
-                        <NasCertTrustCard
-                          cert={pendingCertTrust}
-                          busy={authBusy}
-                          accentColor={AppTheme.accentWarm}
-                          accentTextColor="#090D14"
-                          onTrust={() => void handleTrustCertAndLogin()}
-                          onSwitchHttp={() => void handleSwitchHttpAndLogin()}
-                        />
-                      )}
-
-                      {nasModalError && !pendingCertTrust && (
-                        <NasLoginErrorBox
-                          message={nasModalError}
-                          diagnosticDetail={nasErrorDetail}
-                          accentColor={AppTheme.accentWarm}
-                          showSwitchHttp={nasCanSwitchHttp}
-                          busy={authBusy}
-                          onSwitchHttp={() => void handleSwitchHttpAndLogin()}
-                        />
-                      )}
-                      <PrimaryButton
-                        label={authBusy ? resolvingStage || '正在验证连接...' : '连接群晖 NAS'}
-                        onPress={() => void handleNasLogin({ otpCode: '' })}
-                        disabled={authBusy}
-                      />
-                      {hasTrustedDevice && (
-                        <View style={styles.trustedCertRow}>
-                          <Ionicons name="checkmark-circle-outline" size={13} color={AppTheme.success} />
-                          <Text style={styles.trustedCertText}>已记住本机可信设备 · 免重复输入 2FA</Text>
-                          <Pressable onPress={() => void handleClearTrustedDevice()} hitSlop={6}>
-                            <Text style={styles.trustedCertClear}>清除</Text>
-                          </Pressable>
-                        </View>
-                      )}
-                      {pinnedFingerprint && schemeInput === 'https' && connectionMode === 'direct' && (
-                        <View style={styles.trustedCertRow}>
-                          <Ionicons name="shield-checkmark-outline" size={13} color={AppTheme.success} />
-                          <Text style={styles.trustedCertText}>已信任当前 NAS 自签名证书</Text>
-                          <Pressable onPress={() => void handleClearPinnedCert()} hitSlop={6}>
-                            <Text style={styles.trustedCertClear}>清除信任</Text>
-                          </Pressable>
-                        </View>
-                      )}
-                    </>
-                  )}
-                  <View style={{ flexDirection: 'row', alignItems: 'center', paddingTop: 2 }}>
-                    {fotoSid && (
-                      <Pressable
-                        onPress={() => {
-                          Keyboard.dismiss();
-                          setLogoutClearDeviceTrust(true);
-                          setLogoutModalOpen(true);
-                        }}
-                      >
-                        <Text style={{ color: AppTheme.danger, fontSize: 13 }}>退出相册会话</Text>
-                      </Pressable>
-                    )}
-                    <Pressable onPress={closeNasModal} style={{ marginLeft: 'auto' }}>
-                      <Text style={{ color: AppTheme.textSecondary, fontSize: 13 }}>关闭</Text>
-                    </Pressable>
-                  </View>
-                </ScrollView>
-              </View>
-            </View>
-          </KeyboardAvoidingView>
-        </View>
-        {nasLoginStep === 'otp' ? (
-          <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.otp} />
-        ) : connectionMode === 'quickconnect' ? (
-          <>
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.qcId} />
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.account} />
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.password} />
-          </>
-        ) : (
-          <>
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.host} />
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.port} />
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.account} />
-            <KeyboardDoneAccessory nativeID={PHOTO_CULL_NAS_ACCESSORY_IDS.password} />
-          </>
-        )}
-      </Modal>
 
       <DeviceHandoffModal
         visible={handoffModalState.open}
@@ -16121,2236 +13581,16 @@ export default function PhotoCullScreen() {
         onConfirm={() => void handleConfirmNasLogout()}
       />
       {cleanupModalElement}
+      {auditStageModalElement}
       {globalOneStarModalElement}
       {dupCleanupModalElement}
       {photoInfoOverlayElement}
       {progressGridModalElement}
-      {suspectModalsElement}
-      <FloatingDebugOverlay hostScope="modal-screen" />
-    </View>
+          {suspectModalsElement}
+        </>
+      }
+    />
   );
 }
 
-const styles = StyleSheet.create({
-  rootDark: { flex: 1, backgroundColor: '#090B10' },
-  homeScroll: { paddingHorizontal: AppLayout.screenPaddingX, paddingTop: 10 },
-  homeScrollInner: { gap: 14 },
 
-  slimIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    backgroundColor: '#161922',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  iconBtnUndoReady: {
-    borderColor: 'rgba(255, 179, 71, 0.55)',
-    backgroundColor: 'rgba(255, 179, 71, 0.14)',
-  },
-
-  sourceBar: {
-    flexDirection: 'row',
-    backgroundColor: '#141720',
-    borderRadius: 12,
-    padding: 3,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
-    gap: 3,
-  },
-  nasSpacePanel: {
-    gap: 8,
-  },
-  nasModePill: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: '#141720',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
-  },
-  nasModePillActive: {
-    borderColor: 'rgba(255,179,71,0.65)',
-    backgroundColor: 'rgba(255,179,71,0.14)',
-  },
-  nasModePillText: {
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    fontWeight: '700',
-    flexShrink: 1,
-  },
-  nasFilterChip: {
-    flex: 1,
-    alignItems: 'center',
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#12151D',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
-  },
-  nasFilterChipActive: {
-    borderColor: 'rgba(255,179,71,0.65)',
-    backgroundColor: 'rgba(255,179,71,0.14)',
-  },
-  nasFilterChipText: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  recentScopesScroll: {
-    flexGrow: 0,
-  },
-  recentScopesRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingVertical: 1,
-  },
-  recentScopesLabel: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  recentScopeChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: '#141720',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.14)',
-    maxWidth: 160,
-  },
-  recentScopeChipActive: {
-    borderColor: 'rgba(255,179,71,0.65)',
-    backgroundColor: 'rgba(255,179,71,0.14)',
-  },
-  recentScopeChipText: {
-    color: AppTheme.textPrimary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  nasCompactRuleStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderRadius: 12,
-    backgroundColor: '#12151D',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.08)',
-  },
-  nasCompactRuleText: {
-    flex: 1,
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  stickyResumeBar: {
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    backgroundColor: 'rgba(11, 13, 18, 0.96)',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255,255,255,0.12)',
-  },
-  stickyResumeInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  stickySyncBtn: {
-    minHeight: 46,
-    paddingHorizontal: 13,
-    borderRadius: 13,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.55)',
-    backgroundColor: 'rgba(255,179,71,0.14)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  stickySyncText: {
-    color: AppTheme.accentWarm,
-    fontSize: 13,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  stickyResumeBtn: {
-    flex: 1,
-    minHeight: 46,
-    paddingHorizontal: 14,
-    borderRadius: 13,
-    backgroundColor: AppTheme.accentWarm,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 7,
-  },
-  stickyResumeText: {
-    color: '#090D14',
-    fontSize: 14,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  presetSectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 2,
-    marginTop: 2,
-  },
-  presetSectionTitle: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  presetAddBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: 'rgba(255,179,71,0.12)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.45)',
-  },
-  presetAddBtnText: {
-    color: AppTheme.accentWarm,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  presetEmptyCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    padding: 12,
-    borderRadius: 12,
-    backgroundColor: '#141720',
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: 'rgba(255,179,71,0.35)',
-  },
-  presetEmptyText: {
-    flex: 1,
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  presetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingRight: 8,
-  },
-  presetRowActive: {
-    backgroundColor: 'rgba(255,179,71,0.08)',
-  },
-  presetRowMain: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 11,
-    paddingLeft: 12,
-    paddingVertical: 10,
-  },
-  presetActionIcon: {
-    width: 30,
-    height: 30,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  guardSafeBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: 'rgba(74,222,128,0.09)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(74,222,128,0.4)',
-  },
-  guardSafeText: {
-    flex: 1,
-    color: AppTheme.success,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  stageTwoEntryCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 11,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,107,107,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.48)',
-  },
-  stageTwoEntryText: {
-    flex: 1,
-    color: AppTheme.danger,
-    fontSize: 13,
-    fontWeight: '800',
-  },
-  stageTwoEntrySub: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    marginTop: 2,
-  },
-  missingFolderCard: {
-    gap: 8,
-    padding: 12,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,179,71,0.09)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.45)',
-  },
-  missingFolderTitle: {
-    flex: 1,
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '600',
-    lineHeight: 17,
-  },
-  loadMoreCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 7,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: '#141720',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.35)',
-  },
-  loadMoreText: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  sourceBtn: { flex: 1, paddingVertical: 8, borderRadius: 9, alignItems: 'center' },
-  sourceBtnActive: { backgroundColor: AppTheme.accentWarm },
-  sourceText: { color: AppTheme.textSecondary, fontSize: 13, fontWeight: '700' },
-  sourceTextActive: { color: '#090D14' },
-
-  warnNoticeBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(255,179,71,0.1)',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.45)',
-    padding: 12,
-  },
-  noticeText: { color: AppTheme.textPrimary, fontSize: 12, flex: 1 },
-  successBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(74,222,128,0.1)',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(74,222,128,0.45)',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  successBannerText: { color: AppTheme.success, fontSize: 12, fontWeight: '600', flex: 1 },
-  dangerBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(255,107,107,0.1)',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.45)',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  dangerBannerText: { color: AppTheme.danger, fontSize: 12, fontWeight: '600', flex: 1 },
-  dangerRetryBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,107,107,0.18)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.55)',
-  },
-  dangerRetryBtnText: {
-    color: AppTheme.danger,
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  dangerGhostBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.06)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.35)',
-  },
-  dangerGhostBtnText: {
-    color: AppTheme.textPrimary,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  nasInlineRefreshBtn: {
-    width: 34,
-    borderRadius: 10,
-    backgroundColor: '#141720',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  // Hero / Unsorted Card
-  heroCard: {
-    backgroundColor: '#141720',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.28)',
-    overflow: 'hidden',
-  },
-  heroRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 14,
-  },
-  heroIconBox: {
-    width: 42,
-    height: 42,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,179,71,0.14)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.38)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  heroTitle: { color: AppTheme.textPrimary, fontSize: 16, fontWeight: '800' },
-  heroSubtitle: { color: AppTheme.textSecondary, fontSize: 12, marginTop: 2, fontVariant: ['tabular-nums'] },
-  heroMultiFileNote: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    marginTop: 2,
-    opacity: 0.82,
-    fontVariant: ['tabular-nums'],
-  },
-  heroCountCol: {
-    alignItems: 'flex-end',
-    justifyContent: 'center',
-  },
-  heroCount: {
-    color: AppTheme.accentWarm,
-    fontSize: 22,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-    lineHeight: 24,
-  },
-  heroCountCaption: {
-    color: AppTheme.textSecondary,
-    fontSize: 10,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  heroBreakdownSection: {
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    gap: 8,
-    backgroundColor: 'rgba(255,255,255,0.015)',
-  },
-  heroBreakdownHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  heroBreakdownLeft: {
-    flex: 1,
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  heroBreakdownCloudMeta: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  heroBreakdownRight: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  heroProgressTrack: {
-    height: 6,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    overflow: 'hidden',
-  },
-  heroProgressFill: {
-    height: '100%',
-    borderRadius: 999,
-    backgroundColor: AppTheme.accentWarm,
-  },
-  heroChipRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  heroStatChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  auditStartBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    minHeight: 28,
-    paddingHorizontal: 11,
-    borderRadius: 999,
-    backgroundColor: AppTheme.accentWarm,
-  },
-  auditStartBtnText: {
-    color: '#090D14',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  reviewHeadlineRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  heroStatChipText: {
-    fontSize: 11,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  heroDivider: { height: StyleSheet.hairlineWidth, backgroundColor: 'rgba(255,255,255,0.08)' },
-  heroBottomRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-  },
-  heroPendingPill: { flexDirection: 'row', alignItems: 'center', gap: 5, flex: 1 },
-  heroPendingText: {
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-  },
-  heroGridLocateRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    backgroundColor: 'rgba(255,179,71,0.06)',
-  },
-  heroGridLocateText: {
-    flex: 1,
-    color: AppTheme.accentWarm,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  sortToggle: {
-    flexDirection: 'row',
-    backgroundColor: '#0E1016',
-    borderRadius: 8,
-    padding: 2,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
-  },
-  sortChip: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 6 },
-  sortChipActive: { backgroundColor: 'rgba(255,179,71,0.16)' },
-  sortChipText: { color: AppTheme.textSecondary, fontSize: 11, fontWeight: '700' },
-
-  groupHeader: {
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    fontWeight: '700',
-    letterSpacing: 0.4,
-    marginTop: 4,
-    paddingHorizontal: 4,
-  },
-  groupedCard: {
-    backgroundColor: '#141720',
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
-    overflow: 'hidden',
-  },
-  listRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  listRowPressed: { backgroundColor: 'rgba(255,255,255,0.04)' },
-  rowDivider: {
-    height: StyleSheet.hairlineWidth,
-    backgroundColor: 'rgba(255,255,255,0.07)',
-    marginLeft: 62,
-  },
-  rowIconBox: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    backgroundColor: '#0D1017',
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  rowTextCol: { flex: 1, minWidth: 0 },
-  rowTitle: { color: AppTheme.textPrimary, fontSize: 14, fontWeight: '700' },
-  rowDesc: { color: AppTheme.textSecondary, fontSize: 11, marginTop: 2 },
-  rowCount: {
-    color: AppTheme.textPrimary,
-    fontSize: 15,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  monogramCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    borderWidth: 1.5,
-    backgroundColor: '#0D1017',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  monogramCircleText: { fontSize: 10, fontWeight: '800' },
-
-  monthRow: { gap: 8, paddingRight: 8 },
-  monthCard: {
-    backgroundColor: '#141720',
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    gap: 3,
-  },
-  monthLabel: { color: AppTheme.textPrimary, fontSize: 13, fontWeight: '700' },
-  monthCount: { color: AppTheme.accentWarm, fontSize: 11, fontWeight: '600', fontVariant: ['tabular-nums'] },
-
-  resetBtn: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.14)',
-    borderRadius: 12,
-    paddingVertical: 11,
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  resetText: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '600' },
-  resetConfirmBox: {
-    backgroundColor: '#1A1516',
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.45)',
-    borderRadius: 12,
-    padding: 12,
-    gap: 10,
-  },
-  resetConfirmText: { color: AppTheme.textPrimary, fontSize: 12 },
-  resetCancelBtn: {
-    flex: 1,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    paddingVertical: 9,
-    alignItems: 'center',
-  },
-  resetDangerBtn: {
-    flex: 1,
-    borderRadius: 10,
-    backgroundColor: AppTheme.danger,
-    paddingVertical: 9,
-    alignItems: 'center',
-  },
-  resetDangerText: { color: '#090D14', fontSize: 12, fontWeight: '800' },
-
-  // === Deck ===
-  deckTopBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  deckTitleWrap: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    minWidth: 0,
-  },
-  deckTitle: { color: AppTheme.textPrimary, fontSize: 15, fontWeight: '800', flexShrink: 1 },
-  modeChip: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.2)',
-    backgroundColor: '#161922',
-  },
-  modeChipPhoom: {
-    borderColor: 'rgba(255,179,71,0.65)',
-    backgroundColor: 'rgba(255,179,71,0.14)',
-  },
-  modeChipText: { color: AppTheme.textSecondary, fontSize: 10, fontWeight: '700' },
-  deckTopRight: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  cloudSyncPill: {
-    height: 28,
-    paddingHorizontal: 7,
-    borderRadius: 8,
-    backgroundColor: '#161922',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(74,222,128,0.45)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  cloudSyncPillBusy: {
-    borderColor: 'rgba(77,163,255,0.55)',
-  },
-  cloudSyncPillError: {
-    borderColor: 'rgba(255,107,107,0.55)',
-    backgroundColor: 'rgba(255,107,107,0.12)',
-  },
-  cloudSyncPillText: {
-    color: AppTheme.success,
-    fontSize: 10,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  deckProgressChip: {
-    height: 30,
-    paddingHorizontal: 9,
-    borderRadius: 9,
-    backgroundColor: '#161922',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.14)',
-    flexDirection: 'row',
-    gap: 5,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  deckProgressChipText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-    textShadowColor: 'rgba(0,0,0,0.45)',
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 2,
-  },
-  deckProgressChipSep: {
-    width: StyleSheet.hairlineWidth,
-    height: 11,
-    backgroundColor: 'rgba(255,255,255,0.34)',
-  },
-  deckProgressChipAnnotated: {
-    color: '#FFD166',
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-    textShadowColor: 'rgba(0,0,0,0.45)',
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 2,
-  },
-  dockedQuickFilterBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    paddingBottom: 2,
-  },
-  floatingQuickFilterRow: {
-    position: 'absolute',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  deckQuickFilterPill: {
-    height: 28,
-    paddingHorizontal: 10,
-    borderRadius: 999,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(10,12,18,0.78)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.22)',
-    flexShrink: 0,
-  },
-  deckQuickFilterPillCompact: {
-    height: 26,
-    paddingHorizontal: 9,
-  },
-  deckQuickFilterPillActive: {
-    backgroundColor: '#FFD166',
-    borderColor: '#FDE68A',
-  },
-  deckQuickFilterText: {
-    color: '#F3F4F6',
-    fontSize: 11,
-    fontWeight: '700',
-    includeFontPadding: false,
-  },
-  deckQuickFilterTextActive: {
-    color: '#090D14',
-    fontWeight: '800',
-  },
-  qualitySuspectPillActive: {
-    backgroundColor: 'rgba(220,38,38,0.86)',
-    borderColor: 'rgba(252,165,165,0.85)',
-  },
-  qualitySuspectPillText: {
-    color: '#FFFFFF',
-    fontWeight: '800',
-  },
-  cardSuspectBadge: {
-    position: 'absolute',
-    right: 12,
-    zIndex: 25,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    backgroundColor: 'rgba(10,12,18,0.86)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,209,102,0.65)',
-  },
-  cardSuspectBadgeText: {
-    color: '#FDE68A',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  quickFilterEmptyBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: 'rgba(10,12,18,0.88)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.55)',
-    maxWidth: 320,
-  },
-  quickFilterEmptyText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
-    flexShrink: 1,
-  },
-  quickFilterResetBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,179,71,0.22)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: AppTheme.accentWarm,
-  },
-  quickFilterResetText: {
-    color: '#FFD166',
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  resumedBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginHorizontal: 12,
-    marginTop: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 10,
-    backgroundColor: 'rgba(255,179,71,0.12)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.45)',
-  },
-  resumedBannerText: {
-    flex: 1,
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  resumedResetBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,179,71,0.2)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: AppTheme.accentWarm,
-  },
-  resumedResetText: {
-    color: AppTheme.accentWarm,
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  zoomLockPill: {
-    height: 34,
-    minWidth: 34,
-    paddingHorizontal: 8,
-    borderRadius: 10,
-    backgroundColor: '#161922',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-  },
-  zoomLockPillActive: {
-    backgroundColor: AppTheme.accentWarm,
-    borderColor: AppTheme.accentWarm,
-  },
-  zoomLockText: {
-    color: '#090D14',
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  displayOptionsBtnActive: {
-    borderColor: 'rgba(255,179,71,0.55)',
-    backgroundColor: 'rgba(255,179,71,0.16)',
-  },
-  slimProgressTrack: { height: 2, backgroundColor: 'rgba(255,255,255,0.07)' },
-  slimProgressFill: { height: '100%', backgroundColor: AppTheme.accentWarm },
-  dockedStageRow: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'stretch',
-    justifyContent: 'center',
-    minHeight: 0,
-    overflow: 'hidden',
-  },
-  deckStage: {
-    flex: 1,
-    alignSelf: 'stretch',
-    height: '100%',
-    minWidth: 0,
-    minHeight: 0,
-    marginHorizontal: 0,
-    marginTop: 6,
-    marginBottom: 0,
-    overflow: 'hidden',
-  },
-  deckStageFull: { marginTop: 0 },
-  floatingTopBannerStack: {
-    position: 'absolute',
-    top: 8,
-    left: 10,
-    right: 10,
-    zIndex: 25,
-    alignItems: 'center',
-    gap: 6,
-  },
-  resumedBannerFloating: {
-    width: '100%',
-    maxWidth: 680,
-    marginHorizontal: 0,
-    marginTop: 0,
-    backgroundColor: 'rgba(11, 13, 18, 0.78)',
-    borderColor: 'rgba(255,179,71,0.48)',
-  },
-  cloudAutoJumpBannerFloating: {
-    width: '100%',
-    maxWidth: 680,
-    marginHorizontal: 0,
-    marginTop: 0,
-    backgroundColor: 'rgba(11, 13, 18, 0.78)',
-    borderColor: 'rgba(77,163,255,0.48)',
-  },
-  floatingExifHudWrap: {
-    position: 'absolute',
-    left: 10,
-    right: 10,
-    bottom: 8,
-    zIndex: 24,
-    borderRadius: 999,
-    backgroundColor: 'rgba(11, 13, 18, 0.74)',
-  },
-  facePillOverlayWrap: {
-    ...StyleSheet.absoluteFill,
-    zIndex: 23,
-  },
-  facePillShiftExif: {
-    transform: [{ translateY: -34 }],
-  },
-  facePillShiftDockHidden: {
-    transform: [{ translateY: -40 }],
-  },
-  facePillShiftBoth: {
-    transform: [{ translateY: -74 }],
-  },
-  floatingUndoCornerPill: {
-    position: 'absolute',
-    left: 12,
-    height: 32,
-    paddingHorizontal: 11,
-    borderRadius: 16,
-    zIndex: 24,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(11, 13, 18, 0.78)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.58)',
-  },
-  floatingUndoCornerText: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  floatingDockHiddenPill: {
-    position: 'absolute',
-    right: 12,
-    height: 32,
-    paddingHorizontal: 11,
-    borderRadius: 16,
-    zIndex: 24,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(11, 13, 18, 0.78)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.22)',
-  },
-  floatingDockHiddenText: {
-    color: AppTheme.textPrimary,
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  edgeFlashPill: {
-    position: 'absolute',
-    top: '44%',
-    width: 40,
-    height: 54,
-    borderRadius: 14,
-    backgroundColor: 'rgba(8,10,14,0.8)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.32)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 2,
-  },
-  edgeFlashFace: {
-    borderColor: 'rgba(77,163,255,0.58)',
-  },
-  edgeFlashPhoto: {
-    borderColor: 'rgba(255,179,71,0.58)',
-  },
-  edgeFlashLeft: { left: 18 },
-  edgeFlashRight: { right: 18 },
-  boundaryNoticePill: {
-    position: 'absolute',
-    top: 52,
-    alignSelf: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: 'rgba(8,10,14,0.86)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.55)',
-  },
-  boundaryNoticeText: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  cloudAutoJumpBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginHorizontal: 12,
-    marginTop: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: 'rgba(77,163,255,0.14)',
-    borderWidth: 1,
-    borderColor: 'rgba(77,163,255,0.42)',
-  },
-  cloudAutoJumpText: {
-    flex: 1,
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '600',
-    lineHeight: 16,
-  },
-  cloudAutoJumpUndoBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    backgroundColor: 'rgba(77,163,255,0.22)',
-    borderWidth: 1,
-    borderColor: 'rgba(77,163,255,0.5)',
-  },
-  cloudAutoJumpUndoText: {
-    color: AppTheme.accent,
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  handoffEntryRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 10,
-  },
-  handoffEntryPill: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: 'rgba(77,163,255,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(77,163,255,0.28)',
-  },
-  handoffEntryText: {
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  handoffScanPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255,179,71,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.32)',
-  },
-  handoffScanText: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-
-  pinnedHudWrap: {
-    paddingHorizontal: 12,
-    marginTop: 4,
-  },
-  stageFooterBar: {
-    height: 42,
-    marginTop: 6,
-    marginBottom: 6,
-    paddingHorizontal: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  stageMetaCol: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  stageInfoBadge: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: 'rgba(77,163,255,0.14)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(77,163,255,0.45)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  metaIndex: {
-    color: AppTheme.accentWarm,
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  metaDot: { color: 'rgba(245, 245, 247, 0.65)', fontSize: 11 },
-  metaDetail: {
-    color: 'rgba(245, 245, 247, 0.92)',
-    fontSize: 11,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    flexShrink: 1,
-  },
-  undoPromptPill: {
-    height: 36,
-    minWidth: 148,
-    maxWidth: 220,
-    borderRadius: 18,
-    paddingHorizontal: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(255,179,71,0.14)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.62)',
-  },
-  undoPromptAction: {
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '600',
-    flexShrink: 1,
-  },
-  undoPromptCta: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '800',
-    flexShrink: 0,
-  },
-
-  emptyCard: {
-    flex: 1,
-    marginHorizontal: 10,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-    gap: 12,
-    backgroundColor: '#141720',
-    borderRadius: 20,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
-  },
-  emptyReviewBox: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 36,
-    gap: 10,
-  },
-  emptyTitle: { color: AppTheme.textPrimary, fontSize: 19, fontWeight: '800' },
-  emptyDesc: { color: AppTheme.textSecondary, fontSize: 13, textAlign: 'center', lineHeight: 19 },
-  emptyLastAction: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '600',
-    textAlign: 'center',
-  },
-  emptyUndoBtn: {
-    alignSelf: 'stretch',
-    minHeight: AppLayout.buttonHeight,
-    borderRadius: AppLayout.buttonRadius,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 179, 71, 0.55)',
-    backgroundColor: 'rgba(255, 179, 71, 0.14)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    paddingHorizontal: 18,
-  },
-  emptyUndoBtnText: { color: AppTheme.accentWarm, fontSize: 15, fontWeight: '700' },
-
-  bottomDeckBar: {
-    paddingTop: 6,
-    paddingBottom: 4,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255,255,255,0.08)',
-    backgroundColor: '#0B0D12',
-  },
-  bottomDeckBarCompact: {
-    paddingTop: 3,
-    paddingBottom: 2,
-  },
-
-  phoomToolbar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 10,
-    paddingTop: 4,
-    paddingBottom: 4,
-    gap: 6,
-  },
-  phoomToolbarCompact: {
-    paddingTop: 2,
-    paddingBottom: 2,
-  },
-  toolbarLeft: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 2,
-    minWidth: 0,
-  },
-  toolItemSlot: {
-    flexGrow: 0,
-    flexShrink: 1,
-    minWidth: 34,
-    maxWidth: 64,
-    alignItems: 'stretch',
-    justifyContent: 'center',
-  },
-  toolItem: {
-    flexGrow: 0,
-    flexShrink: 1,
-    minWidth: 34,
-    maxWidth: 64,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 2,
-    minHeight: 44,
-    paddingHorizontal: 2,
-    borderRadius: 10,
-  },
-  toolItemCompact: {
-    minHeight: 40,
-    gap: 0,
-    paddingHorizontal: 0,
-  },
-  toolItemTrashActive: {
-    backgroundColor: '#DC2626',
-    borderWidth: 1,
-    borderColor: '#FCA5A5',
-  },
-  toolItemSkipActive: {
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.42)',
-  },
-  toolItemKeepActive: {
-    backgroundColor: 'rgba(34,197,94,0.28)',
-    borderWidth: 1,
-    borderColor: AppTheme.success,
-  },
-  toolItemFourStarActive: {
-    backgroundColor: 'rgba(77,163,255,0.34)',
-    borderWidth: 1.5,
-    borderColor: AppTheme.accent,
-  },
-  toolItemFavActive: {
-    backgroundColor: 'rgba(255,179,71,0.30)',
-    borderWidth: 1.5,
-    borderColor: AppTheme.accentWarm,
-  },
-  toolLabelActive: {
-    fontWeight: '800',
-  },
-  liveTrashPillCompact: {
-    paddingVertical: 5,
-    paddingHorizontal: 7,
-    maxWidth: 78,
-  },
-  fourStarToolItem: {
-    borderRadius: 10,
-    backgroundColor: 'rgba(77, 163, 255, 0.14)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(77, 163, 255, 0.45)',
-    paddingHorizontal: 4,
-  },
-  toolLabel: {
-    color: AppTheme.textSecondary,
-    fontSize: 9,
-    fontWeight: '700',
-    includeFontPadding: false,
-  },
-  undoIconWrap: { position: 'relative' },
-  undoMiniBadge: {
-    position: 'absolute',
-    top: -4,
-    right: -7,
-    minWidth: 14,
-    height: 14,
-    borderRadius: 7,
-    paddingHorizontal: 3,
-    backgroundColor: AppTheme.accentWarm,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  undoMiniBadgeText: { color: '#090D14', fontSize: 9, fontWeight: '800', fontVariant: ['tabular-nums'] },
-
-  liveTrashPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    marginLeft: 2,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 14,
-    backgroundColor: '#161922',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.14)',
-    flexShrink: 0,
-    maxWidth: 106,
-  },
-  liveTrashPillActive: {
-    borderColor: 'rgba(255,179,71,0.55)',
-    backgroundColor: 'rgba(255,179,71,0.12)',
-  },
-  liveTrashTextCol: { alignItems: 'flex-end', flexShrink: 1, minWidth: 0 },
-  liveTrashCount: {
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-    lineHeight: 14,
-  },
-  liveTrashBytes: {
-    color: AppTheme.accentWarm,
-    fontSize: 9,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-
-  // === Review ===
-  reviewTopMeta: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingTop: 4,
-    paddingBottom: 8,
-  },
-  reviewFreedHeadline: {
-    color: AppTheme.textPrimary,
-    fontSize: 14,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  reviewSubHint: { color: AppTheme.textSecondary, fontSize: 11 },
-  selectModeBtn: {
-    paddingHorizontal: 11,
-    height: 34,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.5)',
-    backgroundColor: 'rgba(255,179,71,0.12)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  selectModeBtnActive: { backgroundColor: AppTheme.accentWarm, borderColor: AppTheme.accentWarm },
-  selectModeText: { color: AppTheme.accentWarm, fontSize: 12, fontWeight: '800' },
-
-  reviewTabsScroll: { flexGrow: 0 },
-  reviewBannersInner: { paddingHorizontal: 14, paddingBottom: 6, gap: 6 },
-  reviewTabsRow: { paddingHorizontal: 14, paddingBottom: 10, gap: 6 },
-  reviewTabPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#141720',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
-  },
-  reviewTabPillActive: {
-    backgroundColor: 'rgba(255,179,71,0.16)',
-    borderColor: 'rgba(255,179,71,0.65)',
-  },
-  reviewTabLabel: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700' },
-  reviewTabLabelActive: { color: AppTheme.accentWarm },
-  reviewTabCount: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  reviewTabCountActive: { color: AppTheme.accentWarm },
-
-  reviewGrid: { paddingHorizontal: 6, paddingBottom: 12, gap: 3, flexGrow: 1 },
-  reviewScanCard: {
-    borderRadius: 10,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
-    backgroundColor: 'rgba(77,163,255,0.1)',
-    borderWidth: 1,
-    borderColor: 'rgba(77,163,255,0.34)',
-    gap: 7,
-  },
-  reviewScanHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  reviewScanText: {
-    flex: 1,
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '600',
-    lineHeight: 16,
-  },
-  reviewScanActionBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.2)',
-  },
-  reviewScanActionText: {
-    color: AppTheme.textPrimary,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  reviewScanTrack: {
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: 'rgba(255,255,255,0.12)',
-    overflow: 'hidden',
-  },
-  reviewScanFill: {
-    height: '100%',
-    borderRadius: 2,
-    backgroundColor: AppTheme.accent,
-  },
-  reviewFooterMoreWrap: {
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  reviewFooterMoreBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-    borderRadius: 999,
-    backgroundColor: '#141720',
-    borderWidth: 1,
-    borderColor: 'rgba(77,163,255,0.38)',
-  },
-  reviewFooterMoreText: {
-    color: AppTheme.accent,
-    fontSize: 12,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  webShortcutHint: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    textAlign: 'center',
-    paddingTop: 4,
-    paddingBottom: 2,
-    opacity: 0.78,
-  },
-
-  // === v3 自适应悬浮 HUD + Liquid Glass ===
-  floatingHudLayer: {
-    zIndex: 30,
-  },
-  floatingFacePillLayer: {
-    zIndex: 34,
-  },
-  floatingMinimapWrap: {
-    position: 'absolute',
-    zIndex: 35,
-  },
-  dockedMinimapWrap: {
-    position: 'absolute',
-    zIndex: 26,
-  },
-  floatingProgressTrack: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    height: 2,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-  },
-  floatingTopRow: {
-    position: 'absolute',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  floatingTopLeftGlass: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingLeft: 8,
-    paddingRight: 10,
-    height: 40,
-    flexShrink: 1,
-    minWidth: 0,
-    maxWidth: '42%',
-  },
-  floatingTopLeftBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    height: 40,
-    flexShrink: 1,
-    minWidth: 0,
-  },
-  floatingTopTitle: {
-    color: AppTheme.textPrimary,
-    fontSize: 14,
-    fontWeight: '800',
-    flexShrink: 1,
-  },
-  floatingTopRightGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 0,
-  },
-  floatingTopPillGlass: {
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-    flexShrink: 0,
-  },
-  floatingProgressPillGlass: {
-    backgroundColor: 'rgba(10,12,18,0.82)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.22)',
-  },
-  floatingTopCloudBtn: {
-    height: 40,
-    paddingHorizontal: 10,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  floatingTopZoomBtn: {
-    height: 40,
-    minWidth: 38,
-    paddingHorizontal: 9,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-  },
-  floatingProgressBtn: {
-    height: 40,
-    paddingHorizontal: 13,
-    borderRadius: 999,
-    backgroundColor: 'rgba(10,12,18,0.72)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    flexShrink: 0,
-  },
-  floatingSettingsBtn: {
-    width: 40,
-    height: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  floatingBannerStack: {
-    position: 'absolute',
-    alignItems: 'center',
-    gap: 6,
-  },
-  floatingResumeGlass: {
-    maxWidth: 420,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  floatingResumeInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  floatingResumeText: {
-    color: AppTheme.textPrimary,
-    fontSize: 12,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-    flexShrink: 1,
-  },
-  floatingAutoJumpGlass: {
-    width: '100%',
-    maxWidth: 520,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  floatingAutoJumpInner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  floatingBottomStack: {
-    position: 'absolute',
-    alignItems: 'center',
-  },
-  floatingBottomStackInner: {
-    width: '100%',
-    gap: 6,
-  },
-  floatingCompactRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  floatingBottomLeftCompactRow: {
-    position: 'absolute',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  floatingCompactChipGlass: {
-    height: 28,
-    maxWidth: 230,
-    justifyContent: 'center',
-    flexShrink: 1,
-  },
-  floatingCompactChipBtn: {
-    height: 28,
-    paddingHorizontal: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  floatingCompactMetaText: {
-    color: 'rgba(245, 245, 247, 0.92)',
-    fontSize: 11,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    flexShrink: 1,
-  },
-  floatingCompactUndoGlass: {
-    height: 28,
-    justifyContent: 'center',
-  },
-  floatingCompactUndoBtn: {
-    height: 28,
-    paddingHorizontal: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  floatingFilmstripChipGlass: {
-    height: 28,
-    justifyContent: 'center',
-  },
-  floatingMetaFullGlass: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    gap: 4,
-  },
-  floatingMetaFullRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  floatingMetaUndoPill: {
-    height: 26,
-    borderRadius: 13,
-    paddingHorizontal: 9,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    backgroundColor: 'rgba(255,179,71,0.16)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.55)',
-  },
-  floatingFilmstripGlass: {
-    overflow: 'hidden',
-  },
-  floatingBottomDockOuter: {
-    position: 'absolute',
-    alignItems: 'center',
-  },
-  floatingBottomDockInner: {
-    width: '100%',
-    gap: 6,
-  },
-  floatingAlbumDockGlass: {
-    overflow: 'hidden',
-  },
-  floatingBottomIslandGlass: {
-    width: '100%',
-    overflow: 'hidden',
-  },
-  floatingIslandToolbar: {
-    width: '100%',
-    paddingHorizontal: 10,
-    paddingTop: 6,
-    paddingBottom: 6,
-    gap: 6,
-  },
-  floatingLiveTrashPill: {
-    backgroundColor: 'rgba(16,19,28,0.82)',
-    borderRadius: 16,
-  },
-  floatingRightRailWrap: {
-    position: 'absolute',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  floatingRightRailGlass: {
-    width: RIGHT_RAIL_WIDTH,
-    paddingVertical: 8,
-    paddingHorizontal: 4,
-    alignItems: 'center',
-    gap: 4,
-  },
-  floatingRailBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  floatingRailBtnCompact: {
-    width: 44,
-    height: 33,
-    borderRadius: 17,
-  },
-  floatingRailFourStar: {
-    backgroundColor: 'rgba(77, 163, 255, 0.16)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(77, 163, 255, 0.45)',
-  },
-  floatingRailPendingBtn: {
-    marginTop: 2,
-    minWidth: 44,
-    height: 36,
-    borderRadius: 18,
-    paddingHorizontal: 6,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 2,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.16)',
-  },
-  floatingRailPendingCount: {
-    color: AppTheme.textPrimary,
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  floatingRightRailAlbumDockWrap: {
-    position: 'absolute',
-  },
-  floatingLeftRailWrap: {
-    position: 'absolute',
-    justifyContent: 'center',
-  },
-  floatingVerticalFilmstripGlass: {
-    overflow: 'hidden',
-  },
-  floatingLeftMetaCardWrap: {
-    position: 'absolute',
-    width: 132,
-  },
-  floatingLeftMetaCardGlass: {
-    padding: 9,
-    gap: 4,
-  },
-  floatingLeftMetaCardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  floatingLeftMetaText: {
-    color: AppTheme.textSecondary,
-    fontSize: 10,
-    fontWeight: '600',
-    lineHeight: 14,
-    fontVariant: ['tabular-nums'],
-  },
-  floatingLeftExifText: {
-    color: AppTheme.accent,
-    fontSize: 9,
-    fontWeight: '700',
-    lineHeight: 13,
-    fontVariant: ['tabular-nums'],
-  },
-  floatingLeftUndoBtn: {
-    marginTop: 2,
-    height: 24,
-    borderRadius: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 3,
-    backgroundColor: 'rgba(255,179,71,0.16)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.5)',
-  },
-  floatingLeftUndoText: {
-    color: AppTheme.accentWarm,
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  floatingDockHiddenGlass: {
-    position: 'absolute',
-    height: 32,
-    justifyContent: 'center',
-  },
-  floatingDockHiddenGlassBtn: {
-    height: 32,
-    paddingHorizontal: 11,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  reviewCell: {
-    borderRadius: 4,
-    overflow: 'hidden',
-    backgroundColor: '#141720',
-  },
-  cellImg: { width: '100%', height: '100%' },
-  cellPlaceholder: {
-    width: '100%',
-    height: '100%',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 4,
-    paddingHorizontal: 6,
-    backgroundColor: '#191D29',
-  },
-  cellPlaceholderText: {
-    color: AppTheme.textSecondary,
-    fontSize: 10,
-    fontWeight: '600',
-    textAlign: 'center',
-  },
-  cellBadge: { position: 'absolute', top: 4, left: 4, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 2 },
-  cellBadgeText: { color: '#090D14', fontSize: 9, fontWeight: '800' },
-  cellBottomMeta: {
-    position: 'absolute',
-    right: 4,
-    bottom: 4,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    borderRadius: 4,
-    paddingHorizontal: 4,
-    paddingVertical: 1,
-  },
-  cellBottomText: {
-    color: AppTheme.textPrimary,
-    fontSize: 9,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  selectCircle: {
-    position: 'absolute',
-    left: 5,
-    bottom: 5,
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 2,
-    borderColor: '#fff',
-    backgroundColor: 'rgba(0,0,0,0.42)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  selectCircleActive: {
-    backgroundColor: AppTheme.accentWarm,
-    borderColor: AppTheme.accentWarm,
-  },
-
-  reviewFooter: {
-    padding: 14,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255,255,255,0.1)',
-    backgroundColor: '#11141B',
-  },
-  reviewFooterInner: {
-    gap: 10,
-  },
-  reviewUndoBanner: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 179, 71, 0.45)',
-    backgroundColor: 'rgba(255, 179, 71, 0.14)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  undoBannerLeft: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0 },
-  undoBannerSummary: { flex: 1, color: AppTheme.textPrimary, fontSize: 12, fontWeight: '600' },
-  undoBannerCta: { backgroundColor: AppTheme.accentWarm, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
-  undoBannerCtaText: { color: '#090D14', fontSize: 12, fontWeight: '800' },
-
-  batchBar: { flexDirection: 'row', gap: 10 },
-  batchGhostBtn: {
-    paddingHorizontal: 16,
-    minHeight: 46,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  batchGhostText: { color: AppTheme.textPrimary, fontSize: 13, fontWeight: '700' },
-  batchPrimaryBtn: {
-    flex: 1,
-    minHeight: 46,
-    borderRadius: 12,
-    backgroundColor: AppTheme.accentWarm,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  batchPrimaryText: { color: '#090D14', fontSize: 14, fontWeight: '800' },
-
-  // === NAS Modal ===
-  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.74)' },
-  modalKav: { flex: 1 },
-  modalCardWrap: { flex: 1, justifyContent: 'center', paddingHorizontal: 20 },
-  modalCard: {
-    backgroundColor: AppTheme.surface,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    padding: 18,
-    maxHeight: '100%',
-    flexShrink: 1,
-    width: '100%',
-    alignSelf: 'center',
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    marginBottom: 10,
-    flexShrink: 0,
-  },
-  modalHeaderActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  dismissKbBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.background,
-  },
-  dismissKbText: { color: AppTheme.textSecondary, fontSize: 11, fontWeight: '600' },
-  modalCloseBtn: { width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
-  modalScroll: { flexGrow: 0, flexShrink: 1 },
-  modalScrollContent: { gap: 10 },
-  modalErrorBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.danger,
-    backgroundColor: AppTheme.background,
-  },
-  modalErrorBoxCol: {
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.danger,
-    backgroundColor: AppTheme.background,
-  },
-  modalErrorRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  modalErrorText: { flex: 1, color: AppTheme.danger, fontSize: 12 },
-  fieldGroup: { gap: 5 },
-  fieldLabel: { color: AppTheme.textSecondary, fontSize: 11, fontWeight: '600', paddingLeft: 2 },
-  hostWarnBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.45)',
-    backgroundColor: 'rgba(255,179,71,0.08)',
-  },
-  qcRouteBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: 'rgba(255,179,71,0.08)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.35)',
-  },
-  qcRouteText: {
-    flex: 1,
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  qcHintText: {
-    color: AppTheme.textSecondary,
-    fontSize: 11,
-    paddingLeft: 2,
-  },
-  hostWarnBoxCol: {
-    gap: 7,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.45)',
-    backgroundColor: 'rgba(255,179,71,0.08)',
-  },
-  hostWarnRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
-  hostWarnText: { flex: 1, color: AppTheme.accentWarm, fontSize: 11, lineHeight: 16 },
-  certCard: {
-    gap: 8,
-    padding: 12,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255,179,71,0.5)',
-    backgroundColor: AppTheme.background,
-  },
-  certCardHeader: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  certCardTitle: { flex: 1, color: AppTheme.textPrimary, fontSize: 13, fontWeight: '700' },
-  certMetaText: { color: AppTheme.textSecondary, fontSize: 11 },
-  certFpLabel: { color: AppTheme.textSecondary, fontSize: 10, fontWeight: '600' },
-  certFpValue: {
-    color: AppTheme.accentWarm,
-    fontSize: 11,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    lineHeight: 16,
-  },
-  certChangedHint: {
-    color: AppTheme.danger,
-    fontSize: 10,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
-  certActionsRow: { gap: 8, paddingTop: 2 },
-  certPrimaryBtn: {
-    backgroundColor: AppTheme.accentWarm,
-    borderRadius: 10,
-    paddingVertical: 9,
-    alignItems: 'center',
-  },
-  certPrimaryBtnText: { color: '#090D14', fontSize: 12, fontWeight: '800' },
-  certSecondaryBtn: {
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.surfaceElevated,
-    paddingVertical: 9,
-    alignItems: 'center',
-  },
-  certSecondaryBtnText: { color: AppTheme.textPrimary, fontSize: 12, fontWeight: '600' },
-  inlineActionBtn: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.surfaceElevated,
-  },
-  inlineActionBtnText: { color: AppTheme.accentWarm, fontSize: 12, fontWeight: '600' },
-  trustedCertRow: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2 },
-  trustedCertText: { color: AppTheme.textSecondary, fontSize: 11 },
-  trustedCertClear: { marginLeft: 'auto', color: AppTheme.accentWarm, fontSize: 11, fontWeight: '600' },
-  modalTitle: { flex: 1, color: AppTheme.textPrimary, fontSize: 16, fontWeight: '800' },
-  segRow: { flexDirection: 'row', gap: 8 },
-  segBtn: {
-    flex: 1,
-    paddingVertical: 8,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.background,
-    alignItems: 'center',
-  },
-  segActive: { backgroundColor: AppTheme.accentWarm, borderColor: AppTheme.accentWarm },
-  segText: { color: AppTheme.textSecondary, fontSize: 12, fontWeight: '700' },
-  input: {
-    backgroundColor: AppTheme.background,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    color: AppTheme.textPrimary,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 13,
-  },
-  storageQuotaStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
-    backgroundColor: '#141720',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.1)',
-  },
-  storageQuotaStripWarn: {
-    borderColor: 'rgba(255,179,71,0.45)',
-    backgroundColor: 'rgba(255,179,71,0.08)',
-  },
-  storageQuotaText: {
-    flex: 1,
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-  },
-  storageQuotaWarnBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: 'rgba(255,179,71,0.2)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,179,71,0.6)',
-  },
-  storageQuotaWarnBadgeText: {
-    color: AppTheme.accentWarm,
-    fontSize: 10,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
-  },
-  storageQuotaCta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-  },
-  storageQuotaCtaText: {
-    color: AppTheme.accentWarm,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-});

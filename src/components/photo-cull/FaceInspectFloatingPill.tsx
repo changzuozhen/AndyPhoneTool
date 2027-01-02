@@ -33,6 +33,7 @@ interface Props {
   dragY: SharedValue<number>;
   onPressMain: () => void;
   onPressClose: () => void;
+  onRecenterCurrentFace?: () => void;
   onToggleFaceTrackLock?: () => void;
 }
 
@@ -48,6 +49,7 @@ export function FaceInspectFloatingPill({
   dragY,
   onPressMain,
   onPressClose,
+  onRecenterCurrentFace,
   onToggleFaceTrackLock,
 }: Props) {
   const model = resolveFaceInspectPillModel({
@@ -89,6 +91,8 @@ export function FaceInspectFloatingPill({
     return null;
   }
 
+  const isSingleFaceInspect = inspectActive && !model.isDetecting && faces.length <= 1;
+
   return (
     <View style={styles.overlayRoot} pointerEvents="box-none">
       <Animated.View
@@ -108,7 +112,11 @@ export function FaceInspectFloatingPill({
               if (Platform.OS !== 'web') {
                 void Haptics.selectionAsync();
               }
-              onPressMain();
+              if (isSingleFaceInspect && onRecenterCurrentFace) {
+                onRecenterCurrentFace();
+              } else {
+                onPressMain();
+              }
             }}
             hitSlop={{ top: 6, bottom: 6, left: 6, right: model.showCloseButton ? 2 : 6 }}
             accessibilityRole="button"
@@ -117,9 +125,11 @@ export function FaceInspectFloatingPill({
                 ? '人脸识别中，已预约自动聚焦'
                 : model.isDetecting
                   ? '正在识脸…'
-                  : inspectActive
-                    ? `当前人脸 ${model.mainLabel}，点此切换下一张人脸`
-                    : `验脸：${model.mainLabel}`
+                  : isSingleFaceInspect
+                    ? `当前仅 1 张人脸（${model.mainLabel}），点此重新居中对焦；点右侧关闭按钮退出并还原 1x`
+                    : inspectActive
+                      ? `当前人脸 ${model.mainLabel}，点此切换下一张人脸`
+                      : `验脸：${model.mainLabel}`
             }
             style={({ pressed }) => [
               styles.mainTouchArea,
@@ -209,13 +219,14 @@ export function FaceInspectFloatingPill({
                 }}
                 hitSlop={{ top: 6, bottom: 6, left: 2, right: 6 }}
                 accessibilityRole="button"
-                accessibilityLabel="退出验脸巡检"
+                accessibilityLabel="退出验脸巡检并还原 1x 全图"
                 style={({ pressed }) => [
                   styles.closeTouchArea,
                   pressed && { opacity: 0.75 },
                 ]}
               >
-                <Ionicons name="close" size={15} color={AppTheme.textPrimary} />
+                <Text style={styles.closeScaleHint}>1x</Text>
+                <Ionicons name="close" size={14} color={AppTheme.textPrimary} />
               </Pressable>
             </>
           )}
@@ -308,9 +319,20 @@ const styles = StyleSheet.create({
   },
   closeTouchArea: {
     height: '100%',
-    minWidth: 34,
-    paddingHorizontal: 8,
+    minWidth: 42,
+    paddingHorizontal: 9,
+    flexDirection: 'row',
+    gap: 2,
     alignItems: 'center',
     justifyContent: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderTopRightRadius: 999,
+    borderBottomRightRadius: 999,
+  },
+  closeScaleHint: {
+    color: AppTheme.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
 });

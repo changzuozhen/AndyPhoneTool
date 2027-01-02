@@ -7,16 +7,23 @@ import {
   resolveBreakpoint,
   resolveRuntimeFormFactor,
 } from '../src/lib/responsive/layoutMath.ts';
+import { Primitives } from '../src/constants/designTokens.ts';
 import {
+  ALL_REGISTERED_TOOLS,
+  DIAGNOSTIC_TOOLS,
   TOOL_CATEGORIES,
   TOOLS,
   type ToolCategoryId,
+  type ToolRoute,
 } from '../src/constants/tools.ts';
 import {
   computeToolCompatibilityNote,
   filterAndSortTools,
+  filterDiagnosticTools,
   recordRecentToolId,
   resolveRecentTools,
+  resolveWebSearchShortcutHint,
+  shouldShowHomeEmptyToolsCard,
   togglePinnedToolId,
 } from '../src/lib/tools/toolIndex.ts';
 
@@ -366,4 +373,142 @@ test('toolIndex: 跨端运行形态适配提示', () => {
     label: '全功能适配',
     tone: 'ideal',
   });
+});
+
+test('tools 全路由分级契约: 覆盖全部 10 个路由、DIAGNOSTIC_TOOLS 分离且色值对齐 Primitives', () => {
+  assert.equal(TOOLS.length, 7);
+  assert.equal(DIAGNOSTIC_TOOLS.length, 3);
+  assert.equal(ALL_REGISTERED_TOOLS.length, 10);
+
+  const allowedPrimitiveColors = new Set<string>([
+    Primitives.amber.solid,
+    Primitives.blue.solid,
+    Primitives.green.solid,
+    Primitives.red.solid,
+  ]);
+
+  for (const cat of TOOL_CATEGORIES) {
+    assert.equal(
+      allowedPrimitiveColors.has(cat.accentColor),
+      true,
+      `分类 ${cat.id} 色值 ${cat.accentColor} 未对齐 Primitives`,
+    );
+  }
+
+  const expectedAllRoutes: ToolRoute[] = [
+    '/tools/camera-flash',
+    '/tools/photo-cull',
+    '/tools/nas-download',
+    '/tools/device-info',
+    '/tools/net-speed',
+    '/tools/storage-center',
+    '/tools/slingshot-lab',
+    '/tools/design-system',
+    '/tools/nas-sync-probe',
+    '/tools/synology-api-lab',
+  ];
+  assert.deepEqual(
+    ALL_REGISTERED_TOOLS.map((t) => t.route),
+    expectedAllRoutes,
+  );
+
+  for (const tool of TOOLS) {
+    assert.equal(tool.visibility, 'primary');
+    assert.equal(
+      allowedPrimitiveColors.has(tool.accentColor),
+      true,
+      `工具 ${tool.id} 色值 ${tool.accentColor} 未对齐 Primitives`,
+    );
+  }
+  for (const tool of DIAGNOSTIC_TOOLS) {
+    assert.equal(tool.visibility, 'diagnostic');
+    assert.equal(
+      allowedPrimitiveColors.has(tool.accentColor),
+      true,
+      `诊断工具 ${tool.id} 色值 ${tool.accentColor} 未对齐 Primitives`,
+    );
+  }
+});
+
+test('filterDiagnosticTools、Web 快捷键提示与空状态互斥判定', () => {
+  // 默认日常浏览（无搜索词且未开启调试胶囊）不展示诊断工具
+  const hiddenDefault = filterDiagnosticTools(DIAGNOSTIC_TOOLS, {
+    query: '',
+    category: 'all',
+    debugEnabled: false,
+  });
+  assert.equal(hiddenDefault.items.length, 0);
+  assert.equal(hiddenDefault.visibleBySearch, false);
+  assert.equal(hiddenDefault.visibleByDebug, false);
+
+  // 开启调试胶囊时返回折叠列表（按分类过滤）
+  const debugAll = filterDiagnosticTools(DIAGNOSTIC_TOOLS, {
+    query: '',
+    category: 'all',
+    debugEnabled: true,
+  });
+  assert.equal(debugAll.items.length, 3);
+  assert.equal(debugAll.visibleByDebug, true);
+  assert.equal(debugAll.visibleBySearch, false);
+
+  const debugUtilities = filterDiagnosticTools(DIAGNOSTIC_TOOLS, {
+    query: '',
+    category: 'utilities',
+    debugEnabled: true,
+  });
+  assert.equal(debugUtilities.items.length, 0);
+  assert.equal(debugUtilities.visibleByDebug, false);
+
+  // 即使未开启调试胶囊，关键词检索也能直达内置规范/探针/API 调试台
+  const searchDesign = filterDiagnosticTools(DIAGNOSTIC_TOOLS, {
+    query: 'Design Tokens',
+    debugEnabled: false,
+  });
+  assert.deepEqual(
+    searchDesign.items.map((t) => t.id),
+    ['design-system'],
+  );
+  assert.equal(searchDesign.visibleBySearch, true);
+
+  const searchApi = filterDiagnosticTools(DIAGNOSTIC_TOOLS, {
+    query: 'API 避坑',
+    debugEnabled: false,
+  });
+  assert.deepEqual(
+    searchApi.items.map((t) => t.id),
+    ['synology-api-lab'],
+  );
+
+  // Web 平台快捷键角标自适应
+  assert.equal(resolveWebSearchShortcutHint('MacIntel').badge, '⌘K');
+  assert.equal(resolveWebSearchShortcutHint('iPhone').badge, '⌘K');
+  assert.equal(resolveWebSearchShortcutHint('Win32').badge, 'Ctrl+K');
+  assert.equal(resolveWebSearchShortcutHint('Linux x86_64').badge, 'Ctrl+K');
+  assert.match(resolveWebSearchShortcutHint('Win32').placeholderHint, /Esc/);
+
+  // 首页空结果卡片互斥判定：命中设置或诊断入口时绝不展示矛盾的空状态卡
+  assert.equal(
+    shouldShowHomeEmptyToolsCard({
+      primaryMatchCount: 0,
+      diagnosticMatchCount: 1,
+      hasSettingsQuickJump: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowHomeEmptyToolsCard({
+      primaryMatchCount: 0,
+      diagnosticMatchCount: 0,
+      hasSettingsQuickJump: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowHomeEmptyToolsCard({
+      primaryMatchCount: 0,
+      diagnosticMatchCount: 0,
+      hasSettingsQuickJump: false,
+    }),
+    true,
+  );
 });

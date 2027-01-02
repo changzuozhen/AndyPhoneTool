@@ -91,6 +91,7 @@ export interface CompareReviewStageProps {
   onToggleFalsePositive: (assetId: string, flagged: boolean) => void;
   onUndo?: () => void;
   onSelectSuspect: (assetId: string) => void;
+  onJumpToDeck?: (assetId: string) => void;
   onBackToTriage?: () => void;
   onClose: () => void;
 }
@@ -279,6 +280,7 @@ export function CompareReviewStage({
   onToggleFalsePositive,
   onUndo,
   onSelectSuspect,
+  onJumpToDeck,
   onBackToTriage,
   onClose,
 }: CompareReviewStageProps) {
@@ -899,6 +901,24 @@ export function CompareReviewStage({
     suspectAsset,
   ]);
 
+  const handleFavoriteSuspect = useCallback(() => {
+    if (!suspectAsset) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+    const shortName = formatAssetShortName(suspectAsset.filename);
+    onRetagAsset(
+      suspectAsset,
+      isNasMode
+        ? { kind: 'nas_star', starRating: 5 }
+        : { kind: 'local_decision', decision: 'favorite' },
+    );
+    navigateAfterDecision([suspectAsset.id], {
+      text: `已标 1 张为 ${isNasMode ? '5★ 精选' : '精选'} · ${shortName}（可撤销）`,
+      tone: 'keep',
+    });
+  }, [isNasMode, navigateAfterDecision, onRetagAsset, suspectAsset]);
+
   const handleKeepBestRejectOthers = useCallback(() => {
     if (!burstPlan || !suspectAsset?.burstGroupId || burstPlan.rejectAssetIds.length === 0) {
       return;
@@ -965,6 +985,86 @@ export function CompareReviewStage({
     scheduleReturnOverview,
     showToast,
     suspectAsset,
+  ]);
+
+  useEffect(() => {
+    if (
+      !visible ||
+      helpOpen ||
+      !suspectAsset ||
+      Platform.OS !== 'web' ||
+      typeof window === 'undefined'
+    ) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        clearExitTimer();
+        (onBackToTriage ?? onClose)();
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.shiftKey) {
+          handleCycleRef(-1);
+        } else {
+          handlePrevSuspect();
+        }
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.shiftKey) {
+          handleCycleRef(1);
+        } else {
+          handleNextSuspect();
+        }
+      } else if (event.key === '1') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleRejectSuspect();
+      } else if (event.key === '3' || event.key === 'f' || event.key === 'F') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleDismissSuspect();
+      } else if (event.key === '5') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleFavoriteSuspect();
+      } else if ((event.key === 'z' || event.key === 'Z') && undoCount > 0 && onUndo) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        clearExitTimer();
+        onUndo();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
+    };
+  }, [
+    clearExitTimer,
+    handleCycleRef,
+    handleDismissSuspect,
+    handleFavoriteSuspect,
+    handleNextSuspect,
+    handlePrevSuspect,
+    handleRejectSuspect,
+    helpOpen,
+    onBackToTriage,
+    onClose,
+    onUndo,
+    suspectAsset,
+    undoCount,
+    visible,
   ]);
 
   if (!visible || !suspectAsset) {
@@ -1773,6 +1873,21 @@ export function CompareReviewStage({
               </Text>
             </Pressable>
 
+            {/* 3b) 5★ 精选 / 精选 */}
+            <Pressable
+              onPress={handleFavoriteSuspect}
+              accessibilityRole="button"
+              accessibilityLabel={`标记当前这 1 张为${isNasMode ? ' 5★ 精选' : '精选'}`}
+              style={({ pressed }) => [
+                styles.actionBtn,
+                styles.actionBtnFavorite,
+                pressed && { opacity: 0.82 },
+              ]}
+            >
+              <Ionicons name="star" size={15} color="#090D14" />
+              <Text style={styles.actionBtnTextDark}>{isNasMode ? '5★ 精选' : '精选'}</Text>
+            </Pressable>
+
             {/* 4) 连拍组安全按钮 */}
             {canKeepBestBurst && (
               <Pressable
@@ -1843,6 +1958,30 @@ export function CompareReviewStage({
               <Text style={styles.actionBtnTextSubtle}>下一个</Text>
               <Ionicons name="chevron-forward" size={15} color={AppTheme.textPrimary} />
             </Pressable>
+
+            {/* 7) 可选：定位主舞台 */}
+            {onJumpToDeck && (
+              <Pressable
+                onPress={() => {
+                  clearExitTimer();
+                  if (Platform.OS !== 'web') void Haptics.selectionAsync();
+                  onJumpToDeck(suspectAsset.id);
+                  onClose();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="在主审片舞台定位此张照片"
+                style={({ pressed }) => [
+                  styles.actionBtn,
+                  styles.actionBtnSubtle,
+                  pressed && { opacity: 0.82 },
+                ]}
+              >
+                <Ionicons name="locate-outline" size={15} color={AppTheme.accent} />
+                <Text style={[styles.actionBtnTextSubtle, { color: AppTheme.accent }]}>
+                  定位主舞台
+                </Text>
+              </Pressable>
+            )}
           </ScrollView>
         </View>
 
@@ -2404,6 +2543,9 @@ const styles = StyleSheet.create({
   },
   actionBtnKeep: {
     backgroundColor: '#16A34A',
+  },
+  actionBtnFavorite: {
+    backgroundColor: AppTheme.accentWarm,
   },
   actionBtnDismissedActive: {
     backgroundColor: 'rgba(255,209,102,0.18)',

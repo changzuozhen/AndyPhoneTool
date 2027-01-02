@@ -21,7 +21,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppTheme } from '@/constants/theme';
 import {
+  buildCullKeyboardShortcutsModel,
   buildGestureGuideContentModel,
+  type CullShortcutScope,
   type GestureGuideTab,
   type GuideEdgeZoneSpec,
 } from '@/lib/photo-cull/gestureGuideModel';
@@ -43,6 +45,12 @@ const TAB_ITEMS: ReadonlyArray<{ id: GestureGuideTab; label: string }> = [
   { id: 'deck_1x', label: '🖐️ 1x 滑卡快筛' },
 ];
 
+const SHORTCUT_SCOPE_TABS: ReadonlyArray<{ id: CullShortcutScope; label: string }> = [
+  { id: 'deck', label: '主舞台' },
+  { id: 'audit', label: '连续核对' },
+  { id: 'compare', label: '初筛对比' },
+];
+
 export function CullGestureGuideOverlay({
   visible,
   initialTab,
@@ -55,12 +63,43 @@ export function CullGestureGuideOverlay({
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const [tab, setTab] = useState<GestureGuideTab>(initialTab ?? 'face_inspect');
+  const [shortcutsExpanded, setShortcutsExpanded] = useState<boolean>(
+    Platform.OS === 'web' || width >= 700,
+  );
+  const [shortcutScope, setShortcutScope] = useState<CullShortcutScope>('deck');
 
   useEffect(() => {
     if (visible) {
       setTab(initialTab ?? 'face_inspect');
+      setShortcutsExpanded(Platform.OS === 'web' || width >= 700);
     }
-  }, [visible, initialTab]);
+  }, [visible, initialTab, width]);
+
+  useEffect(() => {
+    if (!visible || Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === 'Escape' || event.key === '?') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
+    };
+  }, [onClose, visible]);
+
+  const shortcutsModel = useMemo(
+    () =>
+      buildCullKeyboardShortcutsModel({
+        gestureMode,
+        isNasMode,
+        scope: shortcutScope,
+      }),
+    [gestureMode, isNasMode, shortcutScope],
+  );
 
   const model = useMemo(
     () =>
@@ -398,11 +437,85 @@ export function CullGestureGuideOverlay({
                 </View>
               )}
             </View>
+
+            {/* 外接键盘 / 桌面端快捷键速查 */}
+            <View style={styles.shortcutsCard}>
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.selectionAsync();
+                  }
+                  setShortcutsExpanded((prev) => !prev);
+                }}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: shortcutsExpanded }}
+                accessibilityLabel="外接键盘与桌面快捷键速查"
+                style={({ pressed }) => [
+                  styles.shortcutsHeader,
+                  pressed && styles.pressedFade,
+                ]}
+              >
+                <View style={styles.shortcutsHeaderLeft}>
+                  <Ionicons name="keypad-outline" size={14} color={AppTheme.accent} />
+                  <Text style={styles.shortcutsTitle}>外接键盘 / 桌面快捷键速查</Text>
+                </View>
+                <Ionicons
+                  name={shortcutsExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={15}
+                  color={AppTheme.textSecondary}
+                />
+              </Pressable>
+
+              {shortcutsExpanded ? (
+                <View style={styles.shortcutsBody}>
+                  <View style={styles.shortcutScopeRow}>
+                    {SHORTCUT_SCOPE_TABS.map((sc) => {
+                      const active = shortcutScope === sc.id;
+                      return (
+                        <Pressable
+                          key={sc.id}
+                          onPress={() => setShortcutScope(sc.id)}
+                          accessibilityRole="tab"
+                          accessibilityState={{ selected: active }}
+                          style={[
+                            styles.shortcutScopeChip,
+                            active && styles.shortcutScopeChipActive,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.shortcutScopeChipText,
+                              active && styles.shortcutScopeChipTextActive,
+                            ]}
+                          >
+                            {sc.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <View style={styles.shortcutList}>
+                    {shortcutsModel.items.map((item) => (
+                      <View key={`${shortcutsModel.scope}-${item.keys}`} style={styles.shortcutRow}>
+                        <View style={styles.shortcutKeyBadge}>
+                          <Text style={styles.shortcutKeyText}>{item.keys}</Text>
+                        </View>
+                        <Text style={styles.shortcutActionText} numberOfLines={2}>
+                          {item.action}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+            </View>
           </ScrollView>
 
           <View style={styles.footer}>
             {autoTriggered ? (
-              <Text style={styles.autoNote}>后续随时可点顶栏 ? 重新查看</Text>
+              <Text style={styles.autoNote}>
+                后续随时可在右上「显示与布局」→「手势说明 (?)」重新查看
+              </Text>
             ) : null}
             <Pressable
               onPress={handleClose}
@@ -737,5 +850,92 @@ const styles = StyleSheet.create({
   },
   pressedFade: {
     opacity: 0.72,
+  },
+  shortcutsCard: {
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    backgroundColor: AppTheme.background,
+    overflow: 'hidden',
+  },
+  shortcutsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 8,
+  },
+  shortcutsHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  shortcutsTitle: {
+    color: AppTheme.textPrimary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  shortcutsBody: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: AppTheme.border,
+    paddingHorizontal: 11,
+    paddingTop: 8,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  shortcutScopeRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  shortcutScopeChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  shortcutScopeChipActive: {
+    backgroundColor: 'rgba(77, 163, 255, 0.16)',
+    borderColor: 'rgba(77, 163, 255, 0.5)',
+  },
+  shortcutScopeChipText: {
+    color: AppTheme.textSecondary,
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  shortcutScopeChipTextActive: {
+    color: AppTheme.accent,
+  },
+  shortcutList: {
+    gap: 6,
+  },
+  shortcutRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  shortcutKeyBadge: {
+    minWidth: 54,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 6,
+    backgroundColor: AppTheme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+    alignItems: 'center',
+  },
+  shortcutKeyText: {
+    color: AppTheme.accentWarm,
+    fontSize: 10.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  shortcutActionText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 11,
+    lineHeight: 15,
   },
 });

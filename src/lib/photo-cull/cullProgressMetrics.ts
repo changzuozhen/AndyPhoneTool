@@ -278,3 +278,235 @@ export function computeCullAnnotationBreakdown(
     },
   };
 }
+
+export interface DeckTopPositionPillParams {
+  currentIndex: number;
+  deckTotalCount: number;
+  windowStartOffset?: number;
+  knownTotalCount?: number | null;
+  hasMoreAssets?: boolean;
+  filterActive?: boolean;
+  filterLabel?: string | null;
+}
+
+export interface DeckTopPositionPillModel {
+  positionText: string;
+  subLabel: string | null;
+  accessibilityLabel: string;
+}
+
+/**
+ * 格式化舞台顶栏「位置胶囊」纯文案模型：
+ * - 严格区分「筛选子集位置」与「全范围/稀疏窗口全局位置」，绝不混用口径不一致的分母。
+ */
+export function formatDeckTopPositionPill(
+  params: DeckTopPositionPillParams,
+): DeckTopPositionPillModel {
+  const deckTotal = Math.max(0, Math.floor(params.deckTotalCount || 0));
+  const filterActive = Boolean(params.filterActive);
+  const filterLabel = params.filterLabel?.trim() || null;
+
+  if (deckTotal <= 0) {
+    const subLabel = filterActive ? filterLabel ?? '筛选为空' : null;
+    return {
+      positionText: '0 / 0',
+      subLabel,
+      accessibilityLabel: subLabel ? `当前位置 0 / 0，${subLabel}` : '当前位置 0 / 0',
+    };
+  }
+
+  const clampedIndex = Math.min(
+    deckTotal - 1,
+    Math.max(0, Math.floor(params.currentIndex || 0)),
+  );
+
+  if (filterActive) {
+    const positionText = `${clampedIndex + 1} / ${deckTotal}`;
+    const subLabel = filterLabel ?? '筛选中';
+    return {
+      positionText,
+      subLabel,
+      accessibilityLabel: `${subLabel}第 ${clampedIndex + 1} 张，共 ${deckTotal} 张`,
+    };
+  }
+
+  const windowOffset = Math.max(0, Math.floor(params.windowStartOffset || 0));
+  const globalPos = windowOffset + clampedIndex + 1;
+  const loadedCeiling = windowOffset + deckTotal;
+  const knownTotal =
+    typeof params.knownTotalCount === 'number' &&
+    Number.isFinite(params.knownTotalCount) &&
+    params.knownTotalCount > 0
+      ? Math.max(loadedCeiling, Math.floor(params.knownTotalCount))
+      : null;
+
+  if (knownTotal !== null) {
+    const positionText = `${globalPos} / ${knownTotal}`;
+    const subLabel =
+      windowOffset > 0
+        ? `窗口 ${deckTotal} 张`
+        : params.hasMoreAssets && deckTotal < knownTotal
+          ? `已载 ${deckTotal}`
+          : null;
+    return {
+      positionText,
+      subLabel,
+      accessibilityLabel: `第 ${globalPos} 张，全范围共 ${knownTotal} 张`,
+    };
+  }
+
+  const suffix = params.hasMoreAssets ? '+' : '';
+  const positionText = `${globalPos} / ${loadedCeiling}${suffix}`;
+  const subLabel = windowOffset > 0 ? `#${windowOffset + 1} 起` : null;
+  return {
+    positionText,
+    subLabel,
+    accessibilityLabel: `第 ${globalPos} 张，当前已载入 ${loadedCeiling}${suffix} 张`,
+  };
+}
+
+export type DeckExitQueueIconRole =
+  | 'trash'
+  | 'albums'
+  | 'check'
+  | 'cloud_done'
+  | 'cloud_sync'
+  | 'cloud_upload'
+  | 'cloud_alert';
+
+export type DeckExitQueueTone = 'neutral' | 'accent' | 'warm' | 'danger' | 'success';
+
+export interface DeckExitQueuePillParams {
+  source: PhotoSourceKind;
+  annotatedCount: number;
+  pendingDraftCount: number;
+  localTrashCount?: number;
+  localArchiveCount?: number;
+  nasSyncState?: 'idle' | 'syncing' | 'error';
+}
+
+export interface DeckExitQueuePillModel {
+  primaryText: string;
+  secondaryText: string;
+  badgeText: string;
+  iconRole: DeckExitQueueIconRole;
+  tone: DeckExitQueueTone;
+  accessibilityLabel: string;
+}
+
+/**
+ * 格式化舞台顶栏/出口「待结算 / 云同步队列胶囊」纯模型：
+ * - 本机模式：严格区分「有待删（trash 图标 + 暖色提示暂存）」与「0 待删（albums/check 图标）」，
+ *   杜绝 0 张待删时仍展示令人恐慌的垃圾桶图标；
+ * - NAS 模式：固定输出「已标 N」+ 云同步四态（已上云 / 同步中… / 待上云 M / 待重试）。
+ */
+export function formatDeckExitQueuePill(
+  params: DeckExitQueuePillParams,
+): DeckExitQueuePillModel {
+  const annotated = Math.max(0, Math.floor(params.annotatedCount || 0));
+  const pending = Math.max(0, Math.floor(params.pendingDraftCount || 0));
+
+  if (params.source === 'synology') {
+    const primaryText = `已标 ${annotated}`;
+    const syncState = params.nasSyncState ?? 'idle';
+
+    if (syncState === 'error') {
+      const secondaryText = pending > 0 ? `⚠️ 待重试 ${pending}` : '⚠️ 同步异常';
+      return {
+        primaryText,
+        secondaryText,
+        badgeText: `${primaryText} · ${secondaryText}`,
+        iconRole: 'cloud_alert',
+        tone: 'danger',
+        accessibilityLabel: `群晖星标已标 ${annotated} 张，${
+          pending > 0 ? `${pending} 张待重试同步` : '云同步异常，点此查看'
+        }`,
+      };
+    }
+
+    if (syncState === 'syncing') {
+      const secondaryText = pending > 0 ? `☁️ 同步中 ${pending}` : '☁️ 同步中…';
+      return {
+        primaryText,
+        secondaryText,
+        badgeText: `${primaryText} · ${secondaryText}`,
+        iconRole: 'cloud_sync',
+        tone: 'accent',
+        accessibilityLabel: `群晖星标已标 ${annotated} 张，正在后台同步上云`,
+      };
+    }
+
+    if (pending > 0) {
+      const secondaryText = `☁️ 待上云 ${pending}`;
+      return {
+        primaryText,
+        secondaryText,
+        badgeText: `${primaryText} · ${secondaryText}`,
+        iconRole: 'cloud_upload',
+        tone: 'warm',
+        accessibilityLabel: `群晖星标已标 ${annotated} 张，还有 ${pending} 张草稿待同步上云`,
+      };
+    }
+
+    const secondaryText = '☁️ 已上云';
+    return {
+      primaryText,
+      secondaryText,
+      badgeText: annotated > 0 ? `${primaryText} · ${secondaryText}` : primaryText,
+      iconRole: 'cloud_done',
+      tone: annotated > 0 ? 'success' : 'neutral',
+      accessibilityLabel:
+        annotated > 0
+          ? `群晖星标已标 ${annotated} 张，已全部同步上云`
+          : '群晖星标已标 0 张',
+    };
+  }
+
+  // 本机相册 / 演示沙盒模式
+  const trashCount = Math.max(0, Math.floor(params.localTrashCount ?? 0));
+  const archiveCount = Math.max(
+    0,
+    Math.floor(params.localArchiveCount ?? Math.max(0, pending - trashCount)),
+  );
+
+  if (trashCount > 0) {
+    const primaryText = `待删 ${trashCount}`;
+    const secondaryText = archiveCount > 0 ? `归档 ${archiveCount}` : '暂存待复核';
+    const badgeText =
+      archiveCount > 0 ? `待删 ${trashCount} · 归档 ${archiveCount}` : primaryText;
+    return {
+      primaryText,
+      secondaryText,
+      badgeText,
+      iconRole: 'trash',
+      tone: 'warm',
+      accessibilityLabel: `待删暂存池 ${trashCount} 张${
+        archiveCount > 0 ? `，待归档 ${archiveCount} 张` : ''
+      }，需进入复核台二次确认才移入最近删除`,
+    };
+  }
+
+  if (archiveCount > 0) {
+    const primaryText = `待归档 ${archiveCount}`;
+    const secondaryText = '0 待删';
+    return {
+      primaryText,
+      secondaryText,
+      badgeText: primaryText,
+      iconRole: 'albums',
+      tone: 'accent',
+      accessibilityLabel: `待归档 ${archiveCount} 张，当前无待删照片`,
+    };
+  }
+
+  const primaryText = `已审 ${annotated}`;
+  const secondaryText = '0 待删';
+  return {
+    primaryText,
+    secondaryText,
+    badgeText: primaryText,
+    iconRole: 'check',
+    tone: annotated > 0 ? 'success' : 'neutral',
+    accessibilityLabel: `已审阅 ${annotated} 张，当前无待删照片`,
+  };
+}

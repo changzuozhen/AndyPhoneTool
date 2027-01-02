@@ -74,6 +74,7 @@ import {
   DECK_FILMSTRIP_ORIENTATION_LABELS,
   DECK_HUD_CHROME_LABELS,
   DECK_LAYOUT_PRESET_LABELS,
+  DECK_REJECT_VISUAL_MODE_LABELS,
   DEFAULT_DECK_DISPLAY_CONFIG,
   applyDeckLayoutPreset,
   countVisibleHudComponents,
@@ -86,6 +87,7 @@ import {
   type DeckFilmstripOrientation,
   type DeckHudChromeMode,
   type DeckImageFitMode,
+  type DeckRejectVisualMode,
   type DeckStageWidthMode,
   type DeckTopBarMode,
   type NamedDeckLayoutPresetId,
@@ -138,6 +140,15 @@ const DECK_IMAGE_FIT_OPTIONS: readonly { value: DeckImageFitMode; label: string 
 const DECK_STAGE_WIDTH_OPTIONS: readonly { value: DeckStageWidthMode; label: string }[] = [
   { value: 'full', label: '贴边全宽' },
   { value: 'framed', label: '居中画框' },
+];
+
+const DECK_REJECT_VISUAL_OPTIONS: readonly {
+  value: DeckRejectVisualMode;
+  label: string;
+}[] = [
+  { value: 'border', label: DECK_REJECT_VISUAL_MODE_LABELS.border },
+  { value: 'dim', label: DECK_REJECT_VISUAL_MODE_LABELS.dim },
+  { value: 'stamp', label: DECK_REJECT_VISUAL_MODE_LABELS.stamp },
 ];
 
 const DECK_TOP_BAR_OPTIONS: readonly { value: DeckTopBarMode; label: string }[] = [
@@ -364,7 +375,10 @@ export default function SettingsCullScreen() {
     if (isMountedRef.current) {
       setPhotoCullUi((prev) => ({ ...prev, faceGuideSeen: false }));
     }
-    showBanner('success', '已重置手势与验脸引导，下次进入相册整理时将重新展示');
+    showBanner(
+      'success',
+      '已重置追脸验焦首次引导（下次开启验脸放大时自动展示；完整手势与快捷键可在审片台「显示与布局」菜单随时打开）',
+    );
   }, [haptic, isMountedRef, showBanner]);
 
   const handleSaveTimeAnchor = useCallback(
@@ -878,6 +892,46 @@ export default function SettingsCullScreen() {
                     </View>
                   </View>
 
+                  <View style={styles.optionGroup}>
+                    <Text style={styles.subLabel}>已淘汰视觉</Text>
+                    <View style={styles.pillRow}>
+                      {DECK_REJECT_VISUAL_OPTIONS.map((item) => {
+                        const active = deckDisplay.rejectVisualMode === item.value;
+                        return (
+                          <Pressable
+                            key={item.value}
+                            style={({ pressed }) => [
+                              styles.compactOptionPill,
+                              active && styles.optionPillActive,
+                              pressed && styles.pressed,
+                            ]}
+                            onPress={() =>
+                              void handlePatchDeckDisplay(
+                                { rejectVisualMode: item.value },
+                                `已淘汰视觉已切换为「${item.label}」`,
+                              )
+                            }
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                          >
+                            <Text
+                              style={[
+                                styles.optionPillText,
+                                active && styles.optionPillTextActive,
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {item.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <Text style={styles.metaCaption}>
+                      回看已标待删（本机）或 1★ 淘汰（NAS）卡片时的画面警示样式，与审片台「显示与布局」面板实时同步。
+                    </Text>
+                  </View>
+
                   <SwitchRow
                     title="浮标半透明叠入画布黑边"
                     subtitle="留边看图时将操作浮标叠入上下/左右黑边区域"
@@ -1228,8 +1282,11 @@ export default function SettingsCullScreen() {
             onPress={() => void handleResetGestureGuide()}
           >
             <Ionicons name="compass-outline" size={16} color={AppTheme.textPrimary} />
-            <Text style={styles.secondaryBtnText}>重置手势与验脸引导</Text>
+            <Text style={styles.secondaryBtnText}>重置追脸与手势首次引导</Text>
           </Pressable>
+          <Text style={styles.metaCaption}>
+            重置后下次在审片台开启追脸验焦时会自动弹出引导；四向滑卡手势与键盘快捷键速查也可随时在审片台顶栏「显示与布局」面板中打开。
+          </Text>
         </View>
       </View>
 

@@ -362,9 +362,16 @@ export function BurstFilmstrip({
 
   const canShowCollapse = Boolean(showCollapseAction && onToggleExpand);
   const canShowRejectRest = Boolean(burstRestCount && burstRestCount > 0 && onRejectRestOfBurst);
-  const rejectRestLabel = isNasMode
-    ? `其余 ${burstRestCount} 标 1★`
-    : `其余 ${burstRestCount} 待删`;
+  const rejectRestLabel = isVertical
+    ? isNasMode
+      ? `留此\n余${burstRestCount}·1★`
+      : `留此\n余${burstRestCount}删`
+    : isNasMode
+      ? `留此张 · 其余 ${burstRestCount} 标 1★`
+      : `留此张 · 其余 ${burstRestCount} 待删`;
+  const rejectRestA11yLabel = isNasMode
+    ? `保留当前这张，并将同组其余 ${burstRestCount} 张标为 1★ 淘汰`
+    : `保留当前这张，并将同组其余 ${burstRestCount} 张移入待删暂存池`;
   const showHeader = !hideHeader || canShowCollapse || canShowRejectRest;
   const captionText = isVertical
     ? isBurst
@@ -531,7 +538,7 @@ export function BurstFilmstrip({
                 onPress={onRejectRestOfBurst}
                 hitSlop={4}
                 accessibilityRole="button"
-                accessibilityLabel={rejectRestLabel}
+                accessibilityLabel={rejectRestA11yLabel}
                 style={({ pressed }) => [
                   styles.rejectRestPillVertical,
                   pressed && { opacity: 0.72 },
@@ -600,7 +607,7 @@ export function BurstFilmstrip({
                 onPress={onRejectRestOfBurst}
                 hitSlop={4}
                 accessibilityRole="button"
-                accessibilityLabel={rejectRestLabel}
+                accessibilityLabel={rejectRestA11yLabel}
                 style={({ pressed }) => [
                   styles.rejectRestPill,
                   pressed && { opacity: 0.72 },
@@ -682,34 +689,34 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   rejectRestPill: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
     borderRadius: 9,
-    backgroundColor: 'rgba(220,38,38,0.18)',
+    backgroundColor: 'rgba(255, 179, 71, 0.2)',
     borderWidth: 1,
-    borderColor: '#EF4444',
+    borderColor: 'rgba(255, 179, 71, 0.72)',
   },
   rejectRestPillText: {
-    color: '#FCA5A5',
+    color: '#FFE0A3',
     fontSize: 9.5,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
   rejectRestPillVertical: {
     paddingHorizontal: 4,
-    paddingVertical: 2,
+    paddingVertical: 2.5,
     borderRadius: 7,
-    backgroundColor: 'rgba(220,38,38,0.18)',
+    backgroundColor: 'rgba(255, 179, 71, 0.2)',
     borderWidth: 1,
-    borderColor: '#EF4444',
+    borderColor: 'rgba(255, 179, 71, 0.72)',
     maxWidth: 56,
   },
   rejectRestPillTextVertical: {
-    color: '#FCA5A5',
+    color: '#FFE0A3',
     fontSize: 8.5,
     fontWeight: '800',
     textAlign: 'center',
-    lineHeight: 10,
+    lineHeight: 10.5,
     fontVariant: ['tabular-nums'],
   },
   headerColumn: {

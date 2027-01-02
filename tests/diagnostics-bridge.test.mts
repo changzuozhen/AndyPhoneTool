@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 
@@ -8,6 +9,22 @@ const { normalizeLowercaseUrlTypes } = require('../plugins/withLowercaseUrlSchem
 };
 
 import {
+  DEBUG_APP_LOGS_DIR_NAME,
+  DEBUG_BRIDGE_SCHEMA_VERSION,
+  DEBUG_CONTROL_HOST as CONTRACT_CONTROL_HOST,
+  DEBUG_CONTROL_SCHEME as CONTRACT_CONTROL_SCHEME,
+  DEBUG_CONTROL_URL_PREFIX as CONTRACT_CONTROL_URL_PREFIX,
+  DEBUG_KNOWN_LOG_FILENAMES,
+  DEBUG_LIVE_ENDPOINTS,
+  DEBUG_LIVE_TOKEN_HEADER,
+  DEBUG_LOG_FILES,
+  DEBUG_MAILBOX_FILENAMES,
+  buildDebugControlUrl as buildContractDebugControlUrl,
+} from '../src/constants/debugBridgeContract.ts';
+import {
+  DEBUG_CONTROL_HOST,
+  DEBUG_CONTROL_SCHEME,
+  DEBUG_CONTROL_URL_PREFIX,
   consumeSynologyFaultBeforeRequest,
   createDebugRegistry,
   getSynologyFaultState,
@@ -244,4 +261,76 @@ test('withLowercaseUrlSchemes: 将 CFBundleURLSchemes 统一归一化为小写�
     },
     { CFBundleURLRole: 'Viewer' },
   ]);
+});
+
+test('debugBridgeContract: App 契约、debugRegistryLogic、debugBridgeRuntime 与 aptool transport 协议常量严格一致', () => {
+  assert.equal(DEBUG_BRIDGE_SCHEMA_VERSION, 1);
+  assert.equal(DEBUG_CONTROL_SCHEME, CONTRACT_CONTROL_SCHEME);
+  assert.equal(DEBUG_CONTROL_HOST, CONTRACT_CONTROL_HOST);
+  assert.equal(DEBUG_CONTROL_URL_PREFIX, CONTRACT_CONTROL_URL_PREFIX);
+
+  assert.deepEqual(DEBUG_MAILBOX_FILENAMES, {
+    snapshot: 'state-snapshot.json',
+    request: 'cmd-request.json',
+    result: 'cmd-result.json',
+  });
+  assert.deepEqual(DEBUG_KNOWN_LOG_FILENAMES, [
+    'logs-current.jsonl',
+    'logs-prev.jsonl',
+    'state-snapshot.json',
+    'cmd-result.json',
+    'cmd-request.json',
+  ]);
+
+  const builtUrl = buildContractDebugControlUrl({
+    id: 'req-42',
+    action: 'logs.mark',
+    args: { label: 'wave1-check' },
+    mailbox: true,
+  });
+  assert.equal(isDebugControlUrl(builtUrl), true);
+  assert.deepEqual(parseDebugControlUrl(builtUrl), {
+    rawUrl: builtUrl,
+    id: 'req-42',
+    action: 'logs.mark',
+    args: { label: 'wave1-check' },
+    mailbox: true,
+  });
+
+  // 确认 debugBridgeRuntime 直接消费 SSOT 契约模块
+  const runtimeSrc = readFileSync(
+    new URL('../src/lib/diagnostics/debugBridgeRuntime.ts', import.meta.url),
+    'utf8'
+  );
+  assert.match(runtimeSrc, /from '@\/constants\/debugBridgeContract'/);
+  assert.ok(runtimeSrc.includes('DEBUG_MAILBOX_FILENAMES.snapshot'));
+  assert.ok(runtimeSrc.includes('DEBUG_MAILBOX_FILENAMES.request'));
+  assert.ok(runtimeSrc.includes('DEBUG_MAILBOX_FILENAMES.result'));
+
+  // 确认 aptool transport 镜像与 SSOT 逐字一致且无旧的硬编码信箱文件名残留
+  const transportSrc = readFileSync(
+    new URL('../packages/aptool/src/lib/diag/transport.ts', import.meta.url),
+    'utf8'
+  );
+  const checkPairs: Array<[string, string]> = [
+    ['appLogsDirName', DEBUG_APP_LOGS_DIR_NAME],
+    ['controlScheme', CONTRACT_CONTROL_SCHEME],
+    ['controlHost', CONTRACT_CONTROL_HOST],
+    ['controlUrlPrefix', CONTRACT_CONTROL_URL_PREFIX],
+    ['liveTokenHeader', DEBUG_LIVE_TOKEN_HEADER],
+    ['currentLog', DEBUG_LOG_FILES.currentLog],
+    ['prevLog', DEBUG_LOG_FILES.prevLog],
+    ['stateSnapshot', DEBUG_LOG_FILES.stateSnapshot],
+    ['cmdResult', DEBUG_LOG_FILES.cmdResult],
+    ['cmdRequest', DEBUG_LOG_FILES.cmdRequest],
+    ['events', DEBUG_LIVE_ENDPOINTS.events],
+    ['nextCommand', DEBUG_LIVE_ENDPOINTS.nextCommand],
+    ['commandResult', DEBUG_LIVE_ENDPOINTS.commandResult],
+  ];
+  for (const [key, expected] of checkPairs) {
+    assert.ok(
+      transportSrc.includes(`${key}: '${expected}'`),
+      `aptool transport DEBUG_BRIDGE_CONTRACT.${key} 应等于 '${expected}'`
+    );
+  }
 });

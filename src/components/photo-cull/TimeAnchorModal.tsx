@@ -26,7 +26,7 @@ import {
   WheelDateTimePicker,
   type WheelDateTimeParts,
 } from '@/components/photo-cull/WheelDateTimePicker';
-import { PrimaryButton } from '@/components/PrimaryButton';
+import { ActionButton } from '@/components/ui';
 import { AppTheme, Primitives } from '@/constants/theme';
 import {
   TIME_ANCHOR_EMOJI_PRESETS,
@@ -339,7 +339,10 @@ export function TimeAnchorModal({
                   </View>
                 )}
 
-                <PrimaryButton
+                <ActionButton
+                  variant="warm"
+                  size="lg"
+                  fullWidth
                   label={editingAnchor ? '保存时间基准' : '添加时间基准'}
                   onPress={handleSubmit}
                 />

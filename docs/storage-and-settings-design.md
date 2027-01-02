@@ -338,3 +338,16 @@
 - **三层语义规范与预览路由**：`src/constants/designTokens.ts`（零 RN / Expo 依赖，经 `src/constants/theme.ts` 统一导出）定义了 `Primitives`、`DesignTokens` 与可交互 vs 只读五大视觉暗示铁律（形状语法、表面凹凸层级、动作符号、最小 `44×44pt` 触控热区、前景对比度）。独立预览页 `src/app/tools/design-system.tsx` 已在 `src/app/_layout.tsx` 注册为 `name="tools/design-system"`（不占 `TOOLS` 工具卡片槽位）并纳入 `FloatingDebugOverlay.tsx` 的 `QUICK_ROUTES`，提供 `全部总览` + 5 大内容分区切换（`交互 vs 只读对比`、`色彩与表面阶梯`、`圆角与排版标尺`、`交互控件沙盒`、`只读徽章与星标`）。
 - **全局设置页入口**（`src/app/settings.tsx`）：在 `appearance`（「外观、图标与开机图」）分区挂载 `InteractiveRow`，标题为「`Design Tokens 与组件规范预览`」，副标题为「`查看调色板、可交互 vs 只读视觉规范及组件实时沙盒`」，图标 `color-palette-outline`，点击跳转 `/tools/design-system`。
 - **首页搜索直达机制**（`src/lib/settings/settingsModel.ts` + `src/app/(tabs)/index.tsx`）：`matchesDesignSystemQuickJumpQuery(query)` 对输入执行 `trim().toLowerCase()` 子串匹配，关键词集合为：`design`、`token`、`tokens`、`affordance`、`组件规范`、`设计规范`、`设计语言`、`色板`、`调色板`、`组件预览`、`视觉规范`。命中后首页在搜索结果顶部渲染「`Design Tokens 与组件规范预览`」直达横幅，点击跳转 `/tools/design-system`。
+
+---
+
+## 5. 2027-01 三视角重构升级同步
+
+- **存储键单一事实源（`src/constants/storageKeys.ts`）**：全站所有 `AsyncStorage` 键（Wave 1 收敛 **28** 项，Wave 2 纳管 `PHOTO_CULL_DECK_GUIDE_SEEN_V1_KEY` 后扩至 **29** 项）与 **8 个 `Keychain` 槽位**收拢至零依赖注册表，并由 `storagePolicy.ts` 通过 `Record<KnownAsyncStorageKey, ...>` 编译期穷尽表消除漏登误判；新增 `src/lib/storage/secureStoreHelper.ts` 统一 `AFTER_FIRST_UNLOCK` 读写与 Web 降级；此前漏登的 8 个活跃键（时间锚点、初筛断点/误报白名单/引擎偏好、Perf HUD 配置、同步偏好元数据与 2 个同步墓碑）已全部纳入 `canClearInL3: false` 保护，杜绝 L3 误删。
+- **配额范围全端统一与空间余量预警**：`settingsModel.ts` 彻底修复原 `MAX_CUSTOM_QUOTA_MB = 2048` 截断 Bug，改用 `typeof MIN_IMAGE_CACHE_MB (32)` / `typeof MAX_IMAGE_CACHE_MB (8192)` 类型锁对齐 **7 档**预设（`128 MB–8 GB`）；`settings/storage.tsx` 与 `tools/storage-center.tsx` 均在设置 `≥ 4096 MB` 时统一触发 `evaluateImageCachePresetSpaceWarning`（剩余空间 `< 所选上限 + 2 GB` 时确认预警）。
+- **`storage-center.tsx` 拆解与自解释升级（`3,145 → 980` 行）**：抽离纯视图模型 `src/lib/storage/storageDashboardModel.ts` 与 `src/components/storage/` 三组标准原语组件（`StorageQuotaAndOverviewCards`、`StorageCleanupCards`、`StorageTransparencyLists`）；L1/L2/L3 补齐人话命名与「清理后体感」提示，L3 复选框去除内部键名黑话，健康自检技术依据改为默认折叠。
+- **脑图式 6 大子设置页与跨设备扫码接续体验优化**：
+  - `SettingsMindMap.tsx` 标题去黑话为「6 大设置分类总览」，节点并存状态徽章与 `chevron-forward` 下钻箭头；
+  - `settings/monitor.tsx` 明确标注「应用内性能 HUD」「系统网速悬浮窗」「设备信息页内高开销采样」三层生效范围徽章；
+  - `DeviceHandoffModal.tsx` 修复相机权限 `canAskAgain === false` 死胡同（切为 `Linking.openSettings()`），清理界面裸露的 `aph2:// / aph1://` 前缀与内网 IP，导入完成提供对称快捷出口（返回当前页 / 去审片 / 去下载）；
+  - 完整三视角总结见 [`three-perspective-refactor-summary.md`](three-perspective-refactor-summary.md)。

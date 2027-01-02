@@ -26,6 +26,8 @@ interface Props {
   isNasMode: boolean;
   pendingCount: number;
   annotatedCount?: number;
+  localTrashCount?: number;
+  localArchiveCount?: number;
   trashBytes: number;
   scopeTitle: string;
   progressLabel: string;
@@ -42,6 +44,8 @@ export function DeckExitConfirmSheet({
   isNasMode,
   pendingCount,
   annotatedCount,
+  localTrashCount,
+  localArchiveCount,
   trashBytes,
   scopeTitle,
   progressLabel,
@@ -54,6 +58,31 @@ export function DeckExitConfirmSheet({
 }: Props) {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
+  const isZeroPending = pendingCount <= 0;
+
+  const safetyHintText = (() => {
+    if (isZeroPending) {
+      return isNasMode
+        ? '后台微批同步已完成，全部群晖星标均已安全落库（未删除任何原片）。'
+        : '当前所有审片变更均已落库或无需提交，可安心返回。';
+    }
+    if (isNasMode) {
+      return '仅将星标（1★ 淘汰 / 3★ 入库 / 4★ 优选 / 5★ 精选）写回群晖 Synology Photos，绝不物理删除原片。';
+    }
+    if (typeof localTrashCount === 'number') {
+      const archiveNum =
+        typeof localArchiveCount === 'number'
+          ? localArchiveCount
+          : Math.max(0, pendingCount - localTrashCount);
+      if (localTrashCount > 0) {
+        return `含待删暂存 ${localTrashCount} 张${
+          archiveNum > 0 ? ` · 保留/精选归档 ${archiveNum} 张` : ''
+        }。结算时将调起系统确认框移入「最近删除」（30 天内可恢复），也可暂存草稿下次续审。`;
+      }
+      return `本次仅含保留 / 精选归档 ${archiveNum || pendingCount} 张（0 张待删，不会删除任何照片）。`;
+    }
+    return '待删照片结算时将调起系统确认框移入「最近删除」（30 天内可恢复），绝不静默永久删图。';
+  })();
 
   return (
     <Modal
@@ -85,18 +114,35 @@ export function DeckExitConfirmSheet({
           <View style={styles.handle} />
 
           <View style={styles.header}>
-            <View style={styles.headerIconBox}>
+            <View
+              style={[
+                styles.headerIconBox,
+                isZeroPending && styles.headerIconBoxDone,
+              ]}
+            >
               <Ionicons
-                name={isNasMode ? 'cloud-upload-outline' : 'layers-outline'}
+                name={
+                  isZeroPending
+                    ? isNasMode
+                      ? 'cloud-done-outline'
+                      : 'checkmark-circle-outline'
+                    : isNasMode
+                      ? 'cloud-upload-outline'
+                      : 'layers-outline'
+                }
                 size={20}
-                color={AppTheme.accentWarm}
+                color={isZeroPending ? AppTheme.success : AppTheme.accentWarm}
               />
             </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.title}>
-                {isNasMode
-                  ? `还有 ${pendingCount} 张星标草稿未同步`
-                  : `还有 ${pendingCount} 张待结算照片未提交`}
+                {isZeroPending
+                  ? isNasMode
+                    ? '☁️ 星标草稿已全部自动同步上云'
+                    : '当前无待提交草稿'
+                  : isNasMode
+                    ? `还有 ${pendingCount} 张星标草稿未同步`
+                    : `还有 ${pendingCount} 张待结算照片未提交`}
               </Text>
               <Text style={styles.subtitle} numberOfLines={2}>
                 已自动保存当前断点（
@@ -109,6 +155,58 @@ export function DeckExitConfirmSheet({
             </View>
           </View>
 
+          <View
+            style={[
+              styles.safetyBanner,
+              isZeroPending && styles.safetyBannerDone,
+            ]}
+          >
+            <Ionicons
+              name={isZeroPending ? 'shield-checkmark-outline' : 'information-circle-outline'}
+              size={15}
+              color={isZeroPending ? AppTheme.success : AppTheme.accent}
+            />
+            <Text style={styles.safetyBannerText}>{safetyHintText}</Text>
+          </View>
+
+          {isZeroPending ? (
+            <View style={styles.actions}>
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.selectionAsync();
+                  }
+                  onSaveDraftAndExit();
+                }}
+                disabled={submitting}
+                accessibilityRole="button"
+                accessibilityLabel={isNasMode ? '已完成同步，安全退出' : '安全退出整理台'}
+                style={({ pressed }) => [
+                  styles.primaryBtn,
+                  styles.primaryBtnDone,
+                  pressed && !submitting && { opacity: 0.86 },
+                ]}
+              >
+                <Ionicons name="checkmark-circle" size={18} color="#090D14" />
+                <Text style={styles.primaryBtnText}>
+                  {isNasMode ? '已完成同步 · 安全退出' : '安全退出整理台'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={onCancel}
+                disabled={submitting}
+                accessibilityRole="button"
+                accessibilityLabel="返回继续审片"
+                style={({ pressed }) => [
+                  styles.cancelBtn,
+                  pressed && !submitting && { opacity: 0.72 },
+                ]}
+              >
+                <Text style={styles.cancelBtnText}>返回继续审片</Text>
+              </Pressable>
+            </View>
+          ) : (
           <View style={styles.actions}>
             <Pressable
               onPress={() => {
@@ -210,6 +308,7 @@ export function DeckExitConfirmSheet({
               <Text style={styles.cancelBtnText}>取消 · 继续审片</Text>
             </Pressable>
           </View>
+          )}
         </View>
       </View>
     </Modal>
@@ -264,6 +363,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  headerIconBoxDone: {
+    backgroundColor: 'rgba(74, 222, 128, 0.14)',
+    borderColor: 'rgba(74, 222, 128, 0.45)',
+  },
+  safetyBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: 11,
+    backgroundColor: 'rgba(77, 163, 255, 0.1)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(77, 163, 255, 0.35)',
+  },
+  safetyBannerDone: {
+    backgroundColor: 'rgba(74, 222, 128, 0.1)',
+    borderColor: 'rgba(74, 222, 128, 0.35)',
+  },
+  safetyBannerText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
   title: {
     color: AppTheme.textPrimary,
     fontSize: 16,
@@ -288,6 +412,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     paddingHorizontal: 14,
+  },
+  primaryBtnDone: {
+    backgroundColor: AppTheme.success,
   },
   primaryBtnText: {
     color: '#090D14',

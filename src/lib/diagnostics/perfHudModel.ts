@@ -4,7 +4,10 @@
  * - 涵盖形态、主题预设、可配置指标清单、阈值预警与格式预览。
  */
 
-export const PERF_HUD_PREFS_KEY = 'andyphonetool:perf-hud:v1';
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
+
+export const PERF_HUD_PREFS_KEY = ASYNC_STORAGE_KEYS.PERF_HUD_PREFS;
 
 export type PerfHudLayout = 'pill' | 'strip' | 'card';
 export type PerfHudTheme = 'glass' | 'obsidian' | 'minimal' | 'alert';

@@ -4,6 +4,8 @@
  * - 群晖 NAS：syno_pending_v2（按 serverKey 隔离草稿；已审进度以服务端 rating > 0 为唯一事实源）
  * - 相机预设与偏好：camera_presets_v1 + prefs_v1
  */
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS, KEYCHAIN_SLOT_KEYS } from '../../constants/storageKeys.ts';
 import type {
   CameraReviewPreset,
   CullDecision,
@@ -22,18 +24,19 @@ import type {
   SynologyPhotosSpace,
 } from './types';
 
-export const LEGACY_REVIEWED_V1_KEY = 'andy_tool_photo_cull_reviewed_v1';
-export const LOCAL_REVIEWED_V2_KEY = 'andy_tool_photo_cull_local_reviewed_v2';
-export const LOCAL_PENDING_V2_KEY = 'andy_tool_photo_cull_local_pending_v2';
-export const SYNO_PENDING_V2_KEY = 'andy_tool_photo_cull_syno_pending_v2';
-export const SYNO_PENDING_TOMBSTONES_V1_KEY = 'andy_tool_photo_cull_syno_pending_tombstones_v1';
-export const CAMERA_PRESETS_V1_KEY = 'andy_tool_photo_cull_camera_presets_v1';
-export const CAMERA_PRESET_TOMBSTONES_V1_KEY = 'andy_tool_photo_cull_camera_preset_tombstones_v1';
-export const CAPSULES_V1_KEY = 'andy_tool_photo_cull_capsules_v1';
-export const PREFS_V1_KEY = 'andy_tool_photo_cull_prefs_v1';
-export const RESUME_BOOKMARKS_V1_KEY = 'andy_tool_photo_cull_resume_bookmarks_v1';
-export const RECENT_NAS_SCOPES_V1_KEY = 'andy_tool_photo_cull_recent_nas_scopes_v1';
-export const COMPACT_CULL_CONTEXT_BACKUP_V1_KEY = 'andy_photo_cull_context_backup_v1';
+export const LEGACY_REVIEWED_V1_KEY = ASYNC_STORAGE_KEYS.LEGACY_REVIEWED_V1;
+export const LOCAL_REVIEWED_V2_KEY = ASYNC_STORAGE_KEYS.LOCAL_REVIEWED_V2;
+export const LOCAL_PENDING_V2_KEY = ASYNC_STORAGE_KEYS.LOCAL_PENDING_V2;
+export const SYNO_PENDING_V2_KEY = ASYNC_STORAGE_KEYS.SYNO_PENDING_V2;
+export const SYNO_PENDING_TOMBSTONES_V1_KEY = ASYNC_STORAGE_KEYS.SYNO_PENDING_TOMBSTONES_V1;
+export const CAMERA_PRESETS_V1_KEY = ASYNC_STORAGE_KEYS.CAMERA_PRESETS_V1;
+export const CAMERA_PRESET_TOMBSTONES_V1_KEY = ASYNC_STORAGE_KEYS.CAMERA_PRESET_TOMBSTONES_V1;
+export const CAPSULES_V1_KEY = ASYNC_STORAGE_KEYS.CAPSULES_V1;
+export const PREFS_V1_KEY = ASYNC_STORAGE_KEYS.PREFS_V1;
+export const RESUME_BOOKMARKS_V1_KEY = ASYNC_STORAGE_KEYS.RESUME_BOOKMARKS_V1;
+export const RECENT_NAS_SCOPES_V1_KEY = ASYNC_STORAGE_KEYS.RECENT_NAS_SCOPES_V1;
+export const COMPACT_CULL_CONTEXT_BACKUP_V1_KEY =
+  KEYCHAIN_SLOT_KEYS.COMPACT_CULL_CONTEXT_BACKUP_V1;
 
 export interface StorageLike {
   getItem(key: string): Promise<string | null>;

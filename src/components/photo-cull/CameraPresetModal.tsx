@@ -22,7 +22,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
-import { PrimaryButton } from '@/components/PrimaryButton';
+import { ActionButton } from '@/components/ui';
 import { AppTheme } from '@/constants/theme';
 import { normalizePresetFolderPath } from '@/lib/photo-cull/cullPersistence';
 import type {
@@ -393,7 +393,10 @@ export function CameraPresetModal({
                   </View>
                 )}
 
-                <PrimaryButton
+                <ActionButton
+                  variant="warm"
+                  size="lg"
+                  fullWidth
                   label={editingPreset ? '保存预设修改' : '创建相机预设'}
                   onPress={handleSubmit}
                 />

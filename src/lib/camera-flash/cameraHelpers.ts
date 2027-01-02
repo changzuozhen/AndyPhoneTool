@@ -270,6 +270,30 @@ export function computeNextPinchZoom(
 }
 
 /**
+ * 判断当前变焦值是否已偏离默认 1.0×。
+ */
+export function isZoomModified(zoom: number): boolean {
+  if (!Number.isFinite(zoom)) {
+    return false;
+  }
+  return Math.round(clamp(zoom, 0, 1) * 100) >= 1;
+}
+
+/**
+ * 格式化右上角变焦胶囊文案：未缩放显示 `1.0×`，缩放后显示百分比与复位提示。
+ */
+export function formatZoomBadgeLabel(zoom: number): string {
+  if (!Number.isFinite(zoom)) {
+    return '1.0×';
+  }
+  const percent = Math.round(clamp(zoom, 0, 1) * 100);
+  if (percent < 1) {
+    return '1.0×';
+  }
+  return `+${percent}% · 点此复位`;
+}
+
+/**
  * 对焦状态中文展示文案。
  */
 export function formatFocusStatusLabel(status: FocusStatus): string {

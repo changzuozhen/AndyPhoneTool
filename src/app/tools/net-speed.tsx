@@ -15,11 +15,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { HeroBlock } from '@/components/HeroBlock';
-import { PrimaryButton } from '@/components/PrimaryButton';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
-import { ScreenHeader } from '@/components/ScreenHeader';
+import { ScreenHeader, safeNavigateBack } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { StatusRow } from '@/components/StatusRow';
+import { ActionButton, NoticeBanner } from '@/components/ui';
 import { AppLayout, AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
@@ -43,6 +43,7 @@ import {
   getPlatformHint,
   loadOverlayPrefs,
   mapOverlayError,
+  openAppSettings,
   probeEndpointLatency,
   saveOverlayPrefs,
   subscribeOverlayPrefs,
@@ -129,6 +130,7 @@ export default function NetSpeedToolScreen() {
   const [history, setHistory] = useState<SpeedHistoryPoint[]>([]);
   const [probing, setProbing] = useState(false);
   const [probeResults, setProbeResults] = useState<LatencyProbeResult[]>([]);
+  const [nasProbeTarget, setNasProbeTarget] = useState<ProbeTarget | null>(null);
   const [isFocused, setIsFocused] = useState(true);
   const [isAppActive, setIsAppActive] = useState(() => AppState.currentState === 'active');
 
@@ -170,6 +172,31 @@ export default function NetSpeedToolScreen() {
     } catch {
       // 忽略单次采样失败
     }
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    loadNasConfig()
+      .then((nasCfg) => {
+        if (!mounted) return;
+        if (
+          nasCfg &&
+          nasCfg.host.trim() &&
+          nasCfg.host.trim().toLowerCase() !== 'nas.local'
+        ) {
+          setNasProbeTarget({
+            id: 'nas',
+            label: '已配置 NAS 节点',
+            url: `${buildNasBaseUrl(nasCfg)}/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query`,
+          });
+        } else {
+          setNasProbeTarget(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -323,6 +350,13 @@ export default function NetSpeedToolScreen() {
     }
   };
 
+  const previewTargets = useMemo<ProbeTarget[]>(
+    () =>
+      nasProbeTarget
+        ? [nasProbeTarget, ...DEFAULT_PROBE_TARGETS]
+        : DEFAULT_PROBE_TARGETS,
+    [nasProbeTarget],
+  );
   const series = useMemo(() => computeSparklineSeries(history), [history]);
   const dlDisplay = formatSpeedByUnit(sample.downloadBps, config.unitMode);
   const ulDisplay = formatSpeedByUnit(sample.uploadBps, config.unitMode);
@@ -441,8 +475,16 @@ export default function NetSpeedToolScreen() {
           active={state.supported}
         />
         <StatusRow
-          label="系统权限"
-          value={state.hasPermission ? '已授权' : '未授权'}
+          label={Platform.OS === 'ios' ? '画中画支持' : '系统权限'}
+          value={
+            Platform.OS === 'ios'
+              ? state.hasPermission
+                ? '已就绪'
+                : '不可用'
+              : state.hasPermission
+                ? '已授权'
+                : '未授权'
+          }
           active={state.hasPermission}
         />
         <StatusRow
@@ -460,7 +502,7 @@ export default function NetSpeedToolScreen() {
       ) : null}
 
       {state.supported && !state.hasPermission ? (
-        <PrimaryButton
+        <ActionButton
           label={
             Platform.OS === 'android'
               ? '前往授权「显示在其他应用上层」'
@@ -468,26 +510,54 @@ export default function NetSpeedToolScreen() {
           }
           onPress={handleRequestPermission}
           disabled={busy}
+          size="lg"
+          fullWidth
         />
       ) : null}
 
       {state.supported ? (
         !state.running ? (
-          <PrimaryButton
+          <ActionButton
             label="开启网速悬浮窗"
             onPress={handleToggle}
             disabled={!state.hasPermission || busy}
+            size="lg"
+            fullWidth
           />
         ) : (
-          <PrimaryButton
-            label="停止网速悬浮窗"
-            onPress={handleToggle}
-            disabled={busy}
-            variant="stop"
-          />
+          <>
+            {Platform.OS === 'ios' ? (
+              <NoticeBanner
+                tone="success"
+                icon="albums-outline"
+                message="画中画已激活：上滑回到桌面或切换至其他 App 即可自动浮出实时网速小窗"
+              />
+            ) : null}
+            <ActionButton
+              label="停止网速悬浮窗"
+              onPress={handleToggle}
+              disabled={busy}
+              variant="stop"
+              size="lg"
+              fullWidth
+            />
+          </>
         )
       ) : null}
-      {error ? <Text style={styles.errorText}>{error}</Text> : null}
+      {error ? (
+        <View style={styles.errorBlock}>
+          <Text style={styles.errorText}>{error}</Text>
+          {Platform.OS === 'android' && !state.hasPermission ? (
+            <ActionButton
+              label="打开应用设置"
+              size="sm"
+              variant="outline"
+              icon="settings-outline"
+              onPress={openAppSettings}
+            />
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 
@@ -682,28 +752,47 @@ export default function NetSpeedToolScreen() {
           </Pressable>
         </View>
 
-        {probeResults.map((item) => (
-          <View key={item.id} style={styles.probeRow}>
-            <View style={styles.probeLabelCol}>
-              <Text style={styles.probeLabel}>{item.label}</Text>
-              <Text style={styles.probeUrl} numberOfLines={1}>
-                {item.url}
-              </Text>
-            </View>
-            <View style={styles.probeMetricCol}>
-              <Text
-                style={[
-                  styles.probeRtt,
-                  { color: getGradeColor(item.grade) },
-                ]}>
-                {item.ok && item.rttMs != null ? `${item.rttMs} ms` : item.gradeLabel}
-              </Text>
-              <Text style={styles.probeJitter}>
-                {item.ok ? `抖动 ±${item.jitterMs} ms · ${item.gradeLabel}` : item.error}
-              </Text>
-            </View>
-          </View>
-        ))}
+        {probeResults.length === 0
+          ? previewTargets.map((target) => (
+              <View key={target.id} style={styles.probeRow}>
+                <View style={styles.probeLabelCol}>
+                  <Text style={styles.probeLabel}>{target.label}</Text>
+                  <Text style={styles.probeUrl} numberOfLines={1}>
+                    {target.url}
+                  </Text>
+                </View>
+                <View style={styles.probeMetricCol}>
+                  <Text style={[styles.probeRtt, { color: AppTheme.textSecondary }]}>
+                    {probing ? '测速中…' : '待测速'}
+                  </Text>
+                  <Text style={styles.probeJitter}>
+                    {probing ? '正在采集 RTT…' : '点击上方按钮探测'}
+                  </Text>
+                </View>
+              </View>
+            ))
+          : probeResults.map((item) => (
+              <View key={item.id} style={styles.probeRow}>
+                <View style={styles.probeLabelCol}>
+                  <Text style={styles.probeLabel}>{item.label}</Text>
+                  <Text style={styles.probeUrl} numberOfLines={1}>
+                    {item.url}
+                  </Text>
+                </View>
+                <View style={styles.probeMetricCol}>
+                  <Text
+                    style={[
+                      styles.probeRtt,
+                      { color: getGradeColor(item.grade) },
+                    ]}>
+                    {item.ok && item.rttMs != null ? `${item.rttMs} ms` : item.gradeLabel}
+                  </Text>
+                  <Text style={styles.probeJitter}>
+                    {item.ok ? `抖动 ±${item.jitterMs} ms · ${item.gradeLabel}` : item.error}
+                  </Text>
+                </View>
+              </View>
+            ))}
       </View>
     </View>
   );
@@ -721,7 +810,7 @@ export default function NetSpeedToolScreen() {
       <Stack.Screen options={{ title: '网速悬浮窗', headerShown: false }} />
       <ScreenHeader
         title="网速悬浮窗"
-        onBack={() => (router.canGoBack() ? router.back() : router.replace('/'))}
+        onBack={() => safeNavigateBack()}
         rightSlot={
           <Pressable
             style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.78 }]}
@@ -1146,6 +1235,10 @@ const styles = StyleSheet.create({
   probeJitter: {
     color: AppTheme.textSecondary,
     fontSize: 11,
+  },
+  errorBlock: {
+    gap: 8,
+    alignItems: 'flex-start',
   },
   errorText: {
     color: AppTheme.danger,

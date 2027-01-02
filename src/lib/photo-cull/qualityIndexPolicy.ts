@@ -4,14 +4,17 @@
  * 严禁写入 filename、uri、subtitle、相册名、主机名或目录路径等敏感信息。
  */
 
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
+
 export const QUALITY_INDEX_DIR_NAME = 'quality-index';
 export const QUALITY_INDEX_FILE_NAME = 'quality-index-v1.json';
 export const QUALITY_INDEX_SCHEMA_VERSION = 1;
 export const QUALITY_INDEX_MAX_ENTRIES = 20_000;
 export const QUALITY_INDEX_MAX_BYTES = 4 * 1024 * 1024;
 export const QUALITY_INDEX_TTL_MS = 60 * 24 * 60 * 60 * 1000;
-export const QUALITY_SCAN_CHECKPOINT_KEY = 'andy_tool_photo_cull_quality_scan_checkpoint_v1';
-export const QUALITY_FALSE_POSITIVE_KEY = 'andy_tool_photo_cull_quality_false_positives_v1';
+export const QUALITY_SCAN_CHECKPOINT_KEY = ASYNC_STORAGE_KEYS.QUALITY_SCAN_CHECKPOINT;
+export const QUALITY_FALSE_POSITIVE_KEY = ASYNC_STORAGE_KEYS.QUALITY_FALSE_POSITIVE;
 export const QUALITY_ENGINE_VERSION = 1;
 export const QUALITY_FALSE_POSITIVE_MAX_IDS = 5_000;
 

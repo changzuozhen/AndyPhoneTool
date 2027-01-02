@@ -13,7 +13,9 @@ export const DOCK_RIGHT_RAIL_MIN_WIDTH = 560;
 export const BOTTOM_ISLAND_MAX_WIDTH = 520;
 export const RIGHT_RAIL_WIDTH = 56;
 export const TOP_HEADER_HEIGHT = 44;
+export const TOP_QUICK_FILTER_ROW_HEIGHT = 34;
 export const BOTTOM_DOCK_HEIGHT = 60;
+export const LOCAL_ALBUM_DOCK_HEIGHT = 76;
 export const FILMSTRIP_BOTTOM_MIN_SLACK_Y = 132;
 export const FILMSTRIP_LEFT_MIN_SLACK_X = 96;
 export const META_BOTTOM_FULL_MIN_SLACK_Y = 164;
@@ -67,6 +69,8 @@ export interface AdaptiveStageInput {
   showUndoChip?: boolean;
   showMetaFooter?: boolean;
   showExifHud?: boolean;
+  hasTopQuickFilterRow?: boolean;
+  hasLocalAlbumDock?: boolean;
   fitMode?: 'contain' | 'cover';
   hudChromeMode?: 'floating' | 'docked';
 }
@@ -171,6 +175,8 @@ export function computeAdaptiveStageLayout(
   const showZoomLockBadge = input.showZoomLockBadge !== false;
   const showMetaFooter = input.showMetaFooter !== false;
   const showExifHud = Boolean(input.showExifHud);
+  const hasTopQuickFilterRow = Boolean(input.hasTopQuickFilterRow);
+  const hasLocalAlbumDock = Boolean(input.hasLocalAlbumDock);
 
   // 法则 1：肌肉记忆锚点法则（仅看视口尺寸与比例，绝不看单张照片横竖）
   const dockPlacement: DockPlacement =
@@ -328,9 +334,11 @@ export function computeAdaptiveStageLayout(
   // 法则 3：组件几何交叠 overlapsPhoto 与动态边缘热区排除框 exclusions
   const usableW = Math.max(0, safeVW - safeLeft - safeRight);
 
-  // 分体顶栏左右胶囊包围盒
+  // 分体顶栏左右胶囊包围盒（含可选顶栏次行快捷筛选条）
   const headerTop = safeTop + TOP_HEADER_MARGIN_TOP;
   const headerBottom = headerTop + TOP_HEADER_HEIGHT;
+  const topLeftEffectiveBottom =
+    headerBottom + (hasTopQuickFilterRow ? TOP_QUICK_FILTER_ROW_HEIGHT : 0);
   const hasTopStatusChips = showTopProgressChip || showTopModeChip || showZoomLockBadge;
   const leftCapW = hasTopStatusChips
     ? Math.min(180, Math.max(110, usableW * 0.36))
@@ -341,8 +349,13 @@ export function computeAdaptiveStageLayout(
   const topLeftRect: StageRect = {
     left: safeLeft + 12,
     top: headerTop,
-    right: safeLeft + 12 + leftCapW,
-    bottom: headerBottom,
+    right:
+      safeLeft +
+      12 +
+      (hasTopQuickFilterRow
+        ? Math.min(Math.max(0, usableW - 24), Math.max(leftCapW, 220))
+        : leftCapW),
+    bottom: topLeftEffectiveBottom,
   };
   const topRightRect: StageRect = {
     left: safeVW - safeRight - 12 - rightCapW,
@@ -382,6 +395,19 @@ export function computeAdaptiveStageLayout(
       cursorBottom = dockTop - STACK_GAP;
     }
 
+    if (hasLocalAlbumDock) {
+      const albumDockTop = cursorBottom - LOCAL_ALBUM_DOCK_HEIGHT;
+      const albumDockRect: StageRect = {
+        left: dockLeft,
+        top: albumDockTop,
+        right: dockRight,
+        bottom: cursorBottom,
+      };
+      overlapsBottomDock = overlapsBottomDock || rectsOverlap(photoRect, albumDockRect);
+      bottomStackTop = Math.min(bottomStackTop, albumDockTop);
+      cursorBottom = albumDockTop - STACK_GAP;
+    }
+
     // 紧凑态时胶片微胶囊与元数据短微签共用同一行
     const hasCompactRow =
       filmstripMode === 'collapsed_chip' || metaMode === 'compact_chip';
@@ -401,7 +427,7 @@ export function computeAdaptiveStageLayout(
       cursorBottom = stripTop - STACK_GAP;
     } else if (filmstripMode === 'vertical_rail') {
       const leftEdgeX = safeLeft + 10;
-      const leftAvailableTop = headerBottom + 8;
+      const leftAvailableTop = topLeftEffectiveBottom + 8;
       const maxRailSpace = Math.max(120, cursorBottom - leftAvailableTop);
       const vRailH = Math.min(420, maxRailSpace);
       const vRailTop = leftAvailableTop + Math.max(0, (maxRailSpace - vRailH) / 2);
@@ -465,8 +491,22 @@ export function computeAdaptiveStageLayout(
     }
 
     const leftEdgeX = safeLeft + 10;
-    const leftAvailableTop = headerBottom + 8;
-    const leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+    const leftAvailableTop = topLeftEffectiveBottom + 8;
+    let leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+    if (hasLocalAlbumDock) {
+      const albumRight =
+        safeVW - safeRight - (actionDockVisible ? RIGHT_RAIL_WIDTH + 16 : 12);
+      const albumTop = leftBottomEdge - LOCAL_ALBUM_DOCK_HEIGHT;
+      const albumRect: StageRect = {
+        left: leftEdgeX,
+        top: albumTop,
+        right: Math.max(leftEdgeX + 180, albumRight),
+        bottom: leftBottomEdge,
+      };
+      overlapsBottomDock = overlapsBottomDock || rectsOverlap(photoRect, albumRect);
+      bottomStackTop = Math.min(bottomStackTop, albumTop);
+      leftBottomEdge = albumTop - STACK_GAP;
+    }
     let leftCompactCursorBottom = leftBottomEdge;
 
     // 左侧垂直胶片列
@@ -550,7 +590,7 @@ export function computeAdaptiveStageLayout(
 
   const exclusions: AdaptiveEdgeTapExclusions = hudVisible
     ? {
-        topExclusionH: Math.round(headerBottom + 4),
+        topExclusionH: Math.round(topLeftEffectiveBottom + 4),
         bottomExclusionH:
           bottomStackTop < safeVH ? Math.round(safeVH - bottomStackTop + 4) : 0,
         leftExclusionW: leftStackRight > 0 ? Math.round(leftStackRight + 6) : 0,
@@ -632,6 +672,8 @@ export interface ZoomMinimapPlacementInput {
   metaMode?: MetaFooterLayoutMode;
   hasFacePill?: boolean;
   hasResetZoomPill?: boolean;
+  hasTopQuickFilterRow?: boolean;
+  hasLocalAlbumDock?: boolean;
   previousCorner?: ZoomMinimapCorner | null;
   maxEdgePt?: number;
 }
@@ -706,6 +748,8 @@ export function computeZoomMinimapPlacement(
   const metaMode: MetaFooterLayoutMode = input.metaMode ?? 'hidden';
   const hasFacePill = Boolean(input.hasFacePill);
   const hasResetZoomPill = Boolean(input.hasResetZoomPill);
+  const hasTopQuickFilterRow = Boolean(input.hasTopQuickFilterRow);
+  const hasLocalAlbumDock = Boolean(input.hasLocalAlbumDock);
 
   // 等比缩放尺寸计算，保证短边 ≥ 32pt 且不越界
   const requestedMaxEdge =
@@ -748,6 +792,8 @@ export function computeZoomMinimapPlacement(
   // 构建活跃 HUD 包围盒集合（用于硬碰撞惩罚）
   const obstacles: StageRect[] = [];
   const headerBottom = safeTop + TOP_HEADER_MARGIN_TOP + TOP_HEADER_HEIGHT;
+  const topLeftHudBottom =
+    headerBottom + (hasTopQuickFilterRow ? TOP_QUICK_FILTER_ROW_HEIGHT : 0);
   if (hudVisible) {
     obstacles.push({
       left: safeLeft,
@@ -755,6 +801,14 @@ export function computeZoomMinimapPlacement(
       right: safeVW - safeRight,
       bottom: headerBottom,
     });
+    if (hasTopQuickFilterRow) {
+      obstacles.push({
+        left: safeLeft,
+        top: headerBottom,
+        right: Math.min(safeVW - safeRight, safeLeft + Math.max(240, safeVW * 0.62)),
+        bottom: topLeftHudBottom,
+      });
+    }
   } else if (hasResetZoomPill) {
     obstacles.push({
       left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
@@ -777,6 +831,17 @@ export function computeZoomMinimapPlacement(
         bottom: cursorBottom,
       });
       cursorBottom = dockTop - STACK_GAP;
+
+      if (hasLocalAlbumDock) {
+        const albumTop = cursorBottom - LOCAL_ALBUM_DOCK_HEIGHT;
+        obstacles.push({
+          left: safeLeft + ZOOM_MINIMAP_EDGE_GAP,
+          top: albumTop,
+          right: safeVW - safeRight - ZOOM_MINIMAP_EDGE_GAP,
+          bottom: cursorBottom,
+        });
+        cursorBottom = albumTop - STACK_GAP;
+      }
 
       if (input.filmstripMode === 'horizontal_bar') {
         const stripTop = cursorBottom - HORIZONTAL_FILMSTRIP_HEIGHT;
@@ -828,7 +893,19 @@ export function computeZoomMinimapPlacement(
       });
 
       const leftEdgeX = safeLeft + 10;
-      const leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+      let leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+      if (hasLocalAlbumDock) {
+        const albumTop = leftBottomEdge - LOCAL_ALBUM_DOCK_HEIGHT;
+        obstacles.push({
+          left: leftEdgeX,
+          top: albumTop,
+          right: safeVW - safeRight - RIGHT_RAIL_WIDTH - 16,
+          bottom: leftBottomEdge,
+        });
+        bottomDockTop = albumTop - STACK_GAP;
+        bottomReservedH = safeVH - albumTop + ZOOM_MINIMAP_HUD_GAP;
+        leftBottomEdge = albumTop - STACK_GAP;
+      }
       let leftCursorBottom = leftBottomEdge;
 
       if (input.filmstripMode === 'horizontal_bar') {
@@ -845,7 +922,7 @@ export function computeZoomMinimapPlacement(
       }
 
       if (metaMode === 'left_card') {
-        const cardTop = Math.max(headerBottom + 8, leftBottomEdge - LEFT_META_CARD_HEIGHT);
+        const cardTop = Math.max(topLeftHudBottom + 8, leftBottomEdge - LEFT_META_CARD_HEIGHT);
         obstacles.push({
           left: leftEdgeX,
           top: cardTop,
@@ -878,8 +955,12 @@ export function computeZoomMinimapPlacement(
 
     if (input.filmstripMode === 'vertical_rail') {
       const leftEdgeX = safeLeft + 10;
-      const leftAvailableTop = headerBottom + 8;
-      const leftBottomEdge = safeVH - safeBottom - EDGE_MARGIN;
+      const leftAvailableTop = topLeftHudBottom + 8;
+      const leftBottomEdge =
+        safeVH -
+        safeBottom -
+        EDGE_MARGIN -
+        (hasLocalAlbumDock ? LOCAL_ALBUM_DOCK_HEIGHT + STACK_GAP : 0);
       const maxRailSpace = Math.max(
         120,
         leftBottomEdge - leftAvailableTop - (metaMode === 'left_card' ? LEFT_META_CARD_HEIGHT + 8 : 0),
@@ -914,6 +995,8 @@ export function computeZoomMinimapPlacement(
 
   // 计算四个角点的候选放置框
   const topY = safeTop + (hudVisible ? 56 : hasResetZoomPill ? 52 : ZOOM_MINIMAP_EDGE_GAP);
+  const topLeftY =
+    hudVisible && hasTopQuickFilterRow ? topY + TOP_QUICK_FILTER_ROW_HEIGHT : topY;
   const bottomY = Math.max(topY, safeVH - bottomReservedH - height);
   const leftX =
     hudVisible && input.filmstripMode === 'vertical_rail'
@@ -938,7 +1021,9 @@ export function computeZoomMinimapPlacement(
     const isLeft = corner === 'top_left' || corner === 'bottom_left';
     const isTop = corner === 'top_left' || corner === 'top_right';
     const left = Math.round(isLeft ? leftX : rightX);
-    const top = Math.round(isTop ? topY : bottomY);
+    const candidateTopY = corner === 'top_left' ? topLeftY : topY;
+    const candidateBottomY = Math.max(candidateTopY, bottomY);
+    const top = Math.round(isTop ? candidateTopY : candidateBottomY);
     const frame: StageRect = {
       left,
       top,

@@ -3,6 +3,8 @@
  * 约束：零 React Native / expo-* 依赖，零无扩展名相对运行时导入（仅 import type），
  *       供 App 运行时与 node --test 直接共用。
  */
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS, type KnownAsyncStorageKey } from '../../constants/storageKeys.ts';
 import type {
   AsyncStorageKeyReport,
   CleanupTierId,
@@ -20,7 +22,7 @@ import type {
   TieredCleanupPlan,
 } from './storageTypes';
 
-export const STORAGE_CACHE_POLICY_KEY = 'andy_tool_storage_cache_policy_v1';
+export const STORAGE_CACHE_POLICY_KEY = ASYNC_STORAGE_KEYS.STORAGE_CACHE_POLICY;
 
 export const IMAGE_CACHE_PRESETS_MB: readonly ImageCachePresetMb[] = [
   128, 256, 512, 1024, 2048, 4096, 8192,
@@ -607,6 +609,612 @@ function countNestedRecordEntries(value: unknown): { outerCount: number; innerCo
   return { outerCount: outerEntries.length, innerCount };
 }
 
+type KnownKeyClassifier = (
+  rawValue: string | null,
+  bytes: number,
+) => Omit<AsyncStorageKeyReport, 'key'>;
+
+/**
+ * 编译期穷尽注册表：新增任何 `KnownAsyncStorageKey`（src/constants/storageKeys.ts）时，
+ * TypeScript 会强制要求在此补充脱敏分类器，从根源杜绝活跃业务键落入 `unknown_residue` 被 L3 误删。
+ */
+const KNOWN_ASYNC_KEY_CLASSIFIERS: Record<KnownAsyncStorageKey, KnownKeyClassifier> = {
+  andy_tool_photo_cull_local_pending_v2: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
+    return {
+      title: '本机相册待结算草稿',
+      moduleLabel: '相册整理',
+      category: 'protected_drafts',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 条本机待结算变更` : 'JSON 解析异常，请勿盲目清空',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '含未提交的本机相册操作草稿，L1–L3 强制保护',
+    };
+  },
+
+  andy_tool_photo_cull_syno_pending_v2: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const { outerCount, innerCount } = countNestedRecordEntries(parsed.value);
+    return {
+      title: 'NAS 待上云星标草稿',
+      moduleLabel: '相册整理',
+      category: 'protected_drafts',
+      bytes,
+      itemCount: parsed.ok ? innerCount : null,
+      summaryText: parsed.ok
+        ? `${outerCount} 个会话源，共 ${innerCount} 条待上云变更`
+        : 'JSON 解析异常，请勿盲目清空',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '含未同步至 NAS 的星标/评分草稿，L1–L3 强制保护',
+    };
+  },
+
+  andy_tool_photo_cull_syno_pending_tombstones_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const { outerCount, innerCount } = countNestedRecordEntries(parsed.value);
+    const flatCount =
+      innerCount > 0
+        ? innerCount
+        : Array.isArray(parsed.value)
+          ? parsed.value.length
+          : isPlainRecord(parsed.value)
+            ? Object.keys(parsed.value).length
+            : 0;
+    return {
+      title: 'NAS 待同步草稿撤标墓碑',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? flatCount : null,
+      summaryText: parsed.ok
+        ? outerCount > 0
+          ? `${outerCount} 个会话源，共 ${flatCount} 条防复活撤标记录`
+          : `${flatCount} 条防复活撤标记录`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '防止多端云同步时已撤销的星标草稿被旧分片重新覆盖',
+    };
+  },
+
+  andy_tool_photo_cull_local_reviewed_v2: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
+    return {
+      title: '本机相册已审历史 (v2)',
+      moduleLabel: '相册整理',
+      category: 'cull_history',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 条本机已审记录` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: true,
+    };
+  },
+
+  andy_tool_photo_cull_reviewed_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
+    return {
+      title: '旧版已审历史 (v1)',
+      moduleLabel: '相册整理',
+      category: 'cull_history',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 条旧版历史记录` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: true,
+    };
+  },
+
+  andy_tool_photo_cull_resume_bookmarks_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
+    return {
+      title: '相册续审断点书签',
+      moduleLabel: '相册整理',
+      category: 'cull_history',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 条续审断点书签` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: true,
+    };
+  },
+
+  andy_tool_photo_cull_recent_nas_scopes_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
+    return {
+      title: '最近浏览的 NAS 范围',
+      moduleLabel: '相册整理',
+      category: 'cull_history',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 条最近范围记录（已脱敏）` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: true,
+    };
+  },
+
+  andy_tool_photo_cull_prefs_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const gestureLabel =
+      obj?.gestureMode === 'phoom_up'
+        ? '上滑模式'
+        : obj?.gestureMode === 'four_way'
+          ? '四向手势'
+          : '默认';
+    const sortLabel =
+      obj?.sortOrder === 'oldest'
+        ? '最旧优先'
+        : obj?.sortOrder === 'newest'
+          ? '最新优先'
+          : '默认';
+    const autoSyncLabel =
+      typeof obj?.autoSyncNasRatings === 'boolean'
+        ? obj.autoSyncNasRatings
+          ? '开'
+          : '关'
+        : '默认';
+    const hasSession = isPlainRecord(obj?.lastSession);
+    return {
+      title: '相册整理偏好与上下文',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: obj ? Object.keys(obj).length : null,
+      summaryText: parsed.ok
+        ? `手势: ${gestureLabel} · 排序: ${sortLabel} · 自动上云: ${autoSyncLabel} · 含会话源: ${hasSession ? '是' : '否'}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '保留审片手势、排序与当前会话上下文',
+    };
+  },
+
+  andy_tool_photo_cull_camera_presets_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
+    return {
+      title: '相机机型筛选预设',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 组相机预设` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '用户自定义相机筛选预设',
+    };
+  },
+
+  andy_tool_photo_cull_camera_preset_tombstones_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = Array.isArray(parsed.value)
+      ? parsed.value.length
+      : isPlainRecord(parsed.value)
+        ? Object.keys(parsed.value).length
+        : 0;
+    return {
+      title: '相机预设删除同步墓碑',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 条已删预设同步墓碑` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '防止多端同步时已删除的相机预设被远端旧分片复活',
+    };
+  },
+
+  andy_tool_photo_cull_capsules_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
+    return {
+      title: '快捷筛选胶囊',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 个快捷筛选胶囊` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '用户自定义快捷筛选配置',
+    };
+  },
+
+  andy_tool_photo_cull_time_anchor_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const anchorCount = Array.isArray(obj?.anchors) ? obj.anchors.length : 0;
+    const modeLabel =
+      obj?.displayMode === 'anchor_age'
+        ? '相对时长/月龄'
+        : obj?.displayMode === 'date_only'
+          ? '仅拍摄日期'
+          : '双显或默认';
+    return {
+      title: '时间锚点与纪念日基准',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? anchorCount : null,
+      summaryText: parsed.ok
+        ? `${anchorCount} 个时间基准锚点（已脱敏） · 显示: ${modeLabel}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '用户配置的纪念日/成长时间基准锚点，L1–L3 强制保护',
+    };
+  },
+
+  andy_tool_photo_cull_quality_scan_checkpoint_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
+    return {
+      title: '智能初筛扫描断点',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 个范围初筛续扫断点（已脱敏）` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '保留大相册智能质量初筛的分批续扫进度',
+    };
+  },
+
+  andy_tool_photo_cull_quality_false_positives_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = Array.isArray(parsed.value)
+      ? parsed.value.length
+      : isPlainRecord(parsed.value)
+        ? Object.keys(parsed.value).length
+        : 0;
+    return {
+      title: '智能初筛误报白名单',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `已排除 ${count} 张人工确认非废片照片` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '用户手动排除的初筛误报白名单，避免重复提示疑点',
+    };
+  },
+
+  andy_tool_photo_cull_quality_engine_v1: (rawValue, bytes) => {
+    const clean = rawValue?.trim() ?? '';
+    const healthy =
+      rawValue === null || clean === 'system' || clean === 'nima' || clean === 'hybrid';
+    const engineLabel =
+      clean === 'nima'
+        ? 'CoreML NIMA 美学模型'
+        : clean === 'hybrid'
+          ? '混合双引擎'
+          : '系统原生视觉';
+    return {
+      title: '智能初筛评分引擎偏好',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: null,
+      summaryText: healthy ? `当前引擎: ${engineLabel}` : '引擎枚举值格式异常',
+      parseHealthy: healthy,
+      canClearInL3: false,
+      protectedReason: '智能初筛质量评分引擎选择偏好',
+    };
+  },
+
+  andy_sync_device_identity_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const hasDeviceId = typeof obj?.deviceId === 'string' && obj.deviceId.trim().length > 0;
+    const hasLabel = typeof obj?.deviceLabel === 'string' && obj.deviceLabel.trim().length > 0;
+    return {
+      title: '多端同步设备标识',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: obj ? Object.keys(obj).length : null,
+      summaryText: parsed.ok
+        ? `设备 ID 已配置: ${hasDeviceId ? '是' : '否'} · 标签已配置: ${hasLabel ? '是' : '否'}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '标识本机在 NAS 多端同步目录中的分片文件名，避免产生孤儿分片',
+    };
+  },
+
+  andy_nas_sync_prefs_meta_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
+    return {
+      title: '多端偏好同步版本元数据',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 个同步配置域时间戳记录` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '维护多设备偏好 LWW（最后写入胜出）合并时间戳，防止旧配置回滚',
+    };
+  },
+
+  'andyphonetool.photo_cull.pin_exif_hud.v1': (rawValue, bytes) => {
+    const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
+    return {
+      title: 'EXIF 悬浮信息常驻开关',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: null,
+      summaryText: !healthy ? '开关值格式异常' : rawValue === '1' ? '常驻显示: 开' : '常驻显示: 关',
+      parseHealthy: healthy,
+      canClearInL3: false,
+      protectedReason: '界面显示偏好',
+    };
+  },
+
+  'andyphonetool.photo_cull.deck_display_v1': (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const presetLabel =
+      obj?.presetId === 'immersive'
+        ? '沉浸看图'
+        : obj?.presetId === 'professional'
+          ? '专业全显'
+          : obj?.presetId === 'custom'
+            ? '自定义'
+            : obj?.presetId === 'balanced'
+              ? '均衡审片'
+              : '默认';
+    const widthLabel =
+      obj?.stageWidthMode === 'framed'
+        ? '卡片留边'
+        : obj?.stageWidthMode === 'full'
+          ? '贴边全宽'
+          : '默认';
+    const fitLabel =
+      obj?.imageFit === 'cover'
+        ? '铺满裁切'
+        : obj?.imageFit === 'smart'
+          ? '智能铺满'
+          : obj?.imageFit === 'contain'
+            ? '完整原图'
+            : '默认';
+    return {
+      title: '审片画布与显示布局偏好',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: obj ? Object.keys(obj).length : null,
+      summaryText: parsed.ok
+        ? `预设: ${presetLabel} · ${widthLabel} · ${fitLabel}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '用户自定义的审片画布显示与布局偏好',
+    };
+  },
+
+  'andyphonetool.photo_cull.face_guide_seen.v1': (rawValue, bytes) => {
+    const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
+    return {
+      title: '追脸手势引导已读标记',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: null,
+      summaryText: !healthy ? '标记值格式异常' : rawValue === '1' ? '已阅读追脸引导' : '尚未阅读',
+      parseHealthy: healthy,
+      canClearInL3: false,
+      protectedReason: '引导状态偏好',
+    };
+  },
+
+  'andyphonetool.photo_cull.deck_guide_seen.v1': (rawValue, bytes) => {
+    const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
+    return {
+      title: '1x 滑卡舞台手势引导已读标记',
+      moduleLabel: '相册整理',
+      category: 'preferences_config',
+      bytes,
+      itemCount: null,
+      summaryText: !healthy ? '标记值格式异常' : rawValue === '1' ? '已阅读滑卡手势引导' : '尚未阅读',
+      parseHealthy: healthy,
+      canClearInL3: false,
+      protectedReason: '引导状态偏好',
+    };
+  },
+
+  andy_nas_server_config_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const modeLabel =
+      obj?.connectionMode === 'quickconnect'
+        ? 'QuickConnect'
+        : obj?.connectionMode === 'direct'
+          ? '直连'
+          : '未设置';
+    const schemeLabel =
+      obj?.scheme === 'http' ? 'HTTP' : obj?.scheme === 'https' ? 'HTTPS' : '默认';
+    const spaceLabel =
+      obj?.photosSpace === 'personal'
+        ? '个人空间'
+        : obj?.photosSpace === 'shared'
+          ? '共享空间'
+          : '默认';
+    const hasAccount = typeof obj?.account === 'string' && obj.account.trim().length > 0;
+    const fieldCount = obj ? Object.keys(obj).length : 0;
+    return {
+      title: 'NAS 连接配置（已脱敏）',
+      moduleLabel: 'NAS 连接',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? fieldCount : null,
+      summaryText: parsed.ok
+        ? `模式: ${modeLabel} · 协议: ${schemeLabel} · 空间: ${spaceLabel} · 账号已配置: ${hasAccount ? '是' : '否'}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '核心 NAS 服务器连接配置，L1–L3 强制保护',
+    };
+  },
+
+  'andyphonetool:debug-pill:v1': (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const count = obj ? Object.keys(obj).length : 0;
+    const enabledLabel =
+      typeof obj?.enabled === 'boolean' ? (obj.enabled ? '开' : '关') : '默认';
+    return {
+      title: '调试悬浮球偏好',
+      moduleLabel: '系统调试',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `悬浮球: ${enabledLabel} · ${count} 个配置项` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '调试入口显示偏好',
+    };
+  },
+
+  'andyphonetool:perf-monitor:v1': (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const count = obj ? Object.keys(obj).length : 0;
+    const onCount =
+      (obj?.liveFpsEnabled === true ? 1 : 0) +
+      (obj?.liveSensorsEnabled === true ? 1 : 0) +
+      (obj?.telemetryPollingEnabled === true ? 1 : 0);
+    return {
+      title: '性能监控按需开关偏好',
+      moduleLabel: '系统调试',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok
+        ? `已开启 ${onCount}/3 项高开销实时监控`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '性能监控开关偏好',
+    };
+  },
+
+  'andyphonetool:perf-hud:v1': (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const count = obj ? Object.keys(obj).length : 0;
+    const enabledLabel =
+      typeof obj?.enabled === 'boolean' ? (obj.enabled ? '开' : '关') : '默认';
+    const layoutLabel = typeof obj?.layout === 'string' ? obj.layout : '默认';
+    return {
+      title: '应用内性能 HUD 浮层偏好',
+      moduleLabel: '系统调试',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok
+        ? `性能 HUD: ${enabledLabel} · 形态: ${layoutLabel}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '应用内原生透传性能监控 HUD 外观与开关偏好',
+    };
+  },
+
+  'andyphonetool:tool-hub-prefs:v1': (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const count = obj ? Object.keys(obj).length : 0;
+    return {
+      title: '工具首页偏好',
+      moduleLabel: '首页与网速',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 个首页偏好项` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '工具首页布局与置顶偏好',
+    };
+  },
+
+  andy_net_speed_overlay_prefs_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const count = obj ? Object.keys(obj).length : 0;
+    return {
+      title: '网速悬浮窗配置',
+      moduleLabel: '首页与网速',
+      category: 'preferences_config',
+      bytes,
+      itemCount: parsed.ok ? count : null,
+      summaryText: parsed.ok ? `${count} 个悬浮窗显示配置项` : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '网速悬浮窗显示偏好',
+    };
+  },
+
+  andy_tool_app_icon_prefs_v1: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const obj = isPlainRecord(parsed.value) ? parsed.value : null;
+    const theme =
+      obj?.selectedTheme === 'multitool' ||
+      obj?.selectedTheme === 'deck' ||
+      obj?.selectedTheme === 'prism' ||
+      obj?.selectedTheme === 'dial'
+        ? obj.selectedTheme
+        : 'dial';
+    const debugLabel = obj?.debugInfoMode === true ? '开' : '关';
+    return {
+      title: '外观与桌面图标偏好',
+      moduleLabel: '首页与网速',
+      category: 'preferences_config',
+      bytes,
+      itemCount: obj ? Object.keys(obj).length : null,
+      summaryText: parsed.ok
+        ? `主题: ${theme} · 调试图标模式: ${debugLabel}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '用户选择的品牌图标主题与调试图标开关偏好',
+    };
+  },
+
+  [STORAGE_CACHE_POLICY_KEY]: (rawValue, bytes) => {
+    const parsed = parseJsonSafe(rawValue);
+    const policy = sanitizeStorageCachePolicy(parsed.value);
+    return {
+      title: '本地图片缓存配额策略',
+      moduleLabel: '本地存储',
+      category: 'preferences_config',
+      bytes,
+      itemCount:
+        parsed.ok && isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : null,
+      summaryText: parsed.ok
+        ? `上限: ${policy.maxImageCacheMb} MB · 后台自动裁剪: ${policy.autoEnforceOnBackground ? '开' : '关'}`
+        : 'JSON 解析异常',
+      parseHealthy: parsed.ok,
+      canClearInL3: false,
+      protectedReason: '当前存储配额治理策略',
+    };
+  },
+};
+
 /**
  * 对 AsyncStorage 单个键值做分类、JSON 健康检查与强脱敏摘要生成。
  * 隐私保证：绝不在 `summaryText` 中输出主机名、IP、QuickConnect ID、账号、相册名、路径或原始值。
@@ -617,460 +1225,35 @@ export function classifyAsyncStorageEntry(
 ): AsyncStorageKeyReport {
   const bytes = rawValue === null ? 0 : measureUtf8Bytes(rawValue);
 
-  switch (key) {
-    case 'andy_tool_photo_cull_local_pending_v2': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
-      return {
-        key,
-        title: '本机相册待结算草稿',
-        moduleLabel: '相册整理',
-        category: 'protected_drafts',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 条本机待结算变更` : 'JSON 解析异常，请勿盲目清空',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '含未提交的本机相册操作草稿，L1–L3 强制保护',
-      };
-    }
-
-    case 'andy_tool_photo_cull_syno_pending_v2': {
-      const parsed = parseJsonSafe(rawValue);
-      const { outerCount, innerCount } = countNestedRecordEntries(parsed.value);
-      return {
-        key,
-        title: 'NAS 待上云星标草稿',
-        moduleLabel: '相册整理',
-        category: 'protected_drafts',
-        bytes,
-        itemCount: parsed.ok ? innerCount : null,
-        summaryText: parsed.ok
-          ? `${outerCount} 个会话源，共 ${innerCount} 条待上云变更`
-          : 'JSON 解析异常，请勿盲目清空',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '含未同步至 NAS 的星标/评分草稿，L1–L3 强制保护',
-      };
-    }
-
-    case 'andy_tool_photo_cull_local_reviewed_v2': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
-      return {
-        key,
-        title: '本机相册已审历史 (v2)',
-        moduleLabel: '相册整理',
-        category: 'cull_history',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 条本机已审记录` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: true,
-      };
-    }
-
-    case 'andy_tool_photo_cull_reviewed_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
-      return {
-        key,
-        title: '旧版已审历史 (v1)',
-        moduleLabel: '相册整理',
-        category: 'cull_history',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 条旧版历史记录` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: true,
-      };
-    }
-
-    case 'andy_tool_photo_cull_resume_bookmarks_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : 0;
-      return {
-        key,
-        title: '相册续审断点书签',
-        moduleLabel: '相册整理',
-        category: 'cull_history',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 条续审断点书签` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: true,
-      };
-    }
-
-    case 'andy_tool_photo_cull_recent_nas_scopes_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
-      return {
-        key,
-        title: '最近浏览的 NAS 范围',
-        moduleLabel: '相册整理',
-        category: 'cull_history',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 条最近范围记录（已脱敏）` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: true,
-      };
-    }
-
-    case 'andy_tool_photo_cull_prefs_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const gestureLabel =
-        obj?.gestureMode === 'phoom_up'
-          ? '上滑模式'
-          : obj?.gestureMode === 'four_way'
-            ? '四向手势'
-            : '默认';
-      const sortLabel =
-        obj?.sortOrder === 'oldest'
-          ? '最旧优先'
-          : obj?.sortOrder === 'newest'
-            ? '最新优先'
-            : '默认';
-      const autoSyncLabel =
-        typeof obj?.autoSyncNasRatings === 'boolean'
-          ? obj.autoSyncNasRatings
-            ? '开'
-            : '关'
-          : '默认';
-      const hasSession = isPlainRecord(obj?.lastSession);
-      return {
-        key,
-        title: '相册整理偏好与上下文',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: obj ? Object.keys(obj).length : null,
-        summaryText: parsed.ok
-          ? `手势: ${gestureLabel} · 排序: ${sortLabel} · 自动上云: ${autoSyncLabel} · 含会话源: ${hasSession ? '是' : '否'}`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '保留审片手势、排序与当前会话上下文',
-      };
-    }
-
-    case 'andy_tool_photo_cull_camera_presets_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
-      return {
-        key,
-        title: '相机机型筛选预设',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 组相机预设` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '用户自定义相机筛选预设',
-      };
-    }
-
-    case 'andy_tool_photo_cull_capsules_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const count = Array.isArray(parsed.value) ? parsed.value.length : 0;
-      return {
-        key,
-        title: '快捷筛选胶囊',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 个快捷筛选胶囊` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '用户自定义快捷筛选配置',
-      };
-    }
-
-    case 'andy_sync_device_identity_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const hasDeviceId = typeof obj?.deviceId === 'string' && obj.deviceId.trim().length > 0;
-      const hasLabel = typeof obj?.deviceLabel === 'string' && obj.deviceLabel.trim().length > 0;
-      return {
-        key,
-        title: '多端同步设备标识',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: obj ? Object.keys(obj).length : null,
-        summaryText: parsed.ok
-          ? `设备 ID 已配置: ${hasDeviceId ? '是' : '否'} · 标签已配置: ${hasLabel ? '是' : '否'}`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '标识本机在 NAS 多端同步目录中的分片文件名，避免产生孤儿分片',
-      };
-    }
-
-    case 'andyphonetool.photo_cull.pin_exif_hud.v1': {
-      const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
-      return {
-        key,
-        title: 'EXIF 悬浮信息常驻开关',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: null,
-        summaryText: !healthy ? '开关值格式异常' : rawValue === '1' ? '常驻显示: 开' : '常驻显示: 关',
-        parseHealthy: healthy,
-        canClearInL3: false,
-        protectedReason: '界面显示偏好',
-      };
-    }
-
-    case 'andyphonetool.photo_cull.deck_display_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const presetLabel =
-        obj?.presetId === 'immersive'
-          ? '沉浸看图'
-          : obj?.presetId === 'professional'
-            ? '专业全显'
-            : obj?.presetId === 'custom'
-              ? '自定义'
-              : obj?.presetId === 'balanced'
-                ? '均衡审片'
-                : '默认';
-      const widthLabel =
-        obj?.stageWidthMode === 'framed'
-          ? '卡片留边'
-          : obj?.stageWidthMode === 'full'
-            ? '贴边全宽'
-            : '默认';
-      const fitLabel =
-        obj?.imageFit === 'cover'
-          ? '铺满裁切'
-          : obj?.imageFit === 'smart'
-            ? '智能铺满'
-            : obj?.imageFit === 'contain'
-              ? '完整原图'
-              : '默认';
-      return {
-        key,
-        title: '审片画布与显示布局偏好',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: obj ? Object.keys(obj).length : null,
-        summaryText: parsed.ok
-          ? `预设: ${presetLabel} · ${widthLabel} · ${fitLabel}`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '用户自定义的审片画布显示与布局偏好',
-      };
-    }
-
-    case 'andyphonetool.photo_cull.face_guide_seen.v1': {
-      const healthy = rawValue === null || rawValue === '1' || rawValue === '0';
-      return {
-        key,
-        title: '追脸手势引导已读标记',
-        moduleLabel: '相册整理',
-        category: 'preferences_config',
-        bytes,
-        itemCount: null,
-        summaryText: !healthy ? '标记值格式异常' : rawValue === '1' ? '已阅读追脸引导' : '尚未阅读',
-        parseHealthy: healthy,
-        canClearInL3: false,
-        protectedReason: '引导状态偏好',
-      };
-    }
-
-    case 'andy_nas_server_config_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const modeLabel =
-        obj?.connectionMode === 'quickconnect'
-          ? 'QuickConnect'
-          : obj?.connectionMode === 'direct'
-            ? '直连'
-            : '未设置';
-      const schemeLabel =
-        obj?.scheme === 'http' ? 'HTTP' : obj?.scheme === 'https' ? 'HTTPS' : '默认';
-      const spaceLabel =
-        obj?.photosSpace === 'personal'
-          ? '个人空间'
-          : obj?.photosSpace === 'shared'
-            ? '共享空间'
-            : '默认';
-      const hasAccount = typeof obj?.account === 'string' && obj.account.trim().length > 0;
-      const fieldCount = obj ? Object.keys(obj).length : 0;
-      return {
-        key,
-        title: 'NAS 连接配置（已脱敏）',
-        moduleLabel: 'NAS 连接',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? fieldCount : null,
-        summaryText: parsed.ok
-          ? `模式: ${modeLabel} · 协议: ${schemeLabel} · 空间: ${spaceLabel} · 账号已配置: ${hasAccount ? '是' : '否'}`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '核心 NAS 服务器连接配置，L1–L3 强制保护',
-      };
-    }
-
-    case 'andyphonetool:debug-pill:v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const count = obj ? Object.keys(obj).length : 0;
-      const enabledLabel =
-        typeof obj?.enabled === 'boolean' ? (obj.enabled ? '开' : '关') : '默认';
-      return {
-        key,
-        title: '调试悬浮球偏好',
-        moduleLabel: '系统调试',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `悬浮球: ${enabledLabel} · ${count} 个配置项` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '调试入口显示偏好',
-      };
-    }
-
-    case 'andyphonetool:perf-monitor:v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const count = obj ? Object.keys(obj).length : 0;
-      const onCount =
-        (obj?.liveFpsEnabled === true ? 1 : 0) +
-        (obj?.liveSensorsEnabled === true ? 1 : 0) +
-        (obj?.telemetryPollingEnabled === true ? 1 : 0);
-      return {
-        key,
-        title: '性能监控按需开关偏好',
-        moduleLabel: '系统调试',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok
-          ? `已开启 ${onCount}/3 项高开销实时监控`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '性能监控开关偏好',
-      };
-    }
-
-    case 'andyphonetool:tool-hub-prefs:v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const count = obj ? Object.keys(obj).length : 0;
-      return {
-        key,
-        title: '工具首页偏好',
-        moduleLabel: '首页与网速',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 个首页偏好项` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '工具首页布局与置顶偏好',
-      };
-    }
-
-    case 'andy_net_speed_overlay_prefs_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const count = obj ? Object.keys(obj).length : 0;
-      return {
-        key,
-        title: '网速悬浮窗配置',
-        moduleLabel: '首页与网速',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok ? `${count} 个悬浮窗显示配置项` : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '网速悬浮窗显示偏好',
-      };
-    }
-
-    case 'andy_tool_app_icon_prefs_v1': {
-      const parsed = parseJsonSafe(rawValue);
-      const obj = isPlainRecord(parsed.value) ? parsed.value : null;
-      const theme =
-        obj?.selectedTheme === 'multitool' ||
-        obj?.selectedTheme === 'deck' ||
-        obj?.selectedTheme === 'prism' ||
-        obj?.selectedTheme === 'dial'
-          ? obj.selectedTheme
-          : 'dial';
-      const debugLabel = obj?.debugInfoMode === true ? '开' : '关';
-      return {
-        key,
-        title: '外观与桌面图标偏好',
-        moduleLabel: '首页与网速',
-        category: 'preferences_config',
-        bytes,
-        itemCount: obj ? Object.keys(obj).length : null,
-        summaryText: parsed.ok
-          ? `主题: ${theme} · 调试图标模式: ${debugLabel}`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '用户选择的品牌图标主题与调试图标开关偏好',
-      };
-    }
-
-    case STORAGE_CACHE_POLICY_KEY: {
-      const parsed = parseJsonSafe(rawValue);
-      const policy = sanitizeStorageCachePolicy(parsed.value);
-      return {
-        key,
-        title: '本地图片缓存配额策略',
-        moduleLabel: '本地存储',
-        category: 'preferences_config',
-        bytes,
-        itemCount: parsed.ok && isPlainRecord(parsed.value) ? Object.keys(parsed.value).length : null,
-        summaryText: parsed.ok
-          ? `上限: ${policy.maxImageCacheMb} MB · 后台自动裁剪: ${policy.autoEnforceOnBackground ? '开' : '关'}`
-          : 'JSON 解析异常',
-        parseHealthy: parsed.ok,
-        canClearInL3: false,
-        protectedReason: '当前存储配额治理策略',
-      };
-    }
-
-    default: {
-      const trimmed = rawValue?.trim() ?? '';
-      const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
-      const parsed = looksLikeJson ? parseJsonSafe(rawValue) : { ok: true, value: null };
-      const count = Array.isArray(parsed.value)
-        ? parsed.value.length
-        : isPlainRecord(parsed.value)
-          ? Object.keys(parsed.value).length
-          : null;
-      return {
-        key,
-        title: '未归类键值残留',
-        moduleLabel: '未归类残留',
-        category: 'unknown_residue',
-        bytes,
-        itemCount: parsed.ok ? count : null,
-        summaryText: parsed.ok
-          ? `未在已知键清单内（${bytes} B）`
-          : `未归类键且 JSON 解析异常（${bytes} B）`,
-        parseHealthy: parsed.ok,
-        canClearInL3: true,
-      };
-    }
+  if (Object.prototype.hasOwnProperty.call(KNOWN_ASYNC_KEY_CLASSIFIERS, key)) {
+    const classifier = KNOWN_ASYNC_KEY_CLASSIFIERS[key as KnownAsyncStorageKey];
+    return {
+      key,
+      ...classifier(rawValue, bytes),
+    };
   }
+
+  const trimmed = rawValue?.trim() ?? '';
+  const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
+  const parsed = looksLikeJson ? parseJsonSafe(rawValue) : { ok: true, value: null };
+  const count = Array.isArray(parsed.value)
+    ? parsed.value.length
+    : isPlainRecord(parsed.value)
+      ? Object.keys(parsed.value).length
+      : null;
+  return {
+    key,
+    title: '未归类键值残留',
+    moduleLabel: '未归类残留',
+    category: 'unknown_residue',
+    bytes,
+    itemCount: parsed.ok ? count : null,
+    summaryText: parsed.ok
+      ? `未在已知键清单内（${bytes} B）`
+      : `未归类键且 JSON 解析异常（${bytes} B）`,
+    parseHealthy: parsed.ok,
+    canClearInL3: true,
+  };
 }
 
 /**
@@ -1314,11 +1497,11 @@ export function evaluateStorageHealthFindings(
     findings.push({
       code: 'KEYCHAIN_BACKUP_DRIFT',
       severity: 'warn',
-      title: 'Keychain 双写备份出现偏移',
-      detail: '主配置与 Keychain 镜像备份不一致，重装或系统清理 AsyncStorage 后可能无法无感自愈。',
+      title: '配置防重装安全备份尚未同步',
+      detail: '主配置与系统钥匙串安全备份存在差异，一键同步后可在重装或系统回收缓存时自动无感恢复连接配置。',
       evidenceText: labels.join('；'),
       recommendedAction: 'reconcile_backups',
-      recommendedActionLabel: '一键对齐双写备份',
+      recommendedActionLabel: '一键同步安全备份',
     });
   } else if (input.keychainSlots.length > 0) {
     verifiedContracts.push('Keychain 备份镜像与主存储已对齐');
@@ -1505,75 +1688,82 @@ export function buildTieredCleanupPlans(
     badgeLabel: '智能裁剪',
     riskTone: 'safe',
     estimatedFreedBytes: estimateQuotaPruneFreedBytes(snapshot),
-    willClearLabels: ['超时孤儿 .tmp 文件', '引擎重复落盘 .img', '超额最旧图片缓存 (LRU)'],
+    willClearLabels: ['中断下载残留临时文件', '重复落盘图片缓存', '超出上限的最旧图片缓存'],
     willPreserveLabels: [
       '热缓存与活跃窗口图片',
       '端侧验脸特征索引（配额内保留免重算）',
       '诊断日志与调试快照',
       ...basePreserved,
     ],
+    impactSummary: '仅回收残留临时文件与超出配额的最旧图片，当前浏览、审片进度与账号设置零影响。',
     requiresConfirmation: false,
   };
 
   const l1Plan: TieredCleanupPlan = {
     tier: 'L1',
-    title: 'L1 安全缓存清理',
+    title: '无损缓存清理（L1）',
     badgeLabel: '推荐 · 零数据损失',
     riskTone: 'safe',
     estimatedFreedBytes: Math.max(0, snapshot.reclaimableL1Bytes),
     willClearLabels: [
       'NAS 加密图片磁盘缓存',
-      'expo-image / SDImageCache 缓存',
+      '图片渲染引擎磁盘缓存',
       '端侧验脸特征索引缓存',
       '临时导出与选择器副本',
     ],
     willPreserveLabels: ['诊断日志与调试快照', '本地已审历史与续审断点', ...basePreserved],
+    impactSummary:
+      '不影响任何账号、设置与审片进度；首次重看远端大图或验脸时将自动重新缓存。',
     requiresConfirmation: false,
   };
 
   const l2Plan: TieredCleanupPlan = {
     tier: 'L2',
-    title: 'L2 缓存与诊断日志清理',
-    badgeLabel: '含调试日志',
+    title: '缓存与诊断日志清理（L2）',
+    badgeLabel: '含排障日志',
     riskTone: 'moderate',
     estimatedFreedBytes: Math.max(0, snapshot.reclaimableL2Bytes),
-    willClearLabels: ['L1 全部缓存内容', 'app-logs 运行日志', 'state-snapshot 桥接快照'],
+    willClearLabels: ['L1 全部图片与临时缓存', '本地运行排障日志', '调试桥接状态快照'],
     willPreserveLabels: ['本地已审历史与续审断点', ...basePreserved],
+    impactSummary:
+      '同 L1 无损保留全部账号与审片进度，并一并清空本地排障日志（若刚遇到问题需导出反馈，请先导出日志再清理）。',
     requiresConfirmation: true,
   };
 
-  const l3ClearLabels: string[] = ['L2 全部缓存与诊断日志'];
+  const l3ClearLabels: string[] = ['L2 全部缓存与排障日志'];
   if (selection.clearLocalReviewedHistory) {
-    l3ClearLabels.push('本机相册已审历史 (v1/v2)');
+    l3ClearLabels.push('本机相册已整理跳过记忆');
   }
   if (selection.clearResumeBookmarksAndRecentScopes) {
-    l3ClearLabels.push('相册续审断点与最近范围');
+    l3ClearLabels.push('续看位置书签与最近目录记录');
   }
   if (selection.clearUnknownAsyncKeys) {
-    l3ClearLabels.push('未归类键值残留');
+    l3ClearLabels.push('旧版本未识别配置残留');
   }
 
   const l3PreserveLabels: string[] = [...basePreserved];
   if (!selection.clearLocalReviewedHistory) {
-    l3PreserveLabels.push('本机相册已审历史');
+    l3PreserveLabels.push('本机相册已整理历史');
   }
   if (!selection.clearResumeBookmarksAndRecentScopes) {
-    l3PreserveLabels.push('续审断点与最近范围');
+    l3PreserveLabels.push('续看位置书签与最近目录');
   }
   if (!selection.clearUnknownAsyncKeys) {
-    l3PreserveLabels.push('未归类键值残留');
+    l3PreserveLabels.push('未识别配置残留');
   }
 
   const l3SelectedBytes = estimateSelectedL3AsyncBytes(snapshot, selection);
 
   const l3Plan: TieredCleanupPlan = {
     tier: 'L3',
-    title: 'L3 深度清理与历史重置',
+    title: '审片足迹与历史重置（L3）',
     badgeLabel: '需确认 · 可选范围',
     riskTone: 'destructive',
     estimatedFreedBytes: Math.max(0, snapshot.reclaimableL2Bytes + l3SelectedBytes),
     willClearLabels: l3ClearLabels,
     willPreserveLabels: l3PreserveLabels,
+    impactSummary:
+      '按下方勾选项重置本机相册「已整理过」记忆或续看书签；系统相册原片、待同步草稿与 NAS 凭据始终锁定保护。',
     requiresConfirmation: true,
     blockedNote: protectedNote,
   };

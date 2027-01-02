@@ -230,3 +230,105 @@ export function recordRecentToolId(
   }
   return next.slice(0, safeMax);
 }
+
+export type DiagnosticToolsFilterOptions = {
+  query?: string;
+  category?: ToolCategoryId;
+  debugEnabled?: boolean;
+};
+
+export type DiagnosticToolsFilterResult = {
+  items: ToolDefinition[];
+  visibleBySearch: boolean;
+  visibleByDebug: boolean;
+};
+
+/**
+ * 筛选内置诊断/规范工具：
+ * - 当用户输入搜索词命中时，无论是否开启调试模式均直接浮出匹配项（`visibleBySearch = true`）；
+ * - 当无搜索词时，仅在开启悬浮调试胶囊（`debugEnabled = true`）且分类匹配时返回（供折叠抽屉展示）。
+ */
+export function filterDiagnosticTools(
+  diagnosticTools: readonly ToolDefinition[],
+  options: DiagnosticToolsFilterOptions = {},
+): DiagnosticToolsFilterResult {
+  const category: ToolCategoryId = options.category ?? 'all';
+  const tokens = normalizeTokens(options.query);
+  const available = diagnosticTools.filter((tool) => tool.available);
+
+  if (tokens.length > 0) {
+    const matched = available.filter((tool) => {
+      if (category !== 'all' && tool.category !== category) return false;
+      return matchesTokens(tool, tokens);
+    });
+    return {
+      items: matched,
+      visibleBySearch: matched.length > 0,
+      visibleByDebug: false,
+    };
+  }
+
+  if (options.debugEnabled) {
+    const matched = available.filter(
+      (tool) => category === 'all' || tool.category === category,
+    );
+    return {
+      items: matched,
+      visibleBySearch: false,
+      visibleByDebug: matched.length > 0,
+    };
+  }
+
+  return {
+    items: [],
+    visibleBySearch: false,
+    visibleByDebug: false,
+  };
+}
+
+export type WebSearchShortcutHint = {
+  badge: '⌘K' | 'Ctrl+K';
+  placeholderHint: string;
+};
+
+/**
+ * 按浏览器运行平台动态解析快捷键角标（macOS / iOS / iPadOS 显示 `⌘K`，Windows / Linux / Android 显示 `Ctrl+K`）。
+ */
+export function resolveWebSearchShortcutHint(
+  platformOrUserAgent?: string | null,
+): WebSearchShortcutHint {
+  const normalized = (platformOrUserAgent ?? '').trim().toLowerCase();
+  const isApplePlatform =
+    !normalized ||
+    normalized.includes('mac') ||
+    normalized.includes('iphone') ||
+    normalized.includes('ipad') ||
+    normalized.includes('ipod');
+  const isNonAppleDesktopOrMobile =
+    normalized.includes('win') ||
+    normalized.includes('linux') ||
+    normalized.includes('android') ||
+    normalized.includes('cros');
+  const badge: '⌘K' | 'Ctrl+K' =
+    isNonAppleDesktopOrMobile && !isApplePlatform ? 'Ctrl+K' : '⌘K';
+  return {
+    badge,
+    placeholderHint: '搜索工具、标签或设置（/ 聚焦 · Esc 清空）',
+  };
+}
+
+/**
+ * 判定首页是否展示「未找到匹配的工具」空状态卡片：
+ * 仅当日常工具、内置诊断工具与全局设置快捷跳转均无任何命中时才显示空卡，消除“上方已命中设置/规范入口、下方却报错未找到”的矛盾。
+ */
+export function shouldShowHomeEmptyToolsCard(input: {
+  primaryMatchCount: number;
+  diagnosticMatchCount: number;
+  hasSettingsQuickJump: boolean;
+}): boolean {
+  return (
+    input.primaryMatchCount === 0 &&
+    input.diagnosticMatchCount === 0 &&
+    !input.hasSettingsQuickJump
+  );
+}

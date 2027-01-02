@@ -3,6 +3,22 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
+  ALL_KNOWN_ASYNC_STORAGE_KEYS,
+  ALL_KNOWN_KEYCHAIN_SLOT_KEYS,
+  ASYNC_STORAGE_KEYS,
+  KEYCHAIN_AUDIT_SLOT_DEFINITIONS,
+  KEYCHAIN_SLOT_KEYS,
+} from '../src/constants/storageKeys.ts';
+import {
+  L3_CLEANUP_OPTION_SPECS,
+  buildStorageDashboardViewModel,
+  formatStoragePresetLabel,
+  resolveBucketCleanabilityBadge,
+  resolveCleanupTierImpactText,
+  resolveFindingSeverityMeta,
+  resolveKeychainMirrorBadge,
+} from '../src/lib/storage/storageDashboardModel.ts';
+import {
   DEFAULT_STORAGE_CACHE_POLICY,
   IMAGE_CACHE_BUCKET_DIR_NAMES,
   IMAGE_CACHE_ENGINE_DIR_NAMES,
@@ -550,7 +566,177 @@ test('classifyAsyncStorageEntry handles all 16 known keys, redacts sensitive fie
     new URL('../src/lib/storage/storageInspector.ts', import.meta.url),
     'utf8',
   );
-  assert.match(inspectorSource, /slotKey:\s*'andy_nas_fs_sid_v1'/);
+  assert.match(inspectorSource, /KEYCHAIN_AUDIT_SLOT_DEFINITIONS/);
+  assert.equal(ALL_KNOWN_KEYCHAIN_SLOT_KEYS.length, 8);
+  assert.equal(KEYCHAIN_AUDIT_SLOT_DEFINITIONS.length, 8);
+  assert.ok(ALL_KNOWN_KEYCHAIN_SLOT_KEYS.includes(KEYCHAIN_SLOT_KEYS.NAS_FS_SID));
+  assert.equal(KEYCHAIN_SLOT_KEYS.NAS_FS_SID, 'andy_nas_fs_sid_v1');
+});
+
+test('all 29 registered AsyncStorage keys classify exhaustively without unknown_residue and L3 protects user anchors/whitelists/tombstones', () => {
+  assert.equal(ALL_KNOWN_ASYNC_STORAGE_KEYS.length, 29);
+
+  const samplePayloads: Record<string, string> = {
+    [ASYNC_STORAGE_KEYS.SYNO_PENDING_TOMBSTONES_V1]: JSON.stringify({
+      'qc:private-qc:private-user': { '42': 1700000000000 },
+    }),
+    [ASYNC_STORAGE_KEYS.CAMERA_PRESET_TOMBSTONES_V1]: JSON.stringify([
+      { id: 'preset-secret', deletedAt: 1700000000000 },
+    ]),
+    [ASYNC_STORAGE_KEYS.TIME_ANCHOR_CONFIG_V1]: JSON.stringify({
+      displayMode: 'anchor_age',
+      anchors: [{ id: 'a1', label: 'PrivateBabyName', timestampMs: 1700000000000 }],
+    }),
+    [ASYNC_STORAGE_KEYS.QUALITY_SCAN_CHECKPOINT]: JSON.stringify({
+      'syno:shared:/SecretFolder': { nextOffset: 400 },
+    }),
+    [ASYNC_STORAGE_KEYS.QUALITY_FALSE_POSITIVE]: JSON.stringify(['syno:shared:123', 'local:456']),
+    [ASYNC_STORAGE_KEYS.QUALITY_ENGINE_PREF]: 'nima',
+    [ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1]: JSON.stringify({
+      deckDisplay: 1700000000000,
+      photoCullPrefs: 1700000001000,
+    }),
+    [ASYNC_STORAGE_KEYS.PERF_HUD_PREFS]: JSON.stringify({
+      enabled: true,
+      layout: 'cull_strip',
+    }),
+    [ASYNC_STORAGE_KEYS.PIN_EXIF_HUD]: '1',
+    [ASYNC_STORAGE_KEYS.PHOTO_CULL_FACE_GUIDE_SEEN_V1]: '1',
+    [ASYNC_STORAGE_KEYS.PHOTO_CULL_DECK_GUIDE_SEEN_V1]: '1',
+  };
+
+  const reports = ALL_KNOWN_ASYNC_STORAGE_KEYS.map((key) => {
+    const raw = samplePayloads[key] ?? JSON.stringify({ sampleKey: 'private-secret-value' });
+    return classifyAsyncStorageEntry(key, raw);
+  });
+
+  for (const report of reports) {
+    assert.notEqual(
+      report.category,
+      'unknown_residue',
+      `Active key ${report.key} must NEVER fall into unknown_residue`,
+    );
+    assert.equal(report.parseHealthy, true, `Active key ${report.key} should parse healthy`);
+    for (const secret of [
+      'private-qc',
+      'private-user',
+      'PrivateBabyName',
+      'SecretFolder',
+      'private-secret-value',
+    ]) {
+      assert.equal(
+        report.summaryText.includes(secret),
+        false,
+        `Summary for ${report.key} leaked ${secret}: ${report.summaryText}`,
+      );
+    }
+  }
+
+  const protectedNewKeys = [
+    ASYNC_STORAGE_KEYS.SYNO_PENDING_TOMBSTONES_V1,
+    ASYNC_STORAGE_KEYS.CAMERA_PRESET_TOMBSTONES_V1,
+    ASYNC_STORAGE_KEYS.TIME_ANCHOR_CONFIG_V1,
+    ASYNC_STORAGE_KEYS.QUALITY_SCAN_CHECKPOINT,
+    ASYNC_STORAGE_KEYS.QUALITY_FALSE_POSITIVE,
+    ASYNC_STORAGE_KEYS.QUALITY_ENGINE_PREF,
+    ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1,
+    ASYNC_STORAGE_KEYS.PERF_HUD_PREFS,
+    ASYNC_STORAGE_KEYS.PHOTO_CULL_DECK_GUIDE_SEEN_V1,
+  ];
+  for (const key of protectedNewKeys) {
+    const found = reports.find((r) => r.key === key);
+    assert.ok(found, `Missing report for ${key}`);
+    assert.equal(found.canClearInL3, false, `${key} must be protected from L3 deletion`);
+  }
+
+  // Verify domain modules import storage keys from SSOT instead of duplicating raw string literals
+  const ssotConsumers = [
+    '../src/lib/synology/nasKeychain.ts',
+    '../src/lib/photo-cull/cullPersistence.ts',
+    '../src/lib/photo-cull/gestureGuideModel.ts',
+    '../src/lib/diagnostics/perfHudModel.ts',
+    '../src/lib/photo-cull/timeAnchorModel.ts',
+    '../src/lib/photo-cull/qualityIndexPolicy.ts',
+    '../src/lib/photo-cull/nimaModelPolicy.ts',
+    '../src/lib/photo-cull/nasCullSync.ts',
+  ];
+  for (const relPath of ssotConsumers) {
+    const src = readFileSync(new URL(relPath, import.meta.url), 'utf8');
+    assert.match(src, /storageKeys/, `${relPath} should reference storageKeys SSOT`);
+  }
+
+  // Verify L3 with ONLY clearUnknownAsyncKeys=true touches ONLY genuine unknown residue
+  const genuineUnknown = classifyAsyncStorageEntry('obsolete_v0_experiment_key', '{"x":1}');
+  assert.equal(genuineUnknown.category, 'unknown_residue');
+
+  const buckets = createEmptyBucketReports();
+  const snapshot: LocalStorageSnapshot = {
+    capturedAt: 1,
+    scanDurationMs: 5,
+    platform: 'ios',
+    deviceTotalBytes: 128 * GB,
+    deviceAvailableBytes: 64 * GB,
+    policy: DEFAULT_STORAGE_CACHE_POLICY,
+    totalAppSandboxBytes: 10 * MB,
+    totalImageCacheBytes: 8 * MB,
+    totalImageCacheFiles: 20,
+    reclaimableL1Bytes: 8 * MB,
+    reclaimableL2Bytes: 9 * MB,
+    reclaimableL3Bytes: 9 * MB + genuineUnknown.bytes,
+    unsyncedDraftCount: 0,
+    unsyncedDraftBytes: 0,
+    faceCacheSummary: {
+      exists: false,
+      fileBytes: 0,
+      entryCount: 0,
+      maxEntries: 2000,
+      maxBytes: 1572864,
+      localCount: 0,
+      synologyCount: 0,
+      corrupt: false,
+      oldestUpdatedAt: null,
+      newestUpdatedAt: null,
+    },
+    buckets,
+    asyncStorageTotalBytes:
+      reports.reduce((acc, r) => acc + r.bytes, 0) + genuineUnknown.bytes,
+    asyncStorageKeys: [...reports, genuineUnknown],
+    keychainTotalBytes: 0,
+    keychainSlots: [],
+    findings: [],
+    verifiedContracts: [],
+  };
+
+  const plans = buildTieredCleanupPlans(snapshot, {
+    clearLocalReviewedHistory: false,
+    clearResumeBookmarksAndRecentScopes: false,
+    clearUnknownAsyncKeys: true,
+  });
+  const l3Plan = plans.find((p) => p.tier === 'L3');
+  assert.ok(l3Plan);
+  assert.equal(l3Plan.estimatedFreedBytes, 9 * MB + genuineUnknown.bytes);
+  assert.ok(l3Plan.impactSummary && l3Plan.impactSummary.length > 10);
+
+  // Dashboard ViewModel & self-explanatory L3 option specs verification
+  const budgets = computeImageCacheByteBudgets(snapshot.policy.maxImageCacheMb);
+  const vm = buildStorageDashboardViewModel({
+    snapshot,
+    budgets,
+    allPlans: plans,
+  });
+  assert.equal(vm.tieredPlans.length, 3);
+  assert.equal(vm.quotaTone, 'accent');
+  assert.equal(vm.isOverPolicy, false);
+  assert.equal(formatStoragePresetLabel(512), '512 MB');
+  assert.equal(formatStoragePresetLabel(4096), '4 GB');
+  assert.equal(resolveFindingSeverityMeta('danger').tone, 'danger');
+  assert.equal(resolveBucketCleanabilityBadge('L1_safe').tone, 'success');
+  assert.equal(resolveKeychainMirrorBadge('synced').tone, 'success');
+  assert.match(resolveCleanupTierImpactText('L1'), /不影响/);
+
+  for (const opt of L3_CLEANUP_OPTION_SPECS) {
+    assert.doesNotMatch(opt.subtitle, /local_reviewed_v2|unknown_residue|AsyncStorage/);
+  }
 });
 
 test('planDiskCachePruning removes orphan .tmp and duplicate .img first, preserves protected URIs, and LRU-evicts to targetBytes', () => {

@@ -54,18 +54,24 @@ export function extractSynologyErrorReason(errors?: unknown): SynologyErrorReaso
   return { name, reason, summary };
 }
 
+export type SynologyErrorScope = 'auth' | 'ds' | 'foto' | 'fs';
+
 export function mapSynologyError(
   code: number,
-  scope: 'auth' | 'ds' | 'foto' = 'auth',
+  scope: SynologyErrorScope = 'auth',
   errors?: unknown,
 ): string {
   switch (code) {
     case 101:
       return '请求参数无效（错误码 101）';
     case 105:
-      return scope === 'ds'
-        ? '当前账号缺少 Download Station 使用权限或会话失效（105）'
-        : '会话无权限或已失效（105）';
+      if (scope === 'ds') {
+        return '当前账号缺少 Download Station 使用权限或会话失效（105）';
+      }
+      if (scope === 'fs') {
+        return '当前账号缺少 File Station 使用权限或会话失效（105）';
+      }
+      return '会话无权限或已失效（105）';
     case 106:
     case 107:
     case 119:
@@ -87,19 +93,45 @@ export function mapSynologyError(
     case 642:
       return '目标相册目录不存在或无访问权限（642）';
     case 400:
-      return '账号或密码错误（400）';
+      return scope === 'fs'
+        ? 'File Station 文件操作参数无效（400）'
+        : '账号或密码错误（400）';
     case 401:
-      return '该账号已被禁用（401）';
+      return scope === 'fs'
+        ? 'File Station 未知文件操作错误（401）'
+        : '该账号已被禁用（401）';
     case 402:
-      return '权限不足（402）';
+      return scope === 'fs'
+        ? '群晖文件服务暂不可用或系统繁忙（402）'
+        : '权限不足（402）';
     case 403:
-      return '需要 6 位双重验证（2FA）动态码（403）';
+      return scope === 'fs'
+        ? '当前账号无权读写该群晖目录（403）'
+        : '需要 6 位双重验证（2FA）动态码（403）';
     case 404:
-      return '双重验证动态码错误或已过期（404）';
+      return scope === 'fs'
+        ? '无效的群晖文件或目录任务 ID（404）'
+        : '双重验证动态码错误或已过期（404）';
     case 406:
       return '该账号已强制要求双重验证（2FA），请先在 DSM 网页端完成绑定（406）';
     case 407:
-      return '当前设备 IP 因多次失败已被群晖临时封锁，请在 DSM 控制面板解除后重试（407）';
+      return scope === 'fs'
+        ? '当前文件操作不被允许（407）'
+        : '当前设备 IP 因多次失败已被群晖临时封锁，请在 DSM 控制面板解除后重试（407）';
+    case 408:
+      return '目标文件或文件夹不存在（408）';
+    case 409:
+      return '群晖不支持的文件系统操作（409）';
+    case 414:
+      return '目标文件或文件夹已存在（414）';
+    case 418:
+      return '文件或目录名称/路径包含非法字符（418）';
+    case 1100:
+      return '创建群晖文件夹失败，请检查父目录权限与磁盘空间（1100）';
+    case 1101:
+      return '群晖目录层级过深，超出创建限制（1101）';
+    case 1805:
+      return '目标文件已存在且未开启覆盖（1805）';
     default:
       return `群晖接口返回异常（错误码 ${code}）`;
   }
@@ -709,4 +741,209 @@ export function formatEta(seconds: number): string {
   if (hrs < 24) return `${hrs}小时${remMins > 0 ? `${remMins}分` : ''}`;
   const days = Math.floor(hrs / 24);
   return `${days}天${hrs % 24}时`;
+}
+
+export type ClassifiedSynologyLoginOutcome =
+  | {
+      kind: 'tls_untrusted';
+      nextStep: 'credentials';
+      modalMessage: string;
+      bannerMessage: string;
+    }
+  | {
+      kind: 'two_factor_required';
+      nextStep: 'otp';
+      modalMessage: string;
+      bannerMessage: string;
+    }
+  | {
+      kind: 'otp_invalid';
+      nextStep: 'otp';
+      modalMessage: string;
+      bannerMessage: string;
+    }
+  | {
+      kind: 'invalid_credentials';
+      nextStep: 'credentials';
+      modalMessage: string;
+      bannerMessage: string;
+    }
+  | {
+      kind: 'network_or_other';
+      modalMessage: string;
+      bannerMessage: string;
+      diagnosticDetail: string | null;
+      canSwitchToHttp: boolean;
+    };
+
+/**
+ * 统一解析群晖登录异常（供相册整理与下载管理器登录控制器共用，零 RN 依赖）。
+ */
+export function classifySynologyLoginException(
+  err: unknown,
+  ctx: {
+    connectionMode: 'direct' | 'quickconnect';
+    host: string;
+    account: string;
+    scheme: 'https' | 'http';
+  },
+): ClassifiedSynologyLoginOutcome {
+  const errObj =
+    err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : String(err);
+
+  if (errName === 'SynologyTlsUntrustedError') {
+    return {
+      kind: 'tls_untrusted',
+      nextStep: 'credentials',
+      modalMessage: rawMessage,
+      bannerMessage: rawMessage,
+    };
+  }
+
+  if (errName === 'SynologyTwoFactorRequiredError') {
+    return {
+      kind: 'two_factor_required',
+      nextStep: 'otp',
+      modalMessage: rawMessage,
+      bannerMessage: rawMessage,
+    };
+  }
+
+  if (errName === 'SynologyOtpInvalidError') {
+    return {
+      kind: 'otp_invalid',
+      nextStep: 'otp',
+      modalMessage: rawMessage,
+      bannerMessage: rawMessage,
+    };
+  }
+
+  if (errName === 'SynologyApiError' && errObj?.code === 400) {
+    return {
+      kind: 'invalid_credentials',
+      nextStep: 'credentials',
+      modalMessage: rawMessage,
+      bannerMessage: rawMessage,
+    };
+  }
+
+  if (errName === 'SynologyNetworkError') {
+    const hostPrefix =
+      ctx.connectionMode === 'direct'
+        ? detectSuspiciousNasHost(ctx.host, ctx.account)
+        : null;
+    const modalMessage = hostPrefix ? `${hostPrefix}\n\n${rawMessage}` : rawMessage;
+    const diagnosticDetail =
+      typeof errObj?.diagnosticDetail === 'string' && errObj.diagnosticDetail.trim()
+        ? errObj.diagnosticDetail
+        : null;
+    const canSwitchToHttp =
+      ctx.connectionMode === 'direct' && Boolean(errObj?.canSwitchToHttp);
+    return {
+      kind: 'network_or_other',
+      modalMessage,
+      bannerMessage: rawMessage,
+      diagnosticDetail,
+      canSwitchToHttp,
+    };
+  }
+
+  return {
+    kind: 'network_or_other',
+    modalMessage: rawMessage,
+    bannerMessage: rawMessage,
+    diagnosticDetail: null,
+    canSwitchToHttp:
+      ctx.connectionMode === 'direct' &&
+      ctx.scheme === 'https' &&
+      classifyNasNetworkError({ errorMessage: rawMessage, scheme: ctx.scheme })
+        .canSwitchToHttp,
+  };
+}
+
+export interface NasFolderBreadcrumbItem {
+  label: string;
+  path: string;
+  depth: number;
+}
+
+/**
+ * 根据目录栈构造可点击回退的面包屑序列（depth=0 为共享文件夹根目录）。
+ */
+export function buildNasFolderBreadcrumbs(
+  folderStack: readonly string[],
+): NasFolderBreadcrumbItem[] {
+  const crumbs: NasFolderBreadcrumbItem[] = [
+    { label: '共享根目录', path: '', depth: 0 },
+  ];
+  for (let i = 0; i < folderStack.length; i += 1) {
+    const rawPath = folderStack[i] ?? '';
+    const segments = rawPath.split('/').filter(Boolean);
+    const leaf = segments[segments.length - 1] ?? rawPath;
+    crumbs.push({
+      label: leaf || `目录 ${i + 1}`,
+      path: rawPath,
+      depth: i + 1,
+    });
+  }
+  return crumbs;
+}
+
+export type DownloadEmptyStateActionKind =
+  | 'reset_filter'
+  | 'open_login'
+  | 'open_add';
+
+export interface DownloadEmptyStateMeta {
+  title: string;
+  subtitle: string;
+  actionKind: DownloadEmptyStateActionKind;
+  actionLabel: string;
+}
+
+/**
+ * 根据当前模式、登录态与筛选器，解析 NAS 下载列表为空时的自解释提示与一键下一步动作。
+ */
+export function resolveDownloadEmptyStateMeta(params: {
+  mode: 'nas' | 'demo';
+  connected: boolean;
+  filter: string;
+  filterLabel?: string;
+  totalTaskCount: number;
+}): DownloadEmptyStateMeta {
+  if (params.filter !== 'all' && params.totalTaskCount > 0) {
+    const label = params.filterLabel || params.filter;
+    return {
+      title: `当前无「${label}」状态的任务`,
+      subtitle: `全部队列中共有 ${params.totalTaskCount} 项任务，可切回查看完整列表`,
+      actionKind: 'reset_filter',
+      actionLabel: '切回全部任务',
+    };
+  }
+
+  if (params.mode === 'nas' && !params.connected) {
+    return {
+      title: '尚未连接群晖 Download Station',
+      subtitle: '连接后即可查看实时下载/做种速率，并远程投递磁力链或 .torrent 种子文件',
+      actionKind: 'open_login',
+      actionLabel: '连接群晖 NAS',
+    };
+  }
+
+  return {
+    title: params.mode === 'demo' ? '演示队列已清空' : 'Download Station 当前暂无下载任务',
+    subtitle:
+      params.mode === 'demo'
+        ? '可新建模拟任务体验流程，或切换至「群晖 NAS 实连」管理真实下载'
+        : '支持粘贴磁力链 / HTTP 直链，或上传本地 .torrent 种子文件到指定 NAS 共享目录',
+    actionKind: 'open_add',
+    actionLabel: '新建下载任务',
+  };
 }

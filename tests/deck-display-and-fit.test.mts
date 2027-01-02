@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildDeckCardCoverCandidates,
+  hasEffectiveCardAnnotation,
+  resolveDeckSkipStampLabel,
+  SKIP_STAMP_KEEP_MARKED_LABEL,
+  SKIP_STAMP_UNMARKED_LABEL,
+} from '../src/components/photo-cull/deck-card/deckCardPureModel.ts';
+import {
   applyDeckLayoutPreset,
   countVisibleHudComponents,
   DECK_DISPLAY_CONFIG_KEY,
@@ -531,4 +538,91 @@ test('computeFaceFocusTransform and findMagneticFaceAtTap respect cover fitMode'
   approxEqual(focusCover.panX, coverBounds.maxPanX); // 500
   approxEqual(focusContain.panX, containBounds.maxPanX); // 400
   assert.ok(focusCover.panX > focusContain.panX);
+});
+
+test('buildDeckCardCoverCandidates deduplicates and preserves multi-tier fallback priority', () => {
+  const candidates = buildDeckCardCoverCandidates({
+    uri: ' file:///local/xl.jpg ',
+    previewUri: 'file:///local/xl.jpg',
+    previewFallbackUris: ['https://nas/xl-1', '  ', 'https://nas/xl-2'],
+    thumbUri: 'https://nas/xl-2',
+    thumbFallbackUris: ['https://nas/m-1', 'https://nas/sm-1', 'https://nas/m-1'],
+  });
+
+  assert.deepEqual(candidates, [
+    'file:///local/xl.jpg',
+    'https://nas/xl-1',
+    'https://nas/xl-2',
+    'https://nas/m-1',
+    'https://nas/sm-1',
+  ]);
+});
+
+test('hasEffectiveCardAnnotation and resolveDeckSkipStampLabel distinguish marked vs unmarked cards', () => {
+  // Unmarked local & NAS 0-star cards show temporary skip copy
+  assert.equal(hasEffectiveCardAnnotation({ reviewBadge: null, assetRating: undefined }), false);
+  assert.equal(hasEffectiveCardAnnotation({ reviewBadge: null, assetRating: 0 }), false);
+  assert.equal(
+    resolveDeckSkipStampLabel({ reviewBadge: null, assetRating: 0 }),
+    SKIP_STAMP_UNMARKED_LABEL,
+  );
+  assert.equal(SKIP_STAMP_UNMARKED_LABEL, '暂跳过 · 稍后回看');
+
+  // Marked cards (kept / favorite / trash / NAS stars) show keep-marked copy
+  for (const badge of [
+    { label: '已保留', tone: 'success' },
+    { label: '已精选', tone: 'warm' },
+    { label: '已标待删', tone: 'danger' },
+    { label: '1★ 淘汰', tone: 'danger' },
+    { label: '3★ 入库', tone: 'success' },
+    { label: '5★ 精选', tone: 'warm' },
+  ]) {
+    assert.equal(hasEffectiveCardAnnotation({ reviewBadge: badge }), true, badge.label);
+    assert.equal(
+      resolveDeckSkipStampLabel({ reviewBadge: badge }),
+      SKIP_STAMP_KEEP_MARKED_LABEL,
+    );
+  }
+  assert.equal(SKIP_STAMP_KEEP_MARKED_LABEL, '保持已标 · 下一张');
+
+  // NAS server rating > 0 without session badge still counts as marked
+  assert.equal(hasEffectiveCardAnnotation({ reviewBadge: null, assetRating: 4 }), true);
+  assert.equal(
+    resolveDeckSkipStampLabel({ reviewBadge: null, assetRating: 4 }),
+    '保持已标 · 下一张',
+  );
+
+  // Explicit unmark / 0-star / skip badge labels are treated as unmarked even if stale rating > 0
+  assert.equal(
+    hasEffectiveCardAnnotation({
+      reviewBadge: { label: '0★ 未标星', tone: 'neutral' },
+      assetRating: 5,
+    }),
+    false,
+  );
+  assert.equal(
+    resolveDeckSkipStampLabel({
+      reviewBadge: { label: '本轮跳过', tone: 'accent' },
+      assetRating: 0,
+    }),
+    '暂跳过 · 稍后回看',
+  );
+
+  // Explicit boolean prop override takes precedence
+  assert.equal(
+    resolveDeckSkipStampLabel({
+      hasEffectiveMark: false,
+      reviewBadge: { label: '3★ 入库', tone: 'success' },
+      assetRating: 3,
+    }),
+    '暂跳过 · 稍后回看',
+  );
+  assert.equal(
+    resolveDeckSkipStampLabel({
+      hasEffectiveMark: true,
+      reviewBadge: null,
+      assetRating: 0,
+    }),
+    '保持已标 · 下一张',
+  );
 });

@@ -983,3 +983,26 @@ export interface QualityAnalysisResult {
 ## 相关实测与收口文档
 
 - 跨设备评审范围自动同步与星级照片完整加载（含 `2★` 独立展示）的实测结论、修复要点与设备安装记录，见 [photo-cull-sync-and-rating-todo.md](photo-cull-sync-and-rating-todo.md)（对应提交 `74830a9`）。
+- 三视角全面审视与重构总结见 [three-perspective-refactor-summary.md](three-perspective-refactor-summary.md)。
+
+---
+
+## 17. 2027-01 三视角重构与架构解耦同步
+
+### 17.1 纯引擎与巨石舞台组件拆分
+- **`src/lib/photo-cull/cullEngine.ts`（`2,761 → 14` 行）**：保留 `export *` 兼容门面，拆分为 5 个高内聚纯领域模块：
+  - `cullGroupingAndFilter.ts`（RAW+JPG 同词干成组、连拍聚类、排序、星标映射）
+  - `synologyPhotosProtocol.ts`（Synology Photos API 版本协商、互斥参数、缩略图分级与并发限制）
+  - `cullDeckReducer.ts`（核心审片状态机）
+  - `cullReviewModel.ts`（复核统计、撤销文案与 1★ 清理清单）
+  - `cullStageViewModel.ts`（快筛寻址、追脸胶囊与 Deck 完结态战果汇总 `buildDeckCompletionSummaryModel`）
+- **`NasDuplicateCleanupModal.tsx`（`3,468 → 872` 行）**：拆出 `src/components/photo-cull/duplicate-cleanup/` 10 个子模块，并将跳转阶段二 `1★` 清理与全局一星中心统一接入 `scheduleAfterModalClose`（先关闭当前弹窗，延迟 `150ms` 再打开下一弹窗，避免 iOS 同帧双 `<Modal>` 吞弹窗）。
+- **`SwipeDeckCard.tsx`（`3,231 → 1,070` 行）**：拆出 `src/components/photo-cull/deck-card/` 6 个子模块，新增可选 `hasEffectiveMark?: boolean`，动态切换下滑跳过浮标文案（`保持已标 · 下一张` vs `暂跳过 · 稍后回看`）。
+- **宿主 `photo-cull.tsx` 拆解与全量 P0/P1 接线（基于 `ffbcd42`，含 Q7 统一疑点队列 / 4 档初筛范围 / 原子撤销）**：从 **`18,356 行 → 13,596 行`（净减 `4,760` 行 / `-25.9%`）**，拆出 9 个子模块（`styles/*`、`usePhotoCullReviewScanner.ts`、`PhotoCullHomeView.tsx`、`PhotoCullReviewView.tsx`、`DeckCompletionSummaryCard.tsx`），接入共享 `useSynologyAuthController`（`sessionName: 'Foto'`）+ `NasConnectionLoginModal`，并物理移除全仓零引用的 `src/components/PrimaryButton.tsx`。
+
+### 17.2 审片专职 P0/P1 规则与交互升级
+- **跳过不抹标 + 批量原子撤销**：`cullDeckReducer.ts` 在回看已有效标注照片时，`skip` 保留原标记并推进游标；`HistoryEntry` 支持可选 `batchId?: string` 与 `RETAG_BATCH` 单步原子回滚；`cullReviewModel.ts` 修复本机改标撤销误显 `未标星` 的问题。
+- **双模式安全语义归一**：`gestureGuideModel.ts` 统一 NAS（`1★ 淘汰 / 3★ 入库 / 4★ 优选 / 5★ 精选`，微批上云不删原片）与本机（待删暂存池二次确认移入系统「最近删除」）；`DeckExitConfirmSheet` 显式拆分本机待删与归档数，优雅处理同步归零态。
+- **进度与几何避让精确化**：`cullProgressMetrics.ts` 新增 `formatDeckTopPositionPill` / `formatDeckExitQueuePill`（隔离筛选子集与全范围统计、本机 0 待删不挂垃圾桶）；`adaptiveStageLayout.ts` 新增可选 `hasTopQuickFilterRow`（`+34pt`）与 `hasLocalAlbumDock`（`+76pt`）同步修正 `ZoomMinimap` 避让高度。
+- **全舞台键盘盲审与初筛闭环**：`CullGestureGuideOverlay` / `DeckDisplaySheet` 统一嵌入三舞台快捷键速查表并修正幽灵顶栏 `?` 文案；`QualityScanSheet` 移除 `Q6` 工程代号，提供直达 `/settings/cull` 配置 NIMA 的入口并区分已载入可扫与全范围总张数；`CompareReviewStage` 与 `CullAuditStageModal` 均补齐捕获级快捷键（阻断底层主舞台透传）。
+- **审片显示与设置对齐**：`settings/cull.tsx` 补齐「已淘汰视觉」（红框 / 废片压暗 / 斜角印章）三档切换，与 `DeckDisplaySheet` 1:1 保持同步。

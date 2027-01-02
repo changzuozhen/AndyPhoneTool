@@ -25,7 +25,7 @@
 - iOS：`Library/Caches/app-logs/`（`Paths.cache` + `app-logs`）
 - Android：`externalCacheDir/app-logs/`（若不可用回退到内部 `Paths.cache/app-logs/`）
 
-目录内固定文件协议：
+目录内固定文件协议（单一事实源：`src/constants/debugBridgeContract.ts`，`debugBridgeRuntime.ts` 直接引用，`debugRegistryLogic.ts` 与 `packages/aptool/src/lib/diag/transport.ts` 由 `tests/diagnostics-bridge.test.mts` 强制校验逐字一致）：
 - `logs-current.jsonl` / `logs-prev.jsonl`：滚动结构化事件流（单文件上限 512 KB）。
 - `state-snapshot.json`：最新聚合快照（包含 `capturedAt`、`provenance`、`stats`、`snapshots`、`registeredActions`）。
 - `cmd-request.json`：电脑端通过 L1 写入的单条指令载荷 `{ id, action, args?, createdAt }`。

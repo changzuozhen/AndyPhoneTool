@@ -12,6 +12,12 @@ import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
 
 import {
+  ASYNC_STORAGE_KEYS,
+  KEYCHAIN_AUDIT_SLOT_DEFINITIONS,
+  KEYCHAIN_SLOT_KEYS,
+  type KeychainAuditSlotDefinition,
+} from '@/constants/storageKeys';
+import {
   clearAllAppLogs,
   getAppLogsDirectory,
   logActionEvent,
@@ -49,6 +55,10 @@ import {
 } from '@/lib/photo-cull/imageCacheManager';
 import { loadNasConfig, saveNasConfig } from '@/lib/synology/nasKeychain';
 import {
+  readSecureStoreSafe,
+  writeSecureStoreAfterFirstUnlock,
+} from './secureStoreHelper';
+import {
   DEFAULT_STORAGE_CACHE_POLICY,
   IMAGE_CACHE_ENGINE_DIR_NAMES,
   IMAGE_CACHE_MAX_SCAN_DEPTH,
@@ -71,8 +81,8 @@ import type {
   StorageCleanupRequest,
 } from './storageTypes';
 
-const NAS_CONFIG_STORAGE_KEY = 'andy_nas_server_config_v1';
-const NAS_CONFIG_BACKUP_KEY = 'andy_nas_server_config_backup_v1';
+const NAS_CONFIG_STORAGE_KEY = ASYNC_STORAGE_KEYS.NAS_SERVER_CONFIG;
+const NAS_CONFIG_BACKUP_KEY = KEYCHAIN_SLOT_KEYS.NAS_SERVER_CONFIG_BACKUP;
 
 const MAX_SANDBOX_SCAN_DEPTH = IMAGE_CACHE_MAX_SCAN_DEPTH;
 const MAX_SAMPLE_PATHS_PER_BUCKET = 5;
@@ -99,68 +109,22 @@ const ENGINE_CACHE_DIR_NAMES = IMAGE_CACHE_ENGINE_DIR_NAMES;
 const PROTECTED_KEYS_NEVER_DELETE = new Set<string>([
   LOCAL_PENDING_V2_KEY,
   SYNO_PENDING_V2_KEY,
+  ASYNC_STORAGE_KEYS.SYNO_PENDING_TOMBSTONES_V1,
   NAS_CONFIG_STORAGE_KEY,
   PREFS_V1_KEY,
+  ASYNC_STORAGE_KEYS.CAMERA_PRESETS_V1,
+  ASYNC_STORAGE_KEYS.CAMERA_PRESET_TOMBSTONES_V1,
+  ASYNC_STORAGE_KEYS.CAPSULES_V1,
+  ASYNC_STORAGE_KEYS.TIME_ANCHOR_CONFIG_V1,
+  ASYNC_STORAGE_KEYS.QUALITY_FALSE_POSITIVE,
+  ASYNC_STORAGE_KEYS.SYNC_DEVICE_IDENTITY,
+  ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1,
   STORAGE_CACHE_POLICY_KEY,
 ]);
 
-interface KeychainSlotSpec {
-  slotKey: string;
-  title: string;
-  maxRecommendedBytes: number;
-  isBackupMirror: boolean;
-}
+type KeychainSlotSpec = KeychainAuditSlotDefinition;
 
-const KEYCHAIN_AUDIT_SLOTS: readonly KeychainSlotSpec[] = [
-  {
-    slotKey: 'andy_nas_password_v1',
-    title: 'NAS 登录密码',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: false,
-  },
-  {
-    slotKey: 'andy_nas_foto_sid_v1',
-    title: 'Photos 会话令牌',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: false,
-  },
-  {
-    slotKey: 'andy_nas_ds_sid_v1',
-    title: 'DownloadStation 会话令牌',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: false,
-  },
-  {
-    slotKey: 'andy_nas_fs_sid_v1',
-    title: 'FileStation 会话令牌',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: false,
-  },
-  {
-    slotKey: 'andy_nas_trusted_certs_v1',
-    title: 'HTTPS 固定证书指纹',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: false,
-  },
-  {
-    slotKey: 'andy_nas_device_tokens_v1',
-    title: '2FA 可信设备令牌',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: false,
-  },
-  {
-    slotKey: NAS_CONFIG_BACKUP_KEY,
-    title: 'NAS 连接配置镜像备份',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: true,
-  },
-  {
-    slotKey: COMPACT_CULL_CONTEXT_BACKUP_V1_KEY,
-    title: '相册整理上下文紧凑备份',
-    maxRecommendedBytes: 2048,
-    isBackupMirror: true,
-  },
-];
+const KEYCHAIN_AUDIT_SLOTS: readonly KeychainSlotSpec[] = KEYCHAIN_AUDIT_SLOT_DEFINITIONS;
 
 let cachedPolicy: StorageCachePolicyPrefs = { ...DEFAULT_STORAGE_CACHE_POLICY };
 const policyListeners = new Set<(prefs: StorageCachePolicyPrefs) => void>();
@@ -654,12 +618,7 @@ async function auditKeychainSlots(
       continue;
     }
 
-    let rawValue: string | null = null;
-    try {
-      rawValue = await SecureStore.getItemAsync(spec.slotKey);
-    } catch {
-      rawValue = null;
-    }
+    const rawValue = await readSecureStoreSafe(spec.slotKey);
 
     const present = typeof rawValue === 'string' && rawValue.length > 0;
     const bytes = present && rawValue ? getUtf8ByteLength(rawValue) : 0;
@@ -688,17 +647,6 @@ async function auditKeychainSlots(
   }
 
   return { slots, totalBytes };
-}
-
-async function writeSecureStoreAfterFirstUnlock(key: string, value: string): Promise<void> {
-  if (Platform.OS === 'web') return;
-  try {
-    await SecureStore.setItemAsync(key, value, {
-      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
-    });
-  } catch {
-    await SecureStore.setItemAsync(key, value);
-  }
 }
 
 export async function inspectLocalStorageSnapshot(): Promise<LocalStorageSnapshot> {

@@ -90,15 +90,16 @@ function MindMapNodeCard({
             color={domain.accentHex}
           />
         </View>
-        {live.badgeText ? (
-          <View style={[styles.badgePill, { backgroundColor: badgeColors.bg }]}>
-            <Text style={[styles.badgeText, { color: badgeColors.text }]} numberOfLines={1}>
-              {live.badgeText}
-            </Text>
-          </View>
-        ) : (
+        <View style={styles.nodeTopRight}>
+          {live.badgeText ? (
+            <View style={[styles.badgePill, { backgroundColor: badgeColors.bg }]}>
+              <Text style={[styles.badgeText, { color: badgeColors.text }]} numberOfLines={1}>
+                {live.badgeText}
+              </Text>
+            </View>
+          ) : null}
           <Ionicons name="chevron-forward" size={14} color={AppTheme.textSecondary} />
-        )}
+        </View>
       </View>
 
       <Text style={styles.nodeTitle} numberOfLines={1}>
@@ -190,7 +191,7 @@ export function SettingsMindMap({
             <Text style={styles.hubSub}>
               {searchResult.isFiltered
                 ? `命中 ${searchResult.matches.length} / 6`
-                : '6 大域总览'}
+                : '6 大分类总览'}
             </Text>
           </View>
           <View style={styles.hubVerticalSpine} />
@@ -245,10 +246,10 @@ export function SettingsMindMap({
       <View style={styles.compactRootRow}>
         <View style={styles.compactHubPill}>
           <Ionicons name="options" size={16} color={AppTheme.accent} />
-          <Text style={styles.compactHubText}>全局设置 · 辐射导图</Text>
+          <Text style={styles.compactHubText}>6 大设置分类总览</Text>
           <View style={styles.compactHubCount}>
             <Text style={styles.compactHubCountText}>
-              {searchResult.isFiltered ? `${searchResult.matches.length}/6` : '6 域'}
+              {searchResult.isFiltered ? `${searchResult.matches.length}/6` : '6 项'}
             </Text>
           </View>
         </View>
@@ -417,6 +418,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 6,
+  },
+  nodeTopRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 0,
   },
   nodeIconWrap: {
     width: 32,

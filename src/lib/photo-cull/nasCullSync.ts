@@ -4,6 +4,8 @@
  * 约束：零 React Native / expo-* 依赖，零无扩展名相对运行时导入（仅 import type），
  *       供 App 运行时与 node --test 直接共用。
  */
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type {
   DeckActionDockMode,
   DeckDisplayConfig,
@@ -34,8 +36,8 @@ import type {
   SynologyPhotosSpace,
 } from './types';
 
-export const SYNC_DEVICE_IDENTITY_KEY = 'andy_sync_device_identity_v1';
-export const SYNC_PREFS_META_V1_KEY = 'andy_nas_sync_prefs_meta_v1';
+export const SYNC_DEVICE_IDENTITY_KEY = ASYNC_STORAGE_KEYS.SYNC_DEVICE_IDENTITY;
+export const SYNC_PREFS_META_V1_KEY = ASYNC_STORAGE_KEYS.SYNC_PREFS_META_V1;
 export const NAS_SYNC_DEVICES_DIR = '/home/.andyphonetool/sync/devices';
 
 export const MAX_SYNC_BOOKMARKS = 24;

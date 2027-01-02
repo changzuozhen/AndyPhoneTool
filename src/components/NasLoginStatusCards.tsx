@@ -12,7 +12,7 @@ import {
   View,
 } from 'react-native';
 
-import { PrimaryButton } from '@/components/PrimaryButton';
+import { ActionButton } from '@/components/ui';
 import { AppTheme } from '@/constants/theme';
 import { useFloatingDebugPreferences } from '@/lib/diagnostics/debugPreferences';
 import {
@@ -579,10 +579,13 @@ export function NasOtpStepSection({
         />
       ) : null}
 
-      <PrimaryButton
+      <ActionButton
         label={busy ? '正在验证...' : submitLabel}
-        onPress={onSubmitOtp}
+        variant={accentColor === AppTheme.accentWarm ? 'warm' : 'primary'}
+        loading={busy}
         disabled={busy}
+        fullWidth
+        onPress={onSubmitOtp}
       />
 
       <Pressable

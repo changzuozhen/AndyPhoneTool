@@ -7,7 +7,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { router } from 'expo-router';
+import { router, type Href } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import {
   Modal,
@@ -213,7 +213,7 @@ export function QualityScanSheet({
       onOpenModelSettings();
     } else {
       onClose();
-      router.push('/settings/cull');
+      router.push('/settings/cull' as Href);
     }
   };
   const effectiveScanned =

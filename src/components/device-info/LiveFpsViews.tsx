@@ -32,7 +32,7 @@ export const LiveFpsDashTile = React.memo(function LiveFpsDashTile({
 
   const primaryText = !enabled ? '未开启' : liveFps != null ? `${liveFps} FPS` : '采样中…';
   const secondaryText = !enabled
-    ? '按需开启 · 点击切换'
+    ? '按需开启，避免常驻耗电'
     : `上限 ${maxRefreshRateHz ? `${Math.round(maxRefreshRateHz)} Hz` : '—'}`;
   const barColor = !enabled
     ? AppTheme.textSecondary
@@ -43,13 +43,25 @@ export const LiveFpsDashTile = React.memo(function LiveFpsDashTile({
   const content = (
     <>
       <View style={styles.dashTitleRow}>
-        <Text style={styles.dashTitle}>显示与帧率</Text>
+        <Text style={styles.dashTitle} numberOfLines={1}>
+          显示与帧率
+        </Text>
         {onPress ? (
-          <Ionicons
-            name="chevron-forward"
-            size={13}
-            color={enabled ? DesignTokens.text.accent : DesignTokens.text.tertiary}
-          />
+          enabled ? (
+            <View style={styles.toggleBadgeActive}>
+              <View style={styles.liveDot} />
+              <Text style={styles.toggleBadgeTextActive}>点击暂停</Text>
+            </View>
+          ) : (
+            <View style={styles.toggleBadgeIdle}>
+              <Ionicons
+                name="play-circle-outline"
+                size={12}
+                color={DesignTokens.text.secondary}
+              />
+              <Text style={styles.toggleBadgeTextIdle}>点击开启</Text>
+            </View>
+          )
         ) : null}
       </View>
       <Text
@@ -80,13 +92,14 @@ export const LiveFpsDashTile = React.memo(function LiveFpsDashTile({
       <Pressable
         style={({ pressed }) => [
           styles.dashTileInteractive,
+          enabled && styles.dashTileInteractiveActive,
           expanded && styles.dashTileExpanded,
           pressed && styles.dashTilePressed,
         ]}
         onPress={onPress}
         accessibilityRole="button"
         accessibilityState={{ selected: enabled }}
-        accessibilityLabel="切换实时 FPS 采样"
+        accessibilityLabel={enabled ? '暂停实时 FPS 采样' : '开启实时 FPS 采样'}
       >
         {content}
       </Pressable>
@@ -156,6 +169,9 @@ const styles = StyleSheet.create({
     borderColor: DesignTokens.interactive.secondaryBorder,
     gap: 5,
   },
+  dashTileInteractiveActive: {
+    borderColor: 'rgba(74, 222, 128, 0.38)',
+  },
   dashTileReadOnly: {
     width: '48.4%',
     flexGrow: 1,
@@ -185,9 +201,50 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   dashTitle: {
+    flexShrink: 1,
     color: AppTheme.textSecondary,
     fontSize: 11,
     fontWeight: '600',
+  },
+  toggleBadgeIdle: {
+    flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: DesignTokens.interactive.pillIdleBg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.interactive.pillIdleBorder,
+  },
+  toggleBadgeTextIdle: {
+    color: DesignTokens.text.secondary,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  toggleBadgeActive: {
+    flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: 'rgba(74, 222, 128, 0.14)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(74, 222, 128, 0.4)',
+  },
+  toggleBadgeTextActive: {
+    color: AppTheme.success,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  liveDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: AppTheme.success,
   },
   dashPrimary: {
     color: AppTheme.textPrimary,

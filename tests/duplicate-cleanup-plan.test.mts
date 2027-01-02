@@ -2,6 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildDupMemberThumbCandidates,
+  isThumbStateUnusable,
+  memberToThumbAsset,
+  MODAL_TRANSITION_DELAY_MS,
+  scheduleAfterModalClose,
+  splitManualDuplicateGroups,
+} from '../src/components/photo-cull/duplicate-cleanup/dupThumbModel.ts';
+import {
   applyAllPairSuggestions,
   applyKeepRoleProtection,
   applyPreferredRoleCleanup,
@@ -342,4 +350,147 @@ test('toggling from undecided effectiveKeepIds immediately marks the tapped phot
     manualOverrides: { [group.groupKey]: restored },
   });
   assert.equal(restoredPlan.needsManual[0].reason, '当前全部保留（暂未标 1★ 淘汰）');
+});
+
+test('memberToThumbAsset, isThumbStateUnusable, and buildDupMemberThumbCandidates handle deduplication and thumb readiness states', () => {
+  const videoMember = makeMember({
+    id: 502,
+    space: 'shared',
+    folderId: '99',
+    folderPath: '/共享/家庭视频',
+    filename: 'CLIP_001.MOV',
+    stem: 'clip_001',
+    baseStem: 'clip_001',
+    ext: '.mov',
+    kind: 'video',
+    width: 0,
+    height: 0,
+    durationSec: 18.5,
+    ownerUserId: 7,
+    rating: 3,
+    thumbUri: 'https://nas/thumb-sm',
+    previewUri: '',
+    thumbFallbackUris: [' https://nas/thumb-m ', 'https://nas/thumb-sm', ''],
+    previewFallbackUris: ['https://nas/xl-1'],
+    thumbReadyState: { sm: 'broken', m: 'CONVERTING', xl: ' broken ' },
+  });
+
+  const asset = memberToThumbAsset(videoMember, 'album-secret');
+  assert.equal(asset.id, 'syno:shared:99:clip_001:502');
+  assert.equal(asset.source, 'synology');
+  assert.equal(asset.mediaType, 'video');
+  assert.equal(asset.uri, 'https://nas/thumb-sm');
+  assert.equal(asset.width, 1600);
+  assert.equal(asset.height, 1067);
+  assert.equal(asset.durationSec, 18.5);
+  assert.equal(asset.ownerUserId, 7);
+  assert.deepEqual(asset.synologyItemIds, [502]);
+  assert.equal(asset.subtitle, '/共享/家庭视频');
+  assert.equal('videoDownloadUrl' in asset, true);
+  assert.equal(asset.videoDownloadUrl, undefined);
+
+  // All non-empty states are broken/converting -> unusable
+  assert.equal(isThumbStateUnusable(videoMember), true);
+  // At least one size ready -> usable
+  assert.equal(
+    isThumbStateUnusable(
+      makeMember({ thumbReadyState: { sm: 'ready', m: 'converting', xl: 'broken' } }),
+    ),
+    false,
+  );
+  // Missing or empty thumbReadyState -> conservatively usable (let Image try loading)
+  assert.equal(isThumbStateUnusable(makeMember({ thumbReadyState: undefined })), false);
+  assert.equal(isThumbStateUnusable(makeMember({ thumbReadyState: { sm: '  ' } })), false);
+
+  // Candidate URI priority & deduplication
+  const candidates = buildDupMemberThumbCandidates(
+    {
+      thumbUri: ' https://nas/thumb-sm ',
+      thumbFallbackUris: ['https://nas/thumb-sm', 'https://nas/thumb-m', '   '],
+      previewUri: 'https://nas/xl-1',
+      uri: 'https://nas/thumb-m',
+    },
+    'file:///cache/extracted-cover.jpg',
+  );
+  assert.deepEqual(candidates, [
+    'file:///cache/extracted-cover.jpg',
+    'https://nas/thumb-sm',
+    'https://nas/thumb-m',
+    'https://nas/xl-1',
+  ]);
+});
+
+test('scheduleAfterModalClose closes first modal synchronously and delays stage-two callback by 150ms', async () => {
+  assert.equal(MODAL_TRANSITION_DELAY_MS, 150);
+  const events: string[] = [];
+
+  await new Promise<void>((resolve) => {
+    scheduleAfterModalClose(
+      () => {
+        events.push('close');
+      },
+      () => {
+        events.push('open_next');
+        resolve();
+      },
+      25,
+    );
+    // Immediately after scheduling, only close must have fired in this tick/batch
+    assert.deepEqual(events, ['close']);
+  });
+
+  assert.deepEqual(events, ['close', 'open_next']);
+});
+
+test('splitManualDuplicateGroups separates safe already-1-star manual groups from undecided or conflicting groups', () => {
+  const members: DupScanMember[] = [
+    // Group A: 1★ vs 0★ diff-size without conflict -> alreadyOneStarItems
+    makeMember({
+      id: 701,
+      filename: 'IMG_701.JPG',
+      stem: 'img_701',
+      baseStem: 'img_701',
+      folderId: '3789',
+      filesize: 4_000_000,
+      rating: 1,
+    }),
+    makeMember({
+      id: 702,
+      filename: 'IMG_701.JPG',
+      stem: 'img_701',
+      baseStem: 'img_701',
+      folderId: '3793',
+      filesize: 4_020_000,
+      rating: 0,
+    }),
+    // Group B: both 0★ diff-size -> undecidedItems
+    makeMember({
+      id: 801,
+      filename: 'IMG_801.JPG',
+      stem: 'img_801',
+      baseStem: 'img_801',
+      folderId: '3789',
+      filesize: 5_000_000,
+      rating: 0,
+    }),
+    makeMember({
+      id: 802,
+      filename: 'IMG_801.JPG',
+      stem: 'img_801',
+      baseStem: 'img_801',
+      folderId: '3793',
+      filesize: 3_500_000,
+      rating: 0,
+    }),
+  ];
+
+  const analysis = buildDuplicateScanAnalysis(members);
+  const plan = buildDuplicateCleanupPlan(analysis, buildEmptyDuplicatePreferences());
+  const split = splitManualDuplicateGroups(plan);
+
+  assert.equal(split.alreadyOneStarItems.length, 1);
+  assert.equal(split.undecidedItems.length, 1);
+  assert.equal(split.alreadyOneStarTargets.length, 1);
+  assert.equal(split.alreadyOneStarTargets[0].itemId, 701);
+  assert.equal(split.alreadyOneStarBytes, 4_000_000);
 });

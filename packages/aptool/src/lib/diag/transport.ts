@@ -66,12 +66,57 @@ export interface SendCommandResult {
   entries: DiagLogEntry[];
 }
 
+/**
+ * 诊断桥接协议常量镜像（SSOT: src/constants/debugBridgeContract.ts）。
+ * 因 packages/aptool/tsconfig.json 限制 rootDir="src"，此处集中维护单一镜像，
+ * 并由 tests/diagnostics-bridge.test.mts 强制校验与 SSOT 一致。
+ */
+export const DEBUG_BRIDGE_CONTRACT = {
+  appLogsDirName: 'app-logs',
+  controlScheme: 'andyphonetool',
+  controlHost: 'debug-ctl',
+  controlUrlPrefix: 'andyphonetool://debug-ctl',
+  liveTokenHeader: 'x-diag-token',
+  logFiles: {
+    currentLog: 'logs-current.jsonl',
+    prevLog: 'logs-prev.jsonl',
+    stateSnapshot: 'state-snapshot.json',
+    cmdResult: 'cmd-result.json',
+    cmdRequest: 'cmd-request.json',
+  },
+  liveEndpoints: {
+    events: '/events',
+    nextCommand: '/next-command',
+    commandResult: '/command-result',
+  },
+} as const;
+
+export function buildDebugControlUrl(params: {
+  id?: string;
+  action?: string;
+  args?: Record<string, unknown>;
+  mailbox?: boolean;
+  serverUrl?: string;
+  token?: string;
+}): string {
+  const parts: string[] = [];
+  if (params.id) parts.push(`id=${encodeURIComponent(params.id)}`);
+  if (params.action) parts.push(`action=${encodeURIComponent(params.action)}`);
+  if (params.args) parts.push(`args=${encodeURIComponent(JSON.stringify(params.args))}`);
+  if (params.mailbox) parts.push('mailbox=1');
+  if (params.serverUrl) parts.push(`server=${encodeURIComponent(params.serverUrl)}`);
+  if (params.token) parts.push(`token=${encodeURIComponent(params.token)}`);
+  return parts.length > 0
+    ? `${DEBUG_BRIDGE_CONTRACT.controlUrlPrefix}?${parts.join('&')}`
+    : DEBUG_BRIDGE_CONTRACT.controlUrlPrefix;
+}
+
 const KNOWN_LOG_FILES = [
-  'logs-current.jsonl',
-  'logs-prev.jsonl',
-  'state-snapshot.json',
-  'cmd-result.json',
-  'cmd-request.json',
+  DEBUG_BRIDGE_CONTRACT.logFiles.currentLog,
+  DEBUG_BRIDGE_CONTRACT.logFiles.prevLog,
+  DEBUG_BRIDGE_CONTRACT.logFiles.stateSnapshot,
+  DEBUG_BRIDGE_CONTRACT.logFiles.cmdResult,
+  DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest,
 ] as const;
 
 export function resolveAdbBinary(): string {
@@ -240,9 +285,10 @@ export function resolveDiagDeviceTarget(options?: DiagTargetOptions): ResolvedDi
 }
 
 function findExtractedAppLogsRoot(baseDir: string): string {
+  const dirName = DEBUG_BRIDGE_CONTRACT.appLogsDirName;
   const candidates = [
-    join(baseDir, 'app-logs'),
-    join(baseDir, 'Library', 'Caches', 'app-logs'),
+    join(baseDir, dirName),
+    join(baseDir, 'Library', 'Caches', dirName),
     baseDir,
   ];
   for (const dir of candidates) {
@@ -253,7 +299,7 @@ function findExtractedAppLogsRoot(baseDir: string): string {
       }
     }
   }
-  return existsSync(join(baseDir, 'app-logs')) ? join(baseDir, 'app-logs') : baseDir;
+  return existsSync(join(baseDir, dirName)) ? join(baseDir, dirName) : baseDir;
 }
 
 function readJsonIfExists<T>(filePath: string): T | null {
@@ -278,7 +324,7 @@ function resolveSimulatorAppLogsDir(options: {
         { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 8_000 }
       ).trim();
       if (!container) continue;
-      const logsDir = join(container, 'Library', 'Caches', 'app-logs');
+      const logsDir = join(container, 'Library', 'Caches', DEBUG_BRIDGE_CONTRACT.appLogsDirName);
       if (options.create) {
         mkdirSync(logsDir, { recursive: true });
         return { resolvedAppId: appId, logsDir };
@@ -334,7 +380,7 @@ export function pullAppLogsFromDevice(options: {
               '--domain-identifier',
               appId,
               '--source',
-              'Library/Caches/app-logs',
+              `Library/Caches/${DEBUG_BRIDGE_CONTRACT.appLogsDirName}`,
               '--destination',
               tempDir,
               '--quiet',
@@ -354,7 +400,7 @@ export function pullAppLogsFromDevice(options: {
         try {
           execFileSync(
             adb,
-            ['-s', target.deviceId, 'pull', `/sdcard/Android/data/${appId}/cache/app-logs`, tempDir],
+            ['-s', target.deviceId, 'pull', `/sdcard/Android/data/${appId}/cache/${DEBUG_BRIDGE_CONTRACT.appLogsDirName}`, tempDir],
             { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }
           );
           resolvedAppId = appId;
@@ -392,14 +438,18 @@ export function pullAppLogsFromDevice(options: {
       return readFileSync(src, 'utf8');
     };
 
-    const prevText = readTextFromExtracted('logs-prev.jsonl');
-    const curText = readTextFromExtracted('logs-current.jsonl');
-    readTextFromExtracted('state-snapshot.json');
-    readTextFromExtracted('cmd-result.json');
-    readTextFromExtracted('cmd-request.json');
+    const prevText = readTextFromExtracted(DEBUG_BRIDGE_CONTRACT.logFiles.prevLog);
+    const curText = readTextFromExtracted(DEBUG_BRIDGE_CONTRACT.logFiles.currentLog);
+    readTextFromExtracted(DEBUG_BRIDGE_CONTRACT.logFiles.stateSnapshot);
+    readTextFromExtracted(DEBUG_BRIDGE_CONTRACT.logFiles.cmdResult);
+    readTextFromExtracted(DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest);
 
-    const snapshot = readJsonIfExists<DiagStateSnapshot>(join(extractedDir, 'state-snapshot.json'));
-    const cmdResult = readJsonIfExists<DiagCmdResult>(join(extractedDir, 'cmd-result.json'));
+    const snapshot = readJsonIfExists<DiagStateSnapshot>(
+      join(extractedDir, DEBUG_BRIDGE_CONTRACT.logFiles.stateSnapshot)
+    );
+    const cmdResult = readJsonIfExists<DiagCmdResult>(
+      join(extractedDir, DEBUG_BRIDGE_CONTRACT.logFiles.cmdResult)
+    );
     const entries = mergeDiagLogs(prevText, curText);
 
     return {
@@ -509,7 +559,7 @@ function pushFileToAppLogs(options: {
           '--source',
           localFilePath,
           '--destination',
-          `Library/Caches/app-logs/${remoteFilename}`,
+          `Library/Caches/${DEBUG_BRIDGE_CONTRACT.appLogsDirName}/${remoteFilename}`,
           '--quiet',
         ],
         { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }
@@ -531,7 +581,7 @@ function pushFileToAppLogs(options: {
           '--source',
           localFilePath,
           '--destination',
-          'Library/Caches/app-logs',
+          `Library/Caches/${DEBUG_BRIDGE_CONTRACT.appLogsDirName}`,
           '--quiet',
         ],
         { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }
@@ -548,7 +598,7 @@ function pushFileToAppLogs(options: {
       target.deviceId,
       'push',
       localFilePath,
-      `/sdcard/Android/data/${appId}/cache/app-logs/${remoteFilename}`,
+      `/sdcard/Android/data/${appId}/cache/${DEBUG_BRIDGE_CONTRACT.appLogsDirName}/${remoteFilename}`,
     ],
     { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }
   );
@@ -579,7 +629,7 @@ export async function sendDiagCommandViaL1(options: {
 
   const tempDir = mkdtempSync(join(tmpdir(), 'aptool-diag-cmd-'));
   try {
-    const reqPath = join(tempDir, 'cmd-request.json');
+    const reqPath = join(tempDir, DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest);
     writeFileSync(
       reqPath,
       JSON.stringify(
@@ -600,15 +650,18 @@ export async function sendDiagCommandViaL1(options: {
         target,
         appId: resolvedAppId,
         localFilePath: reqPath,
-        remoteFilename: 'cmd-request.json',
+        remoteFilename: DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest,
       });
     } catch {
       // 如果 app-logs 目录尚未存在，仍可通过 URL 参数直传 action & args
     }
 
-    const encodedAction = encodeURIComponent(action);
-    const encodedArgs = args ? `&args=${encodeURIComponent(JSON.stringify(args))}` : '';
-    const controlUrl = `andyphonetool://debug-ctl?id=${encodeURIComponent(reqId)}&action=${encodedAction}${encodedArgs}&mailbox=1`;
+    const controlUrl = buildDebugControlUrl({
+      id: reqId,
+      action,
+      args,
+      mailbox: true,
+    });
 
     const wake = pushDebugControlWake({
       target,
@@ -657,7 +710,7 @@ export async function sendDiagCommandViaL1(options: {
       resolvedAppId,
       ok: false,
       timedOut: true,
-      wakeError: '等待设备回写 cmd-result.json 超时（请确认 App 在前台已打开或未锁屏）',
+      wakeError: `等待设备回写 ${DEBUG_BRIDGE_CONTRACT.logFiles.cmdResult} 超时（请确认 App 在前台已打开或未锁屏）`,
       cmdResult: null,
       snapshot: null,
       entries: [],
@@ -698,7 +751,7 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
   const commandQueue: Array<{ id: string; action: string; args?: Record<string, unknown> }> = [];
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    const reqToken = req.headers['x-diag-token'];
+    const reqToken = req.headers[DEBUG_BRIDGE_CONTRACT.liveTokenHeader];
     if (reqToken !== token) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'unauthorized' }));
@@ -706,7 +759,7 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
     }
 
     const urlPath = (req.url ?? '/').split('?')[0];
-    if (req.method === 'POST' && urlPath === '/events') {
+    if (req.method === 'POST' && urlPath === DEBUG_BRIDGE_CONTRACT.liveEndpoints.events) {
       try {
         const body = (await readJsonBody(req)) as {
           type?: string;
@@ -740,7 +793,7 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
       return;
     }
 
-    if (req.method === 'GET' && urlPath === '/next-command') {
+    if (req.method === 'GET' && urlPath === DEBUG_BRIDGE_CONTRACT.liveEndpoints.nextCommand) {
       if (commandQueue.length > 0) {
         const nextCmd = commandQueue.shift()!;
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -769,7 +822,7 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
       return;
     }
 
-    if (req.method === 'POST' && urlPath === '/command-result') {
+    if (req.method === 'POST' && urlPath === DEBUG_BRIDGE_CONTRACT.liveEndpoints.commandResult) {
       await readJsonBody(req);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
@@ -789,12 +842,16 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
     const boundPort = typeof addr === 'object' && addr ? addr.port : (options.port ?? 0);
     const serverUrl = `http://${lanIp}:${boundPort}`;
 
-    const wakeUrl = `andyphonetool://debug-ctl?action=bridge.connect&server=${encodeURIComponent(serverUrl)}&token=${encodeURIComponent(token)}`;
+    const wakeUrl = buildDebugControlUrl({
+      action: 'bridge.connect',
+      serverUrl,
+      token,
+    });
     options.onStatus?.(`启动 L2 Live Server (${serverUrl})，正在唤醒设备连接...`);
     if (options.target.isSimulator) {
       const tempDir = mkdtempSync(join(tmpdir(), 'aptool-diag-live-'));
       try {
-        const reqPath = join(tempDir, 'cmd-request.json');
+        const reqPath = join(tempDir, DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest);
         writeFileSync(
           reqPath,
           JSON.stringify(
@@ -813,7 +870,7 @@ export async function startLiveDiagBridge(options: LiveServerOptions): Promise<{
           target: options.target,
           appId: options.target.primaryAppId,
           localFilePath: reqPath,
-          remoteFilename: 'cmd-request.json',
+          remoteFilename: DEBUG_BRIDGE_CONTRACT.logFiles.cmdRequest,
         });
       } catch {
         // 忽略前置写入异常

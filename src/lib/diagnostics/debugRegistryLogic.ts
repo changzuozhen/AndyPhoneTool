@@ -290,9 +290,13 @@ export function consumeSynologyFaultBeforeRequest(apiName: string): ConsumedSyno
 }
 
 // ---------- URL 控制协议解析 ----------
+// SSOT: src/constants/debugBridgeContract.ts
+// 因根 tsconfig.json 未开启 allowImportingTsExtensions 且本文件由 Node --test 原生 strip-types 直载，
+// 此处保留同值常量镜像，并由 tests/diagnostics-bridge.test.mts 强制校验与 SSOT 逐字一致。
 
 export const DEBUG_CONTROL_SCHEME = 'andyphonetool';
 export const DEBUG_CONTROL_HOST = 'debug-ctl';
+export const DEBUG_CONTROL_URL_PREFIX = `${DEBUG_CONTROL_SCHEME}://${DEBUG_CONTROL_HOST}`;
 
 export interface ParsedDebugControlUrl {
   rawUrl: string;

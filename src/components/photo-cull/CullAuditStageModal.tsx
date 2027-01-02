@@ -406,6 +406,93 @@ export function CullAuditStageModal({
     ],
   );
 
+  useEffect(() => {
+    if (!visible || Platform.OS !== 'web' || typeof window === 'undefined') {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleClose();
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        stepTo(-1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        stepTo(1);
+      } else if (event.key === '0') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleApplyRetag(
+          source === 'synology'
+            ? { kind: 'nas_star', starRating: 0 }
+            : { kind: 'local_decision', decision: 'unreviewed' },
+        );
+      } else if (event.key === '1') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleApplyRetag(
+          source === 'synology'
+            ? { kind: 'nas_star', starRating: 1 }
+            : { kind: 'local_decision', decision: 'trash' },
+        );
+      } else if (event.key === '3') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleApplyRetag(
+          source === 'synology'
+            ? { kind: 'nas_star', starRating: 3 }
+            : { kind: 'local_decision', decision: 'keep' },
+        );
+      } else if (event.key === '4' && source === 'synology') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleApplyRetag({ kind: 'nas_star', starRating: 4 });
+      } else if (event.key === '5') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        handleApplyRetag(
+          source === 'synology'
+            ? { kind: 'nas_star', starRating: 5 }
+            : { kind: 'local_decision', decision: 'favorite' },
+        );
+      } else if ((event.key === 'i' || event.key === 'I') && onOpenInfo && effectiveEntry) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onOpenInfo(effectiveEntry.asset);
+      } else if ((event.key === 'z' || event.key === 'Z') && onUndo && undoCount > 0) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onUndo();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
+    };
+  }, [
+    effectiveEntry,
+    handleApplyRetag,
+    handleClose,
+    onOpenInfo,
+    onUndo,
+    source,
+    stepTo,
+    undoCount,
+    visible,
+  ]);
+
   const pinchGesture = Gesture.Pinch()
     .onBegin(() => {
       dragActiveSV.value = 1;
@@ -877,6 +964,9 @@ export function CullAuditStageModal({
                   <InfoBadge label={badgeMeta.label} tone={badgeMeta.tone} dot />
                   <Text style={styles.leftMetaText} numberOfLines={1}>
                     {mappedAsset.filename} · {formatAssetMetaLine(mappedAsset)}
+                    {Platform.OS === 'web'
+                      ? ` · 键 ←/→ · ${source === 'synology' ? '1/3/4/5/0' : '1/3/5/0'}`
+                      : ''}
                   </Text>
                   {onUndo && undoCount > 0 ? (
                     <Pressable

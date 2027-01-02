@@ -1,6 +1,6 @@
 # Design Tokens 与组件规范
 
-> 本文档对应代码事实源 `src/constants/designTokens.ts`、`src/constants/theme.ts`、`src/components/ui/` 与预览页 `src/app/tools/design-system.tsx`（基线提交：`8de9c8d`）。
+> 本文档对应代码事实源 `src/constants/designTokens.ts`、`src/constants/theme.ts`、`src/components/ui/` 与预览页 `src/app/tools/design-system.tsx`（基线提交：`8de9c8d`，2027-01 补充更新）。
 > `design/AndyPhoneTool.pen` 与 `design/REQUIREMENTS.md` 继续维护 Pencil 画板与早期设计需求；运行时视觉与交互以本文档和源码 Token 为准。
 
 ## 1. 背景与目标
@@ -79,9 +79,9 @@
 
 ---
 
-## 4. `src/components/ui/` 8 个标准原语一览
+## 4. `src/components/ui/` 9 个标准原语一览
 
-统一从 `@/components/ui`（`src/components/ui/index.ts`）导入：
+统一从 `@/components/ui`（`src/components/ui/index.ts`）导入（共 9 个标准原语：交互族 5 个 + 只读与条件交互族 3 个 + 跨平台液态玻璃原语 `LiquidGlassSurface` / `LiquidGlassContainer` 1 个，详见第 7 节）：
 
 ### 交互族（5 个）
 
@@ -160,7 +160,7 @@
 1. **新页面与改动默认约束**：新增或改动控件优先直接复用 `@/components/ui/` 的 8 个原语；若因布局限制需自定义样式，必须引用 `DesignTokens`（严禁裸写 `borderRadius: 999` 给只读元素，严禁遗漏 `pressed`、`hitSlop` 与 `accessibilityRole`）。
 2. **存量页面渐进迁入**：`src/app/` 与各工具页中仍有大量直接使用 `StyleSheet` + `DesignTokens` 的存量控件（目前 `@/components/ui` 仅在 `design-system.tsx`、`settings.tsx`、`photo-cull.tsx`、`CullAuditStageModal.tsx` 4 处直接导入），后续改动触及对应模块时可顺手替换为标准原语。
 3. **预览页常驻入口（可选）**：如后续需要更显眼的日常访问路径，可在 `src/constants/tools.ts` 中将 `/tools/design-system` 注册并提至首页「兴趣实验室」常驻卡片位。
-4. **清理模板遗留文件（可选）**：`src/constants/Colors.ts` 与 `src/components/Themed.tsx` 为早期 Expo 模板遗留文件，确认无业务引用后可评估清理。
+4. **清理模板遗留文件与旧按钮（✅ 已完成）**：早期 Expo 模板遗留的 9 个零引用文件（`src/constants/Colors.ts`、`src/components/{EditScreenInfo,ExternalLink,StyledText,Themed}.tsx`、`src/components/useColorScheme{,.web}.ts`、`src/components/useClientOnlyValue{,.web}.ts`）以及旧封装 `src/components/PrimaryButton.tsx`（全仓已 100% 迁移至 `ActionButton`）合计 **10 个历史遗留文件**已于 2027-01 重构中安全移除。
 5. **实心 `danger` 按钮对比度优化（可选）**：当前 `#FFFFFF` on `#FF6B6B` 实算对比度为 `2.78:1`，如需满足严格 WCAG AA（`>= 4.5:1`），可在保留浅底红框变体（`destructiveSoft`）的同时评估加深 `destructiveBg` 或改用深墨色前景并纳入 `tests/design-tokens.test.mts`。
 
 ---

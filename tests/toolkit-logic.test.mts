@@ -132,9 +132,11 @@ import {
 import type { CullAsset, DetectedFace, QuickCapsule, SynologyRawItem } from '../src/lib/photo-cull/types.ts';
 import {
   buildNasDeviceTrustKey,
+  buildNasFolderBreadcrumbs,
   buildNasTrustKey,
   buildSecureSignInIosUrl,
   classifyNasNetworkError,
+  classifySynologyLoginException,
   detectSuspiciousNasHost,
   encodeSynologyForm,
   evaluateAutoClipboardOtp,
@@ -145,6 +147,7 @@ import {
   mapSynologyError,
   normalizeCertFingerprint,
   normalizeNasServerEndpoint,
+  resolveDownloadEmptyStateMeta,
   sanitizeOtpCode,
   sanitizeTorrentFilename,
   SECURE_SIGNIN_IOS_BUNDLE_ID,
@@ -3404,4 +3407,100 @@ test('BUG-RATE-3 & BUG-RATE-4: star_2 split from star_3 and pendingMutations sco
     ),
     false,
   );
+});
+
+test('Synology FileStation error codes, shared login exception classifier, folder breadcrumbs, and download empty-state CTA', () => {
+  assert.match(mapSynologyError(105, 'fs'), /File Station/);
+  assert.match(mapSynologyError(408, 'fs'), /不存在/);
+  assert.match(mapSynologyError(414, 'fs'), /已存在/);
+  assert.match(mapSynologyError(418, 'fs'), /非法字符/);
+  assert.match(mapSynologyError(1100, 'fs'), /创建群晖文件夹失败/);
+  assert.match(mapSynologyError(1101, 'fs'), /层级过深/);
+  assert.match(mapSynologyError(400, 'auth'), /账号或密码错误/);
+
+  const makeNamedErr = (name: string, message: string, extra?: Record<string, unknown>) =>
+    Object.assign(new Error(message), { name, ...extra });
+
+  const untrusted = classifySynologyLoginException(
+    makeNamedErr('SynologyTlsUntrustedError', '自签名证书待确认'),
+    { connectionMode: 'direct', host: '192.168.1.10', account: 'alice', scheme: 'https' },
+  );
+  assert.equal(untrusted.kind, 'tls_untrusted');
+
+  const otpReq = classifySynologyLoginException(
+    makeNamedErr('SynologyTwoFactorRequiredError', '需要 6 位动态码'),
+    { connectionMode: 'quickconnect', host: 'nas.quickconnect.cn', account: 'alice', scheme: 'https' },
+  );
+  assert.equal(otpReq.kind, 'two_factor_required');
+
+  const otpBad = classifySynologyLoginException(
+    makeNamedErr('SynologyOtpInvalidError', '动态码错误'),
+    { connectionMode: 'direct', host: '192.168.1.10', account: 'alice', scheme: 'https' },
+  );
+  assert.equal(otpBad.kind, 'otp_invalid');
+
+  const badCreds = classifySynologyLoginException(
+    makeNamedErr('SynologyApiError', '账号或密码错误（400）', { code: 400 }),
+    { connectionMode: 'direct', host: '192.168.1.10', account: 'alice', scheme: 'https' },
+  );
+  assert.equal(badCreds.kind, 'invalid_credentials');
+
+  const netSuspicious = classifySynologyLoginException(
+    makeNamedErr('SynologyNetworkError', '连接超时', {
+      diagnosticDetail: '目标：https://alice:5001 · 诊断：TIMEOUT',
+      canSwitchToHttp: true,
+    }),
+    { connectionMode: 'direct', host: 'alice', account: 'alice', scheme: 'https' },
+  );
+  assert.equal(netSuspicious.kind, 'network_or_other');
+  if (netSuspicious.kind === 'network_or_other') {
+    assert.match(netSuspicious.modalMessage, /与账号相同/);
+    assert.equal(netSuspicious.bannerMessage, '连接超时');
+    assert.equal(netSuspicious.canSwitchToHttp, true);
+    assert.match(netSuspicious.diagnosticDetail ?? '', /TIMEOUT/);
+  }
+
+  const genericHttpsErr = classifySynologyLoginException(
+    new Error('A TLS error caused the secure connection to fail'),
+    { connectionMode: 'direct', host: '192.168.1.10', account: 'alice', scheme: 'https' },
+  );
+  assert.equal(genericHttpsErr.kind, 'network_or_other');
+  if (genericHttpsErr.kind === 'network_or_other') {
+    assert.equal(genericHttpsErr.canSwitchToHttp, true);
+  }
+
+  // Breadcrumbs navigation model
+  const crumbs = buildNasFolderBreadcrumbs(['/video', '/video/movies']);
+  assert.deepEqual(crumbs, [
+    { label: '共享根目录', path: '', depth: 0 },
+    { label: 'video', path: '/video', depth: 1 },
+    { label: 'movies', path: '/video/movies', depth: 2 },
+  ]);
+
+  // Empty state CTA resolution
+  const filteredEmpty = resolveDownloadEmptyStateMeta({
+    mode: 'nas',
+    connected: true,
+    filter: 'seeding',
+    filterLabel: '做种中',
+    totalTaskCount: 4,
+  });
+  assert.equal(filteredEmpty.actionKind, 'reset_filter');
+  assert.equal(filteredEmpty.actionLabel, '切回全部任务');
+
+  const disconnectedEmpty = resolveDownloadEmptyStateMeta({
+    mode: 'nas',
+    connected: false,
+    filter: 'all',
+    totalTaskCount: 0,
+  });
+  assert.equal(disconnectedEmpty.actionKind, 'open_login');
+
+  const connectedZeroTasks = resolveDownloadEmptyStateMeta({
+    mode: 'nas',
+    connected: true,
+    filter: 'all',
+    totalTaskCount: 0,
+  });
+  assert.equal(connectedZeroTasks.actionKind, 'open_add');
 });

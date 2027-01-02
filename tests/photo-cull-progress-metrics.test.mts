@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   computeCullAnnotationBreakdown,
+  formatDeckExitQueuePill,
+  formatDeckTopPositionPill,
   formatPhotoUnitCount,
 } from '../src/lib/photo-cull/cullProgressMetrics.ts';
 import type { CullAsset, CullDecision, PendingMutation } from '../src/lib/photo-cull/types.ts';
@@ -324,4 +326,130 @@ test('serverRawTotalCount approximation clamps to at least loadedPhotoCount', ()
   });
   assert.equal(res.knownTotalPhotoCount, 2);
   assert.equal(res.isKnownTotalApproximateByGrouping, true);
+});
+
+test('formatDeckTopPositionPill separates filtered subset position from global/window position', () => {
+  assert.deepEqual(
+    formatDeckTopPositionPill({
+      currentIndex: 0,
+      deckTotalCount: 0,
+      filterActive: true,
+      filterLabel: '仅未审',
+    }),
+    {
+      positionText: '0 / 0',
+      subLabel: '仅未审',
+      accessibilityLabel: '当前位置 0 / 0，仅未审',
+    },
+  );
+
+  // Filtered subset never mixes knownTotalCount into denominator
+  const filtered = formatDeckTopPositionPill({
+    currentIndex: 2,
+    deckTotalCount: 7,
+    windowStartOffset: 100,
+    knownTotalCount: 500,
+    hasMoreAssets: true,
+    filterActive: true,
+    filterLabel: '⚠ 初筛疑点',
+  });
+  assert.equal(filtered.positionText, '3 / 7');
+  assert.equal(filtered.subLabel, '⚠ 初筛疑点');
+
+  // Unfiltered sparse window with knownTotalCount
+  const windowedKnown = formatDeckTopPositionPill({
+    currentIndex: 4,
+    deckTotalCount: 50,
+    windowStartOffset: 200,
+    knownTotalCount: 1200,
+    hasMoreAssets: true,
+  });
+  assert.equal(windowedKnown.positionText, '205 / 1200');
+  assert.equal(windowedKnown.subLabel, '窗口 50 张');
+
+  // Unfiltered streaming pagination without knownTotalCount
+  const streaming = formatDeckTopPositionPill({
+    currentIndex: 9,
+    deckTotalCount: 60,
+    hasMoreAssets: true,
+  });
+  assert.equal(streaming.positionText, '10 / 60+');
+  assert.equal(streaming.subLabel, null);
+});
+
+test('formatDeckExitQueuePill avoids trash icon on 0-trash local state and formats NAS cloud 4-states', () => {
+  // Local 0-trash with archive items -> albums icon, never trash!
+  const localArchiveOnly = formatDeckExitQueuePill({
+    source: 'local',
+    annotatedCount: 5,
+    pendingDraftCount: 3,
+    localTrashCount: 0,
+    localArchiveCount: 3,
+  });
+  assert.equal(localArchiveOnly.iconRole, 'albums');
+  assert.equal(localArchiveOnly.tone, 'accent');
+  assert.equal(localArchiveOnly.primaryText, '待归档 3');
+  assert.equal(localArchiveOnly.secondaryText, '0 待删');
+
+  // Local 0-trash and 0-archive -> check icon, never trash!
+  const localClean = formatDeckExitQueuePill({
+    source: 'local',
+    annotatedCount: 12,
+    pendingDraftCount: 0,
+    localTrashCount: 0,
+    localArchiveCount: 0,
+  });
+  assert.equal(localClean.iconRole, 'check');
+  assert.equal(localClean.tone, 'success');
+  assert.equal(localClean.primaryText, '已审 12');
+
+  // Local with staged trash -> warm trash staging icon
+  const localWithTrash = formatDeckExitQueuePill({
+    source: 'local',
+    annotatedCount: 8,
+    pendingDraftCount: 4,
+    localTrashCount: 3,
+    localArchiveCount: 1,
+  });
+  assert.equal(localWithTrash.iconRole, 'trash');
+  assert.equal(localWithTrash.tone, 'warm');
+  assert.equal(localWithTrash.badgeText, '待删 3 · 归档 1');
+
+  // NAS 4 cloud sync states
+  assert.equal(
+    formatDeckExitQueuePill({
+      source: 'synology',
+      annotatedCount: 18,
+      pendingDraftCount: 0,
+      nasSyncState: 'idle',
+    }).iconRole,
+    'cloud_done',
+  );
+  assert.equal(
+    formatDeckExitQueuePill({
+      source: 'synology',
+      annotatedCount: 18,
+      pendingDraftCount: 4,
+      nasSyncState: 'idle',
+    }).secondaryText,
+    '☁️ 待上云 4',
+  );
+  assert.equal(
+    formatDeckExitQueuePill({
+      source: 'synology',
+      annotatedCount: 18,
+      pendingDraftCount: 2,
+      nasSyncState: 'syncing',
+    }).iconRole,
+    'cloud_sync',
+  );
+  assert.equal(
+    formatDeckExitQueuePill({
+      source: 'synology',
+      annotatedCount: 18,
+      pendingDraftCount: 2,
+      nasSyncState: 'error',
+    }).tone,
+    'danger',
+  );
 });

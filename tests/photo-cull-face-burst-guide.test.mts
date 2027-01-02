@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildCullKeyboardShortcutsModel,
   buildGestureGuideContentModel,
+  hasSeenDeckGestureGuide,
   hasSeenFaceInspectGuide,
+  markDeckGestureGuideSeen,
   markFaceInspectGuideSeen,
+  PHOTO_CULL_DECK_GUIDE_SEEN_V1_KEY,
   PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY,
   resolveInitialGuideTab,
   shouldAutoShowFaceInspectGuide,
@@ -403,9 +407,21 @@ test('gestureGuideModel builds mode-aware Chinese guide copy and layout ratios',
     ['full_left', 'full_right'],
   );
   assert.match(deckFourWayLocal.summary, /四向/);
-  assert.match(deckFourWayLocal.summary, /待删/);
+  assert.match(deckFourWayLocal.summary, /待删暂存池/);
+  assert.match(deckFourWayLocal.summary, /最近删除/);
   assert.match(deckFourWayLocal.summary, /保留/);
-  assert.match(deckFourWayLocal.summary, /收藏/);
+  assert.match(deckFourWayLocal.summary, /精选/);
+
+  const deckFourWayNas = buildGestureGuideContentModel({
+    tab: 'deck_1x',
+    gestureMode: 'four_way',
+    isNasMode: true,
+  });
+  assert.match(deckFourWayNas.summary, /1★ 淘汰/);
+  assert.match(deckFourWayNas.summary, /3★ 入库/);
+  assert.match(deckFourWayNas.summary, /4★ 优选/);
+  assert.match(deckFourWayNas.summary, /5★ 精选/);
+  assert.match(deckFourWayNas.summary, /绝不直接物理删除原片/);
 
   const deckPhoomNas = buildGestureGuideContentModel({
     tab: 'deck_1x',
@@ -413,8 +429,62 @@ test('gestureGuideModel builds mode-aware Chinese guide copy and layout ratios',
     isNasMode: true,
   });
   assert.match(deckPhoomNas.summary, /Phoom/);
-  assert.match(deckPhoomNas.summary, /1★/);
+  assert.match(deckPhoomNas.summary, /1★ 淘汰/);
   assert.ok(deckPhoomNas.centerTips.some((t) => t.title.includes('追脸锁')));
+});
+
+test('buildCullKeyboardShortcutsModel adapts to gestureMode, isNasMode, and scope', async () => {
+  const deckFourWayNas = buildCullKeyboardShortcutsModel({
+    gestureMode: 'four_way',
+    isNasMode: true,
+    scope: 'deck',
+  });
+  assert.equal(deckFourWayNas.scope, 'deck');
+  assert.ok(deckFourWayNas.items.some((i) => i.keys === '←' && i.action.includes('1★ 淘汰')));
+  assert.ok(deckFourWayNas.items.some((i) => i.keys === '→' && i.action.includes('3★ 入库')));
+  assert.ok(deckFourWayNas.items.some((i) => i.keys === '↑' && i.action.includes('5★ 精选')));
+  assert.ok(deckFourWayNas.items.some((i) => i.keys === 'Z'));
+  assert.ok(deckFourWayNas.items.some((i) => i.keys === '?'));
+
+  const deckPhoomLocal = buildCullKeyboardShortcutsModel({
+    gestureMode: 'phoom_up',
+    isNasMode: false,
+    scope: 'deck',
+  });
+  assert.ok(deckPhoomLocal.items.some((i) => i.keys === '↑' && i.action.includes('待删暂存池')));
+  assert.ok(deckPhoomLocal.items.some((i) => i.keys === '← / →'));
+
+  const auditNas = buildCullKeyboardShortcutsModel({
+    gestureMode: 'four_way',
+    isNasMode: true,
+    scope: 'audit',
+  });
+  assert.equal(auditNas.scope, 'audit');
+  assert.ok(auditNas.items.some((i) => i.keys === '4' && i.action.includes('4★ 优选')));
+  assert.ok(auditNas.items.some((i) => i.keys === '0' && i.action.includes('0★')));
+
+  const auditLocal = buildCullKeyboardShortcutsModel({
+    gestureMode: 'four_way',
+    isNasMode: false,
+    scope: 'audit',
+  });
+  assert.equal(auditLocal.items.some((i) => i.keys === '4'), false);
+  assert.ok(auditLocal.items.some((i) => i.keys === '0' && i.action.includes('未审')));
+
+  const compareLocal = buildCullKeyboardShortcutsModel({
+    gestureMode: 'four_way',
+    isNasMode: false,
+    scope: 'compare',
+  });
+  assert.equal(compareLocal.scope, 'compare');
+  assert.ok(compareLocal.items.some((i) => i.keys === 'Shift + ← / →'));
+  assert.ok(compareLocal.items.some((i) => i.keys === 'F' && i.action.includes('误报')));
+
+  const deckGuideStorage = createMemoryStorage();
+  assert.equal(await hasSeenDeckGestureGuide(deckGuideStorage), false);
+  await markDeckGestureGuideSeen(deckGuideStorage);
+  assert.equal(await deckGuideStorage.getItem(PHOTO_CULL_DECK_GUIDE_SEEN_V1_KEY), '1');
+  assert.equal(await hasSeenDeckGestureGuide(deckGuideStorage), true);
 });
 
 test('gestureGuideModel persistence and auto-show transitions', async () => {

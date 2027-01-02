@@ -18,6 +18,7 @@ import {
   AppState,
   Keyboard,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -31,8 +32,8 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { KeyboardDoneAccessory } from '@/components/KeyboardDoneAccessory';
-import { PrimaryButton } from '@/components/PrimaryButton';
 import { QrCodeMatrix } from '@/components/handoff/QrCodeMatrix';
+import { ActionButton } from '@/components/ui';
 import { AppTheme } from '@/constants/theme';
 import {
   classifyHandoffReceiveError,
@@ -564,6 +565,13 @@ export function DeviceHandoffModal({
     router.push('/tools/photo-cull');
   };
 
+  const handleGoNasDownload = () => {
+    handleClose();
+    router.push('/tools/nas-download');
+  };
+
+  const canAskCameraAgain = permission?.canAskAgain !== false;
+
   const qrSize = layout.isWide ? 248 : Math.min(232, Math.max(188, layout.width - 112));
   const modalMaxWidth = Math.min(Math.max(300, layout.width - 24), 620);
   const isLanExpired =
@@ -770,7 +778,7 @@ export function DeviceHandoffModal({
                             </View>
                             {lanCandidates.length > 0 && !lanConsumed && (
                               <Text style={styles.statusSubText}>
-                                广播地址：{lanCandidates.slice(0, 2).join(' / ')}
+                                局域网加密通道已就绪（已绑定 {lanCandidates.length} 个本地网卡地址，请保持两台设备处于同一 Wi-Fi）
                               </Text>
                             )}
                             {!qrLoading && nativeSupported && !lanConsumed && (
@@ -899,14 +907,28 @@ export function DeviceHandoffModal({
                       ) : !permission.granted ? (
                         <View style={styles.centerBox}>
                           <Ionicons name="camera-outline" size={44} color={AppTheme.textSecondary} />
-                          <Text style={styles.emptyTitle}>需要相机权限以扫描接续码</Text>
+                          <Text style={styles.emptyTitle}>
+                            {canAskCameraAgain
+                              ? '需要相机权限以扫描接续码'
+                              : '相机权限已在系统设置中关闭'}
+                          </Text>
                           <Text style={styles.mutedText}>
-                            相机画面仅在本地实时识别 aph2:// / aph1:// 二维码，不会拍照或上传。
+                            {canAskCameraAgain
+                              ? '相机画面仅在本地实时识别加密接续二维码（局域网直传码或离线口令码），不会拍照或上传。'
+                              : '请在系统设置中开启相机访问权限，返回本页后即可直接扫描另一台设备的接续二维码。'}
                           </Text>
                           <View style={styles.actionWidth}>
-                            <PrimaryButton
-                              label="授权相机权限"
-                              onPress={() => void requestPermission()}
+                            <ActionButton
+                              label={canAskCameraAgain ? '授权相机权限' : '打开系统设置'}
+                              icon={canAskCameraAgain ? 'camera-outline' : 'settings-outline'}
+                              fullWidth
+                              onPress={() => {
+                                if (canAskCameraAgain) {
+                                  void requestPermission();
+                                } else {
+                                  void Linking.openSettings();
+                                }
+                              }}
                             />
                           </View>
                         </View>
@@ -947,7 +969,7 @@ export function DeviceHandoffModal({
                         <Ionicons name="lock-closed-outline" size={30} color={AppTheme.accent} />
                         <Text style={styles.emptyTitle}>输入 6 位离线口令</Text>
                         <Text style={styles.mutedText}>
-                          已识别离线口令单码（aph1://），请输入发送端屏幕显示的 6 位一次性口令。
+                          已识别离线口令接续码，请输入发送端屏幕显示的 6 位一次性口令。
                         </Text>
                         <TextInput
                           value={receivePhase.pin}
@@ -977,10 +999,12 @@ export function DeviceHandoffModal({
                           </View>
                         )}
                         <View style={styles.actionWidth}>
-                          <PrimaryButton
+                          <ActionButton
                             label={receivePhase.busy ? '正在解密…' : '解密并应用配置'}
+                            loading={Boolean(receivePhase.busy)}
+                            disabled={Boolean(receivePhase.busy)}
+                            fullWidth
                             onPress={() => void handleSubmitOfflinePin()}
-                            disabled={receivePhase.busy}
                           />
                         </View>
                         <Pressable onPress={handleResetScanner} style={styles.textBtn}>
@@ -1025,15 +1049,37 @@ export function DeviceHandoffModal({
                           </View>
                         )}
                         <View style={styles.resultButtons}>
-                          {receivePhase.summary.hasActiveNasSession && (
-                            <PrimaryButton
-                              label="立即前往相册整理接续"
+                          <ActionButton
+                            label="完成并返回当前页"
+                            icon="checkmark-circle-outline"
+                            fullWidth
+                            onPress={handleClose}
+                          />
+                          <View
+                            style={[
+                              styles.resultQuickJumpRow,
+                              layout.isCompact && styles.resultQuickJumpCol,
+                            ]}
+                          >
+                            <ActionButton
+                              label="前往相册整理"
+                              variant="secondary"
+                              size="md"
+                              icon="images-outline"
+                              style={!layout.isCompact ? styles.resultQuickJumpBtn : undefined}
+                              fullWidth={layout.isCompact}
                               onPress={handleGoPhotoCull}
                             />
-                          )}
-                          <Pressable onPress={handleClose} style={styles.secondaryBtn}>
-                            <Text style={styles.secondaryBtnText}>完成</Text>
-                          </Pressable>
+                            <ActionButton
+                              label="前往 NAS 下载"
+                              variant="secondary"
+                              size="md"
+                              icon="cloud-download-outline"
+                              style={!layout.isCompact ? styles.resultQuickJumpBtn : undefined}
+                              fullWidth={layout.isCompact}
+                              onPress={handleGoNasDownload}
+                            />
+                          </View>
                         </View>
                       </View>
                     ) : (
@@ -1058,16 +1104,23 @@ export function DeviceHandoffModal({
                         ) : null}
                         {receivePhase.canRetryCached ? (
                           <View style={styles.errorActionsStack}>
-                            <PrimaryButton
+                            <ActionButton
                               label="重试连接"
+                              icon="refresh-outline"
+                              fullWidth
                               onPress={() => handleRetryLastScan()}
                             />
                             <Text style={styles.cachedQrHint}>
                               已保留刚才扫到的二维码，无需重新扫码
                             </Text>
-                            <Pressable onPress={handleResetScanner} style={styles.secondaryBtn}>
-                              <Text style={styles.secondaryBtnText}>重新扫码</Text>
-                            </Pressable>
+                            <ActionButton
+                              label="重新扫码"
+                              variant="secondary"
+                              size="md"
+                              icon="scan-outline"
+                              fullWidth
+                              onPress={handleResetScanner}
+                            />
                             {receivePhase.info.suggestOfflinePin ? (
                               <Text style={styles.offlineFallbackHint}>
                                 若仍无法连接（如访客 Wi-Fi 开启设备隔离），可让发送端切换至「离线口令单码 (跨网兜底)」。
@@ -1076,7 +1129,12 @@ export function DeviceHandoffModal({
                           </View>
                         ) : (
                           <View style={styles.actionWidth}>
-                            <PrimaryButton label="重新扫码" onPress={handleResetScanner} />
+                            <ActionButton
+                              label="重新扫码"
+                              icon="scan-outline"
+                              fullWidth
+                              onPress={handleResetScanner}
+                            />
                           </View>
                         )}
                       </View>
@@ -1665,19 +1723,15 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 4,
   },
-  secondaryBtn: {
+  resultQuickJumpRow: {
     width: '100%',
-    height: 44,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: AppTheme.border,
-    backgroundColor: AppTheme.surfaceElevated,
-    alignItems: 'center',
-    justifyContent: 'center',
+    flexDirection: 'row',
+    gap: 8,
   },
-  secondaryBtnText: {
-    color: AppTheme.textPrimary,
-    fontSize: 14,
-    fontWeight: '700',
+  resultQuickJumpCol: {
+    flexDirection: 'column',
+  },
+  resultQuickJumpBtn: {
+    flex: 1,
   },
 });

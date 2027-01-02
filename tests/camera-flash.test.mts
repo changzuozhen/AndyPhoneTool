@@ -11,9 +11,12 @@ import {
   formatCaptureSuccessLabel,
   formatFocusStatusLabel,
   formatRecordingDuration,
+  formatZoomBadgeLabel,
   getDefaultCenterFocusPoint,
+  isZoomModified,
   resolveMicrophoneRecordingPolicy,
 } from '../src/lib/camera-flash/cameraHelpers.ts';
+import { saveCaptureToLibraryWithAdapter } from '../src/lib/camera-flash/mediaLibrarySaver.ts';
 
 test('CameraFlash: 录像计时 MM:SS 格式化处理负数、小数、整分与超过 60 分钟', () => {
   assert.equal(formatRecordingDuration(0), '00:00');
@@ -172,4 +175,128 @@ test('CameraFlash: 录像/拍照期间禁止切换镜头或拍摄模式，缩放
     /权限/,
   );
   assert.equal(classifyCaptureError(null, '拍照失败'), '拍照失败');
+});
+
+test('CameraFlash: 变焦胶囊文案在默认态显示 1.0×，缩放后提示点击复位', () => {
+  assert.equal(isZoomModified(0), false);
+  assert.equal(isZoomModified(-0.2), false);
+  assert.equal(isZoomModified(Number.NaN), false);
+  assert.equal(isZoomModified(0.004), false);
+  assert.equal(isZoomModified(0.01), true);
+  assert.equal(isZoomModified(0.45), true);
+  assert.equal(isZoomModified(1), true);
+
+  assert.equal(formatZoomBadgeLabel(0), '1.0×');
+  assert.equal(formatZoomBadgeLabel(-0.5), '1.0×');
+  assert.equal(formatZoomBadgeLabel(Number.POSITIVE_INFINITY), '1.0×');
+  assert.equal(formatZoomBadgeLabel(0.004), '1.0×');
+  assert.equal(formatZoomBadgeLabel(0.01), '+1% · 点此复位');
+  assert.equal(formatZoomBadgeLabel(0.35), '+35% · 点此复位');
+  assert.equal(formatZoomBadgeLabel(1.5), '+100% · 点此复位');
+});
+
+test('CameraFlash: 相册保存适配器完整覆盖 Web/已授权/二次请求/拒绝/异常分支', async () => {
+  // 1. Web 端直接返回不支持
+  let called = false;
+  const webRes = await saveCaptureToLibraryWithAdapter('file:///a.jpg', {
+    platformOs: 'web',
+    getPermissionsAsync: async () => {
+      called = true;
+      return { granted: true, canAskAgain: true };
+    },
+    requestPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+    createAsset: async () => ({ id: 'should-not-happen' }),
+    classifyError: classifyCaptureError,
+  });
+  assert.equal(webRes.ok, false);
+  if (!webRes.ok) {
+    assert.equal(webRes.reason, 'web_unsupported');
+  }
+  assert.equal(called, false);
+
+  // 2. 已有写入权限 -> 直接保存，不再重复弹请求
+  let requestCount = 0;
+  let createdUri = '';
+  const grantedRes = await saveCaptureToLibraryWithAdapter('file:///photo1.jpg', {
+    platformOs: 'ios',
+    getPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+    requestPermissionsAsync: async () => {
+      requestCount += 1;
+      return { granted: true, canAskAgain: true };
+    },
+    createAsset: async (uri) => {
+      createdUri = uri;
+      return { id: 'asset-001' };
+    },
+    classifyError: classifyCaptureError,
+  });
+  assert.deepEqual(grantedRes, { ok: true, assetId: 'asset-001' });
+  assert.equal(requestCount, 0);
+  assert.equal(createdUri, 'file:///photo1.jpg');
+
+  // 3. 未授权且可再次请求 -> 用户同意后保存成功
+  requestCount = 0;
+  const requestedOkRes = await saveCaptureToLibraryWithAdapter('file:///video1.mp4', {
+    platformOs: 'android',
+    getPermissionsAsync: async () => ({ granted: false, canAskAgain: true }),
+    requestPermissionsAsync: async () => {
+      requestCount += 1;
+      return { granted: true, canAskAgain: true };
+    },
+    createAsset: async () => ({ id: 'asset-002' }),
+    classifyError: classifyCaptureError,
+  });
+  assert.deepEqual(requestedOkRes, { ok: true, assetId: 'asset-002' });
+  assert.equal(requestCount, 1);
+
+  // 4. 未授权且可再次请求 -> 用户拒绝，返回可重试提示
+  const requestedDeniedRes = await saveCaptureToLibraryWithAdapter('file:///photo2.jpg', {
+    platformOs: 'ios',
+    getPermissionsAsync: async () => ({ granted: false, canAskAgain: true }),
+    requestPermissionsAsync: async () => ({ granted: false, canAskAgain: true }),
+    createAsset: async () => ({ id: 'nope' }),
+    classifyError: classifyCaptureError,
+  });
+  assert.equal(requestedDeniedRes.ok, false);
+  if (!requestedDeniedRes.ok) {
+    assert.equal(requestedDeniedRes.reason, 'permission_denied');
+    assert.equal(requestedDeniedRes.canAskAgain, true);
+    assert.match(requestedDeniedRes.message, /重试并允许/);
+  }
+
+  // 5. 永久拒绝 -> 不再调用 requestPermissionsAsync，提示前往系统设置
+  requestCount = 0;
+  const foreverDeniedRes = await saveCaptureToLibraryWithAdapter('file:///photo3.jpg', {
+    platformOs: 'ios',
+    getPermissionsAsync: async () => ({ granted: false, canAskAgain: false }),
+    requestPermissionsAsync: async () => {
+      requestCount += 1;
+      return { granted: true, canAskAgain: true };
+    },
+    createAsset: async () => ({ id: 'nope' }),
+    classifyError: classifyCaptureError,
+  });
+  assert.equal(requestCount, 0);
+  assert.equal(foreverDeniedRes.ok, false);
+  if (!foreverDeniedRes.ok) {
+    assert.equal(foreverDeniedRes.reason, 'permission_denied');
+    assert.equal(foreverDeniedRes.canAskAgain, false);
+    assert.match(foreverDeniedRes.message, /系统设置/);
+  }
+
+  // 6. 保存过程抛错 -> 经 classifyError 转为可读提示
+  const errorRes = await saveCaptureToLibraryWithAdapter('file:///photo4.jpg', {
+    platformOs: 'ios',
+    getPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+    requestPermissionsAsync: async () => ({ granted: true, canAskAgain: true }),
+    createAsset: async () => {
+      throw new Error('Asset permission denied');
+    },
+    classifyError: classifyCaptureError,
+  });
+  assert.equal(errorRes.ok, false);
+  if (!errorRes.ok) {
+    assert.equal(errorRes.reason, 'error');
+    assert.match(errorRes.message, /权限/);
+  }
 });

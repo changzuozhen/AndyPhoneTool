@@ -9,11 +9,13 @@ import {
   DOCK_RIGHT_RAIL_RATIO,
   FILMSTRIP_BOTTOM_MIN_SLACK_Y,
   FILMSTRIP_LEFT_MIN_SLACK_X,
+  LOCAL_ALBUM_DOCK_HEIGHT,
   META_BOTTOM_FULL_MIN_SLACK_Y,
   META_LEFT_FULL_MIN_SLACK_X,
   resolveHudGlassStyle,
   RIGHT_RAIL_WIDTH,
   TOP_HEADER_HEIGHT,
+  TOP_QUICK_FILTER_ROW_HEIGHT,
   ZOOM_MINIMAP_TRIGGER_SCALE,
 } from '../src/lib/photo-cull/adaptiveStageLayout.ts';
 import {
@@ -1058,4 +1060,111 @@ test('computeZoomMinimapPlacement: focus-opposite corner, slack bonus, hard HUD 
   });
   assert.notEqual(escapedCollision.corner, 'bottom_right');
   assert.equal(escapedCollision.overlapsHud, false);
+});
+
+test('hasTopQuickFilterRow and hasLocalAlbumDock expand exclusions and shift minimap away from secondary bars (#9 P0-4)', () => {
+  assert.equal(TOP_QUICK_FILTER_ROW_HEIGHT, 34);
+  assert.equal(LOCAL_ALBUM_DOCK_HEIGHT, 76);
+
+  const baseStage = computeAdaptiveStageLayout({
+    viewportW: 390,
+    viewportH: 844,
+    insets: { top: 47, bottom: 34 },
+    photoW: 4000,
+    photoH: 6000,
+  });
+  const expandedStage = computeAdaptiveStageLayout({
+    viewportW: 390,
+    viewportH: 844,
+    insets: { top: 47, bottom: 34 },
+    photoW: 4000,
+    photoH: 6000,
+    hasTopQuickFilterRow: true,
+    hasLocalAlbumDock: true,
+  });
+
+  assert.equal(
+    expandedStage.exclusions.topExclusionH - baseStage.exclusions.topExclusionH,
+    TOP_QUICK_FILTER_ROW_HEIGHT,
+  );
+  assert.equal(
+    expandedStage.exclusions.bottomExclusionH - baseStage.exclusions.bottomExclusionH,
+    LOCAL_ALBUM_DOCK_HEIGHT + 6,
+  );
+
+  // Minimap top_left shifts down below the secondary quick filter bar while top_right stays high
+  const minimapTopLeftBase = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2.2,
+    focusX: 0.9,
+    focusY: 0.9,
+    hudVisible: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  const minimapTopLeftWithRow = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2.2,
+    focusX: 0.9,
+    focusY: 0.9,
+    hudVisible: true,
+    hasTopQuickFilterRow: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  assert.equal(minimapTopLeftBase.corner, 'top_left');
+  assert.equal(minimapTopLeftWithRow.corner, 'top_left');
+  assert.equal(minimapTopLeftWithRow.overlapsHud, false);
+  assert.equal(
+    minimapTopLeftWithRow.frame.top - minimapTopLeftBase.frame.top,
+    TOP_QUICK_FILTER_ROW_HEIGHT,
+  );
+
+  // Minimap bottom corner shifts up above the open Local Album Dock
+  const minimapBottomBase = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2.2,
+    focusX: 0.1,
+    focusY: 0.1,
+    hudVisible: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  const minimapBottomWithAlbumDock = computeZoomMinimapPlacement({
+    viewportW: 834,
+    viewportH: 1194,
+    insets: { top: 24, bottom: 20 },
+    photoW: 4000,
+    photoH: 6000,
+    fitMode: 'cover',
+    zoomScale: 2.2,
+    focusX: 0.1,
+    focusY: 0.1,
+    hudVisible: true,
+    hasLocalAlbumDock: true,
+    dockPlacement: 'bottom_island',
+    filmstripMode: 'hidden',
+  });
+  assert.equal(minimapBottomBase.corner, 'bottom_right');
+  assert.equal(minimapBottomWithAlbumDock.corner, 'bottom_right');
+  assert.equal(minimapBottomWithAlbumDock.overlapsHud, false);
+  assert.equal(
+    minimapBottomBase.frame.bottom - minimapBottomWithAlbumDock.frame.bottom,
+    LOCAL_ALBUM_DOCK_HEIGHT + 6,
+  );
 });

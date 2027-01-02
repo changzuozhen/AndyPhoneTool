@@ -11,9 +11,18 @@ import NasTlsClient from 'nas-tls-client';
 import { Platform } from 'react-native';
 
 import {
+  ASYNC_STORAGE_KEYS,
+  KEYCHAIN_SLOT_KEYS,
+} from '@/constants/storageKeys';
+import {
   logNetEvent,
   recordNasThumbTransfer,
 } from '@/lib/diagnostics/appLogger';
+import {
+  deleteSecureStoreSafe,
+  readSecureStoreSafe,
+  writeSecureStoreAfterFirstUnlock,
+} from '@/lib/storage/secureStoreHelper';
 import type { NasThumbDiagExtraMeta } from '@/lib/photo-cull/nasThumbDiag';
 import { consumeSynologyFaultBeforeRequest } from '@/lib/diagnostics/debugRegistryLogic';
 import {
@@ -165,14 +174,14 @@ export const DEFAULT_NAS_CONFIG: NasServerConfig = {
   quickConnectId: '',
 };
 
-const CONFIG_STORAGE_KEY = 'andy_nas_server_config_v1';
-const CONFIG_SECRET_BACKUP_KEY = 'andy_nas_server_config_backup_v1';
-const PASSWORD_KEY = 'andy_nas_password_v1';
-const DS_SID_KEY = 'andy_nas_ds_sid_v1';
-const FOTO_SID_KEY = 'andy_nas_foto_sid_v1';
-const FS_SID_KEY = 'andy_nas_fs_sid_v1';
-const TRUSTED_CERTS_KEY = 'andy_nas_trusted_certs_v1';
-const DEVICE_TOKENS_KEY = 'andy_nas_device_tokens_v1';
+export const CONFIG_STORAGE_KEY = ASYNC_STORAGE_KEYS.NAS_SERVER_CONFIG;
+export const CONFIG_SECRET_BACKUP_KEY = KEYCHAIN_SLOT_KEYS.NAS_SERVER_CONFIG_BACKUP;
+export const PASSWORD_KEY = KEYCHAIN_SLOT_KEYS.NAS_PASSWORD;
+export const DS_SID_KEY = KEYCHAIN_SLOT_KEYS.NAS_DS_SID;
+export const FOTO_SID_KEY = KEYCHAIN_SLOT_KEYS.NAS_FOTO_SID;
+export const FS_SID_KEY = KEYCHAIN_SLOT_KEYS.NAS_FS_SID;
+export const TRUSTED_CERTS_KEY = KEYCHAIN_SLOT_KEYS.NAS_TRUSTED_CERTS;
+export const DEVICE_TOKENS_KEY = KEYCHAIN_SLOT_KEYS.NAS_DEVICE_TOKENS;
 
 function getSessionKey(sessionName: SynologySessionName): string {
   switch (sessionName) {
@@ -218,32 +227,15 @@ function notifyNasAuthChanges(): void {
 }
 
 async function setSecret(key: string, value: string): Promise<void> {
-  if (Platform.OS === 'web') {
-    webMemorySecrets.set(key, value);
-    return;
-  }
-  try {
-    await SecureStore.setItemAsync(key, value, {
-      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
-    });
-  } catch {
-    await SecureStore.setItemAsync(key, value);
-  }
+  await writeSecureStoreAfterFirstUnlock(key, value, webMemorySecrets);
 }
 
 async function getSecret(key: string): Promise<string | null> {
-  if (Platform.OS === 'web') {
-    return webMemorySecrets.get(key) ?? null;
-  }
-  return SecureStore.getItemAsync(key);
+  return readSecureStoreSafe(key, webMemorySecrets);
 }
 
 async function deleteSecret(key: string): Promise<void> {
-  if (Platform.OS === 'web') {
-    webMemorySecrets.delete(key);
-    return;
-  }
-  await SecureStore.deleteItemAsync(key);
+  await deleteSecureStoreSafe(key, webMemorySecrets);
 }
 
 export function buildNasBaseUrl(cfg: NasServerConfig): string {

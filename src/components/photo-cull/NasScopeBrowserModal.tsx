@@ -16,7 +16,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { PrimaryButton } from '@/components/PrimaryButton';
+import { ActionButton } from '@/components/ui';
 import { AppTheme } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 import {
@@ -388,7 +388,10 @@ export function NasScopeBrowserModal({
 
           {tab === 'folder' && (
             <View style={styles.footer}>
-              <PrimaryButton
+              <ActionButton
+                variant="warm"
+                size="lg"
+                fullWidth
                 label={
                   pickForPresetOnly
                     ? currentCrumb.id === 0

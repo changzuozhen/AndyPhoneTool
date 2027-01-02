@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  MAX_CUSTOM_QUOTA_MB,
+  MIN_CUSTOM_QUOTA_MB,
   PIN_EXIF_HUD_STORAGE_KEY,
   STORAGE_QUOTA_PRESET_OPTIONS,
   buildMaskedNasStatusSummary,
@@ -11,15 +13,24 @@ import {
   mergePhotoCullPrefsPatch,
   parseCustomQuotaMbInput,
 } from '../src/lib/settings/settingsModel.ts';
+import {
+  IMAGE_CACHE_PRESETS_MB,
+  MAX_IMAGE_CACHE_MB,
+  MIN_IMAGE_CACHE_MB,
+} from '../src/lib/storage/storagePolicy.ts';
 import type { PhotoCullPrefs } from '../src/lib/photo-cull/types.ts';
 
 const MB = 1024 * 1024;
 
-test('PIN_EXIF_HUD_STORAGE_KEY and STORAGE_QUOTA_PRESET_OPTIONS match contract', () => {
+test('PIN_EXIF_HUD_STORAGE_KEY, custom quota bounds, and STORAGE_QUOTA_PRESET_OPTIONS align 1:1 with storagePolicy', () => {
   assert.equal(PIN_EXIF_HUD_STORAGE_KEY, 'andyphonetool.photo_cull.pin_exif_hud.v1');
+  assert.equal(MIN_CUSTOM_QUOTA_MB, MIN_IMAGE_CACHE_MB);
+  assert.equal(MAX_CUSTOM_QUOTA_MB, MAX_IMAGE_CACHE_MB);
+  assert.equal(MIN_CUSTOM_QUOTA_MB, 32);
+  assert.equal(MAX_CUSTOM_QUOTA_MB, 8192);
   assert.deepEqual(
     STORAGE_QUOTA_PRESET_OPTIONS.map((o) => o.mb),
-    [128, 256, 512, 1024, 2048],
+    [...IMAGE_CACHE_PRESETS_MB],
   );
   const recommended = STORAGE_QUOTA_PRESET_OPTIONS.filter((o) => o.recommended);
   assert.equal(recommended.length, 1);
@@ -31,6 +42,8 @@ test('PIN_EXIF_HUD_STORAGE_KEY and STORAGE_QUOTA_PRESET_OPTIONS match contract',
     { mb: 512, label: '512 MB', tag: '默认推荐', recommended: true },
     { mb: 1024, label: '1 GB', tag: '大相册' },
     { mb: 2048, label: '2 GB', tag: '连拍极速' },
+    { mb: 4096, label: '4 GB', tag: '初筛推荐' },
+    { mb: 8192, label: '8 GB', tag: '超大库' },
   ]);
 });
 
@@ -44,7 +57,7 @@ test('formatStorageQuotaMbLabel formats GB multiples and MB values', () => {
   assert.equal(formatStorageQuotaMbLabel(Number.NaN), '0 MB');
 });
 
-test('parseCustomQuotaMbInput validates integer input and clamps to [32, 2048]', () => {
+test('parseCustomQuotaMbInput validates integer input and clamps to [32, 8192]', () => {
   assert.deepEqual(parseCustomQuotaMbInput('512'), {
     ok: true,
     mb: 512,
@@ -62,7 +75,17 @@ test('parseCustomQuotaMbInput validates integer input and clamps to [32, 2048]',
   });
   assert.deepEqual(parseCustomQuotaMbInput('4096'), {
     ok: true,
-    mb: 2048,
+    mb: 4096,
+    wasClamped: false,
+  });
+  assert.deepEqual(parseCustomQuotaMbInput('8192'), {
+    ok: true,
+    mb: 8192,
+    wasClamped: false,
+  });
+  assert.deepEqual(parseCustomQuotaMbInput('10240'), {
+    ok: true,
+    mb: 8192,
     wasClamped: true,
   });
   assert.deepEqual(parseCustomQuotaMbInput('32'), {
@@ -79,7 +102,7 @@ test('parseCustomQuotaMbInput validates integer input and clamps to [32, 2048]',
   for (const invalid of ['', '   ', '0', '-50', '128.5', 'abc', '512MB', '1e3']) {
     assert.deepEqual(
       parseCustomQuotaMbInput(invalid),
-      { ok: false, error: '请输入有效整数（32–2048 MB）' },
+      { ok: false, error: '请输入有效整数（32–8192 MB）' },
       `expected invalid for ${JSON.stringify(invalid)}`,
     );
   }
@@ -230,7 +253,7 @@ test('mergePhotoCullPrefsPatch strictly preserves lastSession and activePresetId
   assert.deepEqual(mergedInvalid.lastSession, existing.lastSession);
 });
 
-test('matchesSettingsQuickJumpQuery matches case-insensitive settings keywords', () => {
+test('matchesSettingsQuickJumpQuery matches case-insensitive settings keywords including 2FA, NAS, HUD, NIMA, and handoff', () => {
   for (const hit of [
     '设置',
     '全局设置',
@@ -239,6 +262,20 @@ test('matchesSettingsQuickJumpQuery matches case-insensitive settings keywords',
     '限额',
     '缓存',
     '缓存限额',
+    '2FA',
+    '2fa',
+    'NAS',
+    'nas',
+    '扫码',
+    '接续',
+    'HUD',
+    'hud',
+    '穿透',
+    '日志',
+    'NIMA',
+    'nima',
+    '初筛',
+    '时间基准',
     'settings',
     'SETTINGS',
     'setting',
@@ -253,7 +290,7 @@ test('matchesSettingsQuickJumpQuery matches case-insensitive settings keywords',
     );
   }
 
-  for (const miss of ['', '   ', '相册', '网速', 'nas', 'ssh', 'storage']) {
+  for (const miss of ['', '   ', '弹弓', '手电筒', 'ssh', 'storage']) {
     assert.equal(
       matchesSettingsQuickJumpQuery(miss),
       false,

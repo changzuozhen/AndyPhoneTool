@@ -199,7 +199,7 @@ export async function ensureNasFolder(
     });
     if (!resp.success) {
       const code = resp.error?.code ?? -1;
-      throw new SynologyApiError(code, mapSynologyError(code, 'auth', resp.error?.errors));
+      throw new SynologyApiError(code, mapSynologyError(code, 'fs', resp.error?.errors));
     }
   });
 
@@ -237,7 +237,7 @@ export async function listNasDirectoryFiles(
       if (code === 408) {
         return [] as NasFileEntry[];
       }
-      throw new SynologyApiError(code, mapSynologyError(code, 'auth', resp.error?.errors));
+      throw new SynologyApiError(code, mapSynologyError(code, 'fs', resp.error?.errors));
     }
 
     const rawFiles = resp.data?.files ?? [];
@@ -383,7 +383,7 @@ export async function downloadNasJsonFile<T>(
       if (code === 408) {
         return null;
       }
-      throw new SynologyApiError(code, mapSynologyError(code, 'auth', parsed.error.errors));
+      throw new SynologyApiError(code, mapSynologyError(code, 'fs', parsed.error.errors));
     }
 
     return parsed as T;
@@ -439,7 +439,7 @@ export async function uploadNasJsonFile(
         );
         if (!decoded.success) {
           const code = decoded.error?.code ?? -1;
-          throw new SynologyApiError(code, mapSynologyError(code, 'auth'));
+          throw new SynologyApiError(code, mapSynologyError(code, 'fs'));
         }
       });
     } else {
@@ -464,7 +464,7 @@ export async function uploadNasJsonFile(
         );
         if (!decoded.success) {
           const code = decoded.error?.code ?? -1;
-          throw new SynologyApiError(code, mapSynologyError(code, 'auth'));
+          throw new SynologyApiError(code, mapSynologyError(code, 'fs'));
         }
       });
     }

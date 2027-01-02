@@ -2,6 +2,10 @@ import * as Device from 'expo-device';
 import { File } from 'expo-file-system';
 import { AppState, Platform } from 'react-native';
 
+import {
+  DEBUG_BRIDGE_SCHEMA_VERSION,
+  DEBUG_MAILBOX_FILENAMES,
+} from '@/constants/debugBridgeContract';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
 import { getFloatingDebugPreferencesSync } from '@/lib/diagnostics/debugPreferences';
 import {
@@ -158,7 +162,7 @@ export interface PersistedDebugSnapshot {
 
 export function buildCurrentDebugSnapshot(): PersistedDebugSnapshot {
   return {
-    schemaVersion: 1,
+    schemaVersion: DEBUG_BRIDGE_SCHEMA_VERSION,
     capturedAt: new Date().toISOString(),
     provenance: getRuntimeBuildProvenance(),
     logStats: getLogStats(),
@@ -174,7 +178,7 @@ export async function persistLatestDebugSnapshot(): Promise<PersistedDebugSnapsh
   if (Platform.OS !== 'web') {
     try {
       const dir = getAppLogsDirectory();
-      const file = new File(dir, 'state-snapshot.json');
+      const file = new File(dir, DEBUG_MAILBOX_FILENAMES.snapshot);
       file.write(JSON.stringify(payload, null, 2));
     } catch {
       // 忽略缓存写入异常，避免干扰主流程
@@ -276,7 +280,7 @@ function registerBuiltinProvidersAndActions(): void {
     {
       name: 'diag.snapshot',
       label: '刷新状态快照',
-      description: '立即采集全部页面快照并落盘 state-snapshot.json',
+      description: `立即采集全部页面快照并落盘 ${DEBUG_MAILBOX_FILENAMES.snapshot}`,
       group: 'logs',
       run: async () => {
         await measureQuickImageCacheUsageAsync({ force: true });
@@ -568,7 +572,7 @@ function writeMailboxResult(payload: {
       ...payload,
       finishedAt: new Date().toISOString(),
     };
-    const file = new File(dir, 'cmd-result.json');
+    const file = new File(dir, DEBUG_MAILBOX_FILENAMES.result);
     file.write(JSON.stringify(out, null, 2));
   } catch {
     // 忽略信箱写回异常
@@ -593,7 +597,7 @@ async function consumeMailboxRequestFile(options?: {
 }): Promise<boolean> {
   if (Platform.OS === 'web') return false;
   const dir = getAppLogsDirectory();
-  const reqFile = new File(dir, 'cmd-request.json');
+  const reqFile = new File(dir, DEBUG_MAILBOX_FILENAMES.request);
   if (!reqFile.exists) {
     lastCorruptMailboxRaw = null;
     if (options?.writeMissingError) {
@@ -601,7 +605,7 @@ async function consumeMailboxRequestFile(options?: {
         id: options.fallbackId ?? 'mailbox-missing',
         action: options.fallbackAction ?? 'unknown',
         ok: false,
-        error: 'cmd-request.json 不存在',
+        error: `${DEBUG_MAILBOX_FILENAMES.request} 不存在`,
       });
     }
     return false;
@@ -638,7 +642,7 @@ async function consumeMailboxRequestFile(options?: {
         id: options.fallbackId,
         action: options.fallbackAction ?? 'unknown',
         ok: false,
-        error: `cmd-request.json 解析失败: ${msg}`,
+        error: `${DEBUG_MAILBOX_FILENAMES.request} 解析失败: ${msg}`,
       });
     }
     return true;
@@ -663,7 +667,7 @@ async function consumeMailboxRequestFile(options?: {
       id: reqId,
       action: '',
       ok: false,
-      error: 'cmd-request.json 缺少 action 字段',
+      error: `${DEBUG_MAILBOX_FILENAMES.request} 缺少 action 字段`,
     });
     return true;
   }
@@ -687,7 +691,7 @@ export async function pollMailboxCommandOnce(): Promise<boolean> {
     return await consumeMailboxRequestFile();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    logErrorEvent('debug.ctl.failed', `轮询 cmd-request.json 失败: ${msg}`);
+    logErrorEvent('debug.ctl.failed', `轮询 ${DEBUG_MAILBOX_FILENAMES.request} 失败: ${msg}`);
     return false;
   } finally {
     mailboxInFlight = false;

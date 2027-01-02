@@ -9,9 +9,11 @@
  */
 import type { QualityEngineFlag } from 'image-quality-analyzer';
 
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type { QualityEngineMode } from './qualityScoring';
 
-export const QUALITY_ENGINE_PREF_KEY = 'andy_tool_photo_cull_quality_engine_v1';
+export const QUALITY_ENGINE_PREF_KEY = ASYNC_STORAGE_KEYS.QUALITY_ENGINE_PREF;
 export const NIMA_MODELS_DIR_NAME = 'nima-models';
 export const NIMA_MODELS_META_FILE_NAME = 'manifest.json';
 

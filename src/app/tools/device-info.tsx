@@ -28,7 +28,7 @@ import { DebugIconPreview } from '@/components/DebugIconPreview';
 import { LiveFpsDashTile, LiveFpsValueRow } from '@/components/device-info/LiveFpsViews';
 import { SensorLabSection } from '@/components/device-info/SensorLabSection';
 import { ResponsiveContainer } from '@/components/ResponsiveContainer';
-import { ScreenHeader } from '@/components/ScreenHeader';
+import { ScreenHeader, safeNavigateBack } from '@/components/ScreenHeader';
 import { SectionHeader } from '@/components/SectionHeader';
 import { AppLayout, AppTheme, DesignTokens, computeMinTouchHitSlop } from '@/constants/theme';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
@@ -412,7 +412,7 @@ export default function DeviceInfoScreen() {
       <Stack.Screen options={{ headerShown: false }} />
       <ScreenHeader
         title="设备信息中心"
-        onBack={() => router.back()}
+        onBack={() => safeNavigateBack()}
         rightSlot={
           <Pressable
             style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.78 }]}
@@ -489,7 +489,14 @@ export default function DeviceInfoScreen() {
           <View style={styles.toastBanner}>
             <Text style={styles.toastText}>{copiedBanner}</Text>
           </View>
-        ) : null}
+        ) : (
+          <View style={styles.copyHintRow}>
+            <Ionicons name="copy-outline" size={12} color={DesignTokens.text.tertiary} />
+            <Text style={styles.copyHintText}>
+              轻点任意参数或网卡行即可复制（支持 IP 隐私脱敏与导出 Markdown 诊断报告）
+            </Text>
+          </View>
+        )}
       </ResponsiveContainer>
 
       <ScrollView
@@ -954,7 +961,7 @@ export default function DeviceInfoScreen() {
         ) : null}
 
         {shouldShow('hardware') ? (
-          <Section title="硬件与系统（轻点任意行复制）">
+          <Section title="硬件与系统">
             <View style={styles.card}>
               <InfoRow label="品牌 / 型号" value={`${brand} ${modelName}`.trim()} onCopy={copyText} />
               <InfoRow label="底层硬件代号" value={telemetry?.deviceModelId ?? telemetry?.board ?? '—'} onCopy={copyText} />
@@ -1406,6 +1413,21 @@ const styles = StyleSheet.create({
     color: AppTheme.success,
     fontSize: 12,
     fontWeight: '600',
+    textAlign: 'center',
+  },
+  copyHintRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    marginHorizontal: AppLayout.screenPaddingX,
+    marginBottom: 8,
+  },
+  copyHintText: {
+    flexShrink: 1,
+    color: DesignTokens.text.tertiary,
+    fontSize: 11,
+    lineHeight: 15,
     textAlign: 'center',
   },
   content: {

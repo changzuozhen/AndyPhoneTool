@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
-import { Platform, Pressable, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import type { OverlayConfig, OverlayIntervalMs } from 'net-speed-overlay';
 
 import { SectionHeader } from '@/components/SectionHeader';
@@ -14,7 +14,8 @@ import {
   settingsSharedStyles as styles,
   useSettingsFeedback,
 } from '@/components/settings/SettingsSectionPrimitives';
-import { AppTheme } from '@/constants/theme';
+import { InfoBadge } from '@/components/ui';
+import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import {
   countEnabledPerfMonitors,
   type SensorSampleIntervalMs,
@@ -101,15 +102,44 @@ export default function SettingsMonitorScreen() {
       onRefresh={() => void refreshOverlay()}
       banner={banner}
     >
+      {/* 0. 三层监控职责与生效范围一眼自明对照卡 */}
+      <View style={monitorScopeStyles.guideCard}>
+        <Text style={monitorScopeStyles.guideHeading}>三类实时监控的生效边界（互不冲突，可按需组合）</Text>
+        <View style={monitorScopeStyles.guideRow}>
+          <InfoBadge label="App 内跨页" tone="accent" dot />
+          <Text style={monitorScopeStyles.guideText}>
+            <Text style={monitorScopeStyles.guideStrong}>应用内性能 HUD</Text>：覆盖在审片台、弹窗等所有 App 内页面之上，实时看帧率/掉帧/CPU/内存/网速。
+          </Text>
+        </View>
+        <View style={monitorScopeStyles.guideRow}>
+          <InfoBadge label="桌面 / 跨 App" tone="warm" dot />
+          <Text style={monitorScopeStyles.guideText}>
+            <Text style={monitorScopeStyles.guideStrong}>系统网速悬浮窗</Text>：切回主屏幕或打开其他应用时，通过 iOS 画中画 / Android 悬浮窗继续看上下行网速。
+          </Text>
+        </View>
+        <View style={monitorScopeStyles.guideRow}>
+          <InfoBadge label="仅单页前台" tone="neutral" dot />
+          <Text style={monitorScopeStyles.guideText}>
+            <Text style={monitorScopeStyles.guideStrong}>设备信息页内高开销采样</Text>：仅在打开「设备信息中心」页面时采样 FPS 瓦片、传感器与定时遥测，离开即休眠零耗电。
+          </Text>
+        </View>
+      </View>
+
       {/* 1. 应用内性能 HUD（原生透传） */}
       <View style={styles.section}>
-        <SectionHeader title="应用内性能 HUD" />
+        <View style={styles.sectionTopRow}>
+          <SectionHeader title="应用内性能 HUD" />
+          <InfoBadge label="App 内跨页浮层" tone="accent" />
+        </View>
         <PerfHudSettingsCard />
       </View>
 
       {/* 2. 系统网速悬浮窗默认偏好 */}
       <View style={styles.section}>
-        <SectionHeader title="系统网速悬浮窗默认偏好" />
+        <View style={styles.sectionTopRow}>
+          <SectionHeader title="系统网速悬浮窗默认偏好" />
+          <InfoBadge label="切回桌面 / 跨 App 小窗" tone="warm" />
+        </View>
         <View style={styles.card}>
           <View style={styles.optionGroup}>
             <Text style={styles.subLabel}>悬浮窗样式</Text>
@@ -252,11 +282,14 @@ export default function SettingsMonitorScreen() {
 
       {/* 3. FPS / 传感器 / 定时轮询按需开关 */}
       <View style={styles.section}>
-        <SectionHeader title="性能监控按需开关" />
+        <View style={styles.sectionTopRow}>
+          <SectionHeader title="设备信息页内高开销采样" />
+          <InfoBadge label="仅设备信息中心页内生效" tone="neutral" />
+        </View>
         <View style={styles.card}>
           <View style={styles.sectionTopRow}>
             <Text style={styles.subLabel}>
-              默认全部关闭 · 当前已开 {enabledPerfCount}/3
+              默认全部关闭（离开该页零耗电，不影响上方性能 HUD）· 已开 {enabledPerfCount}/3
             </Text>
             <Pressable
               style={({ pressed }) => [styles.inlineRefreshBtn, pressed && styles.pressed]}
@@ -388,3 +421,35 @@ export default function SettingsMonitorScreen() {
     </SettingsSubPageShell>
   );
 }
+
+const monitorScopeStyles = StyleSheet.create({
+  guideCard: {
+    backgroundColor: DesignTokens.surface.recessed,
+    borderRadius: AppLayout.cardRadius,
+    borderWidth: 1,
+    borderColor: DesignTokens.readOnly.recessedBorder,
+    padding: 13,
+    gap: 8,
+  },
+  guideHeading: {
+    color: AppTheme.textPrimary,
+    fontSize: 12.5,
+    fontWeight: '700',
+    marginBottom: 2,
+  },
+  guideRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  guideText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  guideStrong: {
+    color: AppTheme.textPrimary,
+    fontWeight: '700',
+  },
+});

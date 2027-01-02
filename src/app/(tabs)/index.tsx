@@ -18,6 +18,8 @@ import { ResponsiveContainer } from '@/components/ResponsiveContainer';
 import { ToolCard } from '@/components/ToolCard';
 import { AppLayout, AppTheme, DesignTokens } from '@/constants/theme';
 import {
+  ALL_REGISTERED_TOOLS,
+  DIAGNOSTIC_TOOLS,
   TOOL_CATEGORIES,
   TOOLS,
   type ToolCategoryId,
@@ -25,19 +27,23 @@ import {
 } from '@/constants/tools';
 import { formatProvenanceHomeBadge } from '@/lib/build-provenance/buildProvenance';
 import { getRuntimeBuildProvenance } from '@/lib/build-provenance/runtimeProvenance';
+import { useFloatingDebugPreferences } from '@/lib/diagnostics/debugPreferences';
 import { getFormFactorBadgeLabel } from '@/lib/responsive/layoutMath';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
+import { matchSettingsDomains } from '@/lib/settings/settingsMapModel';
+import { matchesSettingsQuickJumpQuery } from '@/lib/settings/settingsModel';
 import {
   computeToolCompatibilityNote,
   filterAndSortTools,
+  filterDiagnosticTools,
   recordRecentToolId,
+  resolveRecentTools,
+  resolveWebSearchShortcutHint,
+  shouldShowHomeEmptyToolsCard,
   togglePinnedToolId,
 } from '@/lib/tools/toolIndex';
 import {
-  matchesDesignSystemQuickJumpQuery,
-  matchesSettingsQuickJumpQuery,
-} from '@/lib/settings/settingsModel';
-import {
+  clearRecentToolIds,
   loadToolHubPreferences,
   saveToolHubPreferences,
   subscribeToolHubPreferences,
@@ -91,6 +97,7 @@ export default function HomeScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
+  const debugPrefs = useFloatingDebugPreferences();
   const searchInputRef = useRef<TextInputInstance | null>(null);
   const searchFocusedRef = useRef(false);
 
@@ -101,6 +108,17 @@ export default function HomeScreen() {
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const [searchFocused, setSearchFocused] = useState(false);
   const [gridContainerWidth, setGridContainerWidth] = useState(0);
+  const [diagExpanded, setDiagExpanded] = useState(false);
+
+  const webShortcutHint = useMemo(() => {
+    if (Platform.OS !== 'web') return null;
+    const nav = (
+      globalThis as {
+        navigator?: { platform?: string; userAgent?: string };
+      }
+    ).navigator;
+    return resolveWebSearchShortcutHint(nav?.platform || nav?.userAgent);
+  }, []);
 
   const queryRef = useRef(query);
   queryRef.current = query;
@@ -216,6 +234,11 @@ export default function HomeScreen() {
     [handleRecordOpen, router],
   );
 
+  const handleClearRecent = useCallback(async () => {
+    const next = await clearRecentToolIds();
+    setRecentIds(next.recentIds);
+  }, []);
+
   const handleResetFilters = useCallback(() => {
     setQuery('');
     setSelectedCategory('all');
@@ -237,16 +260,43 @@ export default function HomeScreen() {
     [query, selectedCategory, pinnedIds, recentIds],
   );
 
+  const diagnosticResult = useMemo(
+    () =>
+      filterDiagnosticTools(DIAGNOSTIC_TOOLS, {
+        query,
+        category: selectedCategory,
+        debugEnabled: debugPrefs.enabled,
+      }),
+    [query, selectedCategory, debugPrefs.enabled],
+  );
+
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
+  const allPinnedItems = useMemo(() => {
+    const byId = new Map(ALL_REGISTERED_TOOLS.map((t) => [t.id, t]));
+    const resolved: ToolDefinition[] = [];
+    for (const id of pinnedIds) {
+      const tool = byId.get(id);
+      if (tool?.available && !resolved.some((r) => r.id === id)) {
+        resolved.push(tool);
+      }
+    }
+    return resolved;
+  }, [pinnedIds]);
+
+  const allRecentItems = useMemo(
+    () => resolveRecentTools(ALL_REGISTERED_TOOLS, recentIds, 4),
+    [recentIds],
+  );
+
   const recentOnlyItems = useMemo(
-    () => indexResult.recentItems.filter((item) => !pinnedSet.has(item.id)),
-    [indexResult.recentItems, pinnedSet],
+    () => allRecentItems.filter((item) => !pinnedSet.has(item.id)),
+    [allRecentItems, pinnedSet],
   );
 
   const showQuickAccess =
     !indexResult.hasActiveFilter &&
-    (indexResult.pinnedItems.length > 0 || recentOnlyItems.length > 0);
+    (allPinnedItems.length > 0 || recentOnlyItems.length > 0);
 
   const showGroupedSections = !indexResult.hasActiveFilter;
 
@@ -272,13 +322,26 @@ export default function HomeScreen() {
       ? Math.max(0, Math.floor((effectiveWidth - gridGap * (cols - 1)) / cols))
       : undefined;
 
+  const matchedSettingsDomains = useMemo(() => {
+    if (!query.trim()) return [];
+    return matchSettingsDomains(query).matches.map((m) => m.domain);
+  }, [query]);
+
   const showSettingsQuickJump = useMemo(
-    () => matchesSettingsQuickJumpQuery(query),
-    [query],
+    () =>
+      Boolean(query.trim()) &&
+      (matchesSettingsQuickJumpQuery(query) || matchedSettingsDomains.length > 0),
+    [matchedSettingsDomains.length, query],
   );
-  const showDesignSystemQuickJump = useMemo(
-    () => matchesDesignSystemQuickJumpQuery(query),
-    [query],
+
+  const showEmptyToolsCard = useMemo(
+    () =>
+      shouldShowHomeEmptyToolsCard({
+        primaryMatchCount: indexResult.items.length,
+        diagnosticMatchCount: diagnosticResult.items.length,
+        hasSettingsQuickJump: showSettingsQuickJump,
+      }),
+    [diagnosticResult.items.length, indexResult.items.length, showSettingsQuickJump],
   );
 
   const formFactorLabel = getFormFactorBadgeLabel(
@@ -444,7 +507,11 @@ export default function HomeScreen() {
                   searchFocusedRef.current = false;
                   setSearchFocused(false);
                 }}
-                placeholder="搜索工具、标签或关键词..."
+                placeholder={
+                  webShortcutHint
+                    ? webShortcutHint.placeholderHint
+                    : '搜索工具、标签或设置项...'
+                }
                 placeholderTextColor={AppTheme.textSecondary}
                 style={styles.searchInput}
                 returnKeyType="search"
@@ -469,9 +536,9 @@ export default function HomeScreen() {
                     color={AppTheme.textSecondary}
                   />
                 </Pressable>
-              ) : Platform.OS === 'web' ? (
+              ) : webShortcutHint ? (
                 <View style={styles.shortcutBadge}>
-                  <Text style={styles.shortcutText}>⌘K</Text>
+                  <Text style={styles.shortcutText}>{webShortcutHint.badge}</Text>
                 </View>
               ) : null}
             </View>
@@ -556,19 +623,35 @@ export default function HomeScreen() {
         {showQuickAccess ? (
           <View style={styles.quickAccessBlock}>
             <View style={styles.quickAccessHeader}>
-              <Ionicons
-                name="flash-outline"
-                size={13}
-                color={AppTheme.accentWarm}
-              />
-              <Text style={styles.quickAccessTitle}>常用直达 / 最近使用</Text>
+              <View style={styles.quickAccessTitleGroup}>
+                <Ionicons
+                  name="flash-outline"
+                  size={13}
+                  color={AppTheme.accentWarm}
+                />
+                <Text style={styles.quickAccessTitle}>常用直达 / 最近使用</Text>
+              </View>
+              {recentIds.length > 0 ? (
+                <Pressable
+                  onPress={() => void handleClearRecent()}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="清空最近使用记录"
+                  style={({ pressed }) => [
+                    styles.clearRecentBtn,
+                    pressed && styles.pillPressed,
+                  ]}
+                >
+                  <Text style={styles.clearRecentText}>清空最近</Text>
+                </Pressable>
+              ) : null}
             </View>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.quickAccessRow}
             >
-              {indexResult.pinnedItems.map((tool) => (
+              {allPinnedItems.map((tool) => (
                 <Pressable
                   key={`pin-${tool.id}`}
                   onPress={() => handleQuickOpen(tool)}
@@ -616,7 +699,13 @@ export default function HomeScreen() {
         <View style={styles.sectionsWrap} onLayout={handleSectionsLayout}>
           {showSettingsQuickJump ? (
             <Pressable
-              onPress={() => router.push('/settings' as Href)}
+              onPress={() =>
+                router.push(
+                  (matchedSettingsDomains.length === 1
+                    ? matchedSettingsDomains[0].route
+                    : '/settings') as Href,
+                )
+              }
               style={({ pressed }) => [styles.settingsJumpBanner, pressed && styles.pillPressed]}
               accessibilityRole="button"
               accessibilityLabel="前往全局设置中心"
@@ -625,34 +714,24 @@ export default function HomeScreen() {
                 <Ionicons name="settings-outline" size={18} color={AppTheme.accent} />
               </View>
               <View style={styles.settingsJumpBody}>
-                <Text style={styles.settingsJumpTitle}>前往全局设置中心</Text>
+                <Text style={styles.settingsJumpTitle}>
+                  {matchedSettingsDomains.length === 1
+                    ? `前往设置 · ${matchedSettingsDomains[0].title}`
+                    : '前往全局设置中心'}
+                </Text>
                 <Text style={styles.settingsJumpSub} numberOfLines={1}>
-                  图片缓存配额、NAS 共享会话、相册偏好、浮窗与诊断设置
+                  {matchedSettingsDomains.length === 1
+                    ? matchedSettingsDomains[0].subtitle
+                    : matchedSettingsDomains.length > 1
+                      ? `命中分类：${matchedSettingsDomains.map((d) => d.title).join(' · ')}`
+                      : '图片缓存配额、NAS 共享会话、相册偏好、浮窗与诊断设置'}
                 </Text>
               </View>
               <Ionicons name="chevron-forward" size={16} color={AppTheme.accent} />
             </Pressable>
           ) : null}
-          {showDesignSystemQuickJump ? (
-            <Pressable
-              onPress={() => router.push('/tools/design-system' as Href)}
-              style={({ pressed }) => [styles.settingsJumpBanner, pressed && styles.pillPressed]}
-              accessibilityRole="button"
-              accessibilityLabel="前往 Design Tokens 与组件规范"
-            >
-              <View style={styles.settingsJumpIconWrap}>
-                <Ionicons name="color-palette-outline" size={18} color={AppTheme.accent} />
-              </View>
-              <View style={styles.settingsJumpBody}>
-                <Text style={styles.settingsJumpTitle}>Design Tokens 与组件规范预览</Text>
-                <Text style={styles.settingsJumpSub} numberOfLines={1}>
-                  调色板、可交互 vs 只读视觉规范及组件实时沙盒
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={16} color={AppTheme.accent} />
-            </Pressable>
-          ) : null}
-          {indexResult.items.length === 0 ? (
+
+          {showEmptyToolsCard ? (
             <View style={styles.emptyCard}>
               <View style={styles.emptyIconWrap}>
                 <Ionicons
@@ -661,9 +740,9 @@ export default function HomeScreen() {
                   color={AppTheme.textSecondary}
                 />
               </View>
-              <Text style={styles.emptyTitle}>未找到匹配的工具</Text>
+              <Text style={styles.emptyTitle}>未找到匹配的工具或设置项</Text>
               <Text style={styles.emptyDesc}>
-                试试更换关键词、减少筛选词，或切回「全部」分类浏览。
+                试试更换关键词（如「NAS」「缓存」「2FA」「EXIF」「API」），或切回「全部」分类浏览。
               </Text>
               <Pressable
                 style={({ pressed }) => [
@@ -713,7 +792,7 @@ export default function HomeScreen() {
                 </View>
               ) : null}
             </>
-          ) : (
+          ) : indexResult.items.length > 0 ? (
             <View style={styles.section}>
               <View style={styles.sectionHeader}>
                 <View style={styles.sectionTitleRow}>
@@ -734,31 +813,74 @@ export default function HomeScreen() {
               </View>
               {renderToolItems(indexResult.items)}
             </View>
+          ) : (
+            <View style={styles.redirectMatchedHintRow}>
+              <Text style={styles.redirectMatchedHintText}>
+                日常工具无同名项，已为你定位关联的设置或诊断实验室入口
+              </Text>
+              <Pressable
+                onPress={handleResetFilters}
+                hitSlop={10}
+                accessibilityRole="button"
+                accessibilityLabel="重置筛选"
+                style={({ pressed }) => pressed && styles.pillPressed}
+              >
+                <Text style={styles.resetLink}>清空筛选</Text>
+              </Pressable>
+            </View>
           )}
-        </View>
 
-        <View style={styles.extensionCard}>
-          <View style={styles.extensionIconWrap}>
-            <Ionicons
-              name="information-circle-outline"
-              size={22}
-              color={AppTheme.textSecondary}
-            />
-          </View>
-          <View style={styles.extensionContent}>
-            <View style={styles.extensionTitleRow}>
-              <Text style={styles.extensionTitle}>扩展个人项目</Text>
-              <View style={styles.extensionCountPill}>
-                <Text style={styles.extensionCountText}>
-                  已收录 {indexResult.totalAvailableCount} 个项目
+          {diagnosticResult.visibleBySearch ? (
+            <View style={styles.section}>
+              <View style={styles.sectionHeader}>
+                <View style={styles.sectionTitleRow}>
+                  <Ionicons name="flask-outline" size={15} color={AppTheme.success} />
+                  <Text style={styles.sectionTitle}>调试与规范实验室</Text>
+                  <Text style={styles.sectionCount}>
+                    {diagnosticResult.items.length} 项
+                  </Text>
+                </View>
+                <Text style={styles.sectionSubtitle}>
+                  命中内置设计规范或只读协议探测工具
                 </Text>
               </View>
+              {renderToolItems(diagnosticResult.items)}
             </View>
-            <Text style={styles.extensionDesc}>
-              在 <Text style={styles.codeInline}>src/constants/tools.ts</Text> 注册元数据，并在{' '}
-              <Text style={styles.codeInline}>src/app/tools/</Text> 添加页面即可自动接入首页索引与多端网格。
-            </Text>
-          </View>
+          ) : diagnosticResult.visibleByDebug ? (
+            <View style={styles.diagFoldSection}>
+              <Pressable
+                onPress={() => setDiagExpanded((prev) => !prev)}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: diagExpanded }}
+                accessibilityLabel="展开或收起调试与规范实验室"
+                style={({ pressed }) => [
+                  styles.diagFoldHeader,
+                  pressed && styles.pillPressed,
+                ]}
+              >
+                <View style={styles.sectionTitleRow}>
+                  <Ionicons name="bug-outline" size={15} color={AppTheme.accent} />
+                  <Text style={styles.sectionTitle}>调试与规范实验室</Text>
+                  <View style={styles.diagFoldBadge}>
+                    <Text style={styles.diagFoldBadgeText}>
+                      调试胶囊已开启 · {diagnosticResult.items.length}
+                    </Text>
+                  </View>
+                </View>
+                <View style={styles.diagFoldRight}>
+                  <Text style={styles.diagFoldActionText}>
+                    {diagExpanded ? '收起' : '展开'}
+                  </Text>
+                  <Ionicons
+                    name={diagExpanded ? 'chevron-up' : 'chevron-down'}
+                    size={15}
+                    color={AppTheme.accent}
+                  />
+                </View>
+              </Pressable>
+              {diagExpanded ? renderToolItems(diagnosticResult.items) : null}
+            </View>
+          ) : null}
         </View>
       </ResponsiveContainer>
     </ScrollView>
@@ -1028,11 +1150,30 @@ const styles = StyleSheet.create({
   quickAccessHeader: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  quickAccessTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 6,
   },
   quickAccessTitle: {
     color: AppTheme.textSecondary,
     fontSize: 12,
+    fontWeight: '600',
+  },
+  clearRecentBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: DesignTokens.radius.pill,
+    backgroundColor: AppTheme.surface,
+    borderWidth: 1,
+    borderColor: AppTheme.border,
+  },
+  clearRecentText: {
+    color: AppTheme.textSecondary,
+    fontSize: 11,
     fontWeight: '600',
   },
   quickAccessRow: {
@@ -1087,7 +1228,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.2,
   },
   sectionTitleLab: {
-    color: '#FF9E7F',
+    color: AppTheme.danger,
   },
   sectionCount: {
     color: AppTheme.textSecondary,
@@ -1154,66 +1295,54 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
-  extensionCard: {
-    marginTop: 6,
+  redirectMatchedHintRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 14,
-    padding: 16,
-    borderRadius: AppLayout.toolCardRadius,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingHorizontal: 4,
+  },
+  redirectMatchedHintText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  diagFoldSection: {
+    gap: 12,
+  },
+  diagFoldHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: AppLayout.cardRadius,
     backgroundColor: DesignTokens.surface.recessed,
     borderWidth: 1,
     borderColor: DesignTokens.readOnly.recessedBorder,
   },
-  extensionIconWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: AppTheme.surfaceElevated,
-    flexShrink: 0,
-  },
-  extensionContent: {
-    flex: 1,
-    minWidth: 0,
-    gap: 5,
-  },
-  extensionTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  extensionTitle: {
-    color: AppTheme.textPrimary,
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  extensionCountPill: {
+  diagFoldBadge: {
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: DesignTokens.radius.sm,
-    backgroundColor: DesignTokens.readOnly.badgeNeutralBg,
+    backgroundColor: DesignTokens.readOnly.badgeAccentBg,
   },
-  extensionCountText: {
-    color: AppTheme.textSecondary,
+  diagFoldBadgeText: {
+    color: AppTheme.accent,
     fontSize: 11,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
-  extensionDesc: {
-    color: AppTheme.textSecondary,
-    fontSize: 12,
-    lineHeight: 18,
+  diagFoldRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
-  codeInline: {
-    color: AppTheme.textPrimary,
-    fontSize: 11,
-    fontFamily: Platform.select({
-      ios: 'Menlo',
-      android: 'monospace',
-      default: 'monospace',
-    }),
+  diagFoldActionText: {
+    color: AppTheme.accent,
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

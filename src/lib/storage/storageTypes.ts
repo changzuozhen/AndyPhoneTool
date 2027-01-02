@@ -186,6 +186,7 @@ export interface TieredCleanupPlan {
   estimatedFreedBytes: number;
   willClearLabels: string[];
   willPreserveLabels: string[];
+  impactSummary?: string;
   requiresConfirmation: boolean;
   blockedNote?: string;
 }

@@ -7,7 +7,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -62,6 +62,11 @@ import {
   type TimeAnchorConfig,
   type TimeAnchorOverYearMode,
 } from '@/lib/photo-cull/timeAnchorModel';
+import {
+  buildCullKeyboardShortcutsModel,
+  type CullShortcutScope,
+} from '@/lib/photo-cull/gestureGuideModel';
+import type { CullGestureMode } from '@/lib/photo-cull/types';
 import { useResponsiveLayout } from '@/lib/responsive/useResponsiveLayout';
 
 export interface DeckDisplaySheetProps {
@@ -71,6 +76,7 @@ export interface DeckDisplaySheetProps {
   onPatchConfig: (patch: Partial<DeckDisplayConfig>) => void;
   onSelectPreset: (presetId: Exclude<DeckLayoutPresetId, 'custom'>) => void;
   // Compact top-bar quick actions tucked inside this secondary menu:
+  gestureMode?: CullGestureMode;
   gestureModeLabel: string;
   onToggleGestureMode: () => void;
   zoomLockLabel?: string;
@@ -330,6 +336,7 @@ export function DeckDisplaySheet({
   config,
   onPatchConfig,
   onSelectPreset,
+  gestureMode,
   gestureModeLabel,
   onToggleGestureMode,
   zoomLockLabel,
@@ -355,6 +362,24 @@ export function DeckDisplaySheet({
   const summaryText = formatDeckDisplaySummary(config);
   const hudCounts = countVisibleHudComponents(config, { isNasMode });
   const cloudVisual = resolveCloudSyncVisual(cloudSyncTone);
+  const [shortcutsExpanded, setShortcutsExpanded] = useState(Platform.OS === 'web');
+  const [shortcutScope, setShortcutScope] = useState<CullShortcutScope>('deck');
+
+  const resolvedGestureMode: CullGestureMode =
+    gestureMode ??
+    (gestureModeLabel.toLowerCase().includes('phoom') || gestureModeLabel.includes('上滑')
+      ? 'phoom_up'
+      : 'four_way');
+
+  const shortcutsModel = useMemo(
+    () =>
+      buildCullKeyboardShortcutsModel({
+        gestureMode: resolvedGestureMode,
+        isNasMode,
+        scope: shortcutScope,
+      }),
+    [isNasMode, resolvedGestureMode, shortcutScope],
+  );
 
   const imageFitHint =
     config.imageFit === 'cover'
@@ -521,13 +546,17 @@ export function DeckDisplaySheet({
                     onOpenGestureGuide();
                   }}
                   accessibilityRole="button"
+                  accessibilityLabel="打开手势与验脸说明"
                   style={({ pressed }) => [
                     styles.quickPill,
+                    styles.quickPillWarmActive,
                     pressed && styles.quickPillPressed,
                   ]}
                 >
-                  <Ionicons name="help-circle-outline" size={14} color={AppTheme.textPrimary} />
-                  <Text style={styles.quickPillText}>手势说明 (?)</Text>
+                  <Ionicons name="help-circle-outline" size={14} color={AppTheme.accentWarm} />
+                  <Text style={[styles.quickPillText, { color: AppTheme.accentWarm }]}>
+                    手势说明 (?)
+                  </Text>
                 </Pressable>
 
                 <Pressable
@@ -1122,6 +1151,91 @@ export function DeckDisplaySheet({
                 ) : null}
               </View>
             </View>
+
+            {/* 键盘与外接快捷键速查 */}
+            <View style={styles.groupCard}>
+              <Pressable
+                onPress={() => {
+                  triggerSelectionHaptic();
+                  setShortcutsExpanded((prev) => !prev);
+                }}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: shortcutsExpanded }}
+                accessibilityLabel="键盘与外接快捷键速查"
+                style={styles.sectionTitleRow}
+              >
+                <View style={styles.sectionTitleLeft}>
+                  <Ionicons name="keypad-outline" size={13} color={AppTheme.accent} />
+                  <Text style={styles.sectionTitle}>键盘与外接快捷键速查</Text>
+                </View>
+                <View style={styles.sectionTitleLeft}>
+                  <View style={styles.sectionMetaBadge}>
+                    <Text style={styles.sectionMetaText}>iPad / Mac / Web</Text>
+                  </View>
+                  <Ionicons
+                    name={shortcutsExpanded ? 'chevron-up' : 'chevron-down'}
+                    size={15}
+                    color={AppTheme.textSecondary}
+                  />
+                </View>
+              </Pressable>
+
+              {shortcutsExpanded ? (
+                <View style={styles.shortcutsBody}>
+                  <View style={styles.quickPillWrap}>
+                    {(
+                      [
+                        { id: 'deck', label: '主舞台' },
+                        { id: 'audit', label: '连续核对' },
+                        { id: 'compare', label: '初筛对比' },
+                      ] as const
+                    ).map((sc) => {
+                      const active = shortcutScope === sc.id;
+                      return (
+                        <Pressable
+                          key={sc.id}
+                          onPress={() => {
+                            triggerSelectionHaptic();
+                            setShortcutScope(sc.id);
+                          }}
+                          accessibilityRole="tab"
+                          accessibilityState={{ selected: active }}
+                          style={[
+                            styles.quickPill,
+                            styles.quickPillCompact,
+                            active && styles.quickPillHudActive,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.quickPillCompactText,
+                              active && { color: AppTheme.accent },
+                            ]}
+                          >
+                            {sc.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <View style={styles.shortcutList}>
+                    {shortcutsModel.items.map((item) => (
+                      <View
+                        key={`${shortcutsModel.scope}-${item.keys}`}
+                        style={styles.shortcutRow}
+                      >
+                        <View style={styles.shortcutKeyBadge}>
+                          <Text style={styles.shortcutKeyText}>{item.keys}</Text>
+                        </View>
+                        <Text style={styles.shortcutActionText} numberOfLines={2}>
+                          {item.action}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+            </View>
           </ScrollView>
         </View>
       </View>
@@ -1463,5 +1577,39 @@ const styles = StyleSheet.create({
     color: AppTheme.accentWarm,
     fontSize: 13,
     fontWeight: '700',
+  },
+  shortcutsBody: {
+    gap: 9,
+    paddingTop: 2,
+  },
+  shortcutList: {
+    gap: 6,
+  },
+  shortcutRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  shortcutKeyBadge: {
+    minWidth: 56,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: DesignTokens.surface.recessed,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: DesignTokens.border.interactive,
+    alignItems: 'center',
+  },
+  shortcutKeyText: {
+    color: AppTheme.accentWarm,
+    fontSize: 10.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  shortcutActionText: {
+    flex: 1,
+    color: AppTheme.textSecondary,
+    fontSize: 11.5,
+    lineHeight: 15,
   },
 });

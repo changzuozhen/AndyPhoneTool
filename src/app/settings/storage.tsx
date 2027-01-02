@@ -219,8 +219,8 @@ export default function SettingsStorageScreen() {
     [cacheUsage.totalBytes, cacheUsage.totalFiles, haptic, isMountedRef, showBanner],
   );
 
-  const handleSelectPresetMb = useCallback(
-    async (mb: number) => {
+  const confirmAndApplyQuotaMb = useCallback(
+    async (mb: number, clampedNote?: string) => {
       if (mb >= LARGE_IMAGE_CACHE_WARNING_MIN_MB) {
         const availableBytes = await readDeviceAvailableBytes();
         const warning = evaluateImageCachePresetSpaceWarning(mb, availableBytes);
@@ -228,6 +228,16 @@ export default function SettingsStorageScreen() {
           haptic('warn');
           const presetLabel = formatStorageQuotaMbLabel(warning.presetMb);
           const recommendedLabel = formatStorageQuotaMbLabel(warning.recommendedMb);
+          if (Platform.OS === 'web') {
+            setWebConfirm({
+              title: '剩余空间不足',
+              message: warning.message,
+              confirmLabel: `仍要设为 ${presetLabel}`,
+              destructive: true,
+              onConfirm: () => applyQuotaMb(warning.presetMb, clampedNote),
+            });
+            return;
+          }
           Alert.alert('剩余空间不足', warning.message, [
             { text: '取消', style: 'cancel' },
             {
@@ -237,15 +247,22 @@ export default function SettingsStorageScreen() {
             {
               text: `仍要设为 ${presetLabel}`,
               style: 'destructive',
-              onPress: () => void applyQuotaMb(warning.presetMb),
+              onPress: () => void applyQuotaMb(warning.presetMb, clampedNote),
             },
           ]);
           return;
         }
       }
-      await applyQuotaMb(mb);
+      await applyQuotaMb(mb, clampedNote);
     },
-    [applyQuotaMb, haptic],
+    [applyQuotaMb, haptic, setWebConfirm],
+  );
+
+  const handleSelectPresetMb = useCallback(
+    async (mb: number) => {
+      await confirmAndApplyQuotaMb(mb);
+    },
+    [confirmAndApplyQuotaMb],
   );
 
   const handleApplyCustomMb = useCallback(() => {
@@ -259,8 +276,8 @@ export default function SettingsStorageScreen() {
     const clampedNote = parsed.wasClamped
       ? `（已按 ${MIN_IMAGE_CACHE_MB}–${MAX_IMAGE_CACHE_MB} MB 范围自动修正）`
       : undefined;
-    void applyQuotaMb(parsed.mb, clampedNote);
-  }, [applyQuotaMb, customMbInput, haptic]);
+    void confirmAndApplyQuotaMb(parsed.mb, clampedNote);
+  }, [confirmAndApplyQuotaMb, customMbInput, haptic]);
 
   const handleToggleAutoEnforce = useCallback(
     async (value: boolean) => {

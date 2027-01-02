@@ -241,24 +241,33 @@ export function ToolCard({
           <Text style={styles.listDescription} numberOfLines={2}>
             {tool.description}
           </Text>
-          {compatibilityNote && compatStyle ? (
+          {(tool.tags.length > 0 || (compatibilityNote && compatStyle)) ? (
             <View style={styles.listSubRow}>
-              <View
-                style={[styles.compatPill, { backgroundColor: compatStyle.bg }]}
-              >
+              {tool.tags.slice(0, 3).map((tag) => (
+                <View key={tag} style={styles.tagPill}>
+                  <Text style={styles.tagText} numberOfLines={1}>
+                    {tag}
+                  </Text>
+                </View>
+              ))}
+              {compatibilityNote && compatStyle ? (
                 <View
-                  style={[
-                    styles.compatDot,
-                    { backgroundColor: compatStyle.dot },
-                  ]}
-                />
-                <Text
-                  style={[styles.compatText, { color: compatStyle.color }]}
-                  numberOfLines={1}
+                  style={[styles.compatPill, { backgroundColor: compatStyle.bg }]}
                 >
-                  {compatibilityNote.label}
-                </Text>
-              </View>
+                  <View
+                    style={[
+                      styles.compatDot,
+                      { backgroundColor: compatStyle.dot },
+                    ]}
+                  />
+                  <Text
+                    style={[styles.compatText, { color: compatStyle.color }]}
+                    numberOfLines={1}
+                  >
+                    {compatibilityNote.label}
+                  </Text>
+                </View>
+              ) : null}
             </View>
           ) : null}
         </View>
@@ -354,7 +363,9 @@ const styles = StyleSheet.create({
   listSubRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 2,
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 3,
   },
   gridOuter: {
     position: 'relative',

@@ -2,10 +2,15 @@
  * 相册滑卡整理（/tools/photo-cull）手势与验脸引导层纯模型。
  * 仅使用 `import type`，不含任何运行时相对导入，以兼容 `node --test` 直接执行。
  */
+// @ts-ignore TS5097 (node --test ESM requires .ts specifier while tsconfig omits allowImportingTsExtensions)
+import { ASYNC_STORAGE_KEYS } from '../../constants/storageKeys.ts';
 import type { CullGestureMode } from './types';
 
 export const PHOTO_CULL_FACE_GUIDE_SEEN_V1_KEY =
-  'andyphonetool.photo_cull.face_guide_seen.v1';
+  ASYNC_STORAGE_KEYS.PHOTO_CULL_FACE_GUIDE_SEEN_V1;
+
+export const PHOTO_CULL_DECK_GUIDE_SEEN_V1_KEY =
+  ASYNC_STORAGE_KEYS.PHOTO_CULL_DECK_GUIDE_SEEN_V1;
 
 export type GestureGuideTab = 'face_inspect' | 'manual_zoom' | 'deck_1x';
 
@@ -57,8 +62,8 @@ export function buildGestureGuideContentModel(params: {
 }): GestureGuideContentModel {
   const { tab, gestureMode, isNasMode, faceCount } = params;
   const decisionRuleLabel = isNasMode
-    ? 'NAS 模式只打星标（1★ 待清理 / 3★ 保留 / 4★ 精选 / 5★ 最爱），不直接删除原片。'
-    : '本机模式可直接标记保留、待删与收藏。';
+    ? 'NAS 模式仅标记群晖星标（1★ 淘汰 / 3★ 入库 / 4★ 优选 / 5★ 精选）并微批自动同步上云，绝不直接物理删除原片。'
+    : '本机模式左滑仅移入「待删暂存池」（不立即删图，结算二次确认才移入系统「最近删除」），支持标记保留与精选。';
 
   if (tab === 'face_inspect') {
     const isSingleFace = faceCount === 1;
@@ -197,11 +202,11 @@ export function buildGestureGuideContentModel(params: {
   const swipeSummary =
     gestureMode === 'four_way'
       ? isNasMode
-        ? '四向滑卡：左滑 1★ 待清理、右滑 3★ 保留、上滑 5★ 最爱、下滑跳过回看。'
-        : '四向滑卡：左滑待删、右滑保留、上滑收藏、下滑跳过回看。'
+        ? '四向滑卡：左滑 1★ 淘汰、右滑 3★ 入库、上滑 5★ 精选、下滑暂跳过。'
+        : '四向滑卡：左滑移入待删暂存池、右滑保留、上滑精选、下滑暂跳过。'
       : isNasMode
-        ? 'Phoom 上滑手势：上滑打 1★ 待清理、下滑跳过、左右轻点或滑动切换照片（保留用星标胶囊）。'
-        : 'Phoom 上滑手势：上滑标记待删、下滑跳过、左右轻点或滑动切换照片（保留/收藏用快捷胶囊）。';
+        ? 'Phoom 上滑手势：上滑打 1★ 淘汰、下滑暂跳过、左右轻点或滑动切换照片（入库/优选/精选用星标胶囊）。'
+        : 'Phoom 上滑手势：上滑移入待删暂存池、下滑暂跳过、左右轻点或滑动切换照片（保留/精选用快捷胶囊）。';
 
   return {
     activeTab: 'deck_1x',
@@ -233,19 +238,19 @@ export function buildGestureGuideContentModel(params: {
         title:
           gestureMode === 'four_way'
             ? isNasMode
-              ? '左 1★ · 右 3★ · 上 5★ · 下跳过'
-              : '左待删 · 右保留 · 上收藏 · 下跳过'
+              ? '左 1★ 淘汰 · 右 3★ 入库 · 上 5★ 精选 · 下暂跳过'
+              : '左待删暂存 · 右保留 · 上精选 · 下暂跳过'
             : isNasMode
-              ? '上滑 1★ 待清理 · 下滑跳过'
-              : '上滑待删 · 下滑跳过',
+              ? '上滑 1★ 淘汰 · 下滑暂跳过'
+              : '上滑待删暂存 · 下滑暂跳过',
         detail:
           gestureMode === 'four_way'
             ? isNasMode
-              ? '快捷胶囊也可直打 1★ / 3★ / 4★ / 5★ 星标。'
-              : '底部快捷胶囊可直接归档到收藏或目标相册。'
+              ? '快捷胶囊也可直打 1★ 淘汰 / 3★ 入库 / 4★ 优选 / 5★ 精选（已标照片下滑保持原标记）。'
+              : '底部快捷胶囊可直接标记精选或归档到目标相册（已标照片下滑保持原标记）。'
             : isNasMode
-              ? '搭配底部星标胶囊可快速打 3★ 保留 / 4★ 精选 / 5★ 最爱。'
-              : '搭配底部快捷胶囊可快速执行保留与收藏动作。',
+              ? '搭配底部星标胶囊可快速打 3★ 入库 / 4★ 优选 / 5★ 精选。'
+              : '搭配底部快捷胶囊可快速执行保留与精选归档动作。',
       },
       {
         icon: '🙂',
@@ -294,4 +299,176 @@ export function shouldAutoShowFaceInspectGuide(params: {
     !params.wasFaceInspectActive &&
     params.faceInspectActive
   );
+}
+
+export async function hasSeenDeckGestureGuide(
+  storage: MinimalKeyValueStorage,
+): Promise<boolean> {
+  try {
+    const raw = await storage.getItem(PHOTO_CULL_DECK_GUIDE_SEEN_V1_KEY);
+    return raw === '1' || raw === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export async function markDeckGestureGuideSeen(
+  storage: MinimalKeyValueStorage,
+): Promise<void> {
+  try {
+    await storage.setItem(PHOTO_CULL_DECK_GUIDE_SEEN_V1_KEY, '1');
+  } catch {
+    // 忽略存储写入异常，避免阻塞主流程
+  }
+}
+
+export type CullShortcutScope = 'deck' | 'audit' | 'compare';
+
+export type CullShortcutItem = {
+  keys: string;
+  action: string;
+  note?: string;
+};
+
+export type CullKeyboardShortcutsModel = {
+  scope: CullShortcutScope;
+  title: string;
+  subtitle: string;
+  items: CullShortcutItem[];
+};
+
+/**
+ * 构建外接键盘 / Mac / Web 审片快捷键速查纯模型，动态适配四向/Phoom 手势与 NAS/本机语义。
+ */
+export function buildCullKeyboardShortcutsModel(params: {
+  gestureMode: CullGestureMode;
+  isNasMode: boolean;
+  scope?: CullShortcutScope;
+}): CullKeyboardShortcutsModel {
+  const { gestureMode, isNasMode, scope = 'deck' } = params;
+
+  if (scope === 'audit') {
+    const items: CullShortcutItem[] = [
+      { keys: '← / →', action: '上一张 / 下一张已标照片' },
+      {
+        keys: '1',
+        action: isNasMode ? '改标 1★ 淘汰' : '改标待删（暂存池）',
+      },
+      {
+        keys: '3',
+        action: isNasMode ? '改标 3★ 入库' : '改标保留',
+      },
+      ...(isNasMode
+        ? [{ keys: '4', action: '改标 4★ 优选' } satisfies CullShortcutItem]
+        : []),
+      {
+        keys: '5',
+        action: isNasMode ? '改标 5★ 精选' : '改标精选',
+      },
+      {
+        keys: '0',
+        action: isNasMode ? '0★ 撤回未标星' : '撤回为未审',
+      },
+      { keys: 'I', action: '查看照片详情与 EXIF' },
+      { keys: 'Z', action: '撤销上一步改标' },
+      { keys: 'Esc', action: '关闭连续核对返回列表' },
+    ];
+    return {
+      scope: 'audit',
+      title: '连续核对台快捷键',
+      subtitle: '适用于 iPad 妙控键盘、Mac 与 Web 桌面端',
+      items,
+    };
+  }
+
+  if (scope === 'compare') {
+    const items: CullShortcutItem[] = [
+      { keys: '← / →', action: '切换上一个 / 下一个疑点照片' },
+      { keys: 'Shift + ← / →', action: '切换右侧对比参照候选图' },
+      {
+        keys: '1',
+        action: isNasMode ? '标 1★ 淘汰并自动切下一疑点' : '标待删并自动切下一疑点',
+      },
+      {
+        keys: '3',
+        action: isNasMode ? '标 3★ 入库并自动切下一疑点' : '标保留并自动切下一疑点',
+      },
+      {
+        keys: '5',
+        action: isNasMode ? '标 5★ 精选并自动切下一疑点' : '标精选并自动切下一疑点',
+      },
+      { keys: 'F', action: '标记 / 取消本机误报（标记后自动前进）' },
+      { keys: 'Z', action: '撤销上一步决策' },
+      { keys: 'Esc', action: '返回疑点总览 / 关闭对比台' },
+    ];
+    return {
+      scope: 'compare',
+      title: '智能初筛 · 对比复核快捷键',
+      subtitle: '支持双图联动缩放下的单手键盘盲审',
+      items,
+    };
+  }
+
+  const deckItems: CullShortcutItem[] =
+    gestureMode === 'four_way'
+      ? [
+          {
+            keys: '←',
+            action: isNasMode ? '1★ 淘汰（微批上云，不删原片）' : '移入待删暂存池（不直删）',
+          },
+          {
+            keys: '→',
+            action: isNasMode ? '3★ 入库' : '保留',
+          },
+          {
+            keys: '↑',
+            action: isNasMode ? '5★ 精选' : '精选',
+          },
+          {
+            keys: '↓',
+            action: '暂跳过（已标照片保持原标记）',
+          },
+          {
+            keys: 'Z',
+            action: '撤销上一步（批量操作一键整批撤回）',
+          },
+          {
+            keys: '?',
+            action: '打开 / 关闭手势与快捷键指南',
+          },
+        ]
+      : [
+          {
+            keys: '↑',
+            action: isNasMode
+              ? '1★ 淘汰（Phoom 上滑淘汰，不删原片）'
+              : '移入待删暂存池（Phoom 上滑）',
+          },
+          {
+            keys: '↓',
+            action: '暂跳过（已标照片保持原标记）',
+          },
+          {
+            keys: '← / →',
+            action: '切换上一张 / 下一张照片',
+          },
+          {
+            keys: 'Z',
+            action: '撤销上一步（批量操作一键整批撤回）',
+          },
+          {
+            keys: '?',
+            action: '打开 / 关闭手势与快捷键指南',
+          },
+        ];
+
+  return {
+    scope: 'deck',
+    title:
+      gestureMode === 'four_way'
+        ? '主审片舞台快捷键（四向模式）'
+        : '主审片舞台快捷键（Phoom 上滑）',
+    subtitle: '连接 iPad 外接键盘、Mac 或 Web 即可直接使用',
+    items: deckItems,
+  };
 }

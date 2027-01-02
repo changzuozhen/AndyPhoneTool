@@ -226,6 +226,7 @@ export type HistoryActionKind = 'decide' | 'rescue' | 'retag';
 export interface HistoryEntry {
   kind: HistoryActionKind;
   source?: PhotoSourceKind;
+  batchId?: string;
   assetId: string;
   assetFilename: string;
   prevIndex: number;
