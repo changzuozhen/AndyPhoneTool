@@ -22,6 +22,10 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import {
+  QualityHelpButton,
+  QualityHelpOverlay,
+} from '@/components/photo-cull/QualityHelpOverlay';
 import { AppTheme } from '@/constants/theme';
 import { resolveCurrentAssetMark } from '@/lib/photo-cull/cullEngine';
 import {
@@ -147,6 +151,13 @@ export function SuspectTriageModal({
   const [reasonTab, setReasonTab] = useState<ReasonTab>('all');
   const [compareGroupTab, setCompareGroupTab] = useState<CompareGroupTab>('all');
   const [deselectedIds, setDeselectedIds] = useState<Set<string>>(() => new Set());
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      setHelpOpen(false);
+    }
+  }, [visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -491,6 +502,10 @@ export function SuspectTriageModal({
                 <Text style={styles.headerPillText}>初筛</Text>
               </Pressable>
             )}
+            <QualityHelpButton
+              onPress={() => setHelpOpen(true)}
+              accessibilityLabel="查看疑点总览说明"
+            />
           </View>
         </View>
 
@@ -649,9 +664,20 @@ export function SuspectTriageModal({
                       </Pressable>
                     )}
                   </View>
-                  <Text style={styles.sectionHint}>
-                    默认全选，轻点缩略图取消误判；长按可进入对比复核台。
-                  </Text>
+                  <View style={styles.scopeHintBox}>
+                    <Ionicons
+                      name="information-circle-outline"
+                      size={13}
+                      color={AppTheme.accentWarm}
+                      style={styles.scopeHintIcon}
+                    />
+                    <Text style={styles.sectionHint}>
+                      默认勾选未处理项，轻点缩略图取消勾选，长按进入对比复核；底部按钮仅作用于已勾选的{' '}
+                      {selectedHighIds.length} 张（可一键撤销，
+                      {isNasMode ? 'NAS 仅标 1★ 淘汰、不直接删原文件' : '本机仅加入待删池、不直接删原文件'}
+                      ）。
+                    </Text>
+                  </View>
                   <View style={styles.grid}>
                     {highConfidenceItems.map((item) => renderGridCard(item, 'high'))}
                   </View>
@@ -715,6 +741,13 @@ export function SuspectTriageModal({
             </View>
           </View>
         )}
+
+        <QualityHelpOverlay
+          visible={helpOpen}
+          page="triage"
+          isNasMode={isNasMode}
+          onClose={() => setHelpOpen(false)}
+        />
       </View>
     </Modal>
   );
@@ -916,11 +949,25 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
   },
+  scopeHintBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255,179,71,0.08)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,179,71,0.28)',
+  },
+  scopeHintIcon: {
+    marginTop: 1,
+  },
   sectionHint: {
+    flex: 1,
     color: AppTheme.textSecondary,
-    fontSize: 12,
+    fontSize: 11.5,
     lineHeight: 16,
-    marginTop: -2,
   },
   sectionMeta: {
     color: AppTheme.textSecondary,

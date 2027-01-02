@@ -7,7 +7,7 @@
  */
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -20,6 +20,10 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import {
+  QualityHelpButton,
+  QualityHelpOverlay,
+} from '@/components/photo-cull/QualityHelpOverlay';
 import {
   AppTheme,
   DesignTokens,
@@ -134,6 +138,13 @@ export function QualityScanSheet({
 }: QualityScanSheetProps) {
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      setHelpOpen(false);
+    }
+  }, [visible]);
 
   const isRunning = progress.status === 'running';
   const isPaused = progress.status === 'paused';
@@ -287,15 +298,21 @@ export function QualityScanSheet({
                 {scopeLabel ? ` · ${scopeLabel}` : ''} · 仅辅助提示，不自动删除
               </Text>
             </View>
-            <Pressable
-              onPress={onClose}
-              style={styles.closeBtn}
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel="关闭"
-            >
-              <Ionicons name="close" size={18} color={AppTheme.textSecondary} />
-            </Pressable>
+            <View style={styles.headerActions}>
+              <QualityHelpButton
+                onPress={() => setHelpOpen(true)}
+                accessibilityLabel="查看智能初筛说明"
+              />
+              <Pressable
+                onPress={onClose}
+                style={styles.closeBtn}
+                hitSlop={10}
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+              >
+                <Ionicons name="close" size={18} color={AppTheme.textSecondary} />
+              </Pressable>
+            </View>
           </View>
 
           <ScrollView
@@ -620,6 +637,13 @@ export function QualityScanSheet({
             </View>
           </View>
         </View>
+
+        <QualityHelpOverlay
+          visible={helpOpen}
+          page="scan"
+          isNasMode={isNas}
+          onClose={() => setHelpOpen(false)}
+        />
       </View>
     </Modal>
   );
@@ -695,6 +719,11 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 15,
     marginTop: 2,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   closeBtn: {
     width: 32,

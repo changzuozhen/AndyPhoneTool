@@ -13,6 +13,10 @@ import {
 } from 'react-native';
 
 import { DeckHudBlueprintPreview } from '@/components/photo-cull/DeckHudBlueprintPreview';
+import {
+  QualityHelpButton,
+  QualityHelpOverlay,
+} from '@/components/photo-cull/QualityHelpOverlay';
 import { TimeAnchorModal } from '@/components/photo-cull/TimeAnchorModal';
 import { SectionHeader } from '@/components/SectionHeader';
 import {
@@ -210,6 +214,7 @@ export default function SettingsCullScreen() {
     editing: TimeAnchor | null;
   }>({ open: false, editing: null });
   const [qualityEngine, setQualityEngine] = useState<QualityEngineMode>('system');
+  const [qualityHelpOpen, setQualityHelpOpen] = useState(false);
   const [nimaStatus, setNimaStatus] = useState<NimaModelsStatus>(() =>
     createEmptyNimaModelsStatus(isNimaSandboxSupported()),
   );
@@ -1229,7 +1234,14 @@ export default function SettingsCullScreen() {
       </View>
 
       <View style={styles.section}>
-        <SectionHeader title="智能初筛引擎" />
+        <View style={nimaStyles.sectionHeaderRow}>
+          <SectionHeader title="智能初筛引擎" />
+          <QualityHelpButton
+            compact
+            onPress={() => setQualityHelpOpen(true)}
+            accessibilityLabel="查看智能初筛引擎与模型说明"
+          />
+        </View>
         <View style={styles.card}>
           <View style={styles.optionGroup}>
             <Text style={styles.subLabel}>初筛检测引擎</Text>
@@ -1629,6 +1641,14 @@ export default function SettingsCullScreen() {
         webConfirm={webConfirm}
         onClose={() => setWebConfirm(null)}
       />
+
+      <QualityHelpOverlay
+        visible={qualityHelpOpen}
+        page="settings"
+        isNasMode={true}
+        useNativeModal={true}
+        onClose={() => setQualityHelpOpen(false)}
+      />
     </SettingsSubPageShell>
   );
 }
@@ -1693,6 +1713,12 @@ const anchorStyles = StyleSheet.create({
 });
 
 const nimaStyles = StyleSheet.create({
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
   statusBox: {
     gap: 10,
   },
